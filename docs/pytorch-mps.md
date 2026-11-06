@@ -22,6 +22,31 @@ scoring is not yet supported.
 
 For speech and image generation and duplex conversations, see [Omni](omni.md).
 
+## Tensor parallelism
+
+Experimental tensor parallelism supports ordinary Qwen3 BF16 text generation
+on two Macs, using the upstream vLLM model definitions, parallel linear layers,
+weight loader and cache planner. Both ranks must select the MPS backend.
+Set PYTORCH_ENABLE_MPS_FALLBACK=0 on the driver and workers.
+
+Use Ray with --tensor-parallel-size 2 --no-async-scheduling and explicit
+tensor_parallel.backend=jaccl plus tensor_parallel.jaccl_devices in
+--additional-config. Each source-IP row maps the other host IP to the local
+RDMA device, as described in [group bootstrap](distributed.md#tensor-parallel-group-bootstrap).
+Use the current interface mapping on each machine; do not infer RDMA devices
+from IP addresses.
+
+The device communicator supports all_reduce, all_gather and gather, sharing
+the rank-bound MLX/JACCL bootstrap. Inbound device storage is copied; evaluated
+outputs retain their DLPack owner. Native collectives run on the MLX CPU
+execution stream over unified-memory buffers.
+
+TP+PP, other TP sizes, quantization, multimodal inputs, LoRA, speculation,
+offloading, KV connectors, and asynchronous scheduling are not yet admitted.
+Native MLX groups have process lifetime. The initialization watchdog does not
+provide serving-time recovery or guarantee native device cleanup after a fault.
+Start a new worker group only after the old processes have actually exited.
+
 ## EAGLE3 speculative decoding
 
 Use a matching EAGLE3 draft with a dense FP16/BF16 text target and greedy requests:

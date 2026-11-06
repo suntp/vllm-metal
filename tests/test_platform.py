@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for Metal platform."""
 
+import builtins
 import importlib
 import json
 import os
@@ -14,6 +15,8 @@ import torch
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
+    LoadConfig,
+    OffloadConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -111,6 +114,11 @@ class _PluginNgramSpeculatorConfig(NgramSpeculatorConfig):
     """A plugin speculator that builds on vLLM's ngram setup."""
 
     speculator_class = "vllm.v1.worker.gpu.spec_decode.speculator.BaseSpeculator"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fast_synch_default(monkeypatch):
+    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
 
 
 class TestMetalPlatform:
@@ -633,9 +641,7 @@ class TestMetalPlatform:
             ),
             model_config=None,
         )
-        with pytest.raises(
-            NotImplementedError, match="alone or combined with pipeline"
-        ):
+        with pytest.raises(NotImplementedError, match="PP=DP=PCP=DCP=1"):
             MetalPlatform.check_and_update_config(vllm_config)
 
     def test_check_and_update_config_validates_the_environment_first(
@@ -951,22 +957,180 @@ class TestMetalPlatform:
         ):
             MetalPlatform.check_and_update_config(vllm_config)
 
-    def test_check_and_update_config_rejects_tensor_parallel(self) -> None:
-        """Tensor parallelism is unsupported on Metal yet; reject it at config time."""
+    @pytest.mark.parametrize(
+        "executor, message",
+        [
+            ("uni", "single process"),
+            ("mp", "multi-node mp serving has not been verified"),
+            (None, "requires 'mp' or 'ray'"),
+        ],
+    )
+    def test_check_and_update_config_rejects_unverified_tp_executor(
+        self, executor, message
+    ) -> None:
+        """Serving TP requires an explicitly selected, qualified executor path."""
         vllm_config = self._platform_config(
             speculative_config=None,
             cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
             parallel_config=SimpleNamespace(
                 worker_cls="auto",
-                distributed_executor_backend="uni",
+                distributed_executor_backend=executor,
                 pipeline_parallel_size=1,
                 tensor_parallel_size=2,
+                world_size=2,
                 disable_custom_all_reduce=False,
             ),
             model_config=None,
         )
-        with pytest.raises(NotImplementedError, match="tensor parallelism"):
+        with pytest.raises(NotImplementedError, match=message):
             MetalPlatform.check_and_update_config(vllm_config)
+
+    def _tp_config(self):
+        config = self._dp_vllm_config(
+            parallel={
+                "tensor_parallel_size": 2,
+                "data_parallel_size": 1,
+                "world_size": 2,
+                "distributed_executor_backend": "ray",
+            },
+            model={
+                "hf_config": SimpleNamespace(model_type="qwen3"),
+                "dtype": torch.bfloat16,
+                "runner_type": "generate",
+                "quantization": None,
+            },
+        )
+        config.model_config.hf_text_config = config.model_config.hf_config
+        config.load_config = LoadConfig()
+        config.offload_config = OffloadConfig()
+        config.additional_config = {
+            "tensor_parallel": {
+                "backend": "jaccl",
+                "jaccl_devices": {
+                    "10.0.0.1": {"10.0.0.2": "rdma_en6"},
+                    "10.0.0.2": {"10.0.0.1": "rdma_en6"},
+                },
+            }
+        }
+        return config
+
+    def _stub_tp_ray(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        worker = ModuleType("vllm_metal.pytorch_backend.worker")
+
+        def configure_mps(config, *, omni=False):
+            if config.parallel_config.tensor_parallel_size > 1:
+                assert "MLX_METAL_FAST_SYNCH" in os.environ
+
+        worker.configure_mps = configure_mps
+        monkeypatch.setitem(sys.modules, worker.__name__, worker)
+        # Only the platform's RuntimeEnv DTO is needed; no cluster or Ray
+        # installation is required for this admission test.
+        runtime_env = ModuleType("ray.runtime_env")
+        runtime_env.RuntimeEnv = dict
+        monkeypatch.setitem(sys.modules, "ray.runtime_env", runtime_env)
+
+    def test_vllm_33_admits_ray_tp_without_legacy_selector(self, monkeypatch):
+        """vLLM 0.33 always uses RayExecutorV2; the 0.32 selector flag is gone."""
+        import vllm.envs as vllm_envs
+
+        self._patch_stt_resolution(monkeypatch, False)
+        self._stub_tp_ray(monkeypatch)
+        monkeypatch.setenv("VLLM_USE_RAY_V2_EXECUTOR_BACKEND", "0")
+        config = self._tp_config()
+
+        assert not hasattr(vllm_envs, "VLLM_USE_RAY_V2_EXECUTOR_BACKEND")
+        MetalPlatform.check_and_update_config(config)
+
+        assert (
+            config.parallel_config.worker_cls
+            == "vllm_metal.pytorch_backend.worker.MPSWorker"
+        )
+
+    @pytest.mark.parametrize(
+        "tp_size, driver_value, actor_value, expected",
+        [
+            (2, None, None, "1"),
+            (2, "0", None, "0"),
+            (2, None, "0", "0"),
+            (1, None, None, None),
+        ],
+    )
+    def test_fast_synch_reaches_ray_before_actor_imports(
+        self, monkeypatch, caplog, tp_size, driver_value, actor_value, expected
+    ):
+        self._patch_stt_resolution(monkeypatch, False)
+        self._stub_tp_ray(monkeypatch)
+        imported: list[str] = []
+        real_import = builtins.__import__
+
+        def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            imported.append(name)
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr("builtins.__import__", tracking_import)
+        if driver_value is not None:
+            monkeypatch.setenv("MLX_METAL_FAST_SYNCH", driver_value)
+        config = self._tp_config()
+        config.parallel_config.tensor_parallel_size = tp_size
+        config.parallel_config.world_size = tp_size
+        user_env = {"EXISTING_SETTING": "keep"}
+        if actor_value is not None:
+            user_env["MLX_METAL_FAST_SYNCH"] = actor_value
+        original_env = user_env.copy()
+        config.parallel_config.ray_runtime_env = {
+            "env_vars": user_env,
+            "working_dir": "/worker-code",
+        }
+
+        MetalPlatform.check_and_update_config(config)
+
+        runtime_env = config.parallel_config.ray_runtime_env
+        assert runtime_env["env_vars"].get("MLX_METAL_FAST_SYNCH") == expected
+        assert runtime_env["env_vars"]["EXISTING_SETTING"] == "keep"
+        assert runtime_env["working_dir"] == "/worker-code"
+        assert (
+            runtime_env["worker_process_setup_hook"]
+            == MetalPlatform._RAY_WORKER_SETUP_HOOK
+        )
+        assert user_env == original_env
+        assert os.environ.get("MLX_METAL_FAST_SYNCH") == (
+            driver_value or "1" if tp_size > 1 else None
+        )
+        assert "mlx.core" not in imported
+        if "mlx.core" not in sys.modules:
+            assert "already imported" not in caplog.text
+
+    def test_mps_tp_admission_keeps_the_mlx_contract_separate(self):
+        config = self._tp_config()
+        config.model_config.hf_config.model_type = "qwen3"
+        config.model_config.dtype = torch.bfloat16
+        config.additional_config = {
+            "tensor_parallel": {
+                "backend": "jaccl",
+                "jaccl_devices": {
+                    "10.0.0.1": {"10.0.0.2": "rdma_en1"},
+                    "10.0.0.2": {"10.0.0.1": "rdma_en1"},
+                },
+            }
+        }
+        MetalPlatform._check_tensor_parallel_config(config, "mps")
+        config.model_config.dtype = torch.float16
+        with pytest.raises(NotImplementedError, match="Qwen3 BF16"):
+            MetalPlatform._check_tensor_parallel_config(config, "mps")
+        with pytest.raises(NotImplementedError, match="MLX tensor-parallel model"):
+            MetalPlatform._check_tensor_parallel_config(config, "mlx")
+
+    def test_device_communicator_selection_preserves_mlx(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        assert MetalPlatform.get_device_communicator_cls() == (
+            "vllm_metal.pytorch_backend.distributed.MPSDeviceCommunicator"
+        )
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        assert MetalPlatform.get_device_communicator_cls() == (
+            "vllm.distributed.device_communicators.base_device_communicator."
+            "DeviceCommunicatorBase"
+        )
 
     def _dp_parallel_config(
         self, overrides: dict[str, object] | None = None
@@ -1019,10 +1183,11 @@ class TestMetalPlatform:
             "disable_cascade_attn": False,
             "tokenizer": None,
             "max_model_len": 32768,
-            "hf_config": SimpleNamespace(model_type="qwen3"),
+            "hf_config": SimpleNamespace(model_type="qwen3", architectures=[]),
             "is_hybrid": False,
             "dtype": torch.float16,
             "enable_sleep_mode": False,
+            "quantization": None,
         }
         model_fields.update(model or {})
         return self._platform_config(
@@ -1588,28 +1753,69 @@ class TestMetalPlatform:
 
         assert before == after
 
-    def test_is_available_propagates_unexpected_mlx_errors(
+    def test_is_available_does_not_import_mlx_core(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Unexpected MLX errors should surface instead of looking unavailable."""
+        """Plugin detection must not load mlx.core before FAST_SYNCH is set."""
         monkeypatch.setattr("vllm_metal.platform.py_platform.machine", lambda: "arm64")
         monkeypatch.setattr("vllm_metal.platform.py_platform.system", lambda: "Darwin")
+        imported: list[str] = []
+        real_import = builtins.__import__
 
-        mlx_module = ModuleType("mlx")
-        mlx_core = ModuleType("mlx.core")
+        def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            imported.append(name)
+            return real_import(name, globals, locals, fromlist, level)
 
-        class _BrokenMetal:
-            @staticmethod
-            def is_available() -> bool:
-                raise ValueError("unexpected mlx regression")
+        monkeypatch.setattr("builtins.__import__", tracking_import)
 
-        mlx_core.metal = _BrokenMetal()
-        mlx_module.core = mlx_core
-        monkeypatch.setitem(sys.modules, "mlx", mlx_module)
-        monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
+        assert MetalPlatform.is_available() is True
+        assert "mlx.core" not in imported
 
-        with pytest.raises(ValueError, match="unexpected mlx regression"):
-            MetalPlatform.is_available()
+    def test_is_available_false_without_mlx(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("vllm_metal.platform.py_platform.machine", lambda: "arm64")
+        monkeypatch.setattr("vllm_metal.platform.py_platform.system", lambda: "Darwin")
+        monkeypatch.setattr(
+            "vllm_metal.platform.importlib.util.find_spec", lambda n: None
+        )
+
+        assert MetalPlatform.is_available() is False
+
+    def test_is_available_false_when_parent_mlx_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """find_spec('mlx.core') raises when the parent package is absent."""
+        monkeypatch.setattr("vllm_metal.platform.py_platform.machine", lambda: "arm64")
+        monkeypatch.setattr("vllm_metal.platform.py_platform.system", lambda: "Darwin")
+        monkeypatch.delitem(sys.modules, "mlx", raising=False)
+        monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+        real_import = builtins.__import__
+
+        def blocked(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "mlx" or name.startswith("mlx."):
+                raise ModuleNotFoundError(f"No module named {name!r}")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr("builtins.__import__", blocked)
+
+        assert MetalPlatform.is_available() is False
+        assert "mlx.core" not in sys.modules
+
+    def test_get_device_name_does_not_import_mlx_core(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        imported: list[str] = []
+        real_import = builtins.__import__
+
+        def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            imported.append(name)
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr("builtins.__import__", tracking_import)
+
+        assert "Apple Silicon" in MetalPlatform.get_device_name()
+        assert "mlx.core" not in imported
 
     def test_torch_device(self) -> None:
         """Test PyTorch device retrieval."""

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal Platform implementation for vLLM."""
 
+import importlib.util
 import logging
 import os
 import platform as py_platform
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import psutil
 import torch
@@ -139,6 +140,12 @@ class MetalPlatform(Platform):
     _dp_ray_hook_registered: bool = False
 
     @classmethod
+    def get_device_communicator_cls(cls) -> str:
+        if envs.VLLM_METAL_BACKEND == "mps":
+            return "vllm_metal.pytorch_backend.distributed.MPSDeviceCommunicator"
+        return super().get_device_communicator_cls()
+
+    @classmethod
     def import_ir_kernels(cls) -> None:
         super().import_ir_kernels()
         if envs.VLLM_METAL_BACKEND == "mps":
@@ -170,21 +177,13 @@ class MetalPlatform(Platform):
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
-        """Get the name of the Metal device.
+        """Name the Apple GPU without importing MLX.
 
-        Args:
-            device_id: Device index (ignored for Metal, single GPU)
-
-        Returns:
-            Device name string
+        vLLM reads this while building engine defaults, before
+        ``check_and_update_config`` can default ``MLX_METAL_FAST_SYNCH``.
+        Importing ``mlx.core`` here would make that default look too late.
         """
-        try:
-            import mlx.core as mx
-
-            device = mx.default_device()
-            return f"Apple Silicon ({device})"
-        except ImportError:
-            return "Apple Silicon (MLX not available)"
+        return "Apple Silicon"
 
     @classmethod
     def get_current_memory_usage(cls, device=None) -> float:
@@ -224,26 +223,21 @@ class MetalPlatform(Platform):
 
     @classmethod
     def is_available(cls) -> bool:
-        """Check if Metal platform is available.
+        """True on Apple Silicon when MLX is installed.
 
-        Returns:
-            True if running on Apple Silicon with MLX support
+        Plugin detection runs this before engine config, so it must not
+        import ``mlx.core``. MLX caches ``MLX_METAL_FAST_SYNCH`` on the
+        first Metal fence inside that extension, not on the ``mlx``
+        namespace package.
         """
-        # Check architecture
-        if py_platform.machine() != "arm64":
+        if py_platform.machine() != "arm64" or py_platform.system() != "Darwin":
             return False
-
-        # Check OS
-        if py_platform.system() != "Darwin":
-            return False
-
-        # Check MLX availability without mutating global device state
         try:
-            import mlx.core as mx
-
-            return bool(mx.metal.is_available())
-        except (ImportError, AttributeError, RuntimeError):
+            spec = importlib.util.find_spec("mlx.core")
+        except ModuleNotFoundError:
+            # find_spec("mlx.core") imports the parent package first.
             return False
+        return spec is not None
 
     @classmethod
     def log_warnings(cls) -> None:
@@ -655,6 +649,10 @@ class MetalPlatform(Platform):
                 "method such as ngram or draft_model."
             )
 
+        if parallel_config.tensor_parallel_size > 1:
+            cls._check_tensor_parallel_config(vllm_config, backend)
+            # configure_mps imports the worker, which can initialize MLX fences.
+            envs.configure_mlx_fast_synch(parallel_config.tensor_parallel_size)
         if model_config is not None and model_config.enable_sleep_mode:
             cls._check_sleep_mode_config(vllm_config, backend)
         if config.moe_expert_cache_bytes:
@@ -682,7 +680,10 @@ class MetalPlatform(Platform):
         # the PP==1 default of "uni" (a single in-process worker), and the
         # explicit "auto" string ("uni" cannot host PP's per-stage processes).
         if parallel_config.distributed_executor_backend in ("auto", None):
-            if parallel_config.pipeline_parallel_size > 1:
+            if (
+                parallel_config.pipeline_parallel_size > 1
+                or parallel_config.tensor_parallel_size > 1
+            ):
                 parallel_config.distributed_executor_backend = "mp"
             else:
                 parallel_config.distributed_executor_backend = "uni"
@@ -710,9 +711,23 @@ class MetalPlatform(Platform):
             # loud rather than warn-and-continue: the user asked for Ray.
             from ray.runtime_env import RuntimeEnv
 
-            parallel_config.ray_runtime_env = RuntimeEnv(
-                **cls._ray_runtime_env_with_metal_hook(parallel_config.ray_runtime_env)
+            runtime_env = cls._ray_runtime_env_with_metal_hook(
+                parallel_config.ray_runtime_env
             )
+            fast_synch = envs.configure_mlx_fast_synch(
+                parallel_config.tensor_parallel_size
+            )
+            if fast_synch is not None:
+                # Ray V2 copies driver envs in initialize_worker, after actor
+                # imports. runtime_env applies before imports/device creation.
+                # Worker imports allocate MLX arrays (e.g. TurboQuant tables),
+                # which can create the Metal allocator before __init__.
+                # Copy the nested dict and preserve explicit actor overrides.
+                runtime_env["env_vars"] = dict(
+                    cast(dict[str, str], runtime_env.get("env_vars", {}))
+                )
+                runtime_env["env_vars"].setdefault("MLX_METAL_FAST_SYNCH", fast_synch)
+            parallel_config.ray_runtime_env = RuntimeEnv(**runtime_env)
 
         # Disable features not supported on Metal
         parallel_config.disable_custom_all_reduce = True
@@ -874,25 +889,9 @@ class MetalPlatform(Platform):
                     f"{max_port}"
                 )
 
-        # Tensor parallelism is not supported on Metal/MLX yet: a single Apple
-        # GPU per node cannot shard a TP>1 model, and there is no cross-device
-        # collective wired in (mx.distributed). Only TP=1 is validated. Reject
-        # at config time rather than hang on Ray placement-group creation (one
-        # "mlx" resource per node) or silently misbehave. This is executor-
-        # agnostic: uni/mp are equally unable to run TP>1 on one device. This
-        # guard also rejects PP+TP — which must STAY rejected when TP support
-        # lands: PipelineGroup relies on global_rank == pipeline stage index,
-        # which only holds while world_size = PP * TP has TP == 1.
-        if parallel_config.tensor_parallel_size > 1:
-            raise NotImplementedError(
-                "Metal/MLX does not support tensor parallelism yet "
-                "(tensor_parallel_size > 1), alone or combined with pipeline "
-                "parallelism; only TP=1 is validated."
-            )
-
         # Data parallelism (dense models, one full replica per Mac via the Ray DP
         # backend). DP replicas are independent engines, not part of a single
-        # engine's world_size, so the tensor-parallel guard above does not cover
+        # engine's world_size, so the tensor-parallel checks above do not cover
         # them. Dense DP needs NO cross-device collective: upstream runs each
         # replica as an independent
         # EngineCoreActor (data_parallel_size reset to 1, no dp_group — see
@@ -1088,6 +1087,15 @@ class MetalPlatform(Platform):
                 if mode == "text_sidecar":
                     _apply_vision_sidecar_scheduler_policy(vllm_config, model_config)
 
+            if (
+                parallel_config.tensor_parallel_size > 1
+                and model_config.multimodal_config is not None
+            ):
+                raise NotImplementedError(
+                    "Metal TP does not support multimodal inputs; use "
+                    "--language-model-only to serve the Qwen3.5 text backbone."
+                )
+
             # DP + multimodal: the multimodal tensor-IPC queue only supports DP=1
             # (vllm/v1/engine/utils.py). Checked AFTER normalize_model_config so a
             # model served on the text-only backbone (multimodal_config cleared by
@@ -1167,6 +1175,51 @@ class MetalPlatform(Platform):
             f"Metal memory: {total_mem / 1e9:.1f}GB total, "
             f"{available_mem / 1e9:.1f}GB available"
         )
+
+    @classmethod
+    def _check_tensor_parallel_config(
+        cls, vllm_config: "VllmConfig", backend: str
+    ) -> None:
+        """Admit the qualified MPS model before starting distributed workers."""
+        from vllm_metal.distributed.tensor_parallel import (
+            validate_tensor_parallel_config,
+        )
+
+        parallel = vllm_config.parallel_config
+        validate_tensor_parallel_config(parallel)
+        if parallel.distributed_executor_backend != "ray":
+            raise NotImplementedError(
+                "Metal TP serving requires --distributed-executor-backend ray; "
+                "multi-node mp serving has not been verified."
+            )
+        if backend != "mps":
+            raise NotImplementedError(
+                "MLX tensor-parallel model integration is not enabled"
+            )
+        from vllm_metal.pytorch_backend.distributed import (
+            validate_mps_tensor_parallel_config,
+        )
+
+        validate_mps_tensor_parallel_config(vllm_config)
+        model = vllm_config.model_config
+        if model.runner_type != "generate":
+            raise NotImplementedError("Metal TP supports text generation only")
+        unsupported = []
+        if model.enable_sleep_mode:
+            unsupported.append("sleep mode")
+        if vllm_config.cache_config.kv_offloading_size is not None:
+            unsupported.append("KV offload")
+        offload = vllm_config.offload_config
+        if (
+            get_config().moe_expert_cache_bytes
+            or offload.uva.cpu_offload_gb
+            or offload.prefetch.offload_group_size
+        ):
+            unsupported.append("weight offload")
+        if unsupported:
+            raise NotImplementedError(
+                "Metal TP does not support " + ", ".join(unsupported)
+            )
 
     @classmethod
     def _check_moe_expert_offload_config(

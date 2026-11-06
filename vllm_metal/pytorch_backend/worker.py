@@ -30,6 +30,13 @@ def configure_mps(config, *, omni=False):
         config.device_config = DeviceConfig(device="mps")
 
     model = config.model_config
+    tp_enabled = getattr(config.parallel_config, "tensor_parallel_size", 1) > 1
+    if tp_enabled:
+        from vllm_metal.pytorch_backend.distributed import (
+            validate_mps_tensor_parallel_config,
+        )
+
+        validate_mps_tensor_parallel_config(config)
     state_layers = set(getattr(model.hf_text_config, "layer_types", None) or ())
     if (
         model.get_head_size() not in MPSAttentionBackend.get_supported_head_sizes()
@@ -52,7 +59,7 @@ def configure_mps(config, *, omni=False):
         or model.quantization is not None
         or (model.runner_type != "generate" and not omni)
         or model.dtype not in (torch.float16, torch.bfloat16)
-        or config.parallel_config.world_size != 1
+        or (config.parallel_config.world_size != 1 and not tp_enabled)
         or config.parallel_config.data_parallel_size != 1
         or config.lora_config is not None
         or config.kv_transfer_config is not None
@@ -110,13 +117,24 @@ class MPSWorker(MetalWorker):
             os.environ[_MPS_WATERMARK_ENVS[0]] = str(
                 self.cache_config.resolved_gpu_memory_utilization
             )
+        # Reject missing or incompatible artifacts before opening native groups.
+        _load_mps_module()
         self.device = torch.device("mps:0")
-        init_worker_distributed_environment(
+        tp = init_worker_distributed_environment(
             self.vllm_config,
             self.rank,
             self.distributed_init_method,
             self.local_rank,
         )
+        if tp is not None:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            from vllm_metal.pytorch_backend.distributed import MPSDeviceCommunicator
+
+            communicator = get_tp_group().device_communicator
+            if not isinstance(communicator, MPSDeviceCommunicator):
+                raise RuntimeError("MPS TP requires its device communicator")
+            communicator.bind(tp)
         set_random_seed(self.model_config.seed)
         self.model_runner = self.model_runner_cls(self.vllm_config)
 
