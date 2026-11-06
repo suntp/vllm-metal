@@ -164,7 +164,7 @@ def test_gather_preserves_rank_and_requested_axis(cpu_transport, dim):
     assert torch.equal(communicator.all_gather(tensor, dim=dim), expected)
     assert torch.equal(communicator.gather(tensor, dst=0, dim=dim), expected)
     assert communicator.gather(tensor, dst=1, dim=dim) is None
-    assert cpu_transport.copies == [True, True, True]
+    assert cpu_transport.copies == [False, False, False]
 
 
 def test_all_reduce_returns_a_result_without_overwriting_the_input(cpu_transport):

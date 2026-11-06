@@ -37,9 +37,11 @@ Use the current interface mapping on each machine; do not infer RDMA devices
 from IP addresses.
 
 The device communicator supports all_reduce, all_gather and gather, sharing
-the rank-bound MLX/JACCL bootstrap. Inbound device storage is copied; evaluated
-outputs retain their DLPack owner. Native collectives run on the MLX CPU
-execution stream over unified-memory buffers.
+the rank-bound MLX/JACCL bootstrap. Inbound device storage is shared after MPS
+producer synchronization. The source tensor and imported MLX array stay alive
+until collective evaluation completes; the imported input is also an evaluation
+root to prevent donation. Evaluated outputs retain their DLPack owner. Native
+collectives run on the MLX CPU execution stream over unified-memory buffers.
 
 TP+PP, other TP sizes, quantization, multimodal inputs, LoRA, speculation,
 offloading, KV connectors, and asynchronous scheduling are not yet admitted.

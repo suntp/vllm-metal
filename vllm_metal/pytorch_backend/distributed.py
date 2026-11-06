@@ -55,8 +55,8 @@ class MPSDeviceCommunicator(DeviceCommunicatorBase):
 
     GroupCoordinator constructs this object before native JACCL initialization.
     The worker binds the validated native group afterwards. No default MLX
-    group is initialized here. The prototype copies inbound device storage;
-    local qualification tools may compare sharing through ``copy_inputs``.
+    group is initialized here. Inputs stay alive through synchronous evaluation
+    and are included as evaluation roots to prevent buffer donation.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -64,7 +64,7 @@ class MPSDeviceCommunicator(DeviceCommunicatorBase):
         if self.use_all2all:
             raise NotImplementedError("MPS TP does not support expert parallelism")
         self._tp: TensorParallelGroup | None = None
-        self.copy_inputs = True
+        self.copy_inputs = False
 
     def bind(self, tp: TensorParallelGroup) -> None:
         from vllm_metal.distributed.bootstrap import validate_group
