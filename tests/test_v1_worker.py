@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -53,6 +54,32 @@ from vllm_metal.v1.kv_offload.connector import (  # noqa: E402
     MetalOffloadingConnector,
 )
 from vllm_metal.v1.worker import MetalWorker  # noqa: E402
+
+
+@pytest.mark.parametrize("explicit", [None, "0"])
+def test_fast_synch_is_configured_before_worker_base_init(
+    monkeypatch, caplog, explicit
+):
+    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
+    if explicit is not None:
+        monkeypatch.setenv("MLX_METAL_FAST_SYNCH", explicit)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=2), additional_config={}
+    )
+    observed = []
+
+    def init_base(worker, *, vllm_config, **kwargs):
+        observed.append(os.environ.get("MLX_METAL_FAST_SYNCH"))
+        worker.parallel_config = vllm_config.parallel_config
+
+    monkeypatch.setattr(worker_base.WorkerBase, "__init__", init_base)
+    monkeypatch.setattr(worker_mod, "get_config", lambda: MetalConfig(mlx_device="cpu"))
+
+    MetalWorker(config, local_rank=0, rank=1, distributed_init_method="unused")
+
+    assert observed == [explicit or "1"]
+    if explicit == "0":
+        assert "will be slow" in caplog.text
 
 
 class TestKVCacheLayoutRpcs:
@@ -167,7 +194,7 @@ class TestWorkerRunnerBoundaryDelegation:
         worker.distributed_init_method = "unused"
         monkeypatch.setattr(worker_module, "set_wired_limit", lambda: None)
         monkeypatch.setattr(
-            worker_module, "init_worker_distributed_environment", lambda *_: None
+            worker_module, "init_worker_distributed_environment", lambda *_, **kw: None
         )
         resolve = MagicMock(return_value="org/model")
         detect = MagicMock(return_value=True)
@@ -788,6 +815,21 @@ class TestHybridPlanGuard:
 
 class TestShutdownClosesConnectorStep:
     """The connector step must end before the transfer group is torn down."""
+
+    def test_shutdown_releases_tp_and_control_groups(self, monkeypatch) -> None:
+        worker = _make_worker(SimpleNamespace())
+        worker._metal_profiler = None
+        worker.tp = object()
+        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: False)
+        cleanup = MagicMock()
+        monkeypatch.setattr(worker_mod, "shutdown_distributed_environment", cleanup)
+
+        MetalWorker.shutdown(worker)
+        MetalWorker.shutdown(worker)
+
+        assert worker.tp is None
+        assert worker.model_runner is None
+        cleanup.assert_called_once()
 
     def test_step_closes_before_kv_transfer_shutdown(self, monkeypatch) -> None:
         order: list[str] = []

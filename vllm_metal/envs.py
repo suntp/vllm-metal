@@ -19,7 +19,9 @@ together, so a typo fails the startup rather than the first request that
 reads it.  Boolean switches treat ``"1"`` as on and anything else as off.
 """
 
+import logging
 import os
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +29,39 @@ MLX_DEVICES = ("gpu", "cpu")
 MULTIMODAL_MODES = ("auto", "multimodal-native", "text-only")
 MM_PREFIX_PATHS = ("kernel", "recompute")
 TQ_PREFILL_MODES = ("auto", "0", "1")
+logger = logging.getLogger(__name__)
+
+
+def configure_mlx_fast_synch(tensor_parallel_size: int) -> str | None:
+    """Default Metal TP's CPU/GPU fence mode before worker/device startup."""
+    if tensor_parallel_size <= 1:
+        return None
+    name = "MLX_METAL_FAST_SYNCH"
+    value = os.environ.get(name)
+    if value is None:
+        # MLX 0.32.4 caches this in env::metal_fast_synch() on the first
+        # Metal FenceImpl, not on each collective. MLX exposes no Python
+        # query for that cache. Import presence is only
+        # a conservative proxy: warn, rather than reject a usable process.
+        # Ray runtime_env installs the value before even importing MLX.
+        if "mlx.core" in sys.modules:
+            logger.warning(
+                "Metal TP: MLX is already imported; its Metal synchronization "
+                "mode may already be cached. Setting %s now may be too late "
+                "for this process. Restart with %s=1 before importing MLX; "
+                "fresh Ray workers receive the setting before startup.",
+                name,
+                name,
+            )
+        value = os.environ.setdefault(name, "1")
+        logger.info("Metal TP: defaulting %s=%s", name, value)
+    elif value == "0":
+        logger.warning(
+            "Metal TP: %s=0 disables fast CPU/GPU synchronization; "
+            "tensor-parallel collectives will be slow. Keeping the explicit value.",
+            name,
+        )
+    return value
 
 
 def _choice(
@@ -131,6 +166,7 @@ if TYPE_CHECKING:
     VLLM_METAL_BUILD_FROM_SOURCE: bool = False
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
+    VLLM_METAL_TP_INIT_TIMEOUT: int = 300
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -236,8 +272,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Registered here only so validate_environ() does not warn — vLLM reads it
     # from os.environ directly.
     "VLLM_METAL_VISIBLE_DEVICES": lambda: os.getenv("VLLM_METAL_VISIBLE_DEVICES"),
-    # Base TCP port for the MLX ring data plane under pipeline parallelism;
-    # stage r binds base + r (default 32323/32324 for two stages). Set the same
+    # Base TCP port for PP and TP MLX ring bootstrap;
+    # group rank r binds base + r (default 32323/32324 for two ranks). Set the same
     # value on every node to move the ring off a busy port. Default matches
     # mlx.launch's starting_port. See distributed.md#pipeline-parallelism.
     "VLLM_METAL_RING_BASE_PORT": _int(
@@ -246,6 +282,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         minimum=1024,
         maximum=65535,
         note=" (the user-port range)",
+    ),
+    # Seconds to wait for native MLX TP init (ring/JACCL mx.distributed.init
+    # plus mx.eval of the membership all_gather). Only native init holds the
+    # GIL; mx.eval releases it. Timeout uses _exit(1), which skips Python
+    # finally handlers and can leave mlx_group_*.json behind. Cleanup is
+    # guaranteed for normal completion and exceptions only. 0 disables.
+    "VLLM_METAL_TP_INIT_TIMEOUT": _int(
+        "VLLM_METAL_TP_INIT_TIMEOUT",
+        300,
+        minimum=0,
+        note=" (0 disables the native TP init watchdog)",
     ),
     # Startup commit probe for the lazily allocated KV pool (default on).
     # Requesting Metal residency can back the whole pool at startup.

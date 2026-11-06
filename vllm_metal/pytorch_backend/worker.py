@@ -7,10 +7,11 @@ import torch
 from vllm.config.utils import getattr_iter
 from vllm.utils.torch_utils import set_random_seed
 
+from vllm_metal.distributed.worker import init_worker_distributed_environment
 from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
 from vllm_metal.pytorch_backend.mps_ops import _load_mps_module
 from vllm_metal.pytorch_backend.runner import MPSModelRunner
-from vllm_metal.v1.worker import MetalWorker, init_worker_distributed_environment
+from vllm_metal.v1.worker import MetalWorker
 
 # PyTorch's MPS allocator rounds large heaps up to this size (kRoundLarge).
 _MPS_HEAP_ALIGNMENT = 2 << 20

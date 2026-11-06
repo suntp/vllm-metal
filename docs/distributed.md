@@ -201,3 +201,34 @@ DP helps **under concurrency**, not single-stream latency, and stays below the 2
 - **Requires a running Ray cluster.** DP registers the worker hook by initializing Ray itself; it fails loud if no cluster is reachable, or if Ray was already initialized by something else (do not pre-`ray.init` before serving).
 - **Validated at 2 Macs.** More nodes (one replica each) should work but are untested.
 - **Rejected combinations** (fail fast at config time): DP+PP, DP+TP, DP+MoE, DP+multimodal (the multimodal tensor-IPC path is DP=1 only), DP+speculative-decoding, DP+LoRA, DP+STT, `--data-parallel-external-lb` / `--data-parallel-hybrid-lb`, and any `--data-parallel-size-local` other than 1 (including the external-DP sentinel 0).
+
+
+## Tensor-parallel group bootstrap
+
+The shared bootstrap binds an MLX communication group to vLLM's established TP
+ranks and Gloo control group. It validates membership before returning the
+group; it does not shard models or enable a serving backend by itself.
+
+The ring transport reuses the existing PP host/port convention. JACCL requires
+an explicit mapping from each source host IP to each destination host's local
+RDMA device. An ordered list selects multiple wires; corresponding positions
+must describe the same physical connection at both ends, with equal wire
+counts on every edge. Disable Thunderbolt Bridge loops and use independent
+port subnets as described in Apple's RDMA setup documentation.
+
+The bootstrap currently requires PP=DP=PCP=DCP=1 and world_size=TP. Native MLX
+groups have process lifetime. A failed initialization requires fresh worker
+processes; retrying in the same worker is rejected.
+
+VLLM_METAL_TP_INIT_TIMEOUT bounds native initialization and the membership
+collective. On timeout, the C watchdog dumps Python stacks and exits the worker.
+This does not guarantee that macOS has released native RDMA/GPU resources.
+Do not restart against a worker that has not actually exited.
+
+## Fast CPU/GPU synchronization
+
+TP worker setup defaults MLX_METAL_FAST_SYNCH to 1 unless explicitly configured.
+Serving backends must propagate it before importing MLX in each worker because
+the synchronization mode is cached by native Metal fences. Set 0 for a
+comparison and restart all workers when changing the setting. This experimental
+mode and native device teardown need qualification on the actual machines.

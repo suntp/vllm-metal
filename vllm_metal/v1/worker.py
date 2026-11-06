@@ -5,14 +5,11 @@ from __future__ import annotations
 
 import gc
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 from vllm.config import VllmConfig
-from vllm.distributed import (
-    ensure_model_parallel_initialized,
-    init_distributed_environment,
-)
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     ensure_kv_transfer_shutdown,
@@ -42,9 +39,15 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
+import vllm_metal.envs as envs
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.config import get_config
 from vllm_metal.distributed import PipelineGroup
+from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
+from vllm_metal.distributed.worker import (
+    init_worker_distributed_environment,
+    shutdown_distributed_environment,
+)
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.utils import set_wired_limit
 from vllm_metal.v1.cache_policy import WorkerCachePlanner, uses_metal_offloading
@@ -54,29 +57,6 @@ if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
-
-
-def init_worker_distributed_environment(
-    vllm_config: VllmConfig,
-    rank: int,
-    distributed_init_method: str,
-    local_rank: int,
-) -> None:
-    """Initialize distributed environment for Metal worker."""
-    parallel_config = vllm_config.parallel_config
-
-    init_distributed_environment(
-        parallel_config.world_size,
-        rank,
-        distributed_init_method,
-        local_rank,
-        backend="gloo",  # Use gloo for CPU-based distributed
-    )
-
-    ensure_model_parallel_initialized(
-        parallel_config.tensor_parallel_size,
-        parallel_config.pipeline_parallel_size,
-    )
 
 
 class MetalWorker(WorkerBase):
@@ -101,6 +81,10 @@ class MetalWorker(WorkerBase):
         is_driver_worker: bool = False,
         **kwargs: Any,
     ):
+        # The serving path supplies this before module imports via Ray's
+        # runtime_env. Direct worker callers still get the default/late warning
+        # before further worker/device setup.
+        envs.configure_mlx_fast_synch(vllm_config.parallel_config.tensor_parallel_size)
         super().__init__(
             vllm_config=vllm_config,
             local_rank=local_rank,
@@ -132,6 +116,23 @@ class MetalWorker(WorkerBase):
         # init_device only when pipeline_parallel_size > 1; stays None on the
         # default single-stage path (no group object, no behavior change).
         self.pp: PipelineGroup | None = None
+        self.tp: TensorParallelGroup | None = None
+
+    def init_distributed_environment(
+        self,
+        *,
+        tensor_parallel_backend: str | None = None,
+        jaccl_devices: Mapping[str, Mapping[str, str | list[str]]] | None = None,
+    ) -> None:
+        """Bind the serving groups, or explicitly select a diagnostic transport."""
+        self.tp = init_worker_distributed_environment(
+            self.vllm_config,
+            self.rank,
+            self.distributed_init_method,
+            self.local_rank,
+            tensor_parallel_backend=tensor_parallel_backend,
+            jaccl_devices=jaccl_devices,
+        )
 
     def init_device(self) -> None:
         """Initialize the Metal device and distributed environment."""
@@ -152,12 +153,7 @@ class MetalWorker(WorkerBase):
         logger.info(f"PyTorch device set to: {self.device}")
 
         # Initialize distributed environment (vLLM gloo control plane).
-        init_worker_distributed_environment(
-            self.vllm_config,
-            self.rank,
-            self.distributed_init_method,
-            self.local_rank,
-        )
+        self.init_distributed_environment()
 
         # Pipeline parallelism: bring up the mx.distributed ring (the activation
         # data plane, separate from gloo) and wrap it in a PipelineGroup. With
@@ -214,6 +210,7 @@ class MetalWorker(WorkerBase):
             # Hand the pipeline group to the runner so its forward path can pipe
             # activations stage-to-stage. None on the default single-stage path.
             self.model_runner.pp = self.pp
+            self.model_runner.tp = self.tp
 
     def load_model(self) -> None:
         """Load the model onto the Metal device."""
@@ -501,6 +498,12 @@ class MetalWorker(WorkerBase):
                 expert_store.close()
             del self.model_runner
             self.model_runner = None
+
+        # Drop our references; MLX 0.32.4 keeps backend groups until process exit.
+        self.pp = None
+        if getattr(self, "tp", None) is not None:
+            self.tp = None
+            shutdown_distributed_environment()
 
         gc.collect()
         logger.info("Metal worker shutdown complete")
