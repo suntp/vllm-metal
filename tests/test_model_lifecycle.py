@@ -24,6 +24,7 @@ from tests.stub_runner import NEMOTRON_H_TINY_ARGS, make_stub_runner
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.config import reset_config
 from vllm_metal.distributed.pipeline import PipelineGroup
+from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
 from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter, Gemma4VisionSidecar
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1 import model_adapter as model_adapter_module
@@ -480,6 +481,84 @@ class TestModelLifecycle:
         assert captured["lazy"] is True
         lifecycle._load_mlx_lm_text_model("stub", lazy=False)
         assert captured["lazy"] is False
+
+    def test_tp_load_is_lazy_and_shards_before_dimension_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lifecycle, runner = _make_lifecycle()
+        runner.vllm_config.parallel_config.tensor_parallel_size = 2
+        group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+        runner.tp = TensorParallelGroup(group, 0, 2, (0, 1))
+        request = GenerationLoadRequest.from_runner(runner, _mode_adapter("native"))
+        assert request.lazy_weights
+        events = []
+        model = SimpleNamespace(args=_TEXT_MODEL_ARGS)
+
+        def load(path, *, lazy):
+            assert lazy
+            events.append("load")
+            return model, {}
+
+        def shard(loaded, tp, *, provider):
+            if tp is None:
+                return
+            assert loaded is model and tp is runner.tp
+            assert provider == "mlx-lm"
+            events.append("shard")
+
+        monkeypatch.setattr(model_lifecycle, "mlx_lm_load_model", load)
+        monkeypatch.setattr(
+            lifecycle._model_adapter, "configure_tensor_parallel", shard
+        )
+        monkeypatch.setattr(
+            model_lifecycle, "resolve_mlx_lm_model_path", lambda *_, **__: Path("stub")
+        )
+        monkeypatch.setattr(
+            model_lifecycle, "_mlx_lm_compatible_model_path", contextlib.nullcontext
+        )
+        monkeypatch.setattr(
+            mx, "eval", lambda *_: pytest.fail("Full weights evaluated before sharding")
+        )
+        monkeypatch.setattr(
+            lifecycle, "resolve_model_dims", lambda: events.append("dimensions")
+        )
+        monkeypatch.setattr(lifecycle, "_install_runtime_extensions", lambda *_: None)
+        monkeypatch.setattr(
+            model_lifecycle.AWQQuantLoader, "for_model", lambda *_, **__: None
+        )
+        lifecycle.load()
+        assert events == ["load", "shard", "dimensions"]
+
+        # A missing P1 binding must not silently load an unsharded model.
+        runner.tp = None
+        with pytest.raises(ValueError, match="P1 group"):
+            GenerationLoadRequest.from_runner(runner, _mode_adapter("native"))
+
+    @pytest.mark.parametrize("backend", ["gguf", "awq", "vlm", "offload"])
+    def test_tp_rejects_loaders_without_lazy_sharding(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str
+    ) -> None:
+        lifecycle, runner = _make_lifecycle()
+        runner.tp = TensorParallelGroup(None, 0, 2, (0, 1))
+        monkeypatch.setattr(
+            model_lifecycle.GGUFLoadSource,
+            "from_model_config",
+            lambda *_: object() if backend == "gguf" else None,
+        )
+        monkeypatch.setattr(
+            model_lifecycle.AWQQuantLoader,
+            "for_model",
+            lambda *_, **__: object() if backend == "awq" else None,
+        )
+        monkeypatch.setattr(
+            model_lifecycle,
+            "get_config",
+            lambda: SimpleNamespace(
+                moe_expert_cache_bytes=1 if backend == "offload" else 0
+            ),
+        )
+        with pytest.raises(NotImplementedError, match="Metal TP requires lazy"):
+            lifecycle._load_generation_model("stub", backend == "vlm")
 
     def test_load_uses_adapter_override_for_qwen35_fp8_conditional_generation(
         self,

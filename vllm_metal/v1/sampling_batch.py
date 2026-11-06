@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sampling batch ownership and token sampling for the Metal runners.
 
-Pure functions: logits in, token IDs out.  No model runner state accessed.
+Logits in, token IDs out, with optional TP synchronization of sampled rows.
+No model runner state accessed.
 """
 
 import hashlib
@@ -12,6 +13,8 @@ from typing import ClassVar, Literal
 import mlx.core as mx
 import numpy as np
 import torch
+import torch.distributed as dist
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 
@@ -58,6 +61,26 @@ class _SamplingResult:
 class _NativeSample:
     token_ids: mx.array
     processed_logits: mx.array | None = None
+
+
+def broadcast_sampled_tokens(token_ids: list[list[int]]) -> list[list[int]]:
+    """Share one token and its valid length per row over the existing TP CPU group.
+
+    The admitted synchronous, non-speculative path emits zero or one token per
+    request. All ranks already have the row order from the executor. With PP=1,
+    upstream RayExecutorV2's output_rank is TP rank 0.
+    """
+    tp = get_tp_group()
+    rows = torch.zeros((len(token_ids), 2), dtype=torch.int64, device="cpu")
+    if tp.rank_in_group == 0:
+        for i, tokens in enumerate(token_ids):
+            if len(tokens) > 1:
+                raise ValueError("TP sampling does not support speculative tokens")
+            if tokens:
+                rows[i, 0] = tokens[0]
+                rows[i, 1] = 1
+    dist.broadcast(rows, src=tp.ranks[0], group=tp.cpu_group)
+    return [[token] if length else [] for token, length in rows.tolist()]
 
 
 class SamplingBatch:

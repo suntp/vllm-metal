@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration for vLLM Metal plugin via environment variables."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -32,6 +33,20 @@ MultimodalMode = Literal["auto", "multimodal-native", "text-only"]
 VALID_MULTIMODAL_MODES: frozenset[MultimodalMode] = frozenset(
     cast(tuple[MultimodalMode, ...], envs.MULTIMODAL_MODES)
 )
+
+
+def non_affine_quantization_paths(quantization: Mapping[str, Any]) -> tuple[str, ...]:
+    """mlx-lm stores per-module overrides under path keys in ``quantization``.
+
+    Mapping-only: import-safe for TP admission before ``mlx.core`` loads.
+    """
+    paths: list[str] = []
+    if quantization.get("mode", "affine") != "affine":
+        paths.append("quantization.mode")
+    for key, value in quantization.items():
+        if isinstance(value, dict) and value.get("mode", "affine") != "affine":
+            paths.append(key)
+    return tuple(paths)
 
 
 @dataclass

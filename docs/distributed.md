@@ -232,3 +232,28 @@ Serving backends must propagate it before importing MLX in each worker because
 the synchronization mode is cached by native Metal fences. Set 0 for a
 comparison and restart all workers when changing the setting. This experimental
 mode and native device teardown need qualification on the actual machines.
+
+
+## MLX tensor-parallel model support
+
+Experimental MLX TP supports ordinary Qwen3 and the Qwen3.5 text family through
+mlx-lm's native sharding. Select the MLX backend on every worker, use Ray with
+synchronous scheduling, and configure the explicit transport and device mapping
+from the bootstrap section. Dense and affine-quantized safetensors are admitted;
+unsupported or mixed quantization modes are rejected before sharding.
+
+The model adapter exposes local attention dimensions, optional recurrent-state
+layout and logits. vLLM retains KV allocation and request/block ownership.
+Qwen3.5's GDN state is described by its adapter rather than by generic TP code.
+The sampler runs on the owning rank and broadcasts selected tokens so all ranks
+advance the same request state.
+
+MPS and MLX share bootstrap and worker/rank contracts. Their model definitions
+remain upstream in vLLM and mlx-lm respectively. mlx-vlm belongs behind the MLX
+model adapter when its model sharding and cache contracts have been qualified;
+it is not enabled by this change.
+
+TP currently requires PP=DP=PCP=DCP=1. Multimodal input, speculation, LoRA,
+offloading and KV connectors are not admitted. Prefix caching uses the existing
+vLLM planner and cache views. Strict cross-TP greedy token identity is not
+guaranteed; evaluate output parity with matching inputs and checkpoints.

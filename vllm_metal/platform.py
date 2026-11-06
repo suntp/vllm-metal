@@ -17,6 +17,7 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     QWEN_MTP_DRAFTER_KEY,
     get_config,
+    non_affine_quantization_paths,
 )
 
 if TYPE_CHECKING:
@@ -1180,33 +1181,53 @@ class MetalPlatform(Platform):
     def _check_tensor_parallel_config(
         cls, vllm_config: "VllmConfig", backend: str
     ) -> None:
-        """Admit the qualified MPS model before starting distributed workers."""
+        """Admit qualified synchronous models before either backend starts workers."""
         from vllm_metal.distributed.tensor_parallel import (
+            tensor_parallel_options,
             validate_tensor_parallel_config,
         )
 
         parallel = vllm_config.parallel_config
         validate_tensor_parallel_config(parallel)
+        if backend not in ("mlx", "mps"):
+            raise NotImplementedError("Metal TP requires the MLX or MPS backend")
         if parallel.distributed_executor_backend != "ray":
             raise NotImplementedError(
                 "Metal TP serving requires --distributed-executor-backend ray; "
                 "multi-node mp serving has not been verified."
             )
-        if backend != "mps":
+        tensor_parallel_options(vllm_config.additional_config)
+        if vllm_config.scheduler_config.async_scheduling:
             raise NotImplementedError(
-                "MLX tensor-parallel model integration is not enabled"
+                "Metal TP requires synchronous scheduling; use --no-async-scheduling."
             )
-        from vllm_metal.pytorch_backend.distributed import (
-            validate_mps_tensor_parallel_config,
-        )
-
-        validate_mps_tensor_parallel_config(vllm_config)
+        vllm_config.scheduler_config.async_scheduling = False
         model = vllm_config.model_config
+        if backend == "mlx":
+            from vllm_metal.distributed.models import (
+                validate_tensor_parallel_model_type,
+            )
+
+            validate_tensor_parallel_model_type(
+                getattr(getattr(model, "hf_config", None), "model_type", None)
+            )
+        else:
+            from vllm_metal.pytorch_backend.distributed import (
+                validate_mps_tensor_parallel_config,
+            )
+
+            validate_mps_tensor_parallel_config(vllm_config)
         if model.runner_type != "generate":
             raise NotImplementedError("Metal TP supports text generation only")
         unsupported = []
+        if vllm_config.speculative_config is not None:
+            unsupported.append("speculative decoding")
         if model.enable_sleep_mode:
             unsupported.append("sleep mode")
+        if vllm_config.lora_config is not None:
+            unsupported.append("LoRA")
+        if vllm_config.kv_transfer_config is not None:
+            unsupported.append("KV connectors")
         if vllm_config.cache_config.kv_offloading_size is not None:
             unsupported.append("KV offload")
         offload = vllm_config.offload_config
@@ -1219,6 +1240,18 @@ class MetalPlatform(Platform):
         if unsupported:
             raise NotImplementedError(
                 "Metal TP does not support " + ", ".join(unsupported)
+            )
+        load_format = vllm_config.load_config.load_format
+        quant = getattr(model.hf_config, "quantization", None) or {}
+        if model.quantization is not None or load_format not in ("auto", "safetensors"):
+            raise NotImplementedError(
+                "Metal TP requires MLX safetensors (dense or affine quantized); "
+                "GGUF, AWQ and other quantization/load formats are unsupported."
+            )
+        if isinstance(quant, dict) and (paths := non_affine_quantization_paths(quant)):
+            raise NotImplementedError(
+                "Metal TP requires affine quantized MLX safetensors; "
+                "unsupported modes at " + ", ".join(paths)
             )
 
     @classmethod

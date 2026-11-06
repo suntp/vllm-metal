@@ -128,6 +128,8 @@ from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
+    _SamplingResult,
+    broadcast_sampled_tokens,
     create_request_generator,
     native_sampling_key,
     sample_decode_tokens,
@@ -145,6 +147,7 @@ from vllm_metal.v1.spec_decode import (
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
+    from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
     from vllm_metal.moe_offload import ExpertStore
     from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
@@ -495,6 +498,7 @@ class MetalModelRunner:
         # > 1). None means single-stage: the forward and sampling paths run
         # exactly as before, with no cross-stage send/recv.
         self.pp: PipelineGroup | None = None
+        self.tp: TensorParallelGroup | None = None
         # PP-aware forward wrapper for this stage, built in apply_pipeline_split
         # when pp.size > 1; stays None on the single-stage path.
         self._pp_model: PipelinedModel | None = None
@@ -1098,9 +1102,18 @@ class MetalModelRunner:
             return None
         return self._close_kv_connector_step()
 
-    def _attach_kv_connector_output(
-        self, output: ModelRunnerOutput
-    ) -> ModelRunnerOutput:
+    @property
+    def _is_tp_output_rank(self) -> bool:
+        # RayExecutorV2 inherits world_size - TP * PCP from MultiprocExecutor.
+        # Admission fixes PP=DP=PCP=1, so this is the first TP rank.
+        return self.tp is None or self.tp.rank == 0
+
+    def _finalize_model_runner_output(
+        self, batch: _ExecutionBatch
+    ) -> ModelRunnerOutput | None:
+        if not self._is_tp_output_rank:
+            return None
+        output = batch.to_model_runner_output()
         kv_connector_output = self.finish_kv_connector_step()
         if kv_connector_output is not None:
             output.kv_connector_output = kv_connector_output
@@ -1947,6 +1960,12 @@ class MetalModelRunner:
         )
         self._draft_token_ids = None
 
+        if self.tp is not None:
+            # Every rank must finish the submitted MLX collectives and its own
+            # KV/GDN writes, including projection-free intermediate chunks.
+            # Followers do not run a sampler that would otherwise force eval.
+            mx.synchronize()
+
         if pooling_hidden_states is not None:
             assert self._pooling_backend is not None
             decoder_pooling_backend = cast(
@@ -2032,7 +2051,8 @@ class MetalModelRunner:
         )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
-        if has_scheduled_drafts:
+        decode_logprobs = None
+        if self._is_tp_output_rank and has_scheduled_drafts:
             spec_items = [
                 (i, req, segment)
                 for i, (req, segment) in enumerate(
@@ -2101,7 +2121,7 @@ class MetalModelRunner:
                             plain_result.logprobs.slice_request(plain_index, 1)
                         )
             decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
-        else:
+        elif self._is_tp_output_rank:
             decode_result = sample_decode_tokens(
                 logits,
                 decode_reqs,
@@ -2112,15 +2132,34 @@ class MetalModelRunner:
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
-        prefill_result = sample_prefill_tokens(
-            logits,
-            prefill_reqs,
-            logits_cu_seqlens,
-            num_decode_segments,
-            self._sampler,
-            vocab_size=vocab_size,
-            next_native_rng_key=next_native_rng_key,
+        prefill_result = (
+            sample_prefill_tokens(
+                logits,
+                prefill_reqs,
+                logits_cu_seqlens,
+                num_decode_segments,
+                self._sampler,
+                vocab_size=vocab_size,
+                next_native_rng_key=next_native_rng_key,
+            )
+            if self._is_tp_output_rank
+            else _SamplingResult([0] * len(prefill_reqs))
         )
+        if self.tp is not None:
+            token_rows = broadcast_sampled_tokens(
+                decode_token_ids
+                + [
+                    [token] if pr.prompt_len is not None else []
+                    for token, pr in zip(
+                        prefill_result.token_ids, prefill_reqs, strict=True
+                    )
+                ]
+            )
+            decode_token_ids = token_rows[: len(decode_reqs)]
+            prefill_result = _SamplingResult(
+                [row[0] if row else 0 for row in token_rows[len(decode_reqs) :]],
+                prefill_result.logprobs,
+            )
 
         # ---- update decode state ----
         for i, (req_id, state) in enumerate(decode_reqs):
@@ -3241,7 +3280,7 @@ class MetalModelRunner:
                 if runtime is not None:
                     runtime.materialize_pending_state()
                 self._validate_scheduled_outputs(batch, scheduler_output)
-                return self._attach_kv_connector_output(batch.to_model_runner_output())
+                return self._finalize_model_runner_output(batch)
             return None
 
         # Defensive invariant: the vLLM scheduler sets has_structured_output_requests
@@ -3263,7 +3302,7 @@ class MetalModelRunner:
         if runtime is not None:
             runtime.materialize_pending_state()
         self._validate_scheduled_outputs(batch, scheduler_output)
-        return self._attach_kv_connector_output(batch.to_model_runner_output())
+        return self._finalize_model_runner_output(batch)
 
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
@@ -3317,7 +3356,7 @@ class MetalModelRunner:
             if runtime is not None:
                 runtime.materialize_pending_state()
             self._validate_scheduled_outputs(batch, scheduler_output)
-            return self._attach_kv_connector_output(batch.to_model_runner_output())
+            return self._finalize_model_runner_output(batch)
 
         # Async scheduling: execute_model may have failed; return None so
         # vLLM can surface the original exception. It may have failed after
