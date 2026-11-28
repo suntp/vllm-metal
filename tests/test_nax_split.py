@@ -2,6 +2,7 @@
 """Host-side NAX split/unsplit pipeline choice (vllm_metal.attention.nax_split)."""
 
 import os
+from itertools import accumulate
 
 import mlx.core as mx
 import numpy as np
@@ -120,6 +121,103 @@ def test_nax_grouped_translated_pages_match_compact_cache(grouped_prefill_inputs
     ops._set_paged_dispatch_diagnostics(False)
     assert ops.last_nax_heads_per_threadgroup() == 0
     ops._set_paged_dispatch_diagnostics(True)
+
+
+@pytest.mark.parametrize(
+    "heads,kv_heads,page,cores,qs,prefixes,width",
+    [
+        (24, 4, 16, 20, (16, 16), (0, 0), 2),
+        (24, 4, 16, 20, (129, 32, 17, 1), (65, 17, 0, 7), 3),
+        (24, 4, 16, 20, (512, 511, 33, 15), (514, 0, 511, 63), 6),
+        (16, 2, 32, 40, (16, 16), (0, 0), 2),
+        (16, 2, 32, 10, (31, 65), (7, 257), 4),
+        (64, 8, 32, 10, (128,) * 8, (0, 1, 17, 31, 65, 97, 127, 9), 8),
+        (16, 2, 32, 40, (1, 15, 16, 17), (4095, 0, 63, 111), 1),
+    ],
+)
+def test_pure_prefill_batch_preserves_each_requests_pages(
+    nax_prefill, heads, kv_heads, page, cores, qs, prefixes, width
+):
+    """Permuting packed requests must preserve every row of isolated h1 attention."""
+    ops = nax_prefill
+    kv = [q + prefix for q, prefix in zip(qs, prefixes, strict=True)]
+    inputs = _mixed_inputs(
+        kv[:-1],
+        prefill_kv=kv[-1],
+        geometry=(heads, kv_heads, 256, page),
+        cache_block=784 if page == 16 else 1056,
+    )
+    parts = [mx.random.normal((q, heads, 256)).astype(mx.bfloat16) for q in qs]
+    inputs.update(num_decode_requests=0, num_decode_tokens=0, max_decode_context_len=0)
+    try:
+        ops._override_detected_gpu_core_count_for_test(0)
+        references = [
+            _mixed_call(
+                inputs,
+                query=part,
+                block_tables=inputs["block_tables"][i : i + 1],
+                seq_lens=mx.array([kv[i]], mx.int32),
+                cu_seqlens_q=mx.array([0, qs[i]], mx.int32),
+                max_seq_len=kv[i],
+                nax_split_hint=1,
+            )
+            for i, part in enumerate(parts)
+        ]
+        assert ops.last_nax_heads_per_threadgroup() == (1 if qs[-1] > 1 else 0)
+        ops._override_detected_gpu_core_count_for_test(cores)
+        for order in (list(range(len(qs))), list(reversed(range(len(qs))))):
+            cu = list(accumulate((qs[i] for i in order), initial=0))
+            lengths = [kv[i] for i in order]
+            result = _mixed_call(
+                inputs,
+                query=mx.concatenate([parts[i] for i in order]),
+                block_tables=inputs["block_tables"][mx.array(order)],
+                seq_lens=mx.array(lengths, mx.int32),
+                cu_seqlens_q=mx.array(cu, mx.int32),
+                nax_prefill_batch=ops.nax_prefill_batch(cu, lengths),
+                nax_split_hint=1,
+            )
+            expected_width = (
+                width if os.getenv("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1" else 1
+            )
+            assert ops.last_nax_heads_per_threadgroup() == expected_width
+            for pos, i in enumerate(order):
+                actual = result[cu[pos] : cu[pos + 1]].astype(mx.float32)
+                reference = references[i].astype(mx.float32)
+                error = mx.abs(actual - reference)
+                ulp = max(1.0, mx.max(mx.abs(reference)).item()) / 128
+                assert (
+                    mx.max(error).item() <= 2 * ulp
+                    and mx.mean(error).item() <= 0.05 * ulp
+                )
+    finally:
+        mx.synchronize()
+        ops._override_detected_gpu_core_count_for_test(-1)
+
+
+@pytest.mark.parametrize(
+    "cu,kv", [([1, 3], [3]), ([0, 1, 1], [1, 1]), ([0, 4], [3]), ([0, 4], [4, 4])]
+)
+def test_nax_prefill_batch_rejects_inconsistent_host_lengths(cu, kv):
+    from vllm_metal.metal import get_ops
+
+    with pytest.raises(ValueError, match="nax_prefill_batch"):
+        get_ops().nax_prefill_batch(cu, kv)
+
+
+def test_mixed_or_mismatched_views_cannot_use_whole_prefill_plan(nax_prefill):
+    ops = nax_prefill
+    inputs = _mixed_inputs([7], prefill_kv=65, geometry=(16, 2, 256, 32))
+    plan = ops.nax_prefill_batch([0, 1, 3], [7, 65])
+    with pytest.raises(ValueError, match="entire pure prefill"):
+        _mixed_call(inputs, nax_prefill_batch=plan)
+    with pytest.raises(ValueError, match="entire pure prefill"):
+        _mixed_call(
+            inputs,
+            num_decode_requests=0,
+            num_decode_tokens=0,
+            nax_prefill_batch=ops.nax_prefill_batch([0, 1, 4], [7, 65]),
+        )
 
 
 def test_grouped_prefill_loose_kv_bound_preserves_output(nax_prefill):

@@ -320,6 +320,19 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (argc > 1 && std::string(argv[1]) == "batch") {
+    int heads, ratio, cores, split, rows;
+    while (std::cin >> heads >> ratio >> cores >> split >> rows) {
+      NaxPrefillBatch batch;
+      for (int i = 0; i < rows; ++i) {
+        NaxSequence s{};
+        std::cin >> s.query_tokens >> s.kv_tokens;
+        batch.add(s);
+      }
+      std::cout << nax_prefill_width(batch, heads, ratio, split, cores) << '\n';
+    }
+    return 0;
+  }
   NaxGeometry g{};
   NaxSequence s{};
   int cores, capacity, value_dim, token_stride;
@@ -330,7 +343,9 @@ int main(int argc, char** argv) {
     g.value_dim = value_dim ? value_dim : g.qk_dim;
     g.key_token_stride = token_stride
         ? token_stride : int64_t(g.kv_heads) * g.key_head_stride;
-    const auto choice = select_nax_config(g, s, split, cores);
+    NaxPrefillBatch batch;
+    if (s.query_tokens > 0 && s.kv_tokens >= s.query_tokens) batch.add(s);
+    const auto choice = select_nax_config(g, batch, split, cores);
     const auto cfg = nax_config_for_pipeline(choice, capacity);
     std::cout << cfg.BQ << ' ' << cfg.HEADS_PER_TG << ' ' << cfg.NUM_THREADS << '\n';
   }
@@ -359,6 +374,64 @@ def _nax_work_loop(q, prefix, heads, bq, split):
         guarded += tiles if valid < bq or not split else int(tiles * 32 > prefix + q)
     lanes = heads * (bq // 16)
     return lanes * visits, lanes * guarded, blocks
+
+
+def test_ragged_batch_width_matches_per_request_tile_walk(nax_policy_binary):
+    """Compare the compact native model with an explicit walk of every row's tiles."""
+    samples = (
+        [(784, 0)],
+        [(784, 0)] * 2,
+        [(392, 0)] * 2,
+        [(196, 0)] * 4,
+        [(98, 0)] * 8,
+        [(1, 4094), (15, 2), (16, 127), (17, 255)],
+        [(255, 17), (127, 2048), (129, 31), (16, 0)],
+        [(128, 4096), (193, 4095)],
+        [(193, 4096), (128, 4095)],
+    )
+    rows, expected = [], []
+    for heads, ratio in ((24, 6), (16, 8), (64, 8)):
+        for cores in (10, 20, 40):
+            for split in (0, 1):
+                for sample in samples:
+                    fields = [heads, ratio, cores, split, len(sample)]
+                    for q, prefix in sample:
+                        fields.extend((q, prefix + q))
+                    rows.append(" ".join(map(str, fields)))
+                    costs = {}
+                    for w in (1, 2, ratio // 2, ratio):
+                        bq = 64 if w == 1 else 16
+                        skip = bool(split) if w == 1 else True
+                        work = [
+                            _nax_work_loop(q, p, heads, bq, skip) for q, p in sample
+                        ]
+                        visits, guarded, blocks = map(sum, zip(*work, strict=True))
+                        scan = max(
+                            ((q + p + 31) // 32) * (1 if skip and q % bq == 0 else 1.2)
+                            for q, p in sample
+                        )
+                        penalty = (
+                            2 * (ratio / 4 - 1) ** 2 * cores / (heads // ratio * blocks)
+                            if w == ratio
+                            else 0
+                        )
+                        bulk = (
+                            (visits + 0.2 * guarded)
+                            * (1 + 1 / (3 * w))
+                            * (1 + penalty)
+                            / (8 * cores)
+                        )
+                        costs[w] = max(scan, bulk)
+                    best = min((2, ratio // 2, ratio), key=costs.__getitem__)
+                    expected.append(best if costs[best] < 0.9 * costs[1] else 1)
+    result = subprocess.run(
+        [str(nax_policy_binary), "batch"],
+        input="\n".join(rows),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert list(map(int, result.stdout.split())) == expected
 
 
 def test_nax_work_counts_match_independent_causal_loop(nax_policy_binary):

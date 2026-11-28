@@ -34,6 +34,7 @@ import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Any
 
 import mlx.core as mx
@@ -622,6 +623,50 @@ def _gqa_disabled_kwargs(ctx: PagedAttentionContext, ops: Any) -> dict[str, Any]
     return {}
 
 
+def _nax_prefill_batch_kwargs(
+    ctx: PagedAttentionContext,
+    ops: Any,
+    query: mx.array,
+    sequences: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """Share the CPU plan for this pure prefill view across attention layers."""
+    caps = ctx.paged_native_capabilities
+    if (
+        ctx.num_decode_requests
+        or ctx.num_decode_tokens
+        or ctx.verify_window_q != 1
+        or query.dtype != mx.bfloat16
+        or query.shape[2] != 256
+        or not caps
+        or not caps.get("nax_prefill_batch")
+    ):
+        return {}
+    count = len(ctx.context_lens) if sequences is None else len(sequences)
+    if count < 2 or query.shape[0] <= count:
+        return {}
+    plans = ctx.nax_prefill_batches
+    if sequences not in plans:
+        cu = ctx.cu_seqlens
+        if cu is None:
+            return {}
+        plan = None
+        if ops.nax_ready():
+            offsets, lengths = cu, ctx.context_lens
+            if sequences is not None:
+                lengths = [lengths[i] for i in sequences]
+                offsets = list(
+                    accumulate((cu[i + 1] - cu[i] for i in sequences), initial=0)
+                )
+            plan = ops.nax_prefill_batch(offsets, lengths)
+        plans[sequences] = plan
+    plan = plans[sequences]
+    return (
+        {"nax_prefill_batch": plan, "num_decode_requests": 0}
+        if plan is not None
+        else {}
+    )
+
+
 def _whole_batch_decode_routing_kwargs(
     ctx: PagedAttentionContext, num_query_rows: int, ops: Any
 ) -> dict[str, Any]:
@@ -1082,6 +1127,7 @@ def sdpa_forward(
                 batch.max_seq_len,
                 layer_sliding_window,
                 window_seqlen_q=ctx.verify_window_q,
+                **_nax_prefill_batch_kwargs(ctx, ops, query, plan.prefill_sequences),
                 # The dequantized lane only admits full-attention layers.
                 **nax_split_kwargs(
                     ctx.paged_native_capabilities, batch.nax_work, q_3d.shape[2]
@@ -1110,6 +1156,7 @@ def sdpa_forward(
     else:
         paged_kwargs: dict[str, Any] = dict(mm_kwargs)
         paged_kwargs.update(_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops))
+        paged_kwargs.update(_nax_prefill_batch_kwargs(ctx, ops, q_3d))
         capabilities = ctx.paged_native_capabilities
         num_decode = ctx.num_decode_requests
         if capabilities["nax_split_hint"] and q_3d.shape[0] > len(ctx.context_lens):

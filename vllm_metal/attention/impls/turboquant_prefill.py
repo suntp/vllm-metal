@@ -183,6 +183,7 @@ class _TurboQuantPrefillPlan:
     pool_pages: mx.array
     pool_offsets: mx.array
     workspace_bytes: int
+    prefill_sequences: tuple[int, ...] | None = None
 
 
 def _turboquant_prefill_plan(
@@ -385,6 +386,7 @@ def _turboquant_prefill_plan(
             if fallback_ids
             else 0
         ),
+        prefill_sequences=tuple(prefill_ids) if fallback_ids else None,
     )
     meta.tq_prefill_plans[key] = plan
     return plan

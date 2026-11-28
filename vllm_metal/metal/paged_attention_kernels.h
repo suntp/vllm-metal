@@ -73,10 +73,10 @@ struct NaxConfig {
 
 inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
 
-// The caller has already selected ordinary causal NAX for one sequence.
+// The caller has already selected ordinary causal NAX for the entire dispatch.
 inline NaxConfig select_nax_config(
-    const NaxGeometry& geometry, NaxSequence sequence, bool upstream_split, int cores) {
-  if (cores <= 0 || sequence.query_tokens <= 1 || sequence.kv_tokens < sequence.query_tokens ||
+    const NaxGeometry& geometry, const NaxPrefillBatch& batch, bool upstream_split, int cores) {
+  if (cores <= 0 || batch.query_tokens <= batch.num_sequences ||
       geometry.qk_dim != 256 || geometry.value_dim != 256 || geometry.heads <= 0 ||
       geometry.kv_heads <= 0 || geometry.heads % geometry.kv_heads != 0) return kNaxBaseline;
   const int ratio = geometry.heads / geometry.kv_heads;
@@ -86,7 +86,7 @@ inline NaxConfig select_nax_config(
       (geometry.key_head_stride != geometry.qk_dim && geometry.key_head_stride != 2 * geometry.qk_dim) ||
       geometry.key_token_stride != geometry.kv_heads * geometry.key_head_stride) return kNaxBaseline;
 
-  const int width = nax_prefill_width(sequence, geometry.heads, ratio, upstream_split, cores);
+  const int width = nax_prefill_width(batch, geometry.heads, ratio, upstream_split, cores);
   return width == 1 ? kNaxBaseline : NaxConfig{kNaxGroupedBQ, width, 32 * width, ratio};
 }
 

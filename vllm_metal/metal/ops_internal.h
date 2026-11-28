@@ -21,6 +21,7 @@
 
 namespace kernels = vllm_metal::kernels;
 namespace hardware = vllm_metal::hardware;
+using NaxPrefillBatchPtr = std::shared_ptr<const kernels::NaxPrefillBatch>;
 using namespace mlx::core;
 
 #ifndef VLLM_METAL_PARTITION_SIZE
@@ -164,7 +165,8 @@ array paged_attention_primitive_fn(
     int max_decode_context_len = 0, bool gqa_disabled = false,
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
-    int nax_split_hint = -1, int nax_prefill_split_hint = -1);
+    int nax_split_hint = -1, int nax_prefill_split_hint = -1,
+    const NaxPrefillBatchPtr& nax_prefill_batch = {});
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,

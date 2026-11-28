@@ -38,8 +38,8 @@ struct NaxPrefillWork {
   double guarded_visits;
   int64_t query_blocks;
 
-  double weighted_visits() const {
-    return visits + kNaxGuardOverhead * guarded_visits;
+  double weighted_visits(int heads, bool split = true) const {
+    return heads * visits + kNaxGuardOverhead * (heads * (split ? guarded_visits : visits));
   }
 };
 
@@ -77,9 +77,38 @@ inline NaxPrefillWork nax_sequence_work(
       full + (tail != 0)};
 }
 
+// Per-head work across a whole prefill dispatch. Bulk work adds across rows;
+// the longest dependent KV scan sets the serial floor. Padding groups do no work.
+struct NaxPrefillBatch {
+  NaxPrefillWork ordinary{};
+  NaxPrefillWork grouped{};
+  double ordinary_split_scan = 0;
+  double grouped_scan = 0;
+  int num_sequences = 0;
+  int query_tokens = 0;
+  int max_kv = 0;
+
+  void add(NaxSequence sequence) {
+    const auto accumulate = [&](NaxPrefillWork& total, double& max_scan, int bq) {
+      const auto row = nax_sequence_work(sequence, 1, bq, true);
+      total.visits += row.visits;
+      total.guarded_visits += row.guarded_visits;
+      total.query_blocks += row.query_blocks;
+      const double scan = sequence.kv_tiles() *
+          (sequence.query_tokens % bq == 0 ? 1. : 1. + kNaxGuardOverhead);
+      max_scan = std::max(max_scan, scan);
+    };
+    accumulate(ordinary, ordinary_split_scan, kNaxBQ);
+    accumulate(grouped, grouped_scan, kNaxGroupedBQ);
+    ++num_sequences;
+    query_tokens += sequence.query_tokens;
+    max_kv = std::max(max_kv, sequence.kv_tokens);
+  }
+};
+
 // Calibrated for BF16 D256 with GQA6/GQA8. See vllm-project/vllm-metal#1300.
 inline int nax_prefill_width(
-    NaxSequence sequence, int heads, int ratio, bool upstream_split, int cores) {
+    const NaxPrefillBatch& batch, int heads, int ratio, bool upstream_split, int cores) {
   constexpr double kTilesPerCore = 8.;
   constexpr double kKvReadCost = 1. / 3.;
   constexpr double kWideGroupCost = 2.;
@@ -88,25 +117,21 @@ inline int nax_prefill_width(
     return tile_work * (1. + kKvReadCost / width) * (1. + penalty) / (kTilesPerCore * cores);
   };
 
-  const double scan = double(sequence.kv_tiles());
-  const double guarded_scan = scan * (1. + kNaxGuardOverhead);
-  const double ordinary_scan = upstream_split && sequence.query_tokens % kNaxBQ == 0
-      ? scan : guarded_scan;
-  const double grouped_scan = sequence.query_tokens % kNaxGroupedBQ == 0 ? scan : guarded_scan;
-  const auto ordinary = nax_sequence_work(sequence, heads, kNaxBQ, upstream_split);
-  const double ordinary_cost = std::max(bulk(ordinary.weighted_visits(), 1), ordinary_scan);
+  const double ordinary_scan = upstream_split ? batch.ordinary_split_scan
+      : double((int64_t(batch.max_kv) + kNaxKvTile - 1) / kNaxKvTile) * (1. + kNaxGuardOverhead);
+  const double ordinary_cost =
+      std::max(bulk(batch.ordinary.weighted_visits(heads, upstream_split), 1), ordinary_scan);
   // Half-width bulk is at most 5/6 (GQA6) or 13/16 (GQA8) of ordinary bulk.
   // All grouped widths share this scan floor, so it alone can veto admission.
-  if (grouped_scan >= (1. - kMinimumGain) * ordinary_cost) return 1;
+  if (batch.grouped_scan >= (1. - kMinimumGain) * ordinary_cost) return 1;
 
-  const auto grouped = nax_sequence_work(sequence, heads, kNaxGroupedBQ, true);
-  const double tile_work = grouped.weighted_visits();
+  const double tile_work = batch.grouped.weighted_visits(heads);
   // Half width has cheaper bulk than h2. At the scan floor they tie and h2 wins.
-  if (bulk(tile_work, 2) <= grouped_scan) return 2;
+  if (bulk(tile_work, 2) <= batch.grouped_scan) return 2;
 
   // Full width can beat half width only in the throughput-limited region.
   const int half_width = ratio / 2;
-  const int64_t full_groups = grouped.query_blocks * (heads / ratio);
+  const int64_t full_groups = batch.grouped.query_blocks * (heads / ratio);
   const double extra_rows = double(kNaxGroupedBQ * ratio) / kNaxBQ - 1.;
   const double penalty = kWideGroupCost * extra_rows * extra_rows * cores / full_groups;
   return bulk(tile_work, ratio, penalty) < bulk(tile_work, half_width) ? ratio : half_width;

@@ -70,6 +70,32 @@ def _clear_attention_context() -> Iterator[None]:
     clear_context()
 
 
+def test_grouped_prefill_plans_are_shared_by_exact_cpu_row_view():
+    ctx = sdpa_mod.PagedAttentionContext(
+        slot_mapping=[],
+        cu_seqlens=[0, 32, 33, 98],
+        context_lens=[32, 505, 129],
+        paged_native_capabilities={"nax_prefill_batch": True},
+    )
+    ops = MagicMock()
+    ops.nax_ready.return_value = True
+    ops.nax_prefill_batch.side_effect = (object(), object())
+    all_rows = mx.zeros((98, 16, 256), mx.bfloat16)
+    subset = mx.zeros((97, 16, 256), mx.bfloat16)
+    full = sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, all_rows)
+    materialized = sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, subset, (2, 0))
+    assert full != materialized and full["num_decode_requests"] == 0
+    assert sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, all_rows) == full
+    assert sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, subset, (2, 0)) == materialized
+    assert [call.args for call in ops.nax_prefill_batch.call_args_list] == [
+        ([0, 32, 33, 98], [32, 505, 129]),
+        ([0, 65, 97], [129, 32]),
+    ]
+    ctx.num_decode_requests = ctx.num_decode_tokens = 1
+    assert not sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, subset, (2, 0))
+    assert not sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, all_rows)
+
+
 class _FakeLinear:
     """Minimal linear-like callable with a ``.weight`` attribute.
 

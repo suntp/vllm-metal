@@ -52,6 +52,7 @@ import math
 import os
 import sys
 from dataclasses import dataclass
+from itertools import accumulate
 
 import mlx.core as mx
 
@@ -112,6 +113,7 @@ class Case:
     cache_page: int = 0
     expected_widths: tuple[int, int] | None = None
     planning_cores: int = 40
+    pure_prefill_batch: bool = False
 
     def __str__(self) -> str:
         return (
@@ -292,6 +294,26 @@ def _grouped_cases() -> list[Case]:
             (24, 4, 16, 784, 144, 31360, 20, 3, (3, 3)),
         )
     )
+    for heads, kv_heads, page, physical, seqs, widths in [
+        (24, 4, 16, 784, ((129, 65), (32, 17), (17, 0), (1, 7)), (3, 3)),
+        (16, 2, 32, 1056, ((64, 1024), (64, 512)), (2, 1)),
+    ]:
+        cases.append(
+            Case(
+                mx.bfloat16,
+                256,
+                page,
+                "grouped-pure-prefill",
+                seqs=seqs,
+                poison_padding=True,
+                q_heads=heads,
+                kv_heads=kv_heads,
+                cache_page=physical,
+                expected_widths=widths,
+                planning_cores=20,
+                pure_prefill_batch=True,
+            )
+        )
     for dtype, d, page, window, softcap, sinks in [
         (mx.float16, 256, 16, -1, 0.0, False),
         (mx.bfloat16, 128, 16, -1, 0.0, False),
@@ -400,6 +422,15 @@ def _run(
 ) -> tuple[mx.array, str, int]:
     key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks = built
     ops.set_nax_enabled(enabled)
+    routing = {}
+    if split_hint is not None:
+        routing["nax_split_hint"] = split_hint
+    if case.pure_prefill_batch:
+        cu = list(accumulate((q for q, _ in case.seqs), initial=0))
+        routing["num_decode_requests"] = 0
+        routing["nax_prefill_batch"] = ops.nax_prefill_batch(
+            cu, [q + p for q, p in case.seqs]
+        )
     out = ops.paged_attention_primitive(
         query,
         key_cache,
@@ -414,7 +445,7 @@ def _run(
         max(int(x) for x in seq_lens.tolist()),
         case.sliding_window,
         sinks=sinks,
-        **({} if split_hint is None else {"nax_split_hint": split_hint}),
+        **routing,
     )
     mx.eval(out)
     return (

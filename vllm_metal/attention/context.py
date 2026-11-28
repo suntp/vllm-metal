@@ -155,6 +155,8 @@ class PagedAttentionContext:
     paged_native_capabilities: dict[str, bool] | None = None
     # Immutable native length statistics, shared by all KV groups/layers.
     gqa_length_plan: Any = None
+    # A pure prefill normally has one view. TurboQuant may materialize a subset.
+    nax_prefill_batches: dict[tuple[int, ...] | None, Any] = field(default_factory=dict)
     # NAX tile counts keyed by (sliding window, first sequence), so whole
     # batches and prefill subsets are shared only by matching layers.
     nax_tile_work: Any = None

@@ -9,6 +9,7 @@
 #include "ops_internal.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -142,6 +143,19 @@ NB_MODULE(_paged_ops, m) {
         "Call while evaluation is idle; this does not synchronize the GPU. "
         "Events follow append order; serial encoding preserves encode order, "
         "not GPU execution order.");
+  nb::class_<kernels::NaxPrefillBatch>(m, "NaxPrefillBatch");
+  m.def("nax_prefill_batch", [](const std::vector<int>& cu, const std::vector<int>& kv) {
+    if (kv.empty() || cu.size() != kv.size() + 1 || cu.front() != 0)
+      throw std::invalid_argument("nax_prefill_batch requires cumulative Q offsets starting at zero and one KV length per sequence");
+    auto batch = std::make_shared<kernels::NaxPrefillBatch>();
+    for (size_t i = 0; i < kv.size(); ++i) {
+      if (cu[i + 1] <= cu[i] || kv[i] < cu[i + 1] - cu[i])
+        throw std::invalid_argument("nax_prefill_batch requires 0 < Q <= KV for every sequence");
+      batch->add({cu[i + 1] - cu[i], kv[i]});
+    }
+    return batch;
+  }, nb::arg("cu_seqlens"), nb::arg("context_lens"),
+     "Summarize per-sequence causal NAX work once per forward from CPU lengths.");
   nb::class_<GqaDecodeLengthPlan>(m, "GqaDecodeLengthPlan")
       .def_ro("num_requests", &GqaDecodeLengthPlan::num_requests)
       .def_ro("max_length", &GqaDecodeLengthPlan::max_length);
@@ -197,6 +211,7 @@ NB_MODULE(_paged_ops, m) {
     caps["gqa_mixed_decode_plan"] = true;
     caps["nax_split_hint"] = true;
     caps["nax_prefill_split_hint"] = true;
+    caps["nax_prefill_batch"] = true;
     return caps;
   }, "Capabilities of the public paged attention interface. Private test "
      "kernels do not imply an enabled production route.");
@@ -398,7 +413,8 @@ NB_MODULE(_paged_ops, m) {
            int num_decode_tokens,
            int max_decode_context_len, bool gqa_disabled,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-           int nax_split_hint, int nax_prefill_split_hint) {
+           int nax_split_hint, int nax_prefill_split_hint,
+           const NaxPrefillBatchPtr& nax_prefill_batch) {
           return paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -409,7 +425,7 @@ NB_MODULE(_paged_ops, m) {
               window_seqlen_q, sinks, mm_prefix_ranges, num_decode_requests,
               num_decode_tokens, max_decode_context_len, gqa_disabled,
               /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
-              nax_prefill_split_hint);
+              nax_prefill_split_hint, nax_prefill_batch);
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -435,6 +451,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("gqa_length_plan") = nb::none(),
         nb::arg("nax_split_hint") = -1,
         nb::arg("nax_prefill_split_hint") = -1,
+        nb::arg("nax_prefill_batch").none() = nb::none(),
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy paged attention array (read-only). Cache writes are handled "
@@ -465,6 +482,8 @@ NB_MODULE(_paged_ops, m) {
         "overrides it only when native dispatch separates the ordinary "
         "decode prefix from NAX prefill; -1 retains nax_split_hint. The "
         "override describes only the remaining prefill sequences. "
+        "nax_prefill_batch describes every row of an explicitly pure prefill "
+        "for grouped width selection. Omit it for legacy multi-sequence routing. "
         "Outputs are identical either way. For head_size 512, an effective "
         "hint of 1 selects two 256-column output slices; 0 or -1 keeps the "
         "original loop.");
