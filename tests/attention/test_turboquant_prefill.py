@@ -261,6 +261,41 @@ def test_dequantized_gqa6_uses_subset_lengths_and_compact_cache(
     ]
 
 
+@pytest.mark.parametrize("decode_rows", [0, 1])
+def test_dequantized_multi_prefill_uses_only_its_rows(
+    recorded_ops, nax_prefill, decode_rows
+):
+    # The short first request stays compressed. It may itself be a new
+    # prefill or a running decode; only the former is a pure prefill batch.
+    case = build_case(
+        qlens=(1, 144, 160),
+        context_lens=(1025, 400, 801),
+        n_heads=24,
+        n_kv_heads=4,
+        head_dim=256,
+        block_size=16,
+    )
+    case.ctx.num_decode_requests = case.ctx.num_decode_tokens = decode_rows
+    case.ctx.max_decode_context_len = 1025 if decode_rows else 0
+    ops = nax_prefill
+    ops._override_detected_gpu_core_count_for_test(20)
+    try:
+        ops._start_nax_prefill_dispatch_trace()
+        assert_parity(case)
+        events = ops._take_nax_prefill_dispatch_trace()["events"]
+    finally:
+        ops._take_nax_prefill_dispatch_trace()
+        ops._override_detected_gpu_core_count_for_test(-1)
+    (args, materialized), (_, compressed) = recorded_ops
+    assert args[7].tolist() == [400, 801] and args[8].tolist() == [0, 144, 304]
+    assert ("nax_prefill_batch" in materialized) == (decode_rows == 0)
+    assert compressed["use_turboquant"] and "nax_prefill_batch" not in compressed
+    active = os.getenv("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1" and not decode_rows
+    assert [(e["numseq"], e["HEADS_PER_TG"]) for e in events] == [
+        (2, 3 if active else 1)
+    ]
+
+
 @pytest.mark.parametrize("qlen", [1, 2, 32, 127, 128])
 def test_short_suffix_crossover(recorded_ops, qlen):
     case = build_case(qlens=(qlen,), context_lens=(2049,))

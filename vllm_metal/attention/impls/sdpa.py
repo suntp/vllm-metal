@@ -1126,8 +1126,8 @@ def sdpa_forward(
                 kernel_block_size,
                 batch.max_seq_len,
                 layer_sliding_window,
-                window_seqlen_q=ctx.verify_window_q,
                 **_nax_prefill_batch_kwargs(ctx, ops, query, plan.prefill_sequences),
+                window_seqlen_q=ctx.verify_window_q,
                 # The dequantized lane only admits full-attention layers.
                 **nax_split_kwargs(
                     ctx.paged_native_capabilities, batch.nax_work, q_3d.shape[2]
