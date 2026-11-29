@@ -275,18 +275,47 @@ def test_metal_residency_includes_each_physical_region_once():
     assert storage._residency.queue_attached
 
 
+def test_unavailable_residency_preserves_shared_kv_and_warns(monkeypatch, caplog):
+    monkeypatch.setattr(
+        get_ops(),
+        "KVCacheResidency",
+        lambda regions: SimpleNamespace(
+            allocation_count=0, creation_error="driver refused the residency set"
+        ),
+    )
+    storage = make_storage(with_state=False)
+    tensor = storage.tensors["a0"]
+    tensor.fill_(7)
+    np.testing.assert_array_equal(np.array(storage.views([tensor])[0]), 7)
+    assert any(
+        record.levelname == "WARNING" and "driver refused" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_residency_reuses_a_queue_slot_after_the_owner_is_released():
+    owner = make_storage()
+    if not owner._residency.queue_attached:
+        pytest.skip("Requires an available Metal residency set on the MLX queue")
     region = mx.from_dlpack(torch.empty(16384, dtype=torch.uint8), copy=False)
     make_request = get_ops().KVCacheResidency
-    requests = [make_request([region]) for _ in range(32)]
-    if not requests[0].queue_attached:
-        pytest.skip("Requires an available Metal residency set on the MLX queue")
-    # MLX owns at least one of the queue's 32 slots. The standing request
-    # still covers the region when all remaining slots are occupied.
+    # MLX and the first storage each own at least one of the queue's 32 slots.
+    requests = [make_request([region]) for _ in range(31)]
     assert not requests[-1].queue_attached
-    assert requests[-1].allocation_count == 1
-    del requests[0]
-    assert make_request([region]).queue_attached
+    waiting = make_storage()
+    assert waiting._residency.allocation_count == 2
+    assert not waiting._residency.queue_attached
+    waiting.release()
+    waiting.reallocate()
+    assert not waiting._residency.queue_attached
+    owner.release()
+    waiting.release()
+    waiting.reallocate()
+    assert waiting._residency.queue_attached
+    owner.reallocate()
+    assert not owner._residency.queue_attached
+    waiting.release()
+    owner.release()
 
 
 def test_residency_is_released_on_sleep_and_covers_new_regions_on_wake(monkeypatch):
@@ -336,8 +365,8 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     """State component views stride inside a wider packed per-block page, so a
     slot's element offset is ``slot x page stride``. MLX gathers such views
     with 32-bit offsets and slots past the limit came back as garbage (#1112),
-    as #1081 found for KV rows. The backing is uncommitted, as
-    ``KVCacheStorage`` allocates it, so only the written slots are resident.
+    as #1081 found for KV rows. This fixture imports an uninitialized backing
+    directly, without requesting Metal residency for the full allocation.
     """
     from vllm_metal.attention.caches.state_cache import StateSlotArraysCache
     from vllm_metal.attention.caches.storage import CacheViews

@@ -52,12 +52,15 @@ def allocate_kv_cache_lazily(
     config: KVCacheConfig,
     layout: KVCacheLayout,
 ) -> dict[str, torch.Tensor]:
-    """Allocate the KV backing store without an unnecessary CPU zero fill.
+    """Allocate the KV backing store without committing its pages.
 
     ``vllm.v1.worker.utils.allocate_kv_cache`` fills the whole backing buffer
     with zeros (``torch.zeros``). Metal runs on unified memory, so that memset
-    writes every page of a multi-GB pool, including blocks the scheduler may
-    never use. Metal residency is requested separately after importing it.
+    writes every page of a multi-GB pool and the entire pool becomes resident
+    from the first step — even though a serving run only ever touches the
+    blocks it actually allocates (a 16 GB Mac serving a 0.6B model pays ~5 GB
+    of RSS for a pool that is ~90% unused). After import, Metal can also make
+    the full pool resident even when the CPU zero fill was skipped.
 
     The zero fill is only load-bearing where vLLM says it is:
     ``KVCacheConfig.needs_kv_cache_zeroing`` marks Mamba state (read before it
@@ -196,7 +199,10 @@ class KVCacheStorage:
                 else "standing request only, queue residency limit reached",
             )
         else:
-            logger.info("Metal residency sets unavailable for the KV cache")
+            logger.warning(
+                "Using shared KV cache buffers without explicit Metal residency (%s)",
+                self._residency.creation_error or "no residency set available",
+            )
 
     @property
     def released(self) -> bool:

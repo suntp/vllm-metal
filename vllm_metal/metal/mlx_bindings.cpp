@@ -77,7 +77,7 @@ class KVCacheResidency {
       }
       auto& mlx_device = metal::device(Device::gpu);
       auto* device = mlx_device.mtl_device();
-      if (!device->supportsFamily(MTL::GPUFamilyMetal3)) {
+      if (!mlx_device.residency_sets().enabled()) {
         return;
       }
       auto autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -85,9 +85,9 @@ class KVCacheResidency {
       NS::Error* error = nullptr;
       set_ = NS::TransferPtr(device->newResidencySet(desc.get(), &error));
       if (!set_) {
-        const char* reason = error ? error->localizedDescription()->utf8String()
-                                   : "unknown Metal error";
-        throw std::runtime_error(std::string("Cannot create KV cache residency set: ") + reason);
+        creation_error_ = error ? error->localizedDescription()->utf8String()
+                                : "Metal could not create a residency set";
+        return;
       }
       regions_ = std::move(regions);
       for (auto& region : regions_) {
@@ -132,12 +132,14 @@ class KVCacheResidency {
 
   size_t allocation_count() const { return set_ ? set_->allocationCount() : 0; }
   bool queue_attached() const { return static_cast<bool>(queue_); }
+  const std::string& creation_error() const { return creation_error_; }
 
  private:
   // Each DLPack owner keeps its Torch storage alive until the set is destroyed.
   std::vector<array> regions_;
   NS::SharedPtr<MTL::ResidencySet> set_;
   NS::SharedPtr<MTL::CommandQueue> queue_;
+  std::string creation_error_;
 };
 
 // ---------------------------------------------------------------------------
@@ -198,7 +200,8 @@ NB_MODULE(_paged_ops, m) {
   nb::class_<KVCacheResidency>(m, "KVCacheResidency")
       .def(nb::init<std::vector<array>>(), nb::arg("regions"))
       .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count)
-      .def_prop_ro("queue_attached", &KVCacheResidency::queue_attached);
+      .def_prop_ro("queue_attached", &KVCacheResidency::queue_attached)
+      .def_prop_ro("creation_error", &KVCacheResidency::creation_error);
   m.attr("PARTITION_SIZE") = nb::int_(kPartitionSize);
   m.def("detected_gpu_core_count", &detected_gpu_core_count,
         "Detected GPU core count, or zero when detection is unavailable.");
