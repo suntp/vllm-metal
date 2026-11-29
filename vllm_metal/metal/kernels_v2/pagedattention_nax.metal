@@ -762,7 +762,9 @@ void paged_attention_nax_grouped_full(
   constexpr int BQ = 16;
   constexpr int TILE_KV = 32;
   constexpr int TD = HEAD_SIZE / 16;
-  static_assert((GROUP_SIZE == 6 && BLOCK_SIZE == 16 &&
+  static_assert((GROUP_SIZE == 4 && (BLOCK_SIZE == 16 || BLOCK_SIZE == 32) &&
+                 (HEADS_PER_TG == 2 || HEADS_PER_TG == 4)) ||
+                (GROUP_SIZE == 6 && BLOCK_SIZE == 16 &&
                  (HEADS_PER_TG == 2 || HEADS_PER_TG == 3 || HEADS_PER_TG == 6)) ||
                 (GROUP_SIZE == 8 && BLOCK_SIZE == 32 &&
                  (HEADS_PER_TG == 2 || HEADS_PER_TG == 4 || HEADS_PER_TG == 8)),
@@ -929,6 +931,10 @@ void paged_attention_nax_grouped_full(
       uint3 tgpg [[threadgroups_per_grid]],                                  \
       uint sg_idx [[simdgroup_index_in_threadgroup]]);
 
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 4, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 4, 4);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 4, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 4, 4);
 instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 2);
 instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 3);
 instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 6);

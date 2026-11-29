@@ -10,6 +10,7 @@ for all requests. The width counts query heads sharing one KV head per threadgro
 
 | Query heads per KV head | Kernel page size | Grouped widths |
 | --- | --- | --- |
+| 4 | 16 or 32 tokens | 2, 4 |
 | 6 | 16 tokens | 2, 3, 6 |
 | 8 | 32 tokens | 2, 4, 8 |
 

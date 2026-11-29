@@ -121,7 +121,7 @@ inline int nax_prefill_width(
       : double((int64_t(batch.max_kv) + kNaxKvTile - 1) / kNaxKvTile) * (1. + kNaxGuardOverhead);
   const double ordinary_cost =
       std::max(bulk(batch.ordinary.weighted_visits(heads, upstream_split), 1), ordinary_scan);
-  // Half-width bulk is at most 5/6 (GQA6) or 13/16 (GQA8) of ordinary bulk.
+  // Half-width bulk is at most 7/8 (GQA4), 5/6 (GQA6), or 13/16 (GQA8) of ordinary bulk.
   // All grouped widths share this scan floor, so it alone can veto admission.
   if (batch.grouped_scan >= (1. - kMinimumGain) * ordinary_cost) return 1;
 

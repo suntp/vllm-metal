@@ -9,7 +9,7 @@ silently skips itself is worse than no check. Run it on an M5 before touching
     python tools/nax_prefill_parity.py
     VLLM_METAL_NAX_GQA_PREFILL=0 python tools/nax_prefill_parity.py
 
-The default run includes GQA6/GQA8 head groups and tails. Run the second command
+The default run includes GQA4/GQA6/GQA8 head groups and tails. Run the second command
 in a fresh process for the upstream control; the feature flag is read at load.
 
 Covers every compiled specialization -- {float16, bfloat16} x head_size
@@ -289,6 +289,10 @@ def _grouped_cases() -> list[Case]:
             planning_cores=cores,
         )
         for heads, kv_heads, page, physical, q, prefix, cores, width, expected in (
+            (16, 4, 16, 528, 16, 31680, 40, 2, (2, 2)),
+            (16, 4, 32, 544, 16, 31680, 40, 2, (2, 2)),
+            (16, 4, 16, 528, 128, 31680, 10, 4, (4, 4)),
+            (16, 4, 32, 544, 128, 31680, 10, 4, (4, 4)),
             (24, 4, 16, 784, 64, 31360, 20, 2, (2, 1)),
             (16, 2, 32, 1056, 16, 31680, 40, 2, (2, 2)),
             (64, 8, 32, 1056, 2048, 17, 10, 8, (8, 8)),
@@ -411,7 +415,7 @@ def _build_case(case: Case):
         padding = mx.array(float("nan"), dtype=case.dtype)
         key_cache = mx.where(valid, key_cache, padding)
         value_cache = mx.where(valid, value_cache, padding)
-    if case.q_heads // case.kv_heads in (6, 8):
+    if case.q_heads // case.kv_heads in (4, 6, 8):
         kv = mx.stack((key_cache, value_cache), axis=3)
         key_cache, value_cache = kv[:, :, :, 0, :], kv[:, :, :, 1, :]
     max_blocks = max(blocks_per)
@@ -549,7 +553,8 @@ def _check_case(ops, case: Case) -> tuple[bool, str]:
             valid_dispatch = nax_dispatch == "nax_prefill" or (
                 can_group
                 and grouped
-                and nax_dispatch in ("nax_gqa6_prefill", "nax_gqa8_prefill")
+                and nax_dispatch
+                in ("nax_gqa4_prefill", "nax_gqa6_prefill", "nax_gqa8_prefill")
             )
         if not valid_dispatch:
             return False, f"hint={hint}: unexpected dispatch NAX={nax_dispatch}"

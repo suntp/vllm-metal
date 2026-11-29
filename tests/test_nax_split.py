@@ -39,6 +39,23 @@ def _grouped_inputs(q, prefix, geometry, cache_page):
     params=[
         # Q, split hint, (heads, KV heads, D, kernel page), physical page,
         # prefix, GPU cores, expected width and compiled shader suffix.
+        *(
+            pytest.param(
+                (
+                    q,
+                    0,
+                    (16, 4, 256, page),
+                    physical,
+                    31680,
+                    cores,
+                    width,
+                    f"_gqa4_h{width}_full",
+                ),
+                id=f"gqa4-page{page}-h{width}",
+            )
+            for page, physical in ((16, 528), (32, 544))
+            for q, cores, width in ((16, 40, 2), (128, 10, 4))
+        ),
         pytest.param(
             (144, 0, (24, 4, 256, 16), 784, 31360, 20, 3, "_gqa6_h3_full"),
             id="gqa6-h3",
