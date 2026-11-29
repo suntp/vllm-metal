@@ -1253,7 +1253,7 @@ class TestSDPAForward:
                 intermediate_size=16,
                 rope_theta=10_000.0,
                 use_qkv_bias=False,
-                partial_rotary_factor=0.25,
+                partial_rotary_factor=0.5,
                 layer_norm_eps=1e-5,
             )
         )
