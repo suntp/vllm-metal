@@ -63,6 +63,11 @@ static bool nax_hardware_supported() {
       device->supportsFamily(static_cast<MTL::GPUFamily>(hardware::kApple10)));
 }
 
+// Metal permits 32 sets per queue. At bind, include MLX's existing sets and
+// conservatively count plugin attachments across all streams.
+static constexpr size_t kMaxQueueResidencySets = 32;
+static std::atomic<size_t> kv_queue_set_count{0};
+
 class KVCacheResidency {
  public:
   explicit KVCacheResidency(std::vector<array> regions) {
@@ -70,11 +75,12 @@ class KVCacheResidency {
       if (!metal::is_available()) {
         return;
       }
-      auto* device = metal::device(Device::gpu).mtl_device();
+      auto& mlx_device = metal::device(Device::gpu);
+      auto* device = mlx_device.mtl_device();
       if (!device->supportsFamily(MTL::GPUFamilyMetal3)) {
         return;
       }
-      auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+      auto autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
       auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
       NS::Error* error = nullptr;
       set_ = NS::TransferPtr(device->newResidencySet(desc.get(), &error));
@@ -90,12 +96,32 @@ class KVCacheResidency {
           set_->addAllocation(static_cast<MTL::Buffer*>(region.buffer().ptr()));
         }
       }
+      if (set_->allocationCount() == 0) {
+        set_.reset();
+        return;
+      }
       set_->commit();
+      // Paged attention encodes on this stream. A standing request can lapse
+      // between submissions, so also declare the set on its command queue.
+      auto stream = default_stream(Device::gpu);
+      synchronize(stream);
+      auto* command_buffer = metal::get_command_encoder(stream).get_command_buffer();
+      const size_t other_kv_sets = kv_queue_set_count.fetch_add(1);
+      if (mlx_device.residency_sets().num_sets() + other_kv_sets < kMaxQueueResidencySets) {
+        queue_ = NS::RetainPtr(command_buffer->commandQueue());
+        queue_->addResidencySet(set_.get());
+      } else {
+        kv_queue_set_count.fetch_sub(1);
+      }
       set_->requestResidency();
     }
   }
 
   ~KVCacheResidency() {
+    if (queue_) {
+      queue_->removeResidencySet(set_.get());
+      kv_queue_set_count.fetch_sub(1);
+    }
     if (set_) {
       set_->endResidency();
     }
@@ -105,11 +131,13 @@ class KVCacheResidency {
   KVCacheResidency& operator=(const KVCacheResidency&) = delete;
 
   size_t allocation_count() const { return set_ ? set_->allocationCount() : 0; }
+  bool queue_attached() const { return static_cast<bool>(queue_); }
 
  private:
   // Each DLPack owner keeps its Torch storage alive until the set is destroyed.
   std::vector<array> regions_;
   NS::SharedPtr<MTL::ResidencySet> set_;
+  NS::SharedPtr<MTL::CommandQueue> queue_;
 };
 
 // ---------------------------------------------------------------------------
@@ -169,7 +197,8 @@ NB_MODULE(_paged_ops, m) {
   register_mlx_patch(m);
   nb::class_<KVCacheResidency>(m, "KVCacheResidency")
       .def(nb::init<std::vector<array>>(), nb::arg("regions"))
-      .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count);
+      .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count)
+      .def_prop_ro("queue_attached", &KVCacheResidency::queue_attached);
   m.attr("PARTITION_SIZE") = nb::int_(kPartitionSize);
   m.def("detected_gpu_core_count", &detected_gpu_core_count,
         "Detected GPU core count, or zero when detection is unavailable.");

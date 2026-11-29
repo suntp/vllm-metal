@@ -123,7 +123,7 @@ weights, activations, runtime workspace, and the
 [offload host pool](kv_offloading.md) need additional memory.
 
 Sizes round down to whole blocks. Startup profiling and the memory probe still
-run; an explicit budget that would need shrinking is rejected. The separate
+run. Startup rejects explicit bytes that fail the paging check described below.
 `--num-gpu-blocks-override` takes precedence over byte-derived block counts.
 
 Models with full and sliding-window attention use grouped KV cache, allowing
@@ -133,26 +133,29 @@ for dense allocation.
 
 Plan for the KV pool as RAM the server holds at its full size, even when
 requests use little of it. On supported GPUs the MLX backend requests Metal
-residency for the shared pool at startup and again after waking from sleep.
+residency at startup and on wake, and logs whether it attached the pool to
+the paged-attention command queue. A full queue uses the standing request alone.
 The whole pool can enter memory at startup or on the first request
 ([#1198](https://github.com/vllm-project/vllm-metal/issues/1198)). The memory
 reported for the process (RSS) can show less than this.
 
-With automatic sizing, the pool and the model weights together take about the
-`--gpu-memory-utilization` fraction (default 0.92) of the memory macOS
-recommends for GPU use (Metal's recommended working set). To leave room for
-other applications, lower the fraction or set a smaller pool with
-`--kv-cache-memory-bytes`. Each server sizes itself as if it were alone, so two
-servers at the same fraction each plan for that full fraction.
+With automatic sizing, `--gpu-memory-utilization` (default 0.92) sets an
+upper bound for the weights, profiled execution overhead and KV pool together,
+as a fraction of Metal's recommended working set. To leave more room for other
+applications, lower the fraction or set a smaller pool with
+`--kv-cache-memory-bytes`. Servers starting together can observe the same
+available RAM before either pool becomes resident.
 
 By default, vllm-metal tests a sample of the planned pool, up to 512 MiB,
 against the machine at startup:
 
-- If macOS has to compress or swap memory to hold the sample, the pool can be
-  sized down, with a warning. Where a pool set with `--kv-cache-memory-bytes`
-  would be sized down, startup stops with an error instead.
-- If the log says the pool is larger than this machine's free memory, the pool
-  keeps its size. Make the pool smaller or close other applications.
+- Automatic sizing also limits the pool to available RAM after future engine
+  allocations and a system reserve of 1/16 of Metal's recommended working
+  set. Startup logs any reduction and the headroom it leaves.
+- If the sample displaces significant memory through compression or swapping,
+  the system reserve has a 1 GiB minimum. An explicit
+  `--kv-cache-memory-bytes` that fails this check stops startup. A quiet
+  sample preserves explicit bytes and logs a warning if they exceed available RAM.
 - If memory statistics cannot be read, startup stops with an error.
 
 The test covers a sample, so leave headroom even when no warning appears. Set

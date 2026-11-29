@@ -948,12 +948,7 @@ _PROBE_RESERVE = 1 << 30
 
 
 class TestCommitProbeBudget:
-    """The startup probe tells the machine's answer without capping the plan.
-
-    The pool is allocated lazily, so without the probe a plan the machine
-    cannot hold stays invisible until a request writes a block -- a swap storm
-    or a jetsam kill mid-generation instead of an answer at load time.
-    """
+    """Exercise cache sizing against measured system memory pressure."""
 
     def _plan(
         self,
@@ -1012,21 +1007,17 @@ class TestCommitProbeBudget:
         assert plan.kv_budget == _PLANNED_KV_BUDGET
         assert "increase --gpu-memory-utilization" in plan.format_mitigations()
 
-    def test_busy_machine_keeps_the_capacity_it_was_given(
+    def test_automatic_pool_leaves_headroom_even_when_the_sample_does_not_page(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Free memory below the plan is reported, not charged to capacity.
-
-        The pool backs blocks as requests use them, so an idle pool never needs
-        the blocks the plan allows; shrinking to today's free memory would hand
-        back exactly the capacity the lazy allocation exists to keep.
-        """
+        """The proposed pool fits available RAM but leaves too little headroom."""
         caplog.set_level("WARNING", logger="vllm_metal.v1.cache_policy")
 
-        plan = self._plan(monkeypatch, free_bytes=2 << 30)
+        available = _PLANNED_KV_BUDGET + 100_000_000
+        plan = self._plan(monkeypatch, free_bytes=available)
 
-        assert plan.kv_budget == _PLANNED_KV_BUDGET
-        assert "larger than this machine's free memory" in caplog.text
+        assert plan.kv_budget == available - plan.metal_limit // 16
+        assert "system headroom" in caplog.text
 
     def test_a_machine_that_pages_is_charged_to_capacity(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -1131,7 +1122,7 @@ class TestCommitProbeBudget:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Other processes paging out a few MB must not cost the pool capacity."""
-        plan = self._plan(monkeypatch, free_bytes=2 << 30, swap_out_bytes=8 << 20)
+        plan = self._plan(monkeypatch, free_bytes=8 << 30, swap_out_bytes=8 << 20)
 
         assert plan.kv_budget == _PLANNED_KV_BUDGET
 
@@ -1191,7 +1182,7 @@ class TestKvPoolBytesAfterProbe:
             swap_tolerance_bytes=self._TOLERANCE,
         )
 
-    def test_free_memory_short_of_the_plan_is_not_a_reason_to_shrink(self) -> None:
+    def test_explicit_size_with_a_quiet_sample_keeps_its_capacity(self) -> None:
         assert self._fit(6 << 30, self._probe(2 << 30, 512 << 20, 0)) == 6 << 30
 
     def test_paging_beyond_the_tolerance_caps_at_free_memory(self) -> None:

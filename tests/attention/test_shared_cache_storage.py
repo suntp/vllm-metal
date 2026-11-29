@@ -272,12 +272,29 @@ def test_metal_residency_includes_each_physical_region_once():
     storage = make_storage()
     # Four logical layers overlay two distinct physical buffers.
     assert storage._residency.allocation_count == 2
+    assert storage._residency.queue_attached
+
+
+def test_residency_reuses_a_queue_slot_after_the_owner_is_released():
+    region = mx.from_dlpack(torch.empty(16384, dtype=torch.uint8), copy=False)
+    make_request = get_ops().KVCacheResidency
+    requests = [make_request([region]) for _ in range(32)]
+    if not requests[0].queue_attached:
+        pytest.skip("Requires an available Metal residency set on the MLX queue")
+    # MLX owns at least one of the queue's 32 slots. The standing request
+    # still covers the region when all remaining slots are occupied.
+    assert not requests[-1].queue_attached
+    assert requests[-1].allocation_count == 1
+    del requests[0]
+    assert make_request([region]).queue_attached
 
 
 def test_residency_is_released_on_sleep_and_covers_new_regions_on_wake(monkeypatch):
     requests = []
 
     class Residency:
+        queue_attached = True
+
         def __init__(self, regions):
             self.allocation_count = len(regions)
             requests.append([id(region) for region in regions])

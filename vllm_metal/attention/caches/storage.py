@@ -188,9 +188,12 @@ class KVCacheStorage:
         self.buffers = buffers
         if self._residency.allocation_count:
             logger.info(
-                "Requested Metal residency for %d KV cache regions (%.2f GiB)",
+                "Requested Metal residency for %d KV cache regions (%.2f GiB, %s)",
                 self._residency.allocation_count,
                 self.nbytes / 2**30,
+                "attached to the MLX queue"
+                if self._residency.queue_attached
+                else "standing request only, queue residency limit reached",
             )
         else:
             logger.info("Metal residency sets unavailable for the KV cache")

@@ -247,14 +247,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         maximum=65535,
         note=" (the user-port range)",
     ),
-    # Startup commit probe for the lazily allocated KV pool (default on).
-    # The pool is not backed until a request writes a block, so a pool the
-    # machine cannot hold is otherwise discovered mid-generation, as a swap
-    # storm or a jetsam kill. The planner forces a bounded sample of the
-    # planned pool resident at startup, drops it again, and reports what the
-    # machine had free; if the kernel had to page memory out to back the
-    # sample, the pool is sized down to what is free. Set to "0" to skip the
-    # touch (no sample, no sizing change).
+    # Test available RAM and paging before KV allocation. Set to 0 to keep the
+    # planned budget and skip the sample.
     "VLLM_METAL_KV_COMMIT_PROBE": _bool("VLLM_METAL_KV_COMMIT_PROBE", True),
 }
 
