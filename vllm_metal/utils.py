@@ -270,8 +270,15 @@ class CommitProbe:
 def probe_commit(nbytes: int) -> CommitProbe:
     """Force ``nbytes`` resident, measure what that cost, then drop it again.
 
-    Touch one byte per page in an anonymous mapping before KV allocation.
-    Closing the sample returns those pages to the OS.
+    The planner needs to know whether the pool fits before Metal requests residency.
+    Touching one byte per page asks the question at startup, where the answer
+    is still cheap to act on: size the pool down, or refuse to start.
+
+    The sample lives in its own anonymous mapping, so closing it drops the pages
+    outright: this is a check, not a reservation, and it does not hand the lazy
+    pool a resident footprint. (Anonymous pages freed by ``munmap`` are recycled
+    rather than written to swap, so nothing of the sample is left for the next
+    allocation to inherit.)
 
     Paging is read from the kernel's cumulative compressor and swap-file
     counters (see :func:`_paging_counters`) rather than swap occupancy, which

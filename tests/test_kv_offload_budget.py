@@ -463,24 +463,20 @@ def test_user_pool_is_never_recapped(monkeypatch, past_reserve) -> None:
 
 
 @pytest.mark.parametrize("swap", ["none", "at_tolerance"])
-def test_quiet_probe_fits_both_automatic_pools_in_available_ram(
-    monkeypatch, swap
-) -> None:
-    """The resident cache and the host pool share the same physical headroom."""
+def test_no_paging_keeps_the_pool(monkeypatch, swap) -> None:
+    """Low free memory without paging is reported, not acted on."""
     from vllm_metal.v1.cache_policy import kv_swap_tolerance_bytes
 
     kv_transfer_config = _auto_pool(4 * _GB)
     planner = _planner(kv_transfer_config, max_model_len=_MML)
     _paging_probe(
         monkeypatch,
-        free=10 * _GB // 16 + 300_000_000,
+        free=_RESERVE + 300_000_000,
         swap_out=lambda n: 0 if swap == "none" else kv_swap_tolerance_bytes(n),
     )
 
-    assert planner.determine_available_memory() == 225_000_000
-    assert (
-        kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == 75_000_000
-    )
+    assert planner.determine_available_memory() == 3 * _GB - _AUTO
+    assert kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == _AUTO
 
 
 @pytest.mark.parametrize("room", [0, _chunk_bytes() // 2, _chunk_bytes()])
@@ -626,21 +622,11 @@ def test_block_override_cannot_bypass_explicit_budget_probe(monkeypatch):
         planner.determine_available_memory()
 
 
-@pytest.mark.parametrize(
-    ("option", "value", "expected_budget"),
-    [
-        ("kv_cache_memory_bytes", 4 * _GB, 4 * _GB),
-        ("num_gpu_blocks_override", 1, 3 * _GB),
-    ],
-    ids=["explicit-bytes", "block-override"],
-)
-def test_explicit_sizing_survives_a_quiet_probe_below_the_plan(
-    monkeypatch, option, value, expected_budget
-):
+def test_explicit_budget_survives_probe_when_the_sample_fits(monkeypatch):
     planner = _planner(None)
-    setattr(planner._worker.cache_config, option, value)
-    _paging_probe(monkeypatch, free=2 * _GB, swap_out=lambda _: 0)
-    assert planner.determine_available_memory() == expected_budget
+    planner._worker.cache_config.kv_cache_memory_bytes = 4 * _GB
+    _paging_probe(monkeypatch, free=8 * _GB, swap_out=lambda _: 0)
+    assert planner.determine_available_memory() == 4 * _GB
 
 
 @pytest.mark.parametrize("free_delta", [0, -1])
