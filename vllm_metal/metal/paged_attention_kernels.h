@@ -80,7 +80,8 @@ inline NaxConfig select_nax_config(
       geometry.qk_dim != 256 || geometry.value_dim != 256 || geometry.heads <= 0 ||
       geometry.kv_heads <= 0 || geometry.heads % geometry.kv_heads != 0) return kNaxBaseline;
   const int ratio = geometry.heads / geometry.kv_heads;
-  if (!((ratio == 6 && geometry.kernel_page == 16) ||
+  if (!((ratio == 4 && (geometry.kernel_page == 16 || geometry.kernel_page == 32)) ||
+        (ratio == 6 && geometry.kernel_page == 16) ||
         (ratio == 8 && geometry.kernel_page == 32))) return kNaxBaseline;
   if (geometry.physical_page < geometry.kernel_page || geometry.physical_page % geometry.kernel_page ||
       (geometry.key_head_stride != geometry.qk_dim && geometry.key_head_stride != 2 * geometry.qk_dim) ||
