@@ -390,7 +390,7 @@ def test_ragged_batch_width_matches_per_request_tile_walk(nax_policy_binary):
         [(193, 4096), (128, 4095)],
     )
     rows, expected = [], []
-    for heads, ratio in ((24, 6), (16, 8), (64, 8)):
+    for heads, ratio in ((16, 4), (24, 6), (16, 8), (64, 8)):
         for cores in (10, 20, 40):
             for split in (0, 1):
                 for sample in samples:
@@ -399,7 +399,7 @@ def test_ragged_batch_width_matches_per_request_tile_walk(nax_policy_binary):
                         fields.extend((q, prefix + q))
                     rows.append(" ".join(map(str, fields)))
                     costs = {}
-                    for w in (1, 2, ratio // 2, ratio):
+                    for w in sorted({1, 2, ratio // 2, ratio}):
                         bq = 64 if w == 1 else 16
                         skip = bool(split) if w == 1 else True
                         work = [
@@ -407,23 +407,19 @@ def test_ragged_batch_width_matches_per_request_tile_walk(nax_policy_binary):
                         ]
                         visits, guarded, blocks = map(sum, zip(*work, strict=True))
                         scan = max(
-                            ((q + p + 31) // 32) * (1 if skip and q % bq == 0 else 1.2)
+                            ((q + p + 31) // 32) * (1 if skip and q % bq == 0 else 1.5)
                             for q, p in sample
                         )
-                        penalty = (
-                            2 * (ratio / 4 - 1) ** 2 * cores / (heads // ratio * blocks)
-                            if w == ratio
-                            else 0
-                        )
+                        penalty = ((w - 1) / 2) * cores / (heads // w * blocks)
                         bulk = (
-                            (visits + 0.2 * guarded)
-                            * (1 + 1 / (3 * w))
+                            (visits + 0.5 * guarded)
+                            * (1 + 2 / w)
                             * (1 + penalty)
-                            / (8 * cores)
+                            / (16 * cores)
                         )
                         costs[w] = max(scan, bulk)
                     best = min((2, ratio // 2, ratio), key=costs.__getitem__)
-                    expected.append(best if costs[best] < 0.9 * costs[1] else 1)
+                    expected.append(best if costs[best] < 0.95 * costs[1] else 1)
     result = subprocess.run(
         [str(nax_policy_binary), "batch"],
         input="\n".join(rows),
@@ -510,9 +506,9 @@ def _nax_plan_config(
     "changes,expected",
     [
         ({}, (16, 2, 64)),
-        ({"cores": 10, "q": 128}, (16, 4, 128)),
-        # The 32-token KV tile selects h4 for this short cached prefill.
-        ({"q": 128, "prefix": 256, "cores": 16}, (16, 4, 128)),
+        ({"cores": 10, "q": 128}, (16, 2, 64)),
+        # Short cached prefill on a 32-token KV tile.
+        ({"q": 128, "prefix": 256, "cores": 16}, (16, 2, 64)),
         ({"q": 63}, (64, 1, 128)),
         ({"q": 64, "split": 1}, (64, 1, 128)),
         ({"q": 1056, "prefix": 15840, "split": 1}, (16, 4, 128)),
@@ -541,15 +537,25 @@ def _nax_plan_config(
         ({"stride": 384}, (64, 1, 128)),
         ({"physical": 33}, (64, 1, 128)),
         ({"dim": 512}, (64, 1, 128)),
-        # Pin costs just below, just above, and exactly at the grouped admission cutoff.
-        ({"split": 1, "q": 289, "prefix": 2495, "stride": 256}, (16, 2, 64)),
-        ({"split": 1, "q": 289, "prefix": 2496, "stride": 256}, (64, 1, 128)),
-        ({"split": 1, "q": 257, "prefix": 1601, "stride": 256}, (64, 1, 128)),
+        # Adjacent cached contexts on opposite sides of grouped admission.
+        ({"split": 1, "q": 289, "prefix": 1856, "stride": 256}, (64, 1, 128)),
+        ({"split": 1, "q": 289, "prefix": 1857, "stride": 256}, (16, 2, 64)),
+        # Ordinary costs 90 and both grouped widths cost exactly 85.5.
+        pytest.param(
+            {"heads": 8, "q": 497, "prefix": 1297},
+            (64, 1, 128),
+            id="gqa4-exact-admission",
+        ),
+        # Both grouped widths take one KV tile. Prefer h2 on the shared scan floor.
+        pytest.param(
+            {"heads": 8, "prefix": 0, "cores": 10},
+            (16, 2, 64),
+            id="gqa4-scan-floor-tie",
+        ),
         ({"value_dim": 512}, (64, 1, 128)),
         ({"token_stride": 1023}, (64, 1, 128)),
         ({"kv_tokens": 15}, (64, 1, 128)),
-        # Pin both sides of the h3/h6 crossover on 784-token pages for 27B cold
-        # prefill, plus the last full 64K chunk.
+        # Scheduler chunks on translated 784-token pages, including deep context.
         (
             {
                 "heads": 24,
@@ -586,8 +592,7 @@ def _nax_plan_config(
             },
             (16, 6, 192),
         ),
-        # At 9.5 full-width groups/core the floating-point bulk comparison
-        # favors h6 by one ULP. A rounded density cutoff would choose h3.
+        # A non-model head count on translated pages.
         (
             {
                 "heads": 30,
@@ -601,7 +606,7 @@ def _nax_plan_config(
             (16, 6, 192),
         ),
         ({"heads": 8, "kv": 2, "page": 16, "physical": 528}, (16, 2, 64)),
-        ({"heads": 16, "kv": 4, "page": 32, "q": 128, "cores": 10}, (16, 4, 128)),
+        ({"heads": 16, "kv": 4, "page": 32, "q": 128, "cores": 10}, (16, 2, 64)),
         ({"heads": 16, "kv": 4, "page": 8}, (64, 1, 128)),
         ({"heads": 20, "kv": 4}, (64, 1, 128)),
         ({"page": 8}, (64, 1, 128)),
@@ -609,10 +614,11 @@ def _nax_plan_config(
         ({"kv": 0}, (64, 1, 128)),
         ({"cores": 0}, (64, 1, 128)),
         ({"q": 1}, (64, 1, 128)),
+        # A pipeline must accept the selected threadgroup width.
         ({"capacity": 63}, (64, 1, 128)),
         ({"capacity": 64}, (16, 2, 64)),
-        ({"q": 128, "cores": 10, "capacity": 127}, (64, 1, 128)),
-        ({"q": 128, "cores": 10, "capacity": 128}, (16, 4, 128)),
+        ({"q": 144, "cores": 10, "capacity": 127}, (64, 1, 128)),
+        ({"q": 144, "cores": 10, "capacity": 128}, (16, 4, 128)),
     ],
 )
 def test_nax_plan_selects_supported_width(nax_policy_binary, changes, expected):

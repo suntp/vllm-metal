@@ -54,7 +54,7 @@ def _grouped_inputs(q, prefix, geometry, cache_page):
                 id=f"gqa4-page{page}-h{width}",
             )
             for page, physical in ((16, 528), (32, 544))
-            for q, cores, width in ((16, 40, 2), (128, 10, 4))
+            for q, cores, width in ((16, 40, 2), (144, 10, 4))
         ),
         pytest.param(
             (144, 0, (24, 4, 256, 16), 784, 31360, 20, 3, "_gqa6_h3_full"),
@@ -71,7 +71,7 @@ def _grouped_inputs(q, prefix, geometry, cache_page):
             (16, 0, (16, 2, 256, 32), 1056, 31680, 40, 2, "_gqa8_h2_full"), id="gqa8-h2"
         ),
         pytest.param(
-            (128, 0, (16, 2, 256, 32), 544, 31681, 10, 4, "_gqa8_h4_full"),
+            (144, 0, (16, 2, 256, 32), 544, 31681, 10, 4, "_gqa8_h4_full"),
             id="gqa8-h4-kv-tail",
         ),
         pytest.param(
@@ -143,11 +143,13 @@ def test_nax_grouped_translated_pages_match_compact_cache(grouped_prefill_inputs
 @pytest.mark.parametrize(
     "heads,kv_heads,page,cores,qs,prefixes,width",
     [
+        (16, 4, 16, 10, (31, 65), (7, 257), 2),
+        (16, 4, 32, 10, (129, 49), (256, 33), 4),
         (24, 4, 16, 20, (16, 16), (0, 0), 2),
-        (24, 4, 16, 20, (129, 32, 17, 1), (65, 17, 0, 7), 3),
+        (24, 4, 16, 20, (193, 32, 17, 1), (65, 17, 0, 7), 3),
         (24, 4, 16, 20, (512, 511, 33, 15), (514, 0, 511, 63), 6),
         (16, 2, 32, 40, (16, 16), (0, 0), 2),
-        (16, 2, 32, 10, (31, 65), (7, 257), 4),
+        (16, 2, 32, 10, (97, 65), (7, 257), 4),
         (64, 8, 32, 10, (128,) * 8, (0, 1, 17, 31, 65, 97, 127, 9), 8),
         (16, 2, 32, 40, (1, 15, 16, 17), (4095, 0, 63, 111), 1),
     ],
@@ -225,9 +227,11 @@ def test_nax_prefill_batch_rejects_inconsistent_host_lengths(cu, kv):
 @pytest.mark.parametrize(
     "decodes,decode_kv,heads,kv_heads,page,cores,qs,kvs,width",
     [
+        (16, 512, 16, 4, 16, 10, (31, 65), (38, 322), 2),
+        (16, 512, 16, 4, 32, 10, (129, 49), (385, 82), 4),
         (1, 512, 24, 4, 16, 20, (784,), (1568,), 6),
-        (16, 512, 16, 2, 32, 10, (31, 65), (38, 322), 4),
-        (65, 512, 24, 4, 16, 20, (129, 32, 17, 1), (194, 49, 17, 8), 3),
+        (16, 512, 16, 2, 32, 10, (97, 65), (104, 322), 4),
+        (65, 512, 24, 4, 16, 20, (193, 32, 17, 1), (258, 49, 17, 8), 3),
         (16, 512, 16, 2, 32, 40, (1, 15, 16, 17), (4096, 15, 79, 128), 1),
         (1, 7, 24, 4, 16, 20, (784,), (1568,), 1),  # unsplit whole batch
     ],
@@ -298,7 +302,7 @@ def test_mixed_or_mismatched_views_cannot_use_whole_prefill_plan(nax_prefill):
 
 
 def test_grouped_prefill_loose_kv_bound_preserves_output(nax_prefill):
-    """A loose cost estimate may select h3, but the shader still reads 65 tokens."""
+    """A loose dispatch estimate can change width while the shader uses the true KV length."""
     ops = nax_prefill
     inputs = _grouped_inputs(64, 1, (24, 4, 256, 16), 784)
     ops._override_detected_gpu_core_count_for_test(10)

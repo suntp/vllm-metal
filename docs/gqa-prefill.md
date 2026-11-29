@@ -14,11 +14,28 @@ for all requests. The width counts query heads sharing one KV head per threadgro
 | 6 | 16 tokens | 2, 3, 6 |
 | 8 | 32 tokens | 2, 4, 8 |
 
-For compact and interleaved caches, the grouped kernel must be predicted more
-than 10% cheaper than ordinary NAX. The selector first checks the longest
-grouped KV scan against this margin. If it qualifies, h2 wins when it reaches
-the scan-time floor. Otherwise the selector compares the throughput costs of
-half and full width, keeping half width on a tie.
+The same cost model covers compact and interleaved caches at all three ratios.
+It estimates ordinary NAX with query tiles of 64 and grouped NAX with tiles
+of 16. Count visits to 32-token KV tiles per 16 query rows and per query head.
+Weight guarded visits by 1.5 and add the work across prefill sequences. The longest KV scan supplies a serial floor for each tile
+height. A partial query tile incurs the guard cost on its scan. Ordinary
+unsplit NAX incurs it on every scan.
+
+1. Use the larger of the ordinary scan and ordinary bulk cost. Retain
+   ordinary NAX if the grouped scan reaches 95% of this cost.
+2. For each supported grouped width, take the larger of its scan and bulk
+   costs. The number of active groups is
+   `active_query_blocks × (query_heads / width)`, using 16-row blocks.
+   The bulk penalty is `((width − 1) / 2) × cores / groups`.
+3. Choose the cheapest grouped width only when it costs strictly less than
+   95% of ordinary NAX. Keep the narrower grouped width on a tie.
+
+Bulk cost is `weighted_visits × (1 + 2 / width) × (1 + penalty) / (16 × cores)`.
+Ordinary NAX uses width 1 and zero penalty.
+
+The model was fit jointly on 10- and 40-core M5-family GPUs over single,
+ragged pure-prefill and mixed-prefill suffixes. Model selection used grouped
+cross-validation. The 20-core GPU and separate shape families were held out.
 
 For a prefill dispatch, the scheduler supplies cumulative query offsets and
 each request's KV length after the append. The selector sums per-request

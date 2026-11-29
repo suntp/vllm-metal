@@ -10,7 +10,7 @@ namespace vllm_metal::kernels {
 inline constexpr int kNaxBQ = 64;
 inline constexpr int kNaxGroupedBQ = 16;
 inline constexpr int kNaxKvTile = 32;
-inline constexpr double kNaxGuardOverhead = 0.2;
+inline constexpr double kNaxGuardOverhead = 0.5;
 
 struct NaxSequence {
   int query_tokens;
@@ -106,13 +106,12 @@ struct NaxPrefillBatch {
   }
 };
 
-// Calibrated for BF16 D256 with GQA6/GQA8. See vllm-project/vllm-metal#1300.
+// Joint BF16 D256 calibration for GQA4, GQA6 and GQA8.
 inline int nax_prefill_width(
     const NaxPrefillBatch& batch, int heads, int ratio, bool upstream_split, int cores) {
-  constexpr double kTilesPerCore = 8.;
-  constexpr double kKvReadCost = 1. / 3.;
-  constexpr double kWideGroupCost = 2.;
-  constexpr double kMinimumGain = 0.10;
+  constexpr double kTilesPerCore = 16.;
+  constexpr double kKvReadCost = 2.;
+  constexpr double kMinimumGain = 0.05;
   const auto bulk = [&](double tile_work, int width, double penalty = 0.) {
     return tile_work * (1. + kKvReadCost / width) * (1. + penalty) / (kTilesPerCore * cores);
   };
@@ -121,20 +120,25 @@ inline int nax_prefill_width(
       : double((int64_t(batch.max_kv) + kNaxKvTile - 1) / kNaxKvTile) * (1. + kNaxGuardOverhead);
   const double ordinary_cost =
       std::max(bulk(batch.ordinary.weighted_visits(heads, upstream_split), 1), ordinary_scan);
-  // Half-width bulk is at most 7/8 (GQA4), 5/6 (GQA6), or 13/16 (GQA8) of ordinary bulk.
-  // All grouped widths share this scan floor, so it alone can veto admission.
-  if (batch.grouped_scan >= (1. - kMinimumGain) * ordinary_cost) return 1;
-
-  const double tile_work = batch.grouped.weighted_visits(heads);
-  // Half width has cheaper bulk than h2. At the scan floor they tie and h2 wins.
-  if (bulk(tile_work, 2) <= batch.grouped_scan) return 2;
-
-  // Full width can beat half width only in the throughput-limited region.
-  const int half_width = ratio / 2;
-  const int64_t full_groups = batch.grouped.query_blocks * (heads / ratio);
-  const double extra_rows = double(kNaxGroupedBQ * ratio) / kNaxBQ - 1.;
-  const double penalty = kWideGroupCost * extra_rows * extra_rows * cores / full_groups;
-  return bulk(tile_work, ratio, penalty) < bulk(tile_work, half_width) ? ratio : half_width;
+  const double threshold = (1. - kMinimumGain) * ordinary_cost;
+  if (batch.grouped_scan >= threshold) return 1;
+  const double work = batch.grouped.weighted_visits(heads);
+  int best_width = 1;
+  double best_cost = threshold;
+  // Widths are ascending: keep the narrower pipeline on a tie.
+  const auto consider = [&](int width) {
+    const int64_t groups = batch.grouped.query_blocks * (heads / width);
+    const double penalty = (double(width - 1) / 2.) * cores / groups;
+    const double cost = std::max(batch.grouped_scan, bulk(work, width, penalty));
+    if (cost < best_cost) {
+      best_width = width;
+      best_cost = cost;
+    }
+  };
+  consider(2);
+  if (ratio / 2 > 2) consider(ratio / 2);
+  consider(ratio);
+  return best_width;
 }
 
 }  // namespace vllm_metal::kernels
