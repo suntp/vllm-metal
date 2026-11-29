@@ -340,14 +340,18 @@ struct NaxAttentionPlan {
   bool use_sinks;
   bool split_full;
   int q_blocks;
+  int q_block_offset;
   int num_threads;
   int value_slices;
 };
 
 static NaxAttentionPlan make_nax_attention_plan(
     Dtype dtype, int total_q_tokens, int head_size, int num_seqs,
-    int block_size, int q_block_offset, bool use_sinks, bool split_full,
+    int block_size, int decode_rows, bool use_sinks, bool split_full,
     kernels::NaxConfig cfg) {
+  // cu_seqlens_q[D] == D for an ordinary decode prefix. The varlen
+  // shader maps sequence D to cu_seqlens_q[D] / BQ + D.
+  const int q_block_offset = decode_rows / cfg.BQ + decode_rows;
   int total_q_blocks = total_q_tokens / cfg.BQ + num_seqs;
   if (q_block_offset < 0 || q_block_offset > total_q_blocks) {
     throw std::invalid_argument(
@@ -364,18 +368,18 @@ static NaxAttentionPlan make_nax_attention_plan(
   std::string hash_name = base_kname + "_sk" + (use_sinks ? "1" : "0")
                           + "_sf" + (split_full ? "1" : "0");
   return {std::move(base_kname), std::move(hash_name), use_sinks, split_full,
-          total_q_blocks - q_block_offset, cfg.NUM_THREADS, value_slices};
+          total_q_blocks - q_block_offset, q_block_offset, cfg.NUM_THREADS, value_slices};
 }
 
 // Same buffer ABI as the tiled kernel, with no threadgroup memory.
-// q_block_offset skips leading q-blocks exactly as in the tiled dispatch.
+// decode_rows identifies the prefix already written by the decode kernel.
 static void dispatch_paged_attention_nax(
     array& out, const array& query,
     const array& key_cache, const array& value_cache,
     int num_kv_heads, float scale, float softcap,
     const array& block_tables, const array& seq_lens,
     const array& cu_seqlens_q,
-    int block_size, int max_seq_len, int sliding_window, int q_block_offset,
+    int block_size, int max_seq_len, int sliding_window, int decode_rows,
     Stream s, const array* sinks, bool split_full,
     const kernels::NaxPrefillBatch* batch = nullptr) {
   auto& d = metal::device(s.device);
@@ -385,7 +389,7 @@ static void dispatch_paged_attention_nax(
   int num_seqs   = static_cast<int>(cu_seqlens_q.shape(0)) - 1;
   int num_heads = static_cast<int>(query.shape(1));
   auto cfg = kernels::kNaxBaseline;
-  if (nax_gqa_prefill_enabled_ && (num_seqs == 1 || batch) && q_block_offset == 0 &&
+  if (nax_gqa_prefill_enabled_ && (num_seqs == 1 || batch) &&
       query.dtype() == bfloat16 && sliding_window < 0 && softcap <= 0.0f && !sinks) {
     const kernels::NaxGeometry geometry{
         num_heads, num_kv_heads, head_size, static_cast<int>(value_cache.shape(3)),
@@ -404,7 +408,7 @@ static void dispatch_paged_attention_nax(
   auto make_plan = [&](kernels::NaxConfig config) {
     return make_nax_attention_plan(
         query.dtype(), total_q_tokens, head_size, num_seqs,
-        block_size, q_block_offset, sinks != nullptr, split_full, config);
+        block_size, decode_rows, sinks != nullptr, split_full, config);
   };
   auto plan = make_plan(cfg);
   auto* lib = d.get_library("paged_attention_nax_kern");
@@ -444,7 +448,7 @@ static void dispatch_paged_attention_nax(
                           num_kv_heads, softcap, block_tables, seq_lens,
                           cu_seqlens_q, block_size, sliding_window);
   enc.set_bytes(scale, 9);
-  enc.set_bytes(q_block_offset, 30);
+  enc.set_bytes(plan.q_block_offset, 30);
   if (plan.use_sinks) {
     enc.set_input_array(*sinks, 18);
   }
@@ -456,7 +460,7 @@ static void dispatch_paged_attention_nax(
   record_nax_prefill_dispatch(
       query, key_cache, num_kv_heads, block_size, num_seqs, plan.q_blocks,
       cfg, sliding_window, softcap, plan.use_sinks, plan.base_kname,
-      plan.split_full, max_seq_len, q_block_offset, plan.value_slices,
+      plan.split_full, max_seq_len, plan.q_block_offset, plan.value_slices,
       cfg.HEADS_PER_TG > 1 ? 1 : -1);
 }
 
@@ -1177,7 +1181,7 @@ static void dispatch_paged_attention_per_token(
 
 static void dispatch_paged_attention_mixed(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
-    const PagedAttentionPlan& plan);
+    const PagedAttentionPlan& plan, const kernels::NaxPrefillBatch* prefill_batch);
 
 static void dispatch_paged_attention_v2_online(
     array& out, const array& query,
@@ -1282,15 +1286,18 @@ static void dispatch_paged_attention_v2_online(
     case PagedAttentionRoute::MixedNaxSplit:
     case PagedAttentionRoute::MixedNaxUnsplit:
     case PagedAttentionRoute::MixedTiled:
-      dispatch_paged_attention_mixed(arrays, metadata, plan);
+      dispatch_paged_attention_mixed(arrays, metadata, plan, nax_prefill_batch.get());
       return;
     case PagedAttentionRoute::NaxSplit:
     case PagedAttentionRoute::NaxUnsplit:
+      // An unsplit mixed call still contains decode rows. Its suffix plan
+      // describes different work and must not select the whole-batch width.
       record_paged_dispatch(PagedDispatch::NaxPrefill);
       dispatch_paged_attention_nax(
           out, query, key_cache, value_cache, num_kv_heads, scale, softcap,
           block_tables, seq_lens, cu_seqlens_q, block_size, max_seq_len, sliding_window,
-          0, s, sinks, plan.route == PagedAttentionRoute::NaxSplit, nax_prefill_batch.get());
+          0, s, sinks, plan.route == PagedAttentionRoute::NaxSplit,
+          num_decode_requests > 0 ? nullptr : nax_prefill_batch.get());
       return;
     // TurboQuant stays excluded from the tiled kernel. Sink prefill can use it:
     // pagedattention_tiled.metal folds the sink into each row's denominator-only
@@ -1316,7 +1323,7 @@ static void dispatch_paged_attention_v2_online(
 
 static void dispatch_paged_attention_mixed(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
-    const PagedAttentionPlan& plan) {
+    const PagedAttentionPlan& plan, const kernels::NaxPrefillBatch* prefill_batch) {
   // The decode prefix reads only the decode rows. Size its split-KV
   // partitions and scratch by their context bound, never by max_seq_len:
   // that bound also covers the prefill rows and may be a whole allocation
@@ -1354,9 +1361,8 @@ static void dispatch_paged_attention_mixed(
         metadata.num_kv_heads, metadata.scale, metadata.softcap,
         arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
         metadata.block_size, metadata.max_seq_len, metadata.sliding_window,
-        metadata.num_decode_tokens / kernels::kNaxBQ + metadata.num_decode_requests,
-        arrays.s, arrays.sinks,
-        plan.route == PagedAttentionRoute::MixedNaxSplit);
+        metadata.num_decode_requests, arrays.s, arrays.sinks,
+        plan.route == PagedAttentionRoute::MixedNaxSplit, prefill_batch);
     record_paged_dispatch(PagedDispatch::MixedNaxPrefillDecode,
                           decode_partition, decode_requests);
     return;
@@ -1521,13 +1527,13 @@ array paged_attention_primitive_fn(
   if (nax_prefill_split_hint < -1 || nax_prefill_split_hint > 1)
     throw std::invalid_argument("nax_prefill_split_hint must be -1, 0 or 1");
   if (nax_prefill_batch &&
-      (num_decode_requests != 0 || num_decode_tokens != 0 || window_seqlen_q != 1 ||
+      (num_decode_requests < 0 || num_decode_tokens != num_decode_requests || window_seqlen_q != 1 ||
        query.ndim() != 3 || seq_lens.ndim() != 1 || cu_seqlens_q.ndim() != 1 ||
-       nax_prefill_batch->query_tokens != query.shape(0) ||
-       nax_prefill_batch->num_sequences != seq_lens.shape(0) ||
-       nax_prefill_batch->num_sequences + 1 != cu_seqlens_q.shape(0) ||
+       nax_prefill_batch->query_tokens != query.shape(0) - num_decode_tokens ||
+       nax_prefill_batch->num_sequences != seq_lens.shape(0) - num_decode_requests ||
+       seq_lens.shape(0) + 1 != cu_seqlens_q.shape(0) ||
        nax_prefill_batch->max_kv > max_seq_len))
-    throw std::invalid_argument("nax_prefill_batch must describe the entire pure prefill dispatch");
+    throw std::invalid_argument("nax_prefill_batch must describe all prefill rows after the ordinary decode prefix");
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
   if (gqa_length_plan) {

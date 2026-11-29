@@ -62,6 +62,7 @@ def paged_attention_capabilities(ops: ModuleType) -> dict[str, bool]:
             "nax_split_hint",
             "nax_prefill_split_hint",
             "nax_prefill_batch",
+            "nax_mixed_prefill",
         )
     }
 

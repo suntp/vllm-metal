@@ -40,6 +40,7 @@ def test_native_reports_public_routing_capabilities():
         "nax_split_hint": True,
         "nax_prefill_split_hint": True,
         "nax_prefill_batch": True,
+        "nax_mixed_prefill": True,
     }
 
 

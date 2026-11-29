@@ -113,7 +113,8 @@ class Case:
     cache_page: int = 0
     expected_widths: tuple[int, int] | None = None
     planning_cores: int = 40
-    pure_prefill_batch: bool = False
+    # First prefill sequence in an explicitly partitioned launch.
+    first_prefill: int | None = None
 
     def __str__(self) -> str:
         return (
@@ -311,7 +312,7 @@ def _grouped_cases() -> list[Case]:
                 cache_page=physical,
                 expected_widths=widths,
                 planning_cores=20,
-                pure_prefill_batch=True,
+                first_prefill=0,
             )
         )
     for dtype, d, page, window, softcap, sinks in [
@@ -354,6 +355,25 @@ def _grouped_cases() -> list[Case]:
                 poison_padding=True,
                 q_heads=16,
                 kv_heads=2,
+            )
+        )
+    for heads, kv, page, decodes, suffix, width in (
+        (24, 4, 16, 1, ((784, 784),), 6),
+        (16, 2, 32, 16, ((31, 7), (65, 257)), 4),
+    ):
+        cases.append(
+            Case(
+                mx.bfloat16,
+                256,
+                page,
+                f"grouped-mixed-gqa{heads // kv}",
+                seqs=((1, 511),) * decodes + suffix,
+                poison_padding=True,
+                q_heads=heads,
+                kv_heads=kv,
+                expected_widths=(width, width),
+                planning_cores=10,
+                first_prefill=decodes,
             )
         )
     return cases
@@ -425,11 +445,17 @@ def _run(
     routing = {}
     if split_hint is not None:
         routing["nax_split_hint"] = split_hint
-    if case.pure_prefill_batch:
-        cu = list(accumulate((q for q, _ in case.seqs), initial=0))
-        routing["num_decode_requests"] = 0
-        routing["nax_prefill_batch"] = ops.nax_prefill_batch(
-            cu, [q + p for q, p in case.seqs]
+    if case.first_prefill is not None:
+        decode = case.first_prefill
+        suffix = case.seqs[decode:]
+        cu = list(accumulate((q for q, _ in suffix), initial=0))
+        routing.update(
+            num_decode_requests=decode,
+            num_decode_tokens=decode,
+            max_decode_context_len=max(
+                (q + p for q, p in case.seqs[:decode]), default=0
+            ),
+            nax_prefill_batch=ops.nax_prefill_batch(cu, [q + p for q, p in suffix]),
         )
     out = ops.paged_attention_primitive(
         query,
@@ -492,17 +518,18 @@ def _check(ops, case: Case) -> tuple[bool, str]:
 def _check_case(ops, case: Case) -> tuple[bool, str]:
     built = _build_case(case)
     tiled, tiled_dispatch, _ = _run(ops, case, built, enabled=False)
-    if tiled_dispatch != "tiled_prefill":
+    mixed = bool(case.first_prefill)
+    if tiled_dispatch != ("mixed_prefill_decode" if mixed else "tiled_prefill"):
         return False, f"unexpected dispatch: tiled={tiled_dispatch}"
     details = []
     for hint in (0, 1) if _forced_hints(case) else (None,):
         nax, nax_dispatch, pipeline = _run(
             ops, case, built, enabled=True, split_hint=hint
         )
-        grouped = nax_dispatch in ("nax_gqa6_prefill", "nax_gqa8_prefill")
+        width = ops.last_nax_heads_per_threadgroup()
+        grouped = width > 1
         if grouped and os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
             return False, "Grouped route ran with the feature disabled"
-        width = ops.last_nax_heads_per_threadgroup()
         if case.expected_widths is not None:
             assert hint is not None
             expected = (
@@ -516,7 +543,15 @@ def _check_case(ops, case: Case) -> tuple[bool, str]:
             case.regime.startswith(("grouped-", "gqa"))
             and case.regime != "grouped-fallback"
         )
-        if nax_dispatch != "nax_prefill" and not (can_group and grouped):
+        if mixed:
+            valid_dispatch = nax_dispatch == "mixed_nax_prefill_decode"
+        else:
+            valid_dispatch = nax_dispatch == "nax_prefill" or (
+                can_group
+                and grouped
+                and nax_dispatch in ("nax_gqa6_prefill", "nax_gqa8_prefill")
+            )
+        if not valid_dispatch:
             return False, f"hint={hint}: unexpected dispatch NAX={nax_dispatch}"
         if hint is not None and not grouped:
             expected = hint

@@ -8,7 +8,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from tests.gqa_test_utils import _mixed_call, _mixed_inputs, _primitive
+from tests.gqa_test_utils import _assert_close, _mixed_call, _mixed_inputs, _primitive
 from vllm_metal.attention.nax_split import (
     nax_split_hint,
     nax_split_kwargs,
@@ -205,13 +205,73 @@ def test_nax_prefill_batch_rejects_inconsistent_host_lengths(cu, kv):
         get_ops().nax_prefill_batch(cu, kv)
 
 
+@pytest.mark.parametrize(
+    "decodes,decode_kv,heads,kv_heads,page,cores,qs,kvs,width",
+    [
+        (1, 512, 24, 4, 16, 20, (784,), (1568,), 6),
+        (16, 512, 16, 2, 32, 10, (31, 65), (38, 322), 4),
+        (65, 512, 24, 4, 16, 20, (129, 32, 17, 1), (194, 49, 17, 8), 3),
+        (16, 512, 16, 2, 32, 40, (1, 15, 16, 17), (4096, 15, 79, 128), 1),
+        (1, 7, 24, 4, 16, 20, (784,), (1568,), 1),  # unsplit whole batch
+    ],
+)
+def test_mixed_prefill_owns_only_its_query_rows(
+    nax_prefill, decodes, decode_kv, heads, kv_heads, page, cores, qs, kvs, width
+):
+    """Compare every decode and ragged prefill row with the ordinary mixed route."""
+    ops = nax_prefill
+    prefix = [decode_kv] * decodes
+    inputs = _mixed_inputs(
+        prefix + list(kvs[:-1]),
+        prefill_kv=kvs[-1],
+        geometry=(heads, kv_heads, 256, page),
+        cache_block=(784 if page == 16 else 1056) if decodes == 1 else None,
+    )
+    cu = list(accumulate(qs, initial=0))
+    inputs.update(
+        query=mx.random.normal((decodes + cu[-1], heads, 256)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array([*range(decodes), *(decodes + x for x in cu)], mx.int32),
+        num_decode_requests=decodes,
+        num_decode_tokens=decodes,
+        max_decode_context_len=decode_kv,
+        gqa_length_plan=ops.gqa_decode_length_plan(prefix),
+        nax_prefill_split_hint=1,
+    )
+    ops._override_detected_gpu_core_count_for_test(cores)
+    try:
+        reference = _mixed_call(inputs)
+        decode_route = (ops.last_gqa_partition_size(), ops.last_gqa_num_requests())
+        ops._start_nax_prefill_dispatch_trace()
+        actual = _mixed_call(inputs, nax_prefill_batch=ops.nax_prefill_batch(cu, kvs))
+        (event,) = ops._take_nax_prefill_dispatch_trace()["events"]
+        assert (
+            ops.last_gqa_partition_size(),
+            ops.last_gqa_num_requests(),
+        ) == decode_route
+    finally:
+        ops._take_nax_prefill_dispatch_trace()
+        ops._override_detected_gpu_core_count_for_test(-1)
+    split = decode_kv >= 512
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_prefill_decode" if split else "nax_prefill"
+    )
+    expected = width if os.getenv("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1" else 1
+    assert event["HEADS_PER_TG"] == expected
+    bq = 16 if expected > 1 else 64
+    offset = decodes + decodes // bq if split else 0
+    assert event["q_block_offset"] == offset
+    assert event["gridy"] == (decodes + cu[-1]) // bq + decodes + len(qs) - offset
+    assert mx.array_equal(actual[:decodes], reference[:decodes])
+    _assert_close(actual[decodes:], reference[decodes:], mx.bfloat16)
+
+
 def test_mixed_or_mismatched_views_cannot_use_whole_prefill_plan(nax_prefill):
     ops = nax_prefill
     inputs = _mixed_inputs([7], prefill_kv=65, geometry=(16, 2, 256, 32))
     plan = ops.nax_prefill_batch([0, 1, 3], [7, 65])
-    with pytest.raises(ValueError, match="entire pure prefill"):
+    with pytest.raises(ValueError, match="all prefill rows"):
         _mixed_call(inputs, nax_prefill_batch=plan)
-    with pytest.raises(ValueError, match="entire pure prefill"):
+    with pytest.raises(ValueError, match="all prefill rows"):
         _mixed_call(
             inputs,
             num_decode_requests=0,

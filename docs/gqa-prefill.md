@@ -19,15 +19,19 @@ grouped KV scan against this margin. If it qualifies, h2 wins when it reaches
 the scan-time floor. Otherwise the selector compares the throughput costs of
 half and full width, keeping half width on a tie.
 
-For a pure prefill batch, the scheduler supplies cumulative query offsets and
+For a prefill dispatch, the scheduler supplies cumulative query offsets and
 each request's KV length after the append. The selector sums per-request
 causal tile visits and active query blocks, and uses the longest per-request KV
 scan. Every request retains its own causal offset and block-table row. Native
-callers can pass this CPU metadata with `nax_prefill_batch` and
-`num_decode_requests=0`. Older callers use ordinary NAX for multiple sequences.
+callers pass the prefill rows with `nax_prefill_batch`. In a pure prefill call,
+`num_decode_requests=0`. In an ordinary mixed batch, the plan covers the one
+or more prefill sequences following the decode prefix. The existing mixed
+router decides whether to split off decode. Only the separate NAX prefill
+dispatch uses the suffix plan. Its query-block offset uses the selected
+kernel's block height, including after a pipeline fallback.
 
-Larger physical pages must be multiples of the kernel page size. Mixed batches,
-nonzero query-block offsets, sliding windows, softcap, sinks, and unsupported
+Larger physical pages must be multiples of the kernel page size. Whole-batch mixed
+fallbacks, verification windows, sliding windows, softcap, sinks, and unsupported
 geometries follow their existing paths. An unknown GPU core count or an
 insufficient pipeline thread limit selects ordinary NAX. A loose KV length
 bound in a direct single-sequence call can change the width estimate. The

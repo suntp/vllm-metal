@@ -266,7 +266,7 @@ def test_dequantized_multi_prefill_uses_only_its_rows(
     recorded_ops, nax_prefill, decode_rows
 ):
     # The short first request stays compressed. It may itself be a new
-    # prefill or a running decode; only the former is a pure prefill batch.
+    # prefill or a running decode. The materialized primitive is pure in both cases.
     case = build_case(
         qlens=(1, 144, 160),
         context_lens=(1025, 400, 801),
@@ -288,9 +288,11 @@ def test_dequantized_multi_prefill_uses_only_its_rows(
         ops._override_detected_gpu_core_count_for_test(-1)
     (args, materialized), (_, compressed) = recorded_ops
     assert args[7].tolist() == [400, 801] and args[8].tolist() == [0, 144, 304]
-    assert ("nax_prefill_batch" in materialized) == (decode_rows == 0)
+    assert (
+        "nax_prefill_batch" in materialized and materialized["num_decode_requests"] == 0
+    )
     assert compressed["use_turboquant"] and "nax_prefill_batch" not in compressed
-    active = os.getenv("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1" and not decode_rows
+    active = os.getenv("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1"
     assert [(e["numseq"], e["HEADS_PER_TG"]) for e in events] == [
         (2, 3 if active else 1)
     ]

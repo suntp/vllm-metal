@@ -96,6 +96,31 @@ def test_grouped_prefill_plans_are_shared_by_exact_cpu_row_view():
     assert not sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, all_rows)
 
 
+def test_mixed_nax_plan_excludes_decode_and_reuses_the_suffix():
+    ctx = sdpa_mod.PagedAttentionContext(
+        slot_mapping=[],
+        cu_seqlens=[0, 1, 2, 129, 145],
+        context_lens=[4096, 8192, 512, 16],
+        num_decode_requests=2,
+        num_decode_tokens=2,
+        paged_native_capabilities={
+            "nax_prefill_batch": True,
+            "nax_mixed_prefill": True,
+        },
+    )
+    ops = MagicMock()
+    query = mx.zeros((145, 24, 256), mx.bfloat16)
+    kwargs = sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, query)
+    assert kwargs == {
+        "nax_prefill_batch": ops.nax_prefill_batch.return_value,
+        "num_decode_requests": 2,
+    }
+    assert sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, query) == kwargs
+    ops.nax_prefill_batch.assert_called_once_with([0, 127, 143], [512, 16])
+    ctx.num_decode_tokens = 4
+    assert not sdpa_mod._nax_prefill_batch_kwargs(ctx, ops, query)
+
+
 class _FakeLinear:
     """Minimal linear-like callable with a ``.weight`` attribute.
 

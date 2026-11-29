@@ -212,6 +212,7 @@ NB_MODULE(_paged_ops, m) {
     caps["nax_split_hint"] = true;
     caps["nax_prefill_split_hint"] = true;
     caps["nax_prefill_batch"] = true;
+    caps["nax_mixed_prefill"] = true;
     return caps;
   }, "Capabilities of the public paged attention interface. Private test "
      "kernels do not imply an enabled production route.");
@@ -482,9 +483,9 @@ NB_MODULE(_paged_ops, m) {
         "overrides it only when native dispatch separates the ordinary "
         "decode prefix from NAX prefill; -1 retains nax_split_hint. The "
         "override describes only the remaining prefill sequences. "
-        "nax_prefill_batch describes every row of an explicitly pure prefill "
-        "for grouped width selection. Omit it for legacy multi-sequence routing. "
-        "Outputs are identical either way. For head_size 512, an effective "
+        "nax_prefill_batch describes the prefill rows after num_decode_requests "
+        "ordinary decode rows (zero for pure prefill). Only a separate NAX "
+        "prefill dispatch uses the suffix plan. For head_size 512, an effective "
         "hint of 1 selects two 256-column output slices; 0 or -1 keeps the "
         "original loop.");
 

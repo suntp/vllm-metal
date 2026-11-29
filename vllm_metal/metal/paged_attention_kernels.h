@@ -73,7 +73,7 @@ struct NaxConfig {
 
 inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
 
-// The caller has already selected ordinary causal NAX for the entire dispatch.
+// The caller has already selected ordinary causal NAX for these prefill rows.
 inline NaxConfig select_nax_config(
     const NaxGeometry& geometry, const NaxPrefillBatch& batch, bool upstream_split, int cores) {
   if (cores <= 0 || batch.query_tokens <= batch.num_sequences ||

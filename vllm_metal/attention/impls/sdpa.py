@@ -629,20 +629,24 @@ def _nax_prefill_batch_kwargs(
     query: mx.array,
     sequences: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Share the CPU plan for this pure prefill view across attention layers."""
+    """Cache per-request NAX work for the prefill rows of this primitive."""
     caps = ctx.paged_native_capabilities
+    decode = ctx.num_decode_requests
     if (
-        ctx.num_decode_requests
-        or ctx.num_decode_tokens
+        decode != ctx.num_decode_tokens
         or ctx.verify_window_q != 1
         or query.dtype != mx.bfloat16
         or query.shape[2] != 256
         or not caps
         or not caps.get("nax_prefill_batch")
+        or (decode and not caps.get("nax_mixed_prefill"))
     ):
         return {}
+    # Materialized TurboQuant rows form a separate pure primitive. The
+    # ordinary paged primitive retains its leading one-token decode rows.
+    first_prefill = decode if sequences is None else 0
     count = len(ctx.context_lens) if sequences is None else len(sequences)
-    if count < 2 or query.shape[0] <= count:
+    if count < 2 or first_prefill >= count or query.shape[0] <= count:
         return {}
     plans = ctx.nax_prefill_batches
     if sequences not in plans:
@@ -651,17 +655,18 @@ def _nax_prefill_batch_kwargs(
             return {}
         plan = None
         if ops.nax_ready():
+            view: tuple[int, ...] | range | None = sequences
+            if first_prefill:
+                view = range(first_prefill, count)
             offsets, lengths = cu, ctx.context_lens
-            if sequences is not None:
-                lengths = [lengths[i] for i in sequences]
-                offsets = list(
-                    accumulate((cu[i + 1] - cu[i] for i in sequences), initial=0)
-                )
+            if view is not None:
+                lengths = [lengths[i] for i in view]
+                offsets = list(accumulate((cu[i + 1] - cu[i] for i in view), initial=0))
             plan = ops.nax_prefill_batch(offsets, lengths)
         plans[sequences] = plan
     plan = plans[sequences]
     return (
-        {"nax_prefill_batch": plan, "num_decode_requests": 0}
+        {"nax_prefill_batch": plan, "num_decode_requests": first_prefill}
         if plan is not None
         else {}
     )

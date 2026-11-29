@@ -143,7 +143,7 @@ class PagedAttentionContext:
     kernel_metadata_cache: dict[tuple[int | None, int], Any] = field(
         default_factory=dict
     )
-    # A pure prefill normally has one view. TurboQuant may materialize a subset.
+    # Whole primitive (its prefill suffix if mixed), or a materialized TurboQuant subset.
     nax_prefill_batches: dict[tuple[int, ...] | None, Any] = field(default_factory=dict)
     # MLA kernel-format metadata memo (``impls.mla.MLAForwardMetadata``);
     # same one-forward lifetime as ``kernel_metadata_cache``.
