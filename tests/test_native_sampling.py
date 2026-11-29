@@ -8,7 +8,9 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
+from vllm_metal.v1 import sampling_batch
 from vllm_metal.v1.native_constraints import apply_native_constraints
+from vllm_metal.v1.native_penalties import apply_native_penalties
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
@@ -759,3 +761,419 @@ class TestNativeConstraints:
         params = SamplingParams(allowed_token_ids=allowed)
         params._bad_words_token_ids = bad_words
         assert apply_native_constraints(mx.array([[0.0, 1.0]]), [params], [[]]) is None
+
+
+class TestNativePenalties:
+    @pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+    def test_counts_signs_and_prompt_membership_match_torch(self, dtype):
+        params = [
+            SamplingParams(
+                repetition_penalty=1.5, frequency_penalty=0.5, presence_penalty=-0.25
+            ),
+            SamplingParams(
+                repetition_penalty=0.5, frequency_penalty=-0.5, presence_penalty=0.75
+            ),
+            SamplingParams(),
+            SamplingParams(frequency_penalty=0.25),
+        ]
+        prompts = [[0, 0, 2], [1, 3], [], [0] * 20]
+        outputs = [[1, 1, 1, 2], [2, 2, 4], [-1], [4] * 257]
+        raw = [[4.0, 3.0, -2.0, 0.0, -1.0, float("-inf")]] * 4
+        batch = SamplingBatch(params, prompts, outputs, vocab_size=6)
+        expected = Sampler.apply_penalties(
+            torch.tensor(raw), batch.make_sampling_metadata(), outputs
+        )
+        logits = mx.array(raw, dtype=dtype)
+        actual = apply_native_penalties(logits, params, prompts, outputs)
+
+        assert actual is not None
+        assert actual.dtype == mx.float32
+        torch.testing.assert_close(torch.tensor(actual.tolist()), expected)
+        assert actual[0, 0].item() == pytest.approx(4 / 1.5)
+        assert actual[0, 1].item() == pytest.approx(0.75)
+        assert actual[3, 4].item() == pytest.approx(-65.25)
+        assert logits.tolist() == raw
+
+    @pytest.mark.parametrize("random_row", [False, True])
+    def test_sync_penalties_keep_seed_and_mixed_row_alignment(
+        self, monkeypatch, random_row
+    ):
+        params = [
+            SamplingParams(temperature=0, repetition_penalty=2),
+            SamplingParams(
+                temperature=0.8 if random_row else 0,
+                top_k=1,
+                frequency_penalty=1,
+                seed=17,
+            ),
+        ]
+        batch = SamplingBatch(params, [[0], [0]], [[], [0, 0]], vocab_size=3)
+        sampler = Sampler()
+        monkeypatch.setattr(
+            sampler, "forward", lambda *_: pytest.fail("unexpected Torch fallback")
+        )
+        logits = mx.array([[4.0, 3.0, 0.0, 99.0], [4.0, 3.0, 0.0, 99.0]])
+        result = sample_from_logits(
+            logits,
+            batch,
+            sampler,
+            next_native_rng_key=lambda: pytest.fail("seeded row used the engine key"),
+        )
+        assert result.token_ids == [1, 1]
+        assert not params_allow_native_greedy(params, batch.output_lengths)
+        assert not params_allow_native_random(
+            params, batch.output_lengths, allow_seed=True
+        )
+
+    @pytest.mark.parametrize("temperature", [0.0, 0.8])
+    def test_sync_applies_masks_before_penalties(self, monkeypatch, temperature):
+        sp = SamplingParams(
+            temperature=temperature,
+            top_k=1,
+            seed=17,
+            allowed_token_ids=[0, 1, 2, 3],
+            repetition_penalty=2,
+            frequency_penalty=0.5,
+            presence_penalty=0.25,
+        )
+        sp._bad_words_token_ids = [[1, 0]]
+        logits = mx.array([[10.0, -4.0, 6.0, 4.0, 9.0, 100.0]])
+        batch = SamplingBatch([sp], [[2]], [[1]], vocab_size=5)
+        sampler = Sampler()
+        monkeypatch.setattr(
+            sampler, "forward", lambda *_: pytest.fail("unexpected Torch fallback")
+        )
+
+        def check_masked_scores(scores, *args):
+            assert scores.tolist() == [[-mx.inf, -4.0, 6.0, 4.0, -mx.inf]]
+            return apply_native_penalties(scores, *args)
+
+        monkeypatch.setattr(
+            sampling_batch, "apply_native_penalties", check_masked_scores
+        )
+        result = sample_from_logits(
+            logits, batch, sampler, next_native_rng_key=lambda: mx.random.key(0)
+        )
+        assert result.token_ids == [3]
+
+    @pytest.mark.parametrize(
+        "exhausted", [False, True], ids=["pending-output", "exhausted-mask"]
+    )
+    def test_ineligible_processors_fall_back_with_original_logits(
+        self, monkeypatch, exhausted
+    ):
+        params = SamplingParams(
+            temperature=0.8, presence_penalty=0.5, allowed_token_ids=[1]
+        )
+        outputs = [[-1]]
+        if exhausted:
+            params._bad_words_token_ids = [[1]]
+            outputs = [[]]
+            monkeypatch.setattr(
+                sampling_batch,
+                "apply_native_penalties",
+                lambda *_: pytest.fail("penalties reached an exhausted mask"),
+            )
+        batch = SamplingBatch([params], [[0]], outputs, vocab_size=2)
+        logits = mx.array([[2.0, 1.0]])
+        sampler = Sampler()
+        forward = sampler.forward
+        seen = []
+
+        def record(scores, metadata):
+            seen.append(scores.tolist())
+            return forward(scores, metadata)
+
+        monkeypatch.setattr(sampler, "forward", record)
+        sample_from_logits(
+            logits,
+            batch,
+            sampler,
+            next_native_rng_key=lambda: pytest.fail("fallback advanced native RNG"),
+        )
+        assert seen == [[[2.0, 1.0]]]
+
+    @pytest.mark.parametrize(
+        ("prompt", "output"),
+        [([2], []), ([], [2]), ([3], [])],
+        ids=["prompt-at-boundary", "output-at-boundary", "prompt-beyond-boundary"],
+    )
+    def test_out_of_vocab_history_stays_out_of_scatter(self, prompt, output):
+        params = [SamplingParams(repetition_penalty=1.2)]
+        assert (
+            apply_native_penalties(mx.array([[0.0, 1.0]]), params, [prompt], [output])
+            is None
+        )
+
+
+class TestNativeLogprobs:
+    @pytest.fixture(
+        params=["raw_logprobs", "raw_logits", "processed_logprobs", "processed_logits"]
+    )
+    def logprobs_mode(self, request):
+        return request.param
+
+    @pytest.fixture(
+        params=[
+            pytest.param({"temperature": 0.0}, id="greedy"),
+            pytest.param({"temperature": 0.7}, id="random"),
+            pytest.param(
+                {"temperature": 0.7, "top_k": 3, "top_p": 0.85, "min_p": 0.05},
+                id="filtered",
+            ),
+        ]
+    )
+    def sampling_kwargs(self, request):
+        return request.param
+
+    def _sample_with_reference(self, monkeypatch, mode, raw, batch):
+        metadata = batch.make_sampling_metadata()
+        metadata.max_num_logprobs = -1
+        metadata.logprob_token_ids = None
+        reference = Sampler(logprobs_mode=mode).forward(
+            torch.tensor(raw)[:, : batch.vocab_size].contiguous(), metadata
+        )
+        assert reference.logprobs_tensors is not None
+        expected_scores = reference.logprobs_tensors.logprobs
+        sampler = Sampler(logprobs_mode=mode)
+        monkeypatch.setattr(
+            sampler, "forward", lambda *_: pytest.fail("torch fallback")
+        )
+        result = sample_from_logits(
+            mx.array(raw), batch, sampler, next_native_rng_key=lambda: mx.random.key(9)
+        )
+        assert result.logprobs is not None
+        return result, expected_scores
+
+    def _sample_plain(self, monkeypatch, mode, raw, params):
+        batch = SamplingBatch(
+            params, [[1]] * len(params), [[] for _ in params], vocab_size=len(raw[0])
+        )
+        return self._sample_with_reference(monkeypatch, mode, raw, batch)
+
+    def _assert_single_row_scores(self, result, reference):
+        ids = result.logprobs.logprob_token_ids[0].tolist()
+        selected = result.token_ids[0]
+        assert ids[0] == selected
+        torch.testing.assert_close(
+            torch.tensor(result.logprobs.logprobs[0]),
+            reference[0, ids],
+            atol=2e-6,
+            rtol=2e-6,
+        )
+        assert result.logprobs.sampled_token_ranks[0] == int(
+            (reference[0] >= reference[0, selected]).sum()
+        )
+
+    def test_topk_scores_match_vllm(self, monkeypatch, logprobs_mode, sampling_kwargs):
+        params = [SamplingParams(logprobs=2, **sampling_kwargs)]
+        raw = [[1.0, 3.0, 2.0, -1.0, 0.0]]
+        result, reference = self._sample_plain(monkeypatch, logprobs_mode, raw, params)
+        assert result.logprobs.logprob_token_ids.shape == (1, 3)
+        assert (
+            result.logprobs.logprob_token_ids[0, 1:].tolist()
+            == torch.topk(reference[0], 2).indices.tolist()
+        )
+        self._assert_single_row_scores(result, reference)
+
+    def test_explicit_token_scores_match_vllm(
+        self, monkeypatch, logprobs_mode, sampling_kwargs
+    ):
+        params = [SamplingParams(logprob_token_ids=[0, 3], **sampling_kwargs)]
+        raw = [[-2.0, 0.0, 3.0, 1.0, 2.0]]
+        result, reference = self._sample_plain(monkeypatch, logprobs_mode, raw, params)
+        assert result.logprobs.logprob_token_ids.shape == (1, 3)
+        assert result.logprobs.logprob_token_ids[0, 1:].tolist() == [0, 3]
+        self._assert_single_row_scores(result, reference)
+
+    def test_mixed_score_requests_preserve_row_alignment_and_padding(self, monkeypatch):
+        params = [
+            SamplingParams(temperature=0, logprobs=2),
+            SamplingParams(
+                temperature=1.3,
+                top_k=3,
+                top_p=0.85,
+                min_p=0.05,
+                logprob_token_ids=[0, 3],
+            ),
+            SamplingParams(temperature=0.5, logprobs=0),
+        ]
+        raw = [
+            [1.0, 4.0, 2.0, -1.0, 0.0],
+            [-2.0, 0.0, 3.0, 1.0, 2.0],
+            [0.0, 2.0, 1.0, -3.0, 4.0],
+        ]
+        result, reference = self._sample_plain(monkeypatch, "raw_logprobs", raw, params)
+        expected_ids = torch.tensor(
+            [
+                [result.token_ids[0], 1, 2],
+                [result.token_ids[1], 0, 3],
+                [result.token_ids[2], 0, 0],
+            ]
+        )
+        assert result.logprobs.logprob_token_ids.shape == (3, 3)
+        assert result.logprobs.logprob_token_ids.tolist() == expected_ids.tolist()
+        expected_scores = reference.gather(1, expected_ids)
+        expected_scores[2, 1:] = -torch.inf
+        torch.testing.assert_close(
+            torch.tensor(result.logprobs.logprobs),
+            expected_scores,
+            atol=2e-6,
+            rtol=2e-6,
+        )
+        expected_ranks = (reference >= expected_scores[:, :1]).sum(dim=-1)
+        assert result.logprobs.sampled_token_ranks.tolist() == expected_ranks.tolist()
+        assert not params_allow_native_greedy(params)
+        assert not params_allow_native_random(params, allow_seed=True)
+
+    @pytest.mark.parametrize("temperature", [0.0, 0.7], ids=["greedy", "filtered"])
+    def test_sample_scores_compose_with_masks_and_penalties(
+        self, monkeypatch, logprobs_mode, temperature
+    ):
+        params = [
+            SamplingParams(
+                temperature=temperature,
+                top_k=3,
+                top_p=0.9,
+                min_p=0.02,
+                logprobs=2,
+                allowed_token_ids=[0, 1, 2, 3, 4, 6],
+                repetition_penalty=1.5,
+                frequency_penalty=0.5,
+                presence_penalty=0.25,
+            ),
+            SamplingParams(
+                temperature=0,
+                logprobs=1,
+                logprob_token_ids=[1, 4, 6],
+                allowed_token_ids=[0, 1, 2, 3, 4, 6],
+                repetition_penalty=0.7,
+                frequency_penalty=-0.2,
+                presence_penalty=0.3,
+            ),
+        ]
+        params[0]._bad_words_token_ids = [[5, 0]]
+        params[1]._bad_words_token_ids = [[5, 1]]
+        if temperature:
+            # SamplingParams clears greedy filters at construction. A caller
+            # can still update them before submitting a mixed batch.
+            params[1].top_k = 2
+            params[1].top_p = 0.6
+            params[1].min_p = 0.02
+        batch = SamplingBatch(
+            params, [[2, 2], [6]], [[1, 1, 5], [2, 2, 5]], vocab_size=8
+        )
+        raw = [[9, 4, 9.6, 7, 3, 6, 2, 1, 100], [2, 7, 1, 3, 0, -2, 4, 5, 88]]
+        result, reference = self._sample_with_reference(
+            monkeypatch, logprobs_mode, raw, batch
+        )
+        assert result.token_ids[0] in {1, 2, 3, 4, 6}
+        assert result.token_ids[1] == 6
+        topk = torch.topk(reference[0], 2).indices.tolist()
+        ids = [[result.token_ids[0], *topk, 0], [6, 1, 4, 6]]
+        assert result.logprobs.logprob_token_ids.tolist() == ids
+        expected = reference.gather(1, torch.tensor(ids))
+        expected[0, -1] = -torch.inf
+        torch.testing.assert_close(
+            torch.tensor(result.logprobs.logprobs), expected, atol=2e-6, rtol=2e-6
+        )
+        ranks = (reference >= expected[:, :1]).sum(dim=-1)
+        assert result.logprobs.sampled_token_ranks.tolist() == ranks.tolist()
+
+    @pytest.mark.parametrize(("logits_mode", "rank"), [(True, 2), (False, 3)])
+    def test_rank_uses_requested_score_space(self, logits_mode, rank):
+        from vllm_metal.v1.native_logprobs import gather_native_logprobs
+
+        raw = mx.array([[1.0, 1.0 + 2**-23, 100.0]])
+        result = gather_native_logprobs(raw, mx.array([1]), 0, logits_mode=logits_mode)
+        assert result.tolists().sampled_token_ranks.tolist() == [rank]
+
+    @pytest.mark.parametrize("logits_mode", [False, True])
+    def test_inclusive_ranks_ties_and_masked_targets(self, logits_mode):
+        from vllm_metal.v1.native_logprobs import gather_native_logprobs
+
+        raw = mx.array([[2.0, 2.0, 1.0, -mx.inf], [2.0, 2.0, 1.0, -mx.inf]])
+        result = gather_native_logprobs(
+            raw,
+            mx.array([0, 3]),
+            [0, 2],
+            logits_mode=logits_mode,
+        ).tolists()
+        assert result.sampled_token_ranks.tolist() == [2, 4]
+        assert result.logprob_token_ids[0].tolist() == [0, 0, 0]
+        assert set(result.logprob_token_ids[1, 1:].tolist()) == {0, 1}
+        assert result.logprobs[1, 0] == float("-inf")
+
+    def test_prompt_scoring_exports_only_gathered_rows(self, monkeypatch):
+        from vllm_metal.v1 import native_logprobs
+        from vllm_metal.v1.prompt_logprobs import gather_prompt_logprobs
+
+        shapes = []
+        bridge = native_logprobs.mlx_to_torch
+
+        def checked_bridge(value, **kwargs):
+            shapes.append(value.shape)
+            return bridge(value, **kwargs)
+
+        monkeypatch.setattr(native_logprobs, "mlx_to_torch", checked_bridge)
+        result = gather_prompt_logprobs(
+            mx.arange(64, dtype=mx.float32).reshape(2, 32), [3, 4], 2
+        )
+        assert result.selected_token_ranks.tolist() == [29, 28]
+        assert shapes == [(2, 3), (2, 3), (2,)]
+
+    def test_large_vocabulary_retains_low_probability_mass(self):
+        """FP64 reference catches loss of many tiny terms in the normalizer."""
+        import math
+
+        from vllm_metal.v1.native_logprobs import gather_native_logprobs
+
+        vocab_size = 151936
+        logits = mx.concatenate(
+            [mx.zeros((1, 1)), mx.full((1, vocab_size - 1), -18.0)], axis=-1
+        )
+        actual = gather_native_logprobs(logits, mx.array([0]), 0).tolists()
+        expected = -math.log1p((vocab_size - 1) * math.exp(-18.0))
+        assert actual.logprobs[0, 0] == pytest.approx(expected, abs=5e-6)
+
+    @pytest.mark.parametrize("logits_mode", [False, True])
+    @pytest.mark.parametrize("k", [1, 3, 17])
+    def test_large_topk_covers_tail_ties_and_few_finite_scores(self, logits_mode, k):
+        from vllm_metal.v1.native_logprobs import gather_native_logprobs
+
+        # A non-aligned vocabulary exercises the real tail. Maxima span chunks,
+        # while one row has fewer finite scores than the requested alternatives.
+        vocab = 4099
+        raw = torch.stack(
+            [
+                torch.arange(vocab, dtype=torch.float32),
+                torch.full((vocab,), -2.0),
+                torch.full((vocab,), float("-inf")),
+            ]
+        )
+        raw[1, [0, 513, 2049, vocab - 1]] = 7.0
+        raw[2, 511] = 2.0
+        targets = [vocab - 1, 0, vocab - 2]
+        reference = raw if logits_mode else raw.log_softmax(dim=-1)
+        result = gather_native_logprobs(
+            mx.array(raw.tolist()),
+            mx.array(targets),
+            k,
+            logits_mode=logits_mode,
+        ).tolists()
+        for row, target in enumerate(targets):
+            ids = result.logprob_token_ids[row].tolist()
+            assert ids[0] == target
+            assert len(set(ids[1:])) == k
+            assert all(0 <= token < vocab for token in ids)
+            torch.testing.assert_close(
+                torch.tensor(result.logprobs[row]),
+                reference[row, ids],
+            )
+            torch.testing.assert_close(
+                torch.tensor(result.logprobs[row, 1:]),
+                torch.topk(reference[row], k).values,
+            )
+            assert result.sampled_token_ranks[row] == int(
+                (reference[row] >= reference[row, target]).sum()
+            )
