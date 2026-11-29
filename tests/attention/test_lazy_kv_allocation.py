@@ -3,9 +3,8 @@
 
 ``KVCacheStorage`` allocates its backing store uninitialized whenever
 vLLM says the pool does not have to be zeroed (uniform-precision attention
-caches; ``KVCacheConfig.needs_kv_cache_zeroing`` is False). On unified memory
-zero-filling a multi-GB pool commits every page, so a serving run that touches
-a fraction of its blocks pays RSS for all of them.
+caches; ``KVCacheConfig.needs_kv_cache_zeroing`` is False). This avoids a CPU
+write to every page before the helper imports the regions for Metal.
 
 Two properties have to hold for that to be safe, and both are pinned here:
 

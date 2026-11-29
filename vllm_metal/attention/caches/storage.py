@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import torch
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -23,6 +24,7 @@ from vllm_metal.tensor_bridge import (
 )
 
 _INT32_MAX = 2**31 - 1
+logger = init_logger(__name__)
 
 
 def gather_cache_rows(cache: mx.array, ids: mx.array, block_stride: int) -> mx.array:
@@ -50,14 +52,12 @@ def allocate_kv_cache_lazily(
     config: KVCacheConfig,
     layout: KVCacheLayout,
 ) -> dict[str, torch.Tensor]:
-    """Allocate the KV backing store without committing its pages.
+    """Allocate the KV backing store without an unnecessary CPU zero fill.
 
     ``vllm.v1.worker.utils.allocate_kv_cache`` fills the whole backing buffer
     with zeros (``torch.zeros``). Metal runs on unified memory, so that memset
-    writes every page of a multi-GB pool and the entire pool becomes resident
-    from the first step — even though a serving run only ever touches the
-    blocks it actually allocates (a 16 GB Mac serving a 0.6B model pays ~5 GB
-    of RSS for a pool that is ~90% unused).
+    writes every page of a multi-GB pool, including blocks the scheduler may
+    never use. Metal residency is requested separately after importing it.
 
     The zero fill is only load-bearing where vLLM says it is:
     ``KVCacheConfig.needs_kv_cache_zeroing`` marks Mamba state (read before it
@@ -177,11 +177,23 @@ class KVCacheStorage:
         self.pages = CacheViews(self, list(regions.values()))
 
     def _wrap_buffers(self) -> None:
+        from vllm_metal.metal import get_ops
+
         ends = [*self.region_offsets[1:], self.nbytes]
-        self.buffers = [
+        buffers = [
             torch_to_mlx(self._raw[start:end].view(self.config.num_blocks, -1))
             for start, end in zip(self.region_offsets, ends, strict=True)
         ]
+        self._residency = get_ops().KVCacheResidency(buffers)
+        self.buffers = buffers
+        if self._residency.allocation_count:
+            logger.info(
+                "Requested Metal residency for %d KV cache regions (%.2f GiB)",
+                self._residency.allocation_count,
+                self.nbytes / 2**30,
+            )
+        else:
+            logger.info("Metal residency sets unavailable for the KV cache")
 
     @property
     def released(self) -> bool:
@@ -197,6 +209,7 @@ class KVCacheStorage:
         """
         self.buffers = []
         mx.synchronize()
+        self._residency = None
         self._backing.resize_(0)
 
     def reallocate(self) -> None:

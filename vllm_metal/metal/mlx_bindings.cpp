@@ -63,6 +63,55 @@ static bool nax_hardware_supported() {
       device->supportsFamily(static_cast<MTL::GPUFamily>(hardware::kApple10)));
 }
 
+class KVCacheResidency {
+ public:
+  explicit KVCacheResidency(std::vector<array> regions) {
+    if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+      if (!metal::is_available()) {
+        return;
+      }
+      auto* device = metal::device(Device::gpu).mtl_device();
+      if (!device->supportsFamily(MTL::GPUFamilyMetal3)) {
+        return;
+      }
+      auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+      auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
+      NS::Error* error = nullptr;
+      set_ = NS::TransferPtr(device->newResidencySet(desc.get(), &error));
+      if (!set_) {
+        const char* reason = error ? error->localizedDescription()->utf8String()
+                                   : "unknown Metal error";
+        throw std::runtime_error(std::string("Cannot create KV cache residency set: ") + reason);
+      }
+      regions_ = std::move(regions);
+      for (auto& region : regions_) {
+        region.eval();
+        if (region.nbytes()) {
+          set_->addAllocation(static_cast<MTL::Buffer*>(region.buffer().ptr()));
+        }
+      }
+      set_->commit();
+      set_->requestResidency();
+    }
+  }
+
+  ~KVCacheResidency() {
+    if (set_) {
+      set_->endResidency();
+    }
+  }
+
+  KVCacheResidency(const KVCacheResidency&) = delete;
+  KVCacheResidency& operator=(const KVCacheResidency&) = delete;
+
+  size_t allocation_count() const { return set_ ? set_->allocationCount() : 0; }
+
+ private:
+  // Each DLPack owner keeps its Torch storage alive until the set is destroyed.
+  std::vector<array> regions_;
+  NS::SharedPtr<MTL::ResidencySet> set_;
+};
+
 // ---------------------------------------------------------------------------
 // nanobind module
 // ---------------------------------------------------------------------------
@@ -118,6 +167,9 @@ static nb::dict take_nax_prefill_dispatch_trace_python() {
 
 NB_MODULE(_paged_ops, m) {
   register_mlx_patch(m);
+  nb::class_<KVCacheResidency>(m, "KVCacheResidency")
+      .def(nb::init<std::vector<array>>(), nb::arg("regions"))
+      .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count);
   m.attr("PARTITION_SIZE") = nb::int_(kPartitionSize);
   m.def("detected_gpu_core_count", &detected_gpu_core_count,
         "Detected GPU core count, or zero when detection is unavailable.");

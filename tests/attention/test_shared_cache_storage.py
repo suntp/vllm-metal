@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical sharing and native writes using vLLM-created cache views."""
 
+import platform
 from types import SimpleNamespace
+from weakref import finalize
 
 import mlx.core as mx
 import numpy as np
@@ -258,6 +260,38 @@ def test_release_frees_the_backing_and_existing_views_see_reallocated_memory():
     assert asleep == (True, 0)
     assert storage.region_offsets == offsets
     np.testing.assert_array_equal(np.array(views[0]), 3)
+
+
+def test_metal_residency_includes_each_physical_region_once():
+    if (
+        not mx.metal.is_available()
+        or int(platform.mac_ver()[0].split(".")[0]) < 15
+        or not mx.device_info()["device_name"].startswith("Apple M")
+    ):
+        pytest.skip("Requires residency sets on Apple Silicon")
+    storage = make_storage()
+    # Four logical layers overlay two distinct physical buffers.
+    assert storage._residency.allocation_count == 2
+
+
+def test_residency_is_released_on_sleep_and_covers_new_regions_on_wake(monkeypatch):
+    requests = []
+
+    class Residency:
+        def __init__(self, regions):
+            self.allocation_count = len(regions)
+            requests.append([id(region) for region in regions])
+
+    monkeypatch.setattr(get_ops(), "KVCacheResidency", Residency)
+    storage = make_storage()
+    original = [id(region) for region in storage.buffers]
+    backing = storage.tensors["a0"].untyped_storage()
+    size_at_release = []
+    finalize(storage._residency, lambda: size_at_release.append(backing.nbytes()))
+    storage.release()
+    assert size_at_release == [storage.nbytes]
+    storage.reallocate()
+    assert requests == [original, [id(region) for region in storage.buffers]]
 
 
 def test_reallocate_zeroes_pages_when_vllm_needs_kv_cache_zeroing():
