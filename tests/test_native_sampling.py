@@ -254,6 +254,59 @@ class TestTopKTopPMaskParity:
 
 
 class TestMlxRandomTokens:
+    @pytest.mark.parametrize(
+        "filter_probabilities", [False, True], ids=["top-k", "top-k-top-p-min-p"]
+    )
+    def test_chunked_top_k_matches_full_sort_with_ties_and_seed(
+        self, monkeypatch, filter_probabilities: bool
+    ) -> None:
+        vocab_size = 100_003
+        scores = torch.full((5, vocab_size), -torch.inf)
+        # Ties at kth spread across omitted chunks. The last (partial)
+        # chunk also has the highest-scored candidate.
+        scores[0, ::128] = 1.0
+        scores[0, [7, 514, vocab_size - 1]] = 2.0
+        # Top-p can also cut a tied group above kth. Keep the same IDs as
+        # the stable full sort, even if the winning chunks arrived out of order.
+        scores[1, [5, 67, 1023, vocab_size - 2]] = 5.0
+        scores[1, [8, 137]] = 2.0
+        # An allowlist can leave fewer finite scores than k.
+        scores[2, [0, vocab_size - 1]] = torch.tensor([1.5, 1.0])
+        # Match the full sort for its non-finite rows, including a NaN cutoff.
+        scores[3, :5] = torch.tensor([float("nan"), 3.0, 2.0, 1.0, 8.0])
+        scores[4, 77:84] = torch.tensor(
+            [float("nan"), float("nan"), torch.inf, 7.0, 6.0, 5.0, 4.0]
+        )
+        logits = mx.array(scores.numpy())
+        top_p = [0.7, 0.49, 1.0, 0.9, 0.9] if filter_probabilities else [1.0] * 5
+        min_p = [0.1, 0.01, 0.6, 0.0, 0.0] if filter_probabilities else [0.0] * 5
+        params = [
+            _random_params(temperature=temperature, top_k=k, top_p=p, min_p=m)
+            for temperature, k, p, m in zip(
+                [0.7, 1.0, 0.8, 1.0, 1.0], [5, 6, 4, 1, 4], top_p, min_p, strict=True
+            )
+        ]
+        keys = [native_sampling_key(713, n) for n in range(len(params))]
+        with monkeypatch.context() as baseline:
+            baseline.setattr(SamplingBatch, "_uses_chunked_top_k", lambda *_: False)
+            expected = SamplingBatch._native_random_sample(
+                logits, params, None, row_keys=keys, return_processed_logits=True
+            )
+
+        def fail_full_sort(*_args):
+            pytest.fail("an eligible large-vocabulary batch used a full sort")
+
+        monkeypatch.setattr(SamplingBatch, "_sorted_candidate_logits", fail_full_sort)
+        actual = SamplingBatch._native_random_sample(
+            logits, params, None, row_keys=keys, return_processed_logits=True
+        )
+        assert actual.processed_logits is not None
+        assert expected.processed_logits is not None
+        assert mx.array_equal(
+            actual.processed_logits, expected.processed_logits, equal_nan=True
+        ).item()
+        assert actual.token_ids.tolist() == expected.token_ids.tolist()
+
     def test_greedy_row_with_tied_maximum_stays_on_the_argmax(self) -> None:
         """A greedy row in a mixed batch picks the lowest token ID on an exact tie."""
         logits = mx.array([[1.0, 5.0, 5.0, 0.0], [1.0, 2.0, 3.0, 4.0]])

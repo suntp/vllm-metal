@@ -9,6 +9,7 @@ import numpy as np
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
 from vllm_metal.tensor_bridge import mlx_to_torch
+from vllm_metal.v1.native_topk import chunked_top_k_candidate_ids
 
 # Conservative dispatch guards: amortize the chunk reduction/gather overhead
 # with a large vocabulary and at least 4x fewer entries in selected full chunks.
@@ -40,7 +41,7 @@ class NativeLogprobs:
 
 def _topk_token_ids(values: mx.array, k: int) -> mx.array:
     """Find k IDs by sorting only promising chunks of a large vocabulary."""
-    batch_size, vocab_size = values.shape
+    vocab_size = values.shape[-1]
     chunk_size = 256
     full_vocab = vocab_size // chunk_size * chunk_size
     if (
@@ -49,25 +50,9 @@ def _topk_token_ids(values: mx.array, k: int) -> mx.array:
     ):
         return mx.argsort(-values, axis=-1)[:, :k].astype(mx.int32)
 
-    chunks = values[:, :full_vocab].reshape(batch_size, -1, chunk_size)
-    chunk_maxima = mx.max(chunks, axis=-1)
-    chunk_ids = mx.argsort(-chunk_maxima, axis=-1)[:, :k].astype(mx.int32)
-    candidate_ids = (
-        chunk_ids[:, :, None] * chunk_size
-        + mx.arange(chunk_size, dtype=mx.int32)[None, None, :]
-    ).reshape(batch_size, -1)
-    # Include the real tail rather than padding it: -inf padding could otherwise
-    # be returned when k exceeds the number of finite scores.
-    if full_vocab < vocab_size:
-        tail = mx.broadcast_to(
-            mx.arange(full_vocab, vocab_size, dtype=mx.int32)[None, :],
-            (batch_size, vocab_size - full_vocab),
-        )
-        candidate_ids = mx.concatenate([candidate_ids, tail], axis=-1)
+    candidate_ids = chunked_top_k_candidate_ids(values, k, chunk_size)
     candidates = mx.take_along_axis(values, candidate_ids, axis=-1)
     order = mx.argsort(-candidates, axis=-1)[:, :k]
-    # Each omitted chunk is bounded by k chosen chunk maxima, so its scores
-    # cannot displace the top k. Ties may choose any k IDs, as in torch.topk.
     return mx.take_along_axis(candidate_ids, order, axis=-1)
 
 

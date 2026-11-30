@@ -25,6 +25,7 @@ from vllm_metal.v1.logits_processors import (
 from vllm_metal.v1.native_constraints import apply_native_constraints
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.native_penalties import apply_native_penalties
+from vllm_metal.v1.native_topk import chunked_top_k_candidate_ids
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
 from vllm_metal.v1.sampling.builtin_logits_processors import (
     LogitBiasLogitsProcessor,
@@ -44,6 +45,9 @@ from vllm_metal.v1.sampling_policy import (
 )
 
 _EMPTY_LOGITSPROCS = LogitsProcessors()
+_TOP_K_CHUNK_SIZE = 64
+_TOP_K_MIN_BATCH_LOGITS = 100_000
+_TOP_K_MIN_SORT_REDUCTION = 4
 
 
 @dataclass(frozen=True)
@@ -318,6 +322,14 @@ class SamplingBatch:
             kth_pos = mx.array([k - 1 for k in effective_k], dtype=mx.int32)[:, None]
             kth_value = mx.take_along_axis(sorted_desc, kth_pos, axis=-1)
             sorted_desc = mx.where(sorted_desc < kth_value, -mx.inf, sorted_desc)
+        return SamplingBatch._apply_sorted_probability_filters(
+            sorted_desc, top_p, min_p
+        ), sorted_idx
+
+    @staticmethod
+    def _apply_sorted_probability_filters(
+        sorted_desc: mx.array, top_p: Sequence[float], min_p: Sequence[float]
+    ) -> mx.array:
         if any(p > 0.0 for p in min_p):
             min_p_col = mx.array(min_p, dtype=mx.float32)[:, None]
             sorted_probs = mx.softmax(sorted_desc, axis=-1)
@@ -328,7 +340,92 @@ class SamplingBatch:
             sorted_probs = mx.softmax(sorted_desc, axis=-1)
             leading_mass = mx.cumsum(sorted_probs, axis=-1) - sorted_probs
             sorted_desc = mx.where(leading_mass < top_p_col, sorted_desc, -mx.inf)
-        return sorted_desc, sorted_idx
+        return sorted_desc
+
+    @staticmethod
+    def _uses_chunked_top_k(top_k: Sequence[int], vocab_size: int) -> bool:
+        return (
+            len(top_k) * vocab_size >= _TOP_K_MIN_BATCH_LOGITS
+            and all(k > 0 for k in top_k)
+            and max(top_k) * _TOP_K_CHUNK_SIZE * _TOP_K_MIN_SORT_REDUCTION <= vocab_size
+        )
+
+    @classmethod
+    def _chunked_top_k_logits(
+        cls,
+        scaled_logits: mx.array,
+        top_k: Sequence[int],
+        top_p: Sequence[float],
+        min_p: Sequence[float],
+    ) -> mx.array:
+        """Apply the same sampling filters without sorting all vocabulary IDs."""
+        rows, vocab_size = scaled_logits.shape
+        width = max(top_k)
+        filter_probabilities = any(p < 1.0 for p in top_p) or any(
+            p > 0.0 for p in min_p
+        )
+        nans = mx.isnan(scaled_logits)
+        search_logits = (
+            scaled_logits
+            if filter_probabilities
+            else mx.where(nans, -mx.inf, scaled_logits)
+        )
+        candidate_ids = chunked_top_k_candidate_ids(
+            search_logits, width, _TOP_K_CHUNK_SIZE, vocab_order=True
+        )
+        candidates = mx.take_along_axis(search_logits, candidate_ids, axis=-1)
+        # Stable ascending order followed by reversal matches the full sort's
+        # descending token-ID tie-break.
+        order = mx.argsort(candidates, axis=-1)[:, -width:][:, ::-1]
+        leading = mx.take_along_axis(candidates, order, axis=-1)
+        kth_pos = mx.array([k - 1 for k in top_k], dtype=mx.int32)[:, None]
+        if not filter_probabilities:
+            # Descending argsort puts NaNs first. When they include kth, the
+            # reference's comparison with its NaN cutoff masks nothing.
+            nan_count = nans.sum(axis=-1, keepdims=True)
+            valid_pos = mx.maximum(kth_pos - nan_count, 0)
+            kth = mx.take_along_axis(leading, valid_pos, axis=-1)
+            return mx.where(
+                (kth_pos >= nan_count) & (scaled_logits < kth), -mx.inf, scaled_logits
+            )
+        kth = mx.take_along_axis(leading, kth_pos, axis=-1)
+
+        above_kth = leading > kth
+        above_count = above_kth.sum(axis=-1, keepdims=True)
+        tied = scaled_logits == kth
+        tie_rank = mx.cumsum(tied.astype(mx.int32), axis=-1, reverse=True)
+        kept = above_count + tie_rank[:, :1]
+
+        # Reconstruct the exact sorted score row after top-k. Keeping its full
+        # width preserves the softmax and prefix-sum rounding at top-p cutoffs.
+        ranked = mx.concatenate(
+            [
+                mx.maximum(leading, kth),
+                mx.broadcast_to(kth, (rows, vocab_size - width)),
+            ],
+            axis=-1,
+        )
+        # A NaN survives top-k but makes the reference probability mask drop
+        # the entire row, giving the existing all-masked sampler behavior.
+        within_top_k = mx.arange(vocab_size)[None, :] < kept
+        ranked = mx.where(
+            within_top_k & ~nans.any(axis=-1, keepdims=True), ranked, -mx.inf
+        )
+        filtered = cls._apply_sorted_probability_filters(ranked, top_p, min_p)
+
+        # Every value above kth is in the compact candidates. Ties at kth
+        # may be anywhere, so map them by their rank in descending ID order.
+        tie_positions = mx.maximum(above_count + tie_rank - 1, 0)
+        scores = mx.where(
+            tied, mx.take_along_axis(filtered, tie_positions, axis=-1), -mx.inf
+        )
+        leading_ids = mx.take_along_axis(candidate_ids, order, axis=-1)
+        leading_scores = mx.where(
+            above_kth,
+            filtered[:, :width],
+            mx.take_along_axis(scores, leading_ids, axis=-1),
+        )
+        return mx.put_along_axis(scores, leading_ids, leading_scores, axis=-1)
 
     @classmethod
     def _native_random_tokens(
@@ -404,14 +501,19 @@ class SamplingBatch:
             0 < k < logits_2d.shape[1] or p != 1.0 or m != 0.0
             for k, p, m in zip(top_k, top_p, min_p, strict=True)
         ]
-        if any(filtered_rows):
+        use_filters = any(filtered_rows)
+        if use_filters:
             # Filters consume scaled logits. Preserve zero for the final greedy draw.
             scales = mx.array(
                 [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
             )
-            values, token_ids = cls._sorted_candidate_logits(
-                values / scales[:, None], top_k, top_p, min_p
-            )
+            scaled_logits = values / scales[:, None]
+            if cls._uses_chunked_top_k(top_k, values.shape[-1]):
+                values = cls._chunked_top_k_logits(scaled_logits, top_k, top_p, min_p)
+            else:
+                values, token_ids = cls._sorted_candidate_logits(
+                    scaled_logits, top_k, top_p, min_p
+                )
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         tokens = get_ops().gumbel_sample(
             values,
@@ -422,15 +524,17 @@ class SamplingBatch:
         )
         processed = None
         if return_processed_logits:
-            if token_ids is None:
+            if token_ids is not None:
+                processed = mx.put_along_axis(
+                    mx.full(values.shape, -mx.inf), token_ids, values, axis=-1
+                )
+            elif use_filters:
+                processed = values
+            else:
                 scales = mx.array(
                     [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
                 )
                 processed = values / scales[:, None]
-            else:
-                processed = mx.put_along_axis(
-                    mx.full(values.shape, -mx.inf), token_ids, values, axis=-1
-                )
             if filter_greedy_scores:
                 greedy_rows = [
                     t == 0.0 and filtered
