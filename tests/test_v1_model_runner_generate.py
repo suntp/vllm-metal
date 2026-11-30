@@ -5417,24 +5417,30 @@ class _TPModelRecorder:
             mx.array([-100.0, 0.1, 0.3, 0.6]), (*hidden_states.shape[:2], 4)
         )
 
-    def __call__(self, input_ids, cache=None):
+    def compute_logits(self, hidden_states):
+        # Mirror TensorParallelModelAdapter.compute_logits: a sharded
+        # vocabulary head must gather across ranks before sampling sees
+        # global token ids. The split selective-logits path calls this
+        # contract instead of the full-model ``__call__``.
         from mlx_lm.models.base import gather_last_axis
 
-        return gather_last_axis(
-            self.head(self.body(input_ids, cache)), self.sharding_group
-        )
+        return gather_last_axis(self.head(hidden_states), self.sharding_group)
+
+    def __call__(self, input_ids, cache=None):
+        # The full-model forward reaches the same gathered head as the split
+        # selective path, so both routes share one gather implementation.
+        return self.compute_logits(self.body(input_ids, cache))
 
 
 @pytest.mark.parametrize(
-    "temperature, native, readmit_as_new",
-    [(0.0, True, False), (0.8, True, True), (0.8, False, False)],
+    "temperature, native",
+    [(0.0, True), (0.8, True), (0.8, False)],
     ids=["greedy", "seeded-native", "seeded-torch"],
 )
 def test_tp_sampling_lifecycle_and_collective_order(
     monkeypatch: pytest.MonkeyPatch,
     temperature: float,
     native: bool,
-    readmit_as_new: bool,
 ) -> None:
     """Run actual execute/sample paths on simulated peers, including no-work steps."""
     active_rank = 0
@@ -5556,8 +5562,6 @@ def test_tp_sampling_lifecycle_and_collective_order(
         computed=(),
         finished=(),
         preempted=(),
-        resumed=(),
-        histories=None,
     ):
         output = factory._make_scheduler_output(
             list(cached), scheduled_new_reqs=list(new), finished_req_ids=set(finished)
@@ -5567,9 +5571,6 @@ def test_tp_sampling_lifecycle_and_collective_order(
         output.preempted_req_ids = set(preempted)
         data = output.scheduled_cached_reqs
         data.num_computed_tokens = list(computed)
-        data.resumed_req_ids = set(resumed)
-        data.all_token_ids = histories or {}
-        data.new_block_ids = [([10, 11],) if r in resumed else None for r in cached]
         return output
 
     def run(output: SchedulerOutput) -> ModelRunnerOutput:
@@ -5634,33 +5635,52 @@ def test_tp_sampling_lifecycle_and_collective_order(
     if not native:
         assert out.logprobs is not None
 
-    # Preemption preserves the authority RNG. Scheduler history wins on resume,
-    # including an output it discarded. Exercise both supported DTO forms.
+    # Preemption preserves the authority RNG. V2 schedulers resume a preempted
+    # request through scheduled_new_reqs: NewRequestData.prefill_token_ids is
+    # the scheduler's authoritative history, which excludes an output the
+    # scheduler discarded while the runner's retained state still holds it.
+    # The V1 cached-resume DTO (resumed_req_ids/all_token_ids) is never emitted
+    # for these V2-only backends, so readmission through NewRequestData is the
+    # only supported resume form.
     history = list(runners[0]._request_states["a"].token_ids[:-1])
     generator = runners[0]._request_states["a"].generator
     run(step({}, finished=["b"], preempted=["a"]))
     assert runners[0]._awaiting_readmission == {"a"}
-    if readmit_as_new:
-        req = new_request("a", [1, 2, 3, 4], 17)
-        req.prefill_token_ids = history
-        req.num_computed_tokens = len(history) - 1
-        output = step({"a": 1}, new=[req])
-    else:
-        output = step(
-            {"a": 1},
-            cached=["a"],
-            computed=[len(history) - 1],
-            resumed=["a"],
-            histories={"a": history},
-        )
-    run(output)
-    assert runners[0]._request_states["a"].token_ids[:-1] == history
-    assert runners[0]._request_states["a"].generator is generator
+    collected_chunks = {0: [], 1: []}
+    real_collect_chunk = mr.MetalModelRunner._collect_prefill_chunk
+
+    def record_chunk(self, batch, req_id, state, computed, scheduled):
+        # Both ranks replay independently; attribute each chunk to the side
+        # that collected it.
+        collected_chunks[active_rank].append((req_id, computed, scheduled))
+        return real_collect_chunk(self, batch, req_id, state, computed, scheduled)
+
+    monkeypatch.setattr(mr.MetalModelRunner, "_collect_prefill_chunk", record_chunk)
+    req = new_request("a", [1, 2, 3, 4], 17)
+    req.prefill_token_ids = history
+    req.num_computed_tokens = len(history) - 1
+    req.block_ids = ([7, 8],)
+    run(step({"a": 1}, new=[req]))
+    state = runners[0]._request_states["a"]
+    assert state.token_ids[:-1] == history
+    assert state.generator is generator
+    # Readmission installs the scheduler's block table in place of the
+    # retained preemption blocks instead of extending them.
+    assert state.block_ids == [[7, 8]]
+    # Each rank replays the trailing token exactly once as prefill work, with
+    # the discarded output dropped from the replay window.
+    assert collected_chunks == {
+        0: [("a", len(history) - 1, 1)],
+        1: [("a", len(history) - 1, 1)],
+    }
     run(step({"a": 1}, cached=["a"], computed=[len(history)]))
+    # Full computed KV with a sampled output: both ranks classify the row as
+    # decode, so no new prefill chunk is collected.
+    assert collected_chunks == {
+        0: [("a", len(history) - 1, 1)],
+        1: [("a", len(history) - 1, 1)],
+    }
     run(step({}, finished=["a"]))
     assert not runners[0]._request_states
     assert not runners[0]._awaiting_readmission
-    expected_releases = [["a", "b"], ["a"]]
-    if not readmit_as_new:
-        expected_releases.append(["a"])
-    assert runtimes[0].releases == expected_releases
+    assert runtimes[0].releases == [["a", "b"], ["a"]]
