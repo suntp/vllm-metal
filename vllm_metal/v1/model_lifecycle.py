@@ -187,8 +187,8 @@ class ModelLifecycle:
     ) -> None:
         self._runner = runner
         self._model_adapter = model_adapter
-        # Set by ``_load_mlx_lm_text_model``; ``None`` for GGUF/AWQ/VLM loads.
-        self._resolved_model_path: Path | None = None
+        # The exact snapshot used for MLX-LM or MLX-VLM safetensors.
+        self.checkpoint_dir: Path | None = None
 
     def load(self) -> None:
         """Load the configured model and install runner runtime state."""
@@ -239,7 +239,7 @@ class ModelLifecycle:
         runner._pooling_backend = build_decoder_pooling_backend(
             runner._forward_model,
             runner.model_config,
-            checkpoint_dir=self._resolved_model_path,
+            checkpoint_dir=self.checkpoint_dir,
         )
 
     def install_decode_dispatch(self) -> None:
@@ -427,6 +427,7 @@ class ModelLifecycle:
             load_label = "MLX-VLM model"
             model_path = mlx_vlm_model_path(model_name, revision=revision)
             model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
+            self.checkpoint_dir = model_path
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
             )
@@ -452,7 +453,7 @@ class ModelLifecycle:
             )
             if expert_cache_bytes:
                 self._runner._expert_store = ExpertStore.install(
-                    model, str(self._resolved_model_path), revision, expert_cache_bytes
+                    model, str(self.checkpoint_dir), revision, expert_cache_bytes
                 )
 
         loaded_from = (
@@ -514,7 +515,7 @@ class ModelLifecycle:
         # (d3's readout), so remember the directory the loader actually used:
         # re-resolving it from the config string needs the Hub and rejects any
         # snapshot that is missing a file the loader never asked for.
-        self._resolved_model_path = model_path
+        self.checkpoint_dir = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
             model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
         return model
