@@ -339,6 +339,8 @@ def test_hybrid_clients_send_single_prompts_concurrently(monkeypatch):
         (4, "target-async", True),
         (1, "mtp-sync", False),
         (4, "mtp-sync", True),
+        (1, "repeat", False),
+        (4, "repeat", True),
     ],
 )
 def test_hybrid_regression_gates_serial_controls_and_reports_batch_drift(
@@ -373,18 +375,28 @@ def test_hybrid_regression_gates_serial_controls_and_reports_batch_drift(
         del batch["trace"], batch["scored"]
         batch.update(mean_tpot_ms=7, accepted_tokens=3)
     runs.append(repeat)
-    changed = next(r for r in runs if r["arm"] == changed_arm)
+    changed = (
+        repeat
+        if changed_arm == "repeat"
+        else next(r for r in runs if r["arm"] == changed_arm)
+    )
     changed["batches"][concurrency]["outputs"][0]["tokens"][-1] = 0
     if changed_arm == "mtp-sync":
         repeat["batches"][concurrency]["outputs"][0]["tokens"][-1] = 0
     report = compare_runs(runs, 2)
     assert report["passed"] is passes
     comp = report["comparisons"][concurrency]
-    pair = (
-        comp["untraced_exact_vs_sync"][changed_arm]
-        if changed_arm == "target-async"
-        else comp["traced_vs_untraced"][changed_arm]
-    )
+    if changed_arm == "repeat":
+        pair = next(
+            row["tokens"]
+            for row in report["drift"]
+            if row["concurrency"] == concurrency
+        )
+    elif changed_arm == "target-async":
+        pair = comp["untraced_exact_vs_sync"][changed_arm]
+    else:
+        pair = comp["traced_vs_untraced"][changed_arm]
+    assert pair["counts"]["FAIL"] == 1
     assert pair["results"][0]["first_divergence"] == 1
     drift = report["drift"][-1]
     assert (
