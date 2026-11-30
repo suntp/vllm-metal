@@ -5461,8 +5461,9 @@ def test_tp_sampling_lifecycle_and_collective_order(
         assert (
             seeds.shape == positions.shape == temperatures.shape == (logits.shape[0],)
         )
-        assert token_ids is None  # these requests sample in vocabulary order
-        return mx.argmax(logits, axis=-1).astype(mx.int64)
+        assert token_ids is not None  # top-k/top-p sort candidates before the draw
+        best = mx.argmax(logits, axis=-1, keepdims=True)
+        return mx.take_along_axis(token_ids, best, axis=-1).reshape(-1).astype(mx.int64)
 
     monkeypatch.setattr(
         metal, "get_ops", lambda: SimpleNamespace(gumbel_sample=record_draw)
@@ -5568,6 +5569,8 @@ def test_tp_sampling_lifecycle_and_collective_order(
         req.sampling_params = SamplingParams(
             temperature=temperature,
             seed=seed,
+            top_k=2 if temperature else -1,
+            top_p=0.9 if temperature else 1.0,
             logprobs=2 if temperature else None,
             repetition_penalty=1.05 if temperature else 1.0,
             allowed_token_ids=[6, 7] if native and temperature else None,
@@ -5654,6 +5657,9 @@ def test_tp_sampling_lifecycle_and_collective_order(
     out = run(step({"a": 1, "b": 1}, cached=["a", "b"], computed=[4, 3]))
     if temperature:
         assert out.logprobs is not None
+        assert out.logprobs.logprob_token_ids[:, 0].tolist() == [
+            row[0] for row in out.sampled_token_ids
+        ]
     if native and temperature:
         # Both allowed IDs live on the second vocabulary shard.
         assert all(len(row) == 1 and row[0] in (6, 7) for row in out.sampled_token_ids)
