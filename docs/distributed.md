@@ -3,7 +3,7 @@
 !!! note
     For normal single-Mac serving you don't need any of this — use the default in-process executor. The Ray executor and pipeline parallelism below are for **multi-Mac** serving (running one model across several Macs). Single-node serving, the pipeline-parallel forward, and a two-Mac end-to-end run (Qwen3-0.6B over Thunderbolt) are validated; multi-Mac serving is still new — **verify it for your own models and setup before relying on it.**
 
-vllm-metal can run under vLLM's **Ray distributed executor**, placing each Apple-Silicon worker as a Ray actor. This is the groundwork for multi-Mac serving; today the **single-node** path (one Mac, `--tensor-parallel-size 1`) is supported and validated. **Pipeline parallelism** — splitting a model across stages — is numerically validated on a single node (see [Pipeline parallelism](#pipeline-parallelism)) and has served a model end-to-end across two Macs over Thunderbolt (see [Limitations](#limitations)).
+vllm-metal can use vLLM's **Ray distributed executor** to place each Apple-Silicon worker as a Ray actor. It supports single-Mac serving, [pipeline parallelism](#pipeline-parallelism), and experimental [tensor parallelism](#tensor-parallel-serving). Each parallel mode has its own model and configuration limits. Run TP with a single pipeline stage.
 
 Apple GPUs are not a Ray-recognized accelerator type (unlike CUDA or TPU), so each node advertises a **custom Ray resource named `mlx`**, and vLLM's executor places one worker per `mlx` unit.
 
@@ -161,7 +161,7 @@ mlx.launch -n 2 --backend ring tools/pp_parity_check.py Qwen/Qwen3-0.6B
 - **Checkpoint loading.** PP lazily slices MLX-LM safetensors; AWQ and GGUF are rejected because their loaders materialize the full model before slicing.
 - **Co-located stages oversubscribe the KV budget.** Each stage applies `--gpu-memory-utilization` to the whole device independently; neither knows the other exists, so two stages on one Mac claim roughly twice the fraction. Lower it when stacking. Separate Macs are unaffected.
 - **Synchronous scheduling required.** vLLM disables async scheduling for PP by default; an explicit `--async-scheduling` fails loud.
-- **TP=1 only.** PP+TP is rejected; tensor parallelism (`--tensor-parallel-size > 1`) is not implemented.
+- **TP=1 for PP.** PP+TP is rejected. Use [tensor parallelism](#tensor-parallel-serving) separately with `--pipeline-parallel-size 1`.
 - **Model support.** YOCO / hybrid / MLA / pooling / VLM / speculative decoding / LoRA are rejected; other shapes (sliding-window, MoE) are untested.
 
 ## Data parallelism
@@ -196,14 +196,53 @@ DP helps **under concurrency**, not single-stream latency, and stays below the 2
 
 **Limitations.**
 
-- **Capacity is unchanged.** Each replica loads the full model; DP does not serve a model larger than one Mac (that needs a sharded load, which is not yet available).
+- **Capacity is unchanged.** Each DP replica loads the full model. Use a separately qualified TP or PP configuration when model weights need to be split across Macs.
 - **Dense models only.** MoE DP (expert-parallel all-to-all) is rejected — MLX has no `all_to_all` collective.
 - **Requires a running Ray cluster.** DP registers the worker hook by initializing Ray itself; it fails loud if no cluster is reachable, or if Ray was already initialized by something else (do not pre-`ray.init` before serving).
 - **Validated at 2 Macs.** More nodes (one replica each) should work but are untested.
 - **Rejected combinations** (fail fast at config time): DP+PP, DP+TP, DP+MoE, DP+multimodal (the multimodal tensor-IPC path is DP=1 only), DP+speculative-decoding, DP+LoRA, DP+STT, `--data-parallel-external-lb` / `--data-parallel-hybrid-lb`, and any `--data-parallel-size-local` other than 1 (including the external-DP sentinel 0).
 
 
-## Tensor-parallel group bootstrap
+## Tensor-parallel serving
+
+TP partitions each layer's computation and weights across the workers. It can
+increase model capacity, but communication occurs within every layer, so speedup
+depends on model size, local operators, and the slower worker's compute and link
+time. Each rank's weights, replicated tensors, KV cache and workspace must fit locally.
+
+| Backend | Model provider | Initial model scope | Execution |
+| --- | --- | --- | --- |
+| MPS | Upstream vLLM models and TP layers | Ordinary Qwen3 BF16 | Two Macs, synchronous Ray, JACCL |
+| MLX | mlx-lm native sharding through the model adapter | Qwen3 and Qwen3.5 text family, dense or affine quantization | Synchronous Ray, explicit transport |
+
+The API process and all workers must use the same backend and compatible native
+builds. Both paths reuse vLLM's
+placement, group ranks, scheduling and KV planning, with shared Metal bootstrap.
+Provider-specific loading, sharding, recurrent-state layout and logits stay at
+the MLX model adapter boundary.
+
+Start Ray on both Macs using the setup above, setting each node's VLLM_HOST_IP to
+its actual control IP and propagating the selected backend and FAST setting to
+every process. For JACCL, identify the local RDMA device at each cable endpoint
+and pass that mapping explicitly:
+
+```bash
+RAY_ADDRESS=169.254.0.1:6379 VLLM_HOST_IP=169.254.0.1 \
+VLLM_METAL_BACKEND=mps MLX_METAL_FAST_SYNCH=1 \
+PYTORCH_ENABLE_MPS_FALLBACK=0 \
+vllm serve /path/to/local/Qwen3-BF16 \
+  --dtype bfloat16 --tensor-parallel-size 2 \
+  --distributed-executor-backend ray --no-async-scheduling \
+  --max-num-batched-tokens 2048 --enable-chunked-prefill \
+  --additional-config '{"tensor_parallel":{"backend":"jaccl","jaccl_devices":{"169.254.0.1":{"169.254.0.2":"rdma_en6"},"169.254.0.2":{"169.254.0.1":"rdma_en6"}}}}'
+```
+
+The addresses and device names illustrate one cable; substitute the verified
+mapping for your machines. Set `VLLM_METAL_BACKEND=mlx` in the head, worker and API environments for
+the MLX path. Set `temperature=0` in a completion request for greedy decoding,
+or use a positive temperature with the normal sampling controls.
+
+### Tensor-parallel group bootstrap
 
 The shared bootstrap binds an MLX communication group to vLLM's established TP
 ranks and Gloo control group. It validates membership before returning the
@@ -241,6 +280,8 @@ mlx-lm's native sharding. Select the MLX backend on every worker, use Ray with
 synchronous scheduling, and configure the explicit transport and device mapping
 from the bootstrap section. Dense and affine-quantized safetensors are admitted;
 unsupported or mixed quantization modes are rejected before sharding.
+For a Qwen3.5-family conditional-generation checkpoint, select the qualified text
+path with `--language-model-only`.
 
 The model adapter exposes local attention dimensions, optional recurrent-state
 layout and logits. vLLM retains KV allocation and request/block ownership.

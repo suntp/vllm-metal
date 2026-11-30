@@ -29,6 +29,9 @@ on two Macs, using the upstream vLLM model definitions, parallel linear layers,
 weight loader and cache planner. Both ranks must select the MPS backend.
 Set PYTORCH_ENABLE_MPS_FALLBACK=0 on the driver and workers.
 
+Use the project's Torch pins and matching native extensions on both hosts. The
+worker validates the extension before opening distributed groups.
+
 Use Ray with --tensor-parallel-size 2 --no-async-scheduling and explicit
 tensor_parallel.backend=jaccl plus tensor_parallel.jaccl_devices in
 --additional-config. Each source-IP row maps the other host IP to the local
