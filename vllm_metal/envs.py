@@ -248,9 +248,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         note=" (the user-port range)",
     ),
     # Startup commit probe for the lazily allocated KV pool (default on).
-    # The pool is not backed until a request writes a block, so a pool the
-    # machine cannot hold is otherwise discovered mid-generation, as a swap
-    # storm or a jetsam kill. The planner forces a bounded sample of the
+    # Requesting Metal residency can back the whole pool at startup.
+    # Before allocating it, the planner forces a bounded sample of the
     # planned pool resident at startup, drops it again, and reports what the
     # machine had free; if the kernel had to page memory out to back the
     # sample, the pool is sized down to what is free. Set to "0" to skip the

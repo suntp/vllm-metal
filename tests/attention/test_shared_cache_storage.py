@@ -1,7 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Physical sharing and native writes using vLLM-created cache views."""
 
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from weakref import finalize
 
 import mlx.core as mx
 import numpy as np
@@ -260,6 +268,184 @@ def test_release_frees_the_backing_and_existing_views_see_reallocated_memory():
     np.testing.assert_array_equal(np.array(views[0]), 3)
 
 
+@pytest.fixture
+def metal_residency_device():
+    if (
+        not mx.metal.is_available()
+        or int(platform.mac_ver()[0].split(".")[0]) < 15
+        or not mx.device_info()["device_name"].startswith("Apple M")
+    ):
+        pytest.skip("Requires residency sets on Apple Silicon")
+
+
+def test_metal_residency_includes_each_physical_region_once(metal_residency_device):
+    storage = make_storage()
+    # Four logical layers overlay two distinct physical buffers.
+    assert storage._residency.allocation_count == 2
+
+
+def test_unavailable_residency_preserves_shared_kv_and_warns(monkeypatch, caplog):
+    monkeypatch.setattr(
+        get_ops(),
+        "KVCacheResidency",
+        lambda regions: SimpleNamespace(
+            allocation_count=0, creation_error="driver refused the residency set"
+        ),
+    )
+    storage = make_storage(with_state=False)
+    tensor = storage.tensors["a0"]
+    tensor.fill_(7)
+    np.testing.assert_array_equal(np.array(storage.views([tensor])[0]), 7)
+    assert any(
+        record.levelname == "WARNING" and "driver refused" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def _exercise_full_mlx_queue(probe_path: str) -> None:
+    probe = ctypes.CDLL(probe_path)
+    mx.set_wired_limit(16 << 20)
+    mx.synchronize()
+    probe.observe_kv_residency()
+    # This new queue is created after the observers, including its first MLX set.
+    with mx.stream(mx.new_stream(mx.gpu)):
+        _check_kv_submissions(probe)
+
+
+def _check_kv_submissions(probe) -> None:
+    mx.synchronize()
+    initial = probe.queue_set_count()
+    assert 0 < initial < 32
+    owner = make_storage()
+    peer = make_storage()
+    assert probe.queue_set_count() == initial
+
+    probe.set_small_mlx_sets()
+    buffers = []
+    for i in range(40):
+        if probe.mlx_set_count() == 32:
+            break
+        buf = mx.arange(4096, dtype=mx.float32) + i
+        mx.eval(buf)
+        buffers.append(buf)
+    mx.synchronize()
+    assert probe.mlx_set_count() == probe.queue_set_count() == 32
+
+    def write_block(storage):
+        before = probe.kv_buffer_uses()
+        storage.tensors["a0"][0].fill_(7)
+        storage.copy_blocks([(0, 1)])
+        mx.eval(*storage.buffers)
+        mx.synchronize()
+        assert storage.tensors["a0"][1].eq(7).all()
+        assert probe.kv_buffer_uses() > before
+
+    write_block(owner)
+    assert probe.kv_registered_buffers() == 4
+    assert probe.kv_requests() == 1 and probe.kv_endings() == 0
+    owner.release()
+    write_block(peer)
+    assert probe.kv_registered_buffers() == 2
+    owner.reallocate()
+    write_block(owner)
+    assert probe.kv_registered_buffers() == 4
+    owner.release()
+    # Exercise more declarations than the per-buffer limit on *distinct* sets.
+    ids = mx.array([0])
+    row = mx.ones((1, 8))
+    scratch = mx.zeros((2, 8))
+    for _ in range(40):
+        scratch = get_ops().gdn_state_scatter(scratch, row, ids)
+    mx.eval(scratch)
+    mx.synchronize()
+    assert probe.max_uses_per_buffer() >= 40
+    peer.release()
+    assert probe.kv_registered_buffers() == 0
+    assert probe.kv_requests() == probe.kv_endings() == 1
+    before = probe.kv_buffer_uses()
+    mx.eval(get_ops().gdn_state_scatter(scratch, row, ids))
+    mx.synchronize()
+    assert probe.kv_buffer_uses() == before
+
+
+def test_kv_command_buffers_stay_resident_as_mlx_fills_its_queue(
+    tmp_path, metal_residency_device
+):
+    # Isolate the Metal observers and the MLX allocator's process-wide test cap.
+    if (
+        shutil.which("xcrun") is None
+        or subprocess.run(
+            ["xcrun", "--find", "clang++"], capture_output=True
+        ).returncode
+    ):
+        pytest.skip("Requires the Xcode C++ compiler for the Metal observation probe")
+    mlx = Path(mx.__file__).parent
+    probe = tmp_path / "kv_residency_probe.dylib"
+    subprocess.run(
+        [
+            "xcrun",
+            "clang++",
+            "-std=c++17",
+            "-DNDEBUG",
+            "-fobjc-arc",
+            "-dynamiclib",
+            "-I",
+            str(mlx / "include"),
+            "-I",
+            str(mlx / "include/metal_cpp"),
+            str(Path(__file__).with_name("kv_residency_probe.mm")),
+            "-L",
+            str(mlx / "lib"),
+            "-lmlx",
+            f"-Wl,-rpath,{mlx / 'lib'}",
+            "-framework",
+            "Metal",
+            "-framework",
+            "Foundation",
+            "-o",
+            str(probe),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from tests.attention.test_shared_cache_storage import "
+            "_exercise_full_mlx_queue; _exercise_full_mlx_queue(sys.argv[1])",
+            str(probe),
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env={
+            **os.environ,
+            "MTL_DEBUG_LAYER": "1",
+            "MTL_DEBUG_LAYER_ERROR_MODE": "assert",
+            "MLX_MAX_OPS_PER_BUFFER": "256",
+        },
+        check=True,
+    )
+
+
+def test_residency_is_released_on_sleep_and_covers_new_regions_on_wake(monkeypatch):
+    requests = []
+
+    class Residency:
+        def __init__(self, regions):
+            self.allocation_count = len(regions)
+            requests.append([id(region) for region in regions])
+
+    monkeypatch.setattr(get_ops(), "KVCacheResidency", Residency)
+    storage = make_storage()
+    original = [id(region) for region in storage.buffers]
+    backing = storage.tensors["a0"].untyped_storage()
+    size_at_release = []
+    finalize(storage._residency, lambda: size_at_release.append(backing.nbytes()))
+    storage.release()
+    assert size_at_release == [storage.nbytes]
+    storage.reallocate()
+    assert requests == [original, [id(region) for region in storage.buffers]]
+
+
 def test_reallocate_zeroes_pages_when_vllm_needs_kv_cache_zeroing():
     storage = make_storage(num_blocks=64)
     tensor = storage.tensors["a0"]
@@ -285,8 +471,8 @@ def test_state_gathers_read_slots_past_32_bit_offsets():
     """State component views stride inside a wider packed per-block page, so a
     slot's element offset is ``slot x page stride``. MLX gathers such views
     with 32-bit offsets and slots past the limit came back as garbage (#1112),
-    as #1081 found for KV rows. The backing is uncommitted, as
-    ``KVCacheStorage`` allocates it, so only the written slots are resident.
+    as #1081 found for KV rows. This fixture imports an uninitialized backing
+    directly, without requesting Metal residency for the full allocation.
     """
     from vllm_metal.attention.caches.state_cache import StateSlotArraysCache
     from vllm_metal.attention.caches.storage import CacheViews

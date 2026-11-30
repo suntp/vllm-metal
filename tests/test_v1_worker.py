@@ -950,9 +950,8 @@ _PROBE_RESERVE = 1 << 30
 class TestCommitProbeBudget:
     """The startup probe tells the machine's answer without capping the plan.
 
-    The pool is allocated lazily, so without the probe a plan the machine
-    cannot hold stays invisible until a request writes a block -- a swap storm
-    or a jetsam kill mid-generation instead of an answer at load time.
+    The probe runs before allocation, while the planner can still respond to
+    memory displaced by the sample.
     """
 
     def _plan(
@@ -1015,12 +1014,7 @@ class TestCommitProbeBudget:
     def test_busy_machine_keeps_the_capacity_it_was_given(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Free memory below the plan is reported, not charged to capacity.
-
-        The pool backs blocks as requests use them, so an idle pool never needs
-        the blocks the plan allows; shrinking to today's free memory would hand
-        back exactly the capacity the lazy allocation exists to keep.
-        """
+        """Free memory below the plan is reported, not charged to capacity."""
         caplog.set_level("WARNING", logger="vllm_metal.v1.cache_policy")
 
         plan = self._plan(monkeypatch, free_bytes=2 << 30)

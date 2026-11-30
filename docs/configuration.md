@@ -132,8 +132,9 @@ but not necessarily generation speed. Use `--disable-hybrid-kv-cache-manager`
 for dense allocation.
 
 Plan for the KV pool as RAM the server holds at its full size, even when
-requests use little of it. Expect the whole pool in memory at startup or after
-the first request
+requests use little of it. On supported GPUs the MLX backend requests Metal
+residency for the shared pool at startup and on wake. Expect the whole pool
+in memory at startup or after the first request
 ([#1198](https://github.com/vllm-project/vllm-metal/issues/1198)). The memory
 reported for the process (RSS) can show less than this.
 

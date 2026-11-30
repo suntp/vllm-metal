@@ -270,9 +270,7 @@ class CommitProbe:
 def probe_commit(nbytes: int) -> CommitProbe:
     """Force ``nbytes`` resident, measure what that cost, then drop it again.
 
-    A lazily allocated KV pool is unbacked, so nothing tells the machine -- or
-    the user -- whether the pool fits until a request writes a block, and by
-    then the answer arrives mid-generation as a swap storm or a jetsam kill.
+    The planner needs to know whether the pool fits before Metal requests residency.
     Touching one byte per page asks the question at startup, where the answer
     is still cheap to act on: size the pool down, or refuse to start.
 

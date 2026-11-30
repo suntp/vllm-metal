@@ -325,7 +325,7 @@ class _PagedAttentionPlan:
 # The commit probe (``vllm_metal.utils.probe_commit``) touches a bounded sample
 # of the pool: enough to make the machine fault pages in and to notice it paging
 # out to swap, small enough that the pages it forces resident (and then drops)
-# never amount to the multi-GB pool the lazy allocation exists to avoid.
+# never amount to the full multi-GB pool.
 KV_COMMIT_SAMPLE_BYTES = 512 << 20
 
 # Free memory the pool has to leave for everything else on the machine. Scaled
@@ -374,10 +374,7 @@ def kv_pool_bytes_after_probe(
     not be subtracted again.
 
     If the probe merely ran on a machine with less free memory than the plan
-    asks for, that is reported rather than acted on: the plan is a cap, not a
-    commitment. The lazy pool backs blocks as requests use them, and giving
-    back capacity an idle pool never needed is the regression the lazy
-    allocation exists to avoid.
+    asks for, the planner reports this and keeps the requested capacity.
     """
     if probe.displaced_bytes <= swap_tolerance_bytes:
         return plan_bytes
@@ -1159,17 +1156,12 @@ class WorkerCachePlanner:
 
         The budget follows ``--gpu-memory-utilization`` against Metal's
         recommended working set, which knows nothing about what else is using
-        the machine, and the pool is allocated lazily, so a plan the machine
-        cannot hold stays invisible until a request writes a block -- by which
-        point it is a swap storm or a jetsam kill mid-generation. Forcing a
-        sample resident here makes the machine answer at load time, where the
+        the machine. Requesting residency can bring the full pool into RAM.
+        Forcing a sample resident before allocation tests for pressure while the
         answer is still cheap to act on, and it costs no RSS because
         ``probe_commit`` drops the sample again.
 
-        Only paging is acted on. Free memory below the plan is reported: the
-        pool backs blocks as requests use them, so an idle pool never needs the
-        capacity the plan allows, and shrinking to whatever happens to be free
-        today would hand back the capacity the lazy allocation exists to keep.
+        Only paging is acted on. Free memory below the plan is reported.
 
         Also returns the room the probe sees for KV cache and pool together
         when it shrank the plan, else None.
@@ -1210,8 +1202,8 @@ class WorkerCachePlanner:
             if plan.kv_budget > probe.available_before:
                 logger.warning(
                     "KV commit probe: the pool (%.2f GB) is larger than this "
-                    "machine's free memory (%.2f GB). An idle pool does not "
-                    "need those blocks; blocks a request writes will page. %s",
+                    "machine's free memory (%.2f GB). Making the full pool "
+                    "resident can cause compression or swapping. %s",
                     plan.kv_budget / 1e9,
                     probe.available_before / 1e9,
                     probe.describe(),
