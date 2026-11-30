@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from huggingface_hub import ResolvedRevision
 from mlx_vlm.speculative.drafters.qwen3_5_mtp.config import Qwen3_5MTPConfig
 from mlx_vlm.speculative.drafters.qwen3_5_mtp.qwen3_5_mtp import (
     Qwen3_5MTPDraftModel,
@@ -389,17 +391,109 @@ def test_is_qwen_mtp_matches_draft_model_type() -> None:
     assert not is_qwen_mtp(None)
 
 
-def test_drafter_source_prefers_split_drafter() -> None:
-    def vllm_config(additional):
-        return SimpleNamespace(
-            additional_config=additional,
-            speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(model="org/target")
-            ),
-        )
-
-    assert drafter_source(vllm_config({})) == "org/target"
-    assert (
-        drafter_source(vllm_config({QWEN_MTP_DRAFTER_KEY: "org/target-MTP-4bit"}))
-        == "org/target-MTP-4bit"
+@pytest.mark.parametrize(
+    ("split", "draft_revision", "use_loaded_target", "expected_revision"),
+    [
+        (False, None, True, None),
+        (False, "target-tag", True, None),
+        (False, None, False, "target-tag"),
+        (False, "draft-tag", True, "draft-tag"),
+        (False, "main", True, "main"),
+        (True, None, True, None),
+        (True, "draft-tag", True, "draft-tag"),
+    ],
+)
+def test_drafter_loads_requested_snapshot(
+    monkeypatch, tmp_path, split, draft_revision, use_loaded_target, expected_revision
+):
+    target = SimpleNamespace(
+        model="org/target", model_weights=None, revision="target-tag", hf_token=None
     )
+    # vLLM resolves the configured draft repository even for an omitted revision.
+    resolved = ResolvedRevision("b" * 40, initial=draft_revision, repo_id=target.model)
+    config = SimpleNamespace(
+        model_config=target,
+        additional_config={QWEN_MTP_DRAFTER_KEY: "org/split"} if split else {},
+        speculative_config=SimpleNamespace(
+            revision=draft_revision,
+            draft_model_config=SimpleNamespace(model=target.model, revision=resolved),
+        ),
+    )
+    loaded = tmp_path / "loaded" if use_loaded_target else None
+    resolve = Mock(return_value=tmp_path / "resolved")
+    monkeypatch.setattr("mlx_vlm.utils.get_model_path", resolve)
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "0")
+
+    source = drafter_source(config, loaded)
+    if use_loaded_target and not split and draft_revision in (None, target.revision):
+        assert source == str(loaded)
+        resolve.assert_not_called()
+    else:
+        assert source == str(tmp_path / "resolved")
+        resolve.assert_called_once_with(
+            "org/split" if split else target.model, revision=expected_revision
+        )
+        selected_revision = resolve.call_args.kwargs["revision"]
+        if split:
+            assert not isinstance(selected_revision, ResolvedRevision)
+        elif draft_revision is not None:
+            assert selected_revision.resolved == resolved.resolved
+
+
+def test_embedded_mtp_completes_the_loaded_hub_snapshot(monkeypatch, tmp_path):
+    commit = "a" * 40
+    folder = tmp_path / "models--org--target" / "snapshots" / commit
+    target = SimpleNamespace(
+        model="org/target", model_weights=None, revision="tag", hf_token=None
+    )
+    config = SimpleNamespace(
+        model_config=target,
+        additional_config={},
+        speculative_config=SimpleNamespace(
+            revision=None,
+            draft_model_config=SimpleNamespace(model=target.model, revision=None),
+        ),
+    )
+    download = Mock(return_value=str(folder))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    assert drafter_source(config, folder) == str(folder)
+    download.assert_called_once_with(
+        target.model,
+        revision=commit,
+        cache_dir=tmp_path,
+        token=None,
+        allow_patterns=["*.safetensors"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "model_type"), [("dflash", "dspark"), ("mtp", "gemma4_assistant")]
+)
+def test_wrong_split_drafter_fails_before_binding(
+    monkeypatch, tmp_path, kind, model_type
+):
+    metadata = (
+        {"model_type": model_type}
+        if kind == "dflash"
+        else SimpleNamespace(model_type=model_type)
+    )
+    drafter = SimpleNamespace(config=metadata, bind=Mock())
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        additional_config={QWEN_MTP_DRAFTER_KEY: str(tmp_path)},
+        speculative_config=SimpleNamespace(
+            revision=None,
+            draft_model_config=SimpleNamespace(model="target", revision=None),
+        ),
+    )
+    monkeypatch.setattr(
+        "mlx_vlm.speculative.drafters.load_drafter", Mock(return_value=(drafter, kind))
+    )
+    runner = SimpleNamespace(
+        vllm_config=config,
+        _model_lifecycle=SimpleNamespace(checkpoint_dir=None),
+        model=None,
+    )
+    with pytest.raises(ValueError, match=f"kind='{kind}', model_type='{model_type}'"):
+        QwenMTPProposer.build(runner)
+    drafter.bind.assert_not_called()

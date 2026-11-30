@@ -307,6 +307,7 @@ class TestModelLifecycle:
             selected_loader.assert_called_once_with(
                 Path("cached-model"), lazy=backend == "offload"
             )
+            assert lifecycle.checkpoint_dir == Path("cached-model")
         if backend == "offload":
             install_experts.assert_called_once_with(
                 model, "cached-model", revision, 4096

@@ -80,6 +80,14 @@ The proposer loads the target checkpoint's `mtp.*` weights before KV profiling
 and shares the target embedding and output head. For a conversion with the
 MTP weights in a separate checkpoint, also pass
 `--additional-config '{"qwen_mtp_drafter":"/path/to/matching-split-drafter"}'`.
+Embedded MTP uses the loaded target snapshot by default. Completing a Hub
+snapshot can fetch additional safetensors shards at that commit, including
+shards unused for text generation. A split drafter must declare
+`model_type=qwen3_5_mtp`. With a local target, `revision` in
+`--speculative-config` can select a split Hub revision. With a Hub target,
+vLLM can also use that revision to look up the target's draft configuration.
+For a tag that exists only in the split repository, pass its pinned local
+snapshot path in `qwen_mtp_drafter` and omit the speculative revision.
 
 Each active drafter cache grows outside the scheduler's target KV pool. Its
 payload per cached token is `2 × MTP layers × KV heads × head dimension × bytes per element`.

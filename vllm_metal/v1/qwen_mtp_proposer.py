@@ -29,6 +29,7 @@ the drafter starts at the first available target row.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -36,6 +37,7 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
+from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.proposer import NoOwnKVProposer
 
 if TYPE_CHECKING:
@@ -66,14 +68,58 @@ def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
     return model_type == QWEN_MTP_DRAFT_MODEL_TYPE
 
 
-def drafter_source(vllm_config: VllmConfig) -> str:
-    """The split drafter from additional_config, else the target checkpoint."""
-    additional = vllm_config.additional_config
-    if isinstance(additional, dict) and QWEN_MTP_DRAFTER_KEY in additional:
-        return str(additional[QWEN_MTP_DRAFTER_KEY])
+def _embedded_snapshot(source: str, directory: Path, token: str | bool | None) -> str:
+    """Keep MLX-LM's loaded commit when its text-only file filters omit MTP shards."""
+    if (
+        Path(source).exists()
+        or directory.parent.name != "snapshots"
+        or not directory.parent.parent.name.startswith("models--")
+    ):
+        return str(directory)
+
+    from huggingface_hub import snapshot_download
+    from transformers.utils.hub import extract_commit_hash
+
+    commit = extract_commit_hash(str(directory / "config.json"), None)
+    if commit is None:
+        return str(directory)
+    return str(
+        snapshot_download(
+            source,
+            revision=commit,
+            cache_dir=directory.parents[2],
+            token=token,
+            allow_patterns=["*.safetensors"],
+        )
+    )
+
+
+def drafter_source(vllm_config: VllmConfig, target_dir: Path | None = None) -> str:
+    """Resolve the draft revision, reusing the loaded snapshot for embedded MTP."""
+    from mlx_vlm.utils import get_model_path
+
     spec = vllm_config.speculative_config
     assert spec is not None and spec.draft_model_config is not None
-    return str(spec.draft_model_config.model)
+    draft = spec.draft_model_config
+    target = vllm_config.model_config
+    source = draft.model
+    revision = draft.revision
+    additional = vllm_config.additional_config
+    if isinstance(additional, dict) and QWEN_MTP_DRAFTER_KEY in additional:
+        source = additional[QWEN_MTP_DRAFTER_KEY]
+        if source != draft.model:
+            # A commit resolved for the configured model belongs to that repository.
+            revision = spec.revision
+    elif source in (target.model, target.model_weights) and spec.revision in (
+        None,
+        target.revision,
+    ):
+        # The draft ModelConfig can resolve "main" even when no revision was requested.
+        revision = target.revision
+        if target_dir is not None:
+            return _embedded_snapshot(source, target_dir, target.hf_token)
+    path = get_model_download_path(source, revision=revision)
+    return str(get_model_path(path, revision=revision))
 
 
 @dataclass
@@ -107,8 +153,21 @@ class QwenMTPProposer(NoOwnKVProposer):
             validate_drafter_compatibility,
         )
 
-        source = drafter_source(runner.vllm_config)
+        source = drafter_source(
+            runner.vllm_config, runner._model_lifecycle.checkpoint_dir
+        )
         drafter, kind = load_drafter(source, kind="mtp")
+        config = drafter.config
+        model_type = (
+            config.get("model_type")
+            if isinstance(config, dict)
+            else getattr(config, "model_type", None)
+        )
+        if kind != "mtp" or model_type != QWEN_MTP_DRAFT_MODEL_TYPE:
+            raise ValueError(
+                f"Qwen MTP requires a {QWEN_MTP_DRAFT_MODEL_TYPE!r} drafter. "
+                f"Loaded {source!r} with kind={kind!r}, model_type={model_type!r}."
+            )
         validate_drafter_compatibility(runner.model, drafter, kind)
         drafter.bind(runner.model)
         logger.info(
