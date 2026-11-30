@@ -215,6 +215,7 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     monkeypatch.setattr(probe, "_measure", lambda fn, *a, **kw: (fn(*a, **kw), 2.0))
     worker = probe.HybridVerifyProbe()
     worker.model_runner = runner
+    original_propose = runner._drafter.propose
     worker.start_hybrid_verify_trace()
     with pytest.raises(ValueError, match="already active"):
         worker.start_hybrid_verify_trace()
@@ -223,6 +224,7 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     observed = worker.finish_hybrid_verify_trace()
     assert runner._sample_paged_batch is sample
     assert runner._spec_decode_controller.verify_greedy is verify
+    assert runner._drafter.propose is original_propose
     result = summarize_steps(observed["steps"])
     step = observed["steps"][0]
     assert (step["prefill_tokens"], step["draft_widths"], step["accepted"]) == (
@@ -293,7 +295,9 @@ def test_hybrid_serving_measures_cold_work_after_warmup(monkeypatch, tmp_path):
         bench, "http_generate", lambda *a, **k: [{"tokens": [1, 2]}] * 2
     )
     times = iter([9.0, 11.0])
-    monkeypatch.setattr(bench.time, "perf_counter", lambda: next(times))
+    monkeypatch.setattr(bench, "perf_counter", lambda: next(times))
+    submitted = iter((2, 6))
+    monkeypatch.setattr(bench, "_rpc", lambda *args: next(submitted))
     row = bench.measure(
         "http://test/v1",
         "test",
@@ -305,6 +309,7 @@ def test_hybrid_serving_measures_cold_work_after_warmup(monkeypatch, tmp_path):
         "target-sync",
     )
     assert (row["new_q"], row["prefix_hits"], row["output_tokens_s"]) == (6, 0, 2)
+    assert row["deferred_decode_steps"] == 4
     assert row["mean_ttft_ms"] == pytest.approx(250)
     assert row["mean_tpot_ms"] == pytest.approx(20)
 
@@ -325,3 +330,83 @@ def test_hybrid_clients_send_single_prompts_concurrently(monkeypatch):
     monkeypatch.setattr(bench, "http_generate", complete)
     outputs = bench.serve_requests("local", "qwen", prompts, 2, 4)
     assert [row["tokens"] for row in outputs] == [[0], [1], [2], [3]]
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "changed_arm", "passes"),
+    [
+        (1, "target-async", False),
+        (4, "target-async", True),
+        (1, "mtp-sync", False),
+        (4, "mtp-sync", True),
+    ],
+)
+def test_hybrid_regression_gates_serial_controls_and_reports_batch_drift(
+    concurrency, changed_arm, passes
+):
+    from tools.benchmark.hybrid_verify import ARMS, compare_runs
+
+    output = {"tokens": [1, 1], "text": "ok"}
+    runs = []
+    for arm in ARMS:
+        batches = {}
+        for n in (1, 4):
+            cov = {
+                "full": 1,
+                "partial": 1,
+                "first_reject": 0,
+                "max_verify_requests": n,
+                "mixed_verify_steps": n == 4,
+            }
+            batches[n] = {
+                "outputs": [deepcopy(output)],
+                "scored": [deepcopy(output)],
+                "trace": {"coverage": cov},
+                "mean_ttft_ms": 10,
+                "mean_tpot_ms": 6,
+                "output_tokens_s": 4,
+                "accepted_tokens": 2,
+            }
+        runs.append({"arm": arm, "batches": batches})
+    repeat = deepcopy(runs[2])
+    for batch in repeat["batches"].values():
+        del batch["trace"], batch["scored"]
+        batch.update(mean_tpot_ms=7, accepted_tokens=3)
+    runs.append(repeat)
+    changed = next(r for r in runs if r["arm"] == changed_arm)
+    changed["batches"][concurrency]["outputs"][0]["tokens"][-1] = 0
+    if changed_arm == "mtp-sync":
+        repeat["batches"][concurrency]["outputs"][0]["tokens"][-1] = 0
+    report = compare_runs(runs, 2)
+    assert report["passed"] is passes
+    comp = report["comparisons"][concurrency]
+    pair = (
+        comp["untraced_exact_vs_sync"][changed_arm]
+        if changed_arm == "target-async"
+        else comp["traced_vs_untraced"][changed_arm]
+    )
+    assert pair["results"][0]["first_divergence"] == 1
+    drift = report["drift"][-1]
+    assert (
+        drift["delta_from_first"]["mean_tpot_ms"]
+        == drift["delta_from_first"]["accepted_tokens"]
+        == 1
+    )
+    assert (drift["concurrency"], drift["run"]) == (4, 4)
+
+
+def test_hybrid_batched_coverage_needs_simultaneous_prefill_and_verify():
+    from tools.benchmark.hybrid_verify import coverage_reached
+
+    coverage = {
+        "full": 4,
+        "partial": 1,
+        "first_reject": 0,
+        "max_verify_requests": 4,
+        "mixed_verify_steps": 0,
+    }
+    assert not coverage_reached(coverage, 4)
+    coverage["mixed_verify_steps"] = 2
+    assert coverage_reached(coverage, 4)
+    coverage["max_verify_requests"] = 3
+    assert not coverage_reached(coverage, 4)

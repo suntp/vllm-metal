@@ -6,14 +6,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import time
+import platform
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 
 from prometheus_client.parser import text_string_to_metric_families
 
 from tools.attention_bench_utils import package_versions
 from tools.benchmark.dspark_serving_benchmark import (
+    machine_state,
     request,
     settled_metrics,
     write_json,
@@ -21,6 +24,7 @@ from tools.benchmark.dspark_serving_benchmark import (
 from tools.check_parity import http_generate, serving
 from tools.continuation_audit import token_ids
 from tools.parity_utils import parity_report
+from vllm_metal import envs
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 
 ARMS = ("target-async", "target-sync", "mtp-sync")
@@ -54,8 +58,14 @@ def summarize_steps(steps):
             group = "mixed_prefill_decode" if step["prefill_requests"] else "decode"
         else:
             group = "prefill"
-        sums = groups.setdefault(group, dict(steps=0, **dict.fromkeys(PHASES, 0.0)))
+        sums = groups.setdefault(
+            group,
+            dict(
+                steps=0, forward_to_sample_return_ms=0.0, **dict.fromkeys(PHASES, 0.0)
+            ),
+        )
         sums["steps"] += 1
+        sums["forward_to_sample_return_ms"] += step["forward_to_sample_return_ms"]
         for phase in PHASES:
             sums[phase] += step[phase]
         coverage["max_verify_requests"] = max(
@@ -133,9 +143,11 @@ def measure(url, model, inputs, batch, output_tokens, directory, completed, arm)
     before = directory / "before.prom"
     after = directory / "after.prom"
     a = settled_metrics(base, completed, before, arm=label)
-    start = time.perf_counter()
+    deferred = _rpc(base, "hybrid_verify_deferred_steps")
+    start = perf_counter()
     outputs = serve_requests(url, model, inputs, output_tokens, batch)
-    elapsed = time.perf_counter() - start
+    elapsed = perf_counter() - start
+    deferred = _rpc(base, "hybrid_verify_deferred_steps") - deferred
     b = settled_metrics(base, completed + len(inputs), after, arm=label)
     x, y = _counters(before), _counters(after)
     delta = {k: y[k] - v for k, v in x.items()}
@@ -165,6 +177,7 @@ def measure(url, model, inputs, batch, output_tokens, directory, completed, arm)
         "output_tokens_s": generated / elapsed,
         "mean_ttft_ms": mean_ms("vllm:time_to_first_token_seconds"),
         "mean_tpot_ms": mean_ms("vllm:request_time_per_output_token_seconds"),
+        "deferred_decode_steps": deferred,
         "new_q": new_q,
         "prefix_hits": delta["local_cache_hit"],
         **stats,
@@ -212,19 +225,30 @@ def run_arm(args, inputs, arm, directory, trace):
             config["prefix_caching"],
         ) != (arm == "target-async", mtp, False):
             raise ValueError(f"Unexpected engine configuration: {config}")
-        serve_requests(url, args.model, inputs[:4], min(8, args.output_tokens), 4)
-        completed = 4
+        completed = 0
         for batch in (1, 4):
             dest = directory / f"b{batch}"
             dest.mkdir()
+            start = perf_counter()
+            warm = serve_requests(url, args.model, inputs, args.output_tokens, batch)
+            warm_seconds = perf_counter() - start
+            if any(len(row["tokens"]) != args.output_tokens for row in warm):
+                raise ValueError("Incomplete warmup completion")
+            completed += len(inputs)
             result = measure(
                 url, args.model, inputs, batch, args.output_tokens, dest, completed, arm
             )
             completed += len(inputs)
+            result["warmup_s"] = warm_seconds
             write_json(dest / "serving.json", result)
             reports[batch] = result
         if trace:
             for batch in (1, 4):
+                dest = directory / f"b{batch}"
+                label = "mtp" if mtp else "target"
+                before = settled_metrics(
+                    base, completed, dest / "trace-before.prom", arm=label
+                )
                 _rpc(base, "start_hybrid_verify_trace")
                 try:
                     outputs = serve_requests(
@@ -232,8 +256,13 @@ def run_arm(args, inputs, arm, directory, trace):
                     )
                 finally:
                     observed = _rpc(base, "finish_hybrid_verify_trace")
-                dest = directory / f"b{batch}"
+                completed += len(inputs)
+                after = settled_metrics(
+                    base, completed, dest / "trace-after.prom", arm=label
+                )
                 write_json(dest / "trace.json", observed)
+                if after["preemptions"] != before["preemptions"]:
+                    raise ValueError("Diagnostic traffic was preempted")
                 scored = traced_outputs(inputs, outputs, observed["requests"])
                 if any(len(out["tokens"]) != args.output_tokens for out in scored):
                     raise ValueError("Incomplete diagnostic completion")
@@ -280,11 +309,30 @@ def main():
         parser.error(
             "all three arms, positive draft width, at least two output tokens and a positive chunk budget are required"
         )
+    root = Path(__file__).resolve().parents[2]
+    commit = subprocess.check_output(
+        ["git", "-C", root, "rev-parse", "HEAD"], text=True
+    ).strip()
+    dirty = bool(subprocess.check_output(["git", "-C", root, "status", "--porcelain"]))
+    # Only record known performance switches. Core VLLM_* can include API credentials.
+    switches = set(envs.environment_variables) | {
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        "VLLM_WORKER_MULTIPROC_METHOD",
+        "VLLM_USE_RUST_FRONTEND",
+        "MLX_MAX_OPS_PER_BUFFER",
+        "MLX_MAX_MB_PER_BUFFER",
+    }
     args.output_dir.mkdir(parents=True, exist_ok=False)
     write_json(args.output_dir / "inputs.json", inputs)
     write_json(
         args.output_dir / "config.json",
         {
+            "platform": platform.platform(),
+            "git_commit": commit,
+            "git_dirty": dirty,
+            "environment_overrides": {
+                k: os.environ[k] for k in sorted(switches) if k in os.environ
+            },
             "model": args.model,
             "draft_model": args.draft_model,
             "draft_tokens": args.draft_tokens,
@@ -298,30 +346,50 @@ def main():
             ),
         },
     )
-    first, comparisons = {}, {}
+    runs = []
+    first = {}
     for i, arm in enumerate(args.order):
         directory = args.output_dir / f"{i + 1:02d}-{arm}"
         directory.mkdir()
+        before = machine_state()
         run = run_arm(
             args, inputs, arm, directory, arm != "target-async" and arm not in first
         )
+        run["machine_before"] = before
+        run["machine_after"] = machine_state()
+        runs.append(run)
         first.setdefault(arm, run)
         write_json(directory / "run.json", run)
+    summary = compare_runs(runs, args.output_tokens)
+    write_json(args.output_dir / "summary.json", summary)
+    return 0 if summary["passed"] else 1
+
+
+def coverage_reached(coverage, batch):
+    return (
+        coverage["full"] > 0
+        and coverage["partial"] + coverage["first_reject"] > 0
+        and coverage["max_verify_requests"] == batch
+        and (batch == 1 or coverage["mixed_verify_steps"] > 0)
+    )
+
+
+def compare_runs(runs, max_tokens):
+    first = {}
+    for run in runs:
+        first.setdefault(run["arm"], run)
     ok = True
+    comparisons = {}
+    drift = []
     for batch in (1, 4):
         target = first["target-sync"]["batches"][batch]
         mtp = first["mtp-sync"]["batches"][batch]
         coverage = mtp["trace"]["coverage"]
-        reached = (
-            coverage["full"] > 0
-            and coverage["partial"] + coverage["first_reject"] > 0
-            and coverage["max_verify_requests"] == batch
-            and (batch == 1 or coverage["mixed_verify_steps"] > 0)
-        )
+        reached = coverage_reached(coverage, batch)
         parity = parity_report(
             target["scored"],
             mtp["scored"],
-            max_tokens=args.output_tokens,
+            max_tokens=max_tokens,
             top_k=5,
             labels=("target-sync", "mtp-sync"),
         )
@@ -333,21 +401,67 @@ def main():
             exact[name] = parity_report(
                 target["outputs"],
                 other["outputs"],
-                max_tokens=args.output_tokens,
+                max_tokens=max_tokens,
                 labels=("target-sync", name),
             )
+        trace_exact = {
+            name: parity_report(
+                run["outputs"],
+                run["scored"],
+                max_tokens=max_tokens,
+                labels=("untraced", "traced"),
+            )
+            for name, run in (("target-sync", target), ("mtp-sync", mtp))
+        }
+        for index, run in enumerate(runs, 1):
+            arm = run["arm"]
+            if run is first[arm]:
+                continue
+            base = first[arm]["batches"][batch]
+            repeat = run["batches"][batch]
+            tokens = parity_report(
+                base["outputs"],
+                repeat["outputs"],
+                max_tokens=max_tokens,
+                labels=("first", "repeat"),
+            )
+            drift.append(
+                {
+                    "run": index,
+                    "arm": arm,
+                    "concurrency": batch,
+                    "tokens": tokens,
+                    "delta_from_first": {
+                        key: repeat[key] - base[key]
+                        for key in (
+                            "mean_ttft_ms",
+                            "mean_tpot_ms",
+                            "output_tokens_s",
+                            "accepted_tokens",
+                        )
+                    },
+                }
+            )
+            if batch == 1:
+                ok &= tokens["passed"]
         comparisons[batch] = {
             "observed_route": reached,
             "coverage": coverage,
             "diagnostic_top5": parity,
             "untraced_exact_vs_sync": exact,
+            "traced_vs_untraced": trace_exact,
         }
         ok &= reached and parity["passed"]
-    write_json(
-        args.output_dir / "summary.json",
-        {"diagnostic_passed": ok, "comparisons": comparisons, "order": args.order},
-    )
-    return 0 if ok else 1
+        if batch == 1:
+            ok &= exact["target-async"]["passed"] and all(
+                report["passed"] for report in trace_exact.values()
+            )
+    return {
+        "passed": ok,
+        "comparisons": comparisons,
+        "drift": drift,
+        "order": [r["arm"] for r in runs],
+    }
 
 
 if __name__ == "__main__":

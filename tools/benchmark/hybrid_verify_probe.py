@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from contextlib import ExitStack
+from pathlib import Path
 from time import perf_counter_ns
 from unittest.mock import patch
 
@@ -12,6 +14,8 @@ import numpy as np
 
 from tools.continuation_audit import score_token
 from tools.speculative_parity import emitted_target_rows
+from vllm_metal import envs
+from vllm_metal.metal import get_ops
 from vllm_metal.v1 import model_runner
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
 
@@ -30,7 +34,13 @@ class HybridVerifyProbe:
 
     def hybrid_verify_config(self):
         runner = self.model_runner
+        native = Path(get_ops().__file__)
         return {
+            "device": mx.device_info(),
+            "native_path": str(native),
+            "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
+            "executor": runner.vllm_config.parallel_config.distributed_executor_backend,
+            "decode_pipeline_enabled": envs.VLLM_METAL_DECODE_PIPELINE,
             "async_scheduling": runner.use_async_scheduling,
             "qwen_mtp": isinstance(runner._drafter, QwenMTPProposer),
             "max_model_len": runner.model_config.max_model_len,
@@ -39,6 +49,10 @@ class HybridVerifyProbe:
             "block_size": runner.cache_config.block_size,
         }
 
+    def hybrid_verify_deferred_steps(self):
+        # The serial advances only after a real DecodePipeline.submit().
+        return self.model_runner._decode_pipeline._pending_serial
+
     def start_hybrid_verify_trace(self):
         if self.model_runner.use_async_scheduling:
             raise ValueError("Step tracing requires synchronous scheduling")
@@ -46,12 +60,15 @@ class HybridVerifyProbe:
             raise ValueError("A hybrid verify trace is already active")
         runner = self.model_runner
         steps, requests = [], {}
+        forward_start = 0
         start_forward = runner._start_paged_forward
         sample = runner._sample_paged_batch
         verify = runner._spec_decode_controller.verify_greedy
         rollback = model_runner.apply_spec_decode_acceptance
 
         def forward(*args, **kwargs):
+            nonlocal forward_start
+            forward_start = perf_counter_ns()
             result, ms = _measure(start_forward, *args, **kwargs)
             state = runner._execute_model_state
             widths = [len(s.draft_token_ids) for s in state.decode_segments]
@@ -81,6 +98,9 @@ class HybridVerifyProbe:
                 }
             lengths = {rid: len(req.token_ids) for rid, req in state.decode_reqs}
             result = sample(*args, **kwargs)
+            steps[-1]["forward_to_sample_return_ms"] = (
+                perf_counter_ns() - forward_start
+            ) / 1e6
             # Scoring is outside every phase timer. Asking the HTTP API for
             # logprobs here would disable speculation on these requests.
             for rid, row, token, _, _ in emitted_target_rows(runner, state, lengths):
