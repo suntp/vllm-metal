@@ -163,3 +163,165 @@ def test_restore_prompt_uses_generated_history_and_leaves_one_uncached_token():
 def test_restore_prompt_rejects_incomplete_producer():
     with pytest.raises(ValueError, match="enough tokens"):
         build_restore_prompt([1] * 318, [2, 3], 320)
+
+
+def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch):
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from tools.benchmark import hybrid_verify_probe as probe
+    from tools.benchmark.hybrid_verify import summarize_steps
+    from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
+
+    # The second proposal is rejected. The prefill is intermediate and
+    # contributes 11 forward rows but no emitted token or acceptance row.
+    req = SimpleNamespace(token_ids=[0])
+    segment = SimpleNamespace(draft_token_ids=(2, 0), start_row=0, num_query_tokens=3)
+    state = SimpleNamespace(
+        decode_reqs=[("r", req)],
+        decode_segments=[segment],
+        prefill_reqs=[SimpleNamespace(req_id="p", token_ids=[5] * 11)],
+        batch=SimpleNamespace(
+            paged_prefill_entries=[SimpleNamespace(result_mode="intermediate")]
+        ),
+        scheduler_output=SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="r", prompt_token_ids=[0])]
+        ),
+        logits=mx.array([[[0, 0, 9, 0, 0, 0], [0, 9, 0, 0, 0, 0], [9, 0, 0, 0, 0, 0]]]),
+    )
+    verify = Mock(return_value=[[2, 1]])
+    runner = SimpleNamespace(
+        use_async_scheduling=False,
+        _drafter=Mock(spec=QwenMTPProposer),
+        _spec_decode_controller=SimpleNamespace(verify_greedy=verify),
+        _start_paged_forward=Mock(),
+        _execute_model_state=state,
+    )
+
+    def sample():
+        (ids,) = runner._spec_decode_controller.verify_greedy(
+            None, state.decode_reqs, state.decode_segments
+        )
+        req.token_ids.extend(ids)
+        probe.model_runner.apply_spec_decode_acceptance(None, None, [len(ids)])
+        runner._drafter.propose(None)
+        return "sampled"
+
+    runner._sample_paged_batch = sample
+    monkeypatch.setattr(
+        probe.model_runner, "apply_spec_decode_acceptance", Mock(return_value=True)
+    )
+    monkeypatch.setattr(probe, "_measure", lambda fn, *a, **kw: (fn(*a, **kw), 2.0))
+    worker = probe.HybridVerifyProbe()
+    worker.model_runner = runner
+    worker.start_hybrid_verify_trace()
+    with pytest.raises(ValueError, match="already active"):
+        worker.start_hybrid_verify_trace()
+    runner._start_paged_forward()
+    assert runner._sample_paged_batch() == "sampled"
+    observed = worker.finish_hybrid_verify_trace()
+    assert runner._sample_paged_batch is sample
+    assert runner._spec_decode_controller.verify_greedy is verify
+    result = summarize_steps(observed["steps"])
+    step = observed["steps"][0]
+    assert (step["prefill_tokens"], step["draft_widths"], step["accepted"]) == (
+        11,
+        [2],
+        [1],
+    )
+    assert result["coverage"]["partial"] == result["coverage"]["rescan_steps"] == 1
+    group = result["totals_by_step_type"]["mixed_prefill_verify"]
+    assert [
+        group[k]
+        for k in ("target_forward_ms", "verify_tokens_ms", "rollback_ms", "propose_ms")
+    ] == [2.0] * 4
+    (request,) = observed["requests"]
+    assert request["tokens"] == [2, 1]
+    assert [row[0]["id"] for row in request["top_logprobs"]] == [2, 1]
+
+
+def test_hybrid_trace_rejects_rescan_of_a_fully_accepted_step():
+    from tools.benchmark.hybrid_verify import summarize_steps
+
+    with pytest.raises(ValueError, match="rescan"):
+        summarize_steps(
+            [{"draft_widths": [0, 3, 1], "accepted": [3, 1], "rescanned": True}]
+        )
+
+
+def test_hybrid_trace_joins_worker_rows_to_http_tokens_by_prompt():
+    from tools.benchmark.hybrid_verify import traced_outputs
+
+    inputs = [{"input_ids": [1]}, {"input_ids": [2]}]
+    outputs = [{"tokens": [7]}, {"tokens": [8]}]
+    rows = [
+        {"input_ids": [2], "tokens": [8], "top_logprobs": [["b"]]},
+        {"input_ids": [1], "tokens": [7], "top_logprobs": [["a"]]},
+    ]
+    assert [o["top_logprobs"] for o in traced_outputs(inputs, outputs, rows)] == [
+        [["a"]],
+        [["b"]],
+    ]
+    rows[1]["tokens"] = [8]
+    with pytest.raises(ValueError, match="completion tokens"):
+        traced_outputs(inputs, outputs, rows)
+
+
+def test_hybrid_serving_measures_cold_work_after_warmup(monkeypatch, tmp_path):
+    from tools.benchmark import hybrid_verify as bench
+
+    def snapshot(base, completed, path, *, arm):
+        # One warmup was already reported before the two measured completions.
+        values = {
+            "time_to_first_token_seconds_sum": 10 + completed * 0.25,
+            "time_to_first_token_seconds_count": completed,
+            "request_time_per_output_token_seconds_sum": 7 + completed * 0.02,
+            "request_time_per_output_token_seconds_count": completed,
+            "generation_tokens_total": completed * 2,
+            'prompt_tokens_by_source_total{source="local_compute"}': completed * 3,
+            'prompt_tokens_by_source_total{source="local_cache_hit"}': 0,
+            'prompt_tokens_by_source_total{source="external_kv_transfer"}': 0,
+        }
+        path.write_text(
+            "".join(f"vllm:{name} {value}\n" for name, value in values.items())
+        )
+        return {"preemptions": 0, "draft_tokens": 0}
+
+    monkeypatch.setattr(bench, "settled_metrics", snapshot)
+    monkeypatch.setattr(
+        bench, "http_generate", lambda *a, **k: [{"tokens": [1, 2]}] * 2
+    )
+    times = iter([9.0, 11.0])
+    monkeypatch.setattr(bench.time, "perf_counter", lambda: next(times))
+    row = bench.measure(
+        "http://test/v1",
+        "test",
+        [{"input_ids": [1, 2, 3]}] * 2,
+        1,
+        2,
+        tmp_path,
+        1,
+        "target-sync",
+    )
+    assert (row["new_q"], row["prefix_hits"], row["output_tokens_s"]) == (6, 0, 2)
+    assert row["mean_ttft_ms"] == pytest.approx(250)
+    assert row["mean_tpot_ms"] == pytest.approx(20)
+
+
+def test_hybrid_clients_send_single_prompts_concurrently(monkeypatch):
+    from threading import Barrier
+
+    from tools.benchmark import hybrid_verify as bench
+
+    together = Barrier(4, timeout=5)
+    prompts = [{"input_ids": [i]} for i in range(4)]
+
+    def complete(url, model, batch, limit):
+        (prompt,) = batch
+        together.wait()
+        return [{"tokens": prompt["input_ids"]}]
+
+    monkeypatch.setattr(bench, "http_generate", complete)
+    outputs = bench.serve_requests("local", "qwen", prompts, 2, 4)
+    assert [row["tokens"] for row in outputs] == [[0], [1], [2], [3]]

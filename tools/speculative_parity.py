@@ -27,13 +27,46 @@ from vllm_metal.config import (
 )
 
 
+def emitted_target_rows(runner, state, lengths):
+    """Yield actual target rows for committed tokens after sampling a paged batch."""
+    from tools.continuation_audit import decision_kinds
+
+    for (req_id, req), segment in zip(
+        state.decode_reqs, state.decode_segments, strict=True
+    ):
+        emitted = req.token_ids[lengths[req_id] :]
+        kinds = decision_kinds(list(segment.draft_token_ids), emitted)
+        for i, (token, kind) in enumerate(zip(emitted, kinds, strict=True)):
+            yield (
+                req_id,
+                state.logits[0, segment.start_row + i],
+                token,
+                kind,
+                segment.num_query_tokens,
+            )
+
+    for i, (prefill, entry) in enumerate(
+        zip(state.prefill_reqs, state.batch.paged_prefill_entries, strict=True)
+    ):
+        if entry.result_mode != "intermediate":
+            row = state.logits_cu_seqlens[len(state.decode_segments) + i + 1] - 1
+            token = runner._request_states[prefill.req_id].token_ids[-1]
+            yield (
+                prefill.req_id,
+                state.logits[0, row],
+                token,
+                "prefill",
+                len(prefill.token_ids),
+            )
+
+
 def run_engine(args):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     import mlx.core as mx
     import numpy as np
     from vllm import LLM, SamplingParams
 
-    from tools.continuation_audit import decision_kinds, score_token
+    from tools.continuation_audit import score_token
 
     reference = json.loads((args.output_dir / "native.json").read_text())
     spec = (
@@ -105,33 +138,11 @@ def run_engine(args):
         for (req_id, req), segment in zip(
             state.decode_reqs, state.decode_segments, strict=True
         ):
-            count = len(req.token_ids) - lengths[req_id]
             if segment.draft_token_ids:
                 stats["drafted"] += len(segment.draft_token_ids)
-                stats["accepted"] += count - 1
-            emitted = req.token_ids[lengths[req_id] :]
-            kinds = decision_kinds(list(segment.draft_token_ids), emitted)
-            for i, (token, kind) in enumerate(zip(emitted, kinds, strict=True)):
-                record(
-                    req_id,
-                    state.logits[0, segment.start_row + i],
-                    token,
-                    kind,
-                    segment.num_query_tokens,
-                )
-        for i, (prefill, entry) in enumerate(
-            zip(state.prefill_reqs, state.batch.paged_prefill_entries, strict=True)
-        ):
-            if entry.result_mode != "intermediate":
-                row = state.logits_cu_seqlens[len(state.decode_segments) + i + 1] - 1
-                token = runner._request_states[prefill.req_id].token_ids[-1]
-                record(
-                    prefill.req_id,
-                    state.logits[0, row],
-                    token,
-                    "prefill",
-                    len(prefill.token_ids),
-                )
+                stats["accepted"] += len(req.token_ids) - lengths[req_id] - 1
+        for row in emitted_target_rows(runner, state, lengths):
+            record(*row)
         return result
 
     runner._sample_paged_batch = observe

@@ -76,6 +76,35 @@ dflash --model ...` instead, retaining the other draft options. The draft-forwar
 and paged-cache diagnostics remain separate because they test different contracts.
 Measure speed separately with the [DSpark serving benchmark](https://github.com/vllm-project/vllm-metal/blob/main/tools/benchmark/dspark_serving_benchmark.py).
 
+### Qwen hybrid verify profiling
+
+For Qwen hybrid verify timing, run the loopback HTTP diagnostic from the source
+checkout. Supply at least four distinct tokenized prompts in a JSON array of
+`{"input_ids": [...]}` objects. Use natural inputs of at least 2,048 tokens per
+request for serving measurements. The output directory must be new.
+
+```bash
+python -m tools.benchmark.hybrid_verify --model /path/to/target \
+  --draft-model /path/to/split-drafter --inputs prompts.json --output-dir run-27b
+```
+
+The three fresh servers run target-only with async scheduling, target-only with
+sync scheduling, and synchronous MTP. Each serves the same greedy requests at
+client concurrency 1 and 4 with prefix caching off. Each client sends a single prompt. The uninstrumented runs record
+complete output IDs, cold prompt tokens, acceptance, TTFT, TPOT and throughput.
+Supply `--order target-async target-sync mtp-sync mtp-sync target-sync target-async`
+to interleave repetitions and compare same-policy drift.
+
+A separate pass on each synchronous server records actual target top-five rows
+without requesting API logprobs. The report checks mutual top-five parity at
+the first divergence, mixed prefill/verify steps, full acceptance and rescan
+coverage. Phase times include host work and synchronized MLX execution. Target
+forward covers the entire packed batch, including any prefill rows. Sampling
+and rank collection run outside its timer. Use the uninstrumented pass for
+serving performance. Exit status follows the traced parity and coverage checks.
+The report also lists exact matches and first divergences in the uninstrumented
+runs. The profile is installed only on these loopback workers.
+
 ## Scheduled and requested CI
 
 Parity runs daily at 07:17 UTC on `main`. Users with repository write access can also comment `/ci parity` on an open PR once the workflow is on the default branch.
