@@ -39,6 +39,10 @@ RDMA device, as described in [group bootstrap](distributed.md#tensor-parallel-gr
 Use the current interface mapping on each machine; do not infer RDMA devices
 from IP addresses.
 
+MPS TP2 currently invokes MRv2 sampling on both workers. A request without an
+explicit seed can receive different worker-local seeds if their RNG states
+differ. Use greedy decoding while qualifying this experimental MPS path.
+
 The device communicator supports all_reduce, all_gather and gather, sharing
 the rank-bound MLX/JACCL bootstrap. Inbound device storage is shared after MPS
 producer synchronization. The source tensor and imported MLX array stay alive

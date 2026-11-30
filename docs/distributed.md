@@ -239,8 +239,9 @@ vllm serve /path/to/local/Qwen3-BF16 \
 
 The addresses and device names illustrate one cable; substitute the verified
 mapping for your machines. Set `VLLM_METAL_BACKEND=mlx` in the head, worker and API environments for
-the MLX path. Set `temperature=0` in a completion request for greedy decoding,
-or use a positive temperature with the normal sampling controls.
+the MLX path. MLX supports greedy and ordinary random sampling. See the
+[MPS sampling limitations](pytorch-mps.md#tensor-parallelism) before using
+the MPS example with random sampling.
 
 ### Tensor-parallel group bootstrap
 
