@@ -72,6 +72,7 @@ def test_mps_worker_checks_artifacts_before_binding_group_and_runner(
 
     communicator = _communicator()
     tp = TensorParallelGroup(_ControlGroup(), 0, 2, (2, 5))
+    monkeypatch.setenv("PYTORCH_MPS_LOW_WATERMARK_RATIO", "1.0")
     monkeypatch.setitem(
         sys.modules,
         "vllm_metal.pytorch_backend.rotary",

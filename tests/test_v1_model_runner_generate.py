@@ -5546,11 +5546,13 @@ def test_tp_sampling_lifecycle_and_collective_order(
     def new_request(req_id, tokens, seed):
         req = factory._make_new_request(req_id)
         req.prompt_token_ids = tokens
+        req.prefill_token_ids = list(tokens)
         req.sampling_params = SamplingParams(
             temperature=temperature,
             seed=seed,
-            logprobs=2 if not native else None,
-            repetition_penalty=1.05 if not native else 1.0,
+            logprobs=2 if temperature else None,
+            repetition_penalty=1.05 if temperature else 1.0,
+            allowed_token_ids=[6, 7] if native and temperature else None,
         )
         return req
 
@@ -5627,13 +5629,16 @@ def test_tp_sampling_lifecycle_and_collective_order(
         )
     )
     assert sorted(row for row in messages[-1][:, 1].tolist()) == [0, 1]
-    assert out.sampled_token_ids[out.req_id_to_index["a"]] == []
+    assert out.sampled_token_ids[out.req_ids.index("a")] == []
     if before is not None:
         assert torch.equal(before.get_state(), rng_before)
     run(step({"a": 1, "b": 1}, cached=["b", "a"], computed=[2, 3]))
     out = run(step({"a": 1, "b": 1}, cached=["a", "b"], computed=[4, 3]))
-    if not native:
+    if temperature:
         assert out.logprobs is not None
+    if native and temperature:
+        # Both allowed IDs live on the second vocabulary shard.
+        assert all(len(row) == 1 and row[0] in (6, 7) for row in out.sampled_token_ids)
 
     # Preemption preserves the authority RNG. V2 schedulers resume a preempted
     # request through scheduled_new_reqs: NewRequestData.prefill_token_ids is
