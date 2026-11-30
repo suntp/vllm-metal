@@ -556,7 +556,9 @@ class ModelLifecycle:
         # snapshot that is missing a file the loader never asked for.
         self.checkpoint_dir = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy or shard_weights)
+            model, _ = mlx_lm_load_model(
+                compatible_model_name, lazy=lazy or shard_weights
+            )
             self._model_adapter.configure_tensor_parallel(model, tp, provider="mlx-lm")
         return model
 
