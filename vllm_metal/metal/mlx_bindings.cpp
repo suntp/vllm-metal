@@ -7,6 +7,9 @@
 
 #include "metal_device.h"
 #include "ops_internal.h"
+#include <mutex>
+#include <unordered_map>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -63,84 +66,109 @@ static bool nax_hardware_supported() {
       device->supportsFamily(static_cast<MTL::GPUFamily>(hardware::kApple10)));
 }
 
-// Metal permits 32 sets per queue. At bind, include MLX's existing sets and
-// conservatively count plugin attachments across all streams.
-static constexpr size_t kMaxQueueResidencySets = 32;
-static std::atomic<size_t> kv_queue_set_count{0};
+namespace {
+// One stable set per MLX device (MLX exposes one Metal GPU). A command
+// buffer has its own residency list; MLX owns all slots on its command queue.
+using KVRegions = std::unordered_map<MTL::Buffer*, array>;
+struct KVResidencyRegistry {
+  std::mutex mutex;
+  NS::SharedPtr<MTL::ResidencySet> set;
+  std::vector<const KVRegions*> pools;
+  // The set stays alive when empty so its address is stable for encoders.
+  std::atomic<MTL::ResidencySet*> active{nullptr};
+};
+
+KVResidencyRegistry kv_residency;
+
+void add_kv_regions(MTL::ResidencySet* set, const KVRegions& regions) {
+  for (const auto& region : regions) {
+    set->addAllocation(region.first);
+  }
+}
 
 class KVCacheResidency {
  public:
   explicit KVCacheResidency(std::vector<array> regions) {
     if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
-      if (!metal::is_available()) {
+      if (!metal::is_available() ||
+          !metal::device(Device::gpu).residency_sets().enabled()) {
         return;
       }
-      auto& mlx_device = metal::device(Device::gpu);
-      auto* device = mlx_device.mtl_device();
-      if (!mlx_device.residency_sets().enabled()) {
+      for (auto& region : regions) {
+        if (region.nbytes()) {
+          region.eval();
+          auto* buffer = static_cast<MTL::Buffer*>(region.buffer().ptr());
+          regions_.try_emplace(buffer, std::move(region));
+        }
+      }
+      if (regions_.empty()) {
         return;
       }
       auto autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-      auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
-      NS::Error* error = nullptr;
-      set_ = NS::TransferPtr(device->newResidencySet(desc.get(), &error));
-      if (!set_) {
-        creation_error_ = error ? error->localizedDescription()->utf8String()
-                                : "Metal could not create a residency set";
-        return;
-      }
-      regions_ = std::move(regions);
-      for (auto& region : regions_) {
-        region.eval();
-        if (region.nbytes()) {
-          set_->addAllocation(static_cast<MTL::Buffer*>(region.buffer().ptr()));
+      std::lock_guard lock(kv_residency.mutex);
+      auto& set = kv_residency.set;
+      if (!set) {
+        auto desc = NS::TransferPtr(MTL::ResidencySetDescriptor::alloc()->init());
+        NS::Error* error = nullptr;
+        set = NS::TransferPtr(metal::device(Device::gpu).mtl_device()->newResidencySet(
+            desc.get(), &error));
+        if (!set) {
+          creation_error_ = error ? error->localizedDescription()->utf8String()
+                                  : "Metal could not create a residency set";
+          regions_.clear();
+          return;
         }
       }
-      if (set_->allocationCount() == 0) {
-        set_.reset();
-        return;
+      kv_residency.pools.push_back(&regions_);
+      add_kv_regions(set.get(), regions_);
+      set->commit();
+      if (kv_residency.pools.size() == 1) {
+        set->requestResidency();
+        kv_residency.active.store(set.get(), std::memory_order_release);
       }
-      set_->commit();
-      // Paged attention encodes on this stream. A standing request can lapse
-      // between submissions, so also declare the set on its command queue.
-      auto stream = default_stream(Device::gpu);
-      synchronize(stream);
-      auto* command_buffer = metal::get_command_encoder(stream).get_command_buffer();
-      const size_t other_kv_sets = kv_queue_set_count.fetch_add(1);
-      if (mlx_device.residency_sets().num_sets() + other_kv_sets < kMaxQueueResidencySets) {
-        queue_ = NS::RetainPtr(command_buffer->commandQueue());
-        queue_->addResidencySet(set_.get());
-      } else {
-        kv_queue_set_count.fetch_sub(1);
-      }
-      set_->requestResidency();
     }
   }
 
   ~KVCacheResidency() {
-    if (queue_) {
-      queue_->removeResidencySet(set_.get());
-      kv_queue_set_count.fetch_sub(1);
+    if (regions_.empty()) {
+      return;
     }
-    if (set_) {
-      set_->endResidency();
+    std::lock_guard lock(kv_residency.mutex);
+    auto& pools = kv_residency.pools;
+    pools.erase(std::find(pools.begin(), pools.end(), &regions_));
+    auto* set = kv_residency.set.get();
+    if (pools.empty()) {
+      kv_residency.active.store(nullptr, std::memory_order_release);
+      set->endResidency();
     }
+    // Rebuild on unbind so an allocation shared by two live owners stays resident.
+    set->removeAllAllocations();
+    for (const auto* regions : pools) {
+      add_kv_regions(set, *regions);
+    }
+    set->commit();
   }
 
   KVCacheResidency(const KVCacheResidency&) = delete;
   KVCacheResidency& operator=(const KVCacheResidency&) = delete;
 
-  size_t allocation_count() const { return set_ ? set_->allocationCount() : 0; }
-  bool queue_attached() const { return static_cast<bool>(queue_); }
+  size_t allocation_count() const { return regions_.size(); }
   const std::string& creation_error() const { return creation_error_; }
 
  private:
-  // Each DLPack owner keeps its Torch storage alive until the set is destroyed.
-  std::vector<array> regions_;
-  NS::SharedPtr<MTL::ResidencySet> set_;
-  NS::SharedPtr<MTL::CommandQueue> queue_;
+  // The DLPack arrays own the Torch allocations until they leave the set.
+  KVRegions regions_;
   std::string creation_error_;
 };
+}  // namespace
+
+metal::CommandEncoder& kv_cache_command_encoder(Stream stream) {
+  auto& encoder = metal::get_command_encoder(stream);
+  if (auto* set = kv_residency.active.load(std::memory_order_acquire)) {
+    encoder.get_command_buffer()->useResidencySet(set);
+  }
+  return encoder;
+}
 
 // ---------------------------------------------------------------------------
 // nanobind module
@@ -200,7 +228,6 @@ NB_MODULE(_paged_ops, m) {
   nb::class_<KVCacheResidency>(m, "KVCacheResidency")
       .def(nb::init<std::vector<array>>(), nb::arg("regions"))
       .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count)
-      .def_prop_ro("queue_attached", &KVCacheResidency::queue_attached)
       .def_prop_ro("creation_error", &KVCacheResidency::creation_error);
   m.attr("PARTITION_SIZE") = nb::int_(kPartitionSize);
   m.def("detected_gpu_core_count", &detected_gpu_core_count,
