@@ -5447,8 +5447,26 @@ def test_tp_sampling_lifecycle_and_collective_order(
     events: list[list[tuple[str, tuple[int, ...]]]] = [[], []]
     pending_work: list[list[mx.array]] = [[], []]
     messages: list[torch.Tensor] = []
+    native_draw_ranks: list[int] = []
     received = 0
     cpu_group = object()
+
+    # The native Gumbel op explicitly selects a GPU stream even when the MLX
+    # default device is CPU. This test exercises sampling ownership and state.
+    # The real draw and its distribution have their own kernel tests.
+    from vllm_metal import metal
+
+    def record_draw(logits, seeds, positions, temperatures, token_ids):
+        native_draw_ranks.append(active_rank)
+        assert (
+            seeds.shape == positions.shape == temperatures.shape == (logits.shape[0],)
+        )
+        assert token_ids is None  # these requests sample in vocabulary order
+        return mx.argmax(logits, axis=-1).astype(mx.int64)
+
+    monkeypatch.setattr(
+        metal, "get_ops", lambda: SimpleNamespace(gumbel_sample=record_draw)
+    )
 
     def all_sum(value, *, group, **kwargs):
         events[active_rank].append(("all_sum", value.shape))
@@ -5688,4 +5706,8 @@ def test_tp_sampling_lifecycle_and_collective_order(
     run(step({}, finished=["a"]))
     assert not runners[0]._request_states
     assert not runners[0]._awaiting_readmission
+    if native and temperature:
+        assert native_draw_ranks and set(native_draw_ranks) == {0}
+    else:
+        assert not native_draw_ranks
     assert runtimes[0].releases == [["a", "b"], ["a"]]
