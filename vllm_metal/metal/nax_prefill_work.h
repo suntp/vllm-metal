@@ -95,7 +95,7 @@ inline int nax_prefill_width(
   const double grouped_scan = sequence.query_tokens % kNaxGroupedBQ == 0 ? scan : guarded_scan;
   const auto ordinary = nax_sequence_work(sequence, heads, kNaxBQ, upstream_split);
   const double ordinary_cost = std::max(bulk(ordinary.weighted_visits(), 1), ordinary_scan);
-  // Half-width bulk is at most 5/6 (GQA6) or 13/16 (GQA8) of ordinary bulk.
+  // Half-width bulk is at most 7/8 (GQA4), 5/6 (GQA6), or 13/16 (GQA8) of ordinary bulk.
   // All grouped widths share this scan floor, so it alone can veto admission.
   if (grouped_scan >= (1. - kMinimumGain) * ordinary_cost) return 1;
 
