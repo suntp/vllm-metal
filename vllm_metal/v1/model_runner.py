@@ -14,6 +14,7 @@ Key contracts:
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
+from random import Random
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
 import mlx.core as mx
@@ -127,14 +128,15 @@ from vllm_metal.v1.proposer import (
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
+    NativeSamplingRow,
     SamplingBatch,
     create_request_generator,
-    native_sampling_key,
     sample_decode_tokens,
     sample_from_logits,
     sample_prefill_tokens,
 )
 from vllm_metal.v1.sampling_policy import (
+    is_greedy_temperature,
     params_allow_native_greedy,
     params_allow_native_random,
 )
@@ -192,6 +194,7 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    native_seed: int | None = None
 
 
 @dataclass
@@ -217,6 +220,7 @@ class PrefillRequest(NamedTuple):
     full_prompt_token_ids: list[int] | None  # full prompt for sampling metadata
     lora_id: int | None = None  # None = no LoRA adapter for this request
     pooling_params: PoolingParams | None = None
+    native_seed: int | None = None
 
 
 @dataclass
@@ -401,7 +405,7 @@ class MetalModelRunner:
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
         self.metal_config = get_config()
         self._native_sampling_enabled = envs.VLLM_METAL_NATIVE_SAMPLING
-        self._native_sampling_step = 0
+        self._native_seed_rng = Random(self.model_config.seed)
         self._model_adapter: ModelAdapter = DefaultModelAdapter()
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
@@ -1896,24 +1900,16 @@ class MetalModelRunner:
         )
         return self._decode_pipeline.evaluate_gate(capabilities, step, sampling)
 
-    def _next_native_sample_key(self) -> mx.array:
-        """Derive a fresh key without retaining a lazy MLX RNG dependency.
-
-        The zero-based counter advances per native sampling sub-batch with
-        unseeded random rows (decode and prefill count separately). Greedy,
-        seeded-only and torch calls do not advance it. Deferred sampling
-        advances at graph construction, never again at resolution.
-        """
-        if not self._native_sampling_enabled:
-            raise RuntimeError(
-                "native sampling key requested while native sampling is disabled "
-                "— gate desync."
-            )
-        key = native_sampling_key(
-            self.model_config.seed, self._native_sampling_step, domain="engine"
-        )
-        self._native_sampling_step += 1
-        return key
+    @staticmethod
+    def _native_decode_rows(
+        requests: Sequence[tuple[str, RequestState]],
+        segments: Sequence[PagedDecodeSegment],
+    ) -> list[NativeSamplingRow]:
+        """Use the same sequence positions as the single-row decode forward."""
+        return [
+            NativeSamplingRow(state.native_seed, segment.cache_start_pos)
+            for (_, state), segment in zip(requests, segments, strict=True)
+        ]
 
     def _sample_paged_batch(
         self,
@@ -2021,13 +2017,16 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Draft rows use the greedy verifier below. Only plain decode rows
-        # and completed prefills can use the native sampling key.
-        next_native_rng_key = (
-            self._next_native_sample_key
-            if self._native_sampling_enabled
+        # Draft rows use the greedy verifier below. Native random sampling
+        # applies to plain decode rows and completed prefills.
+        allow_native_random = (
+            self._native_sampling_enabled
             and grammar_output is None
             and not scheduler_output.has_structured_output_requests
+        )
+        native_decode_rng = (
+            self._native_decode_rows(decode_reqs, decode_segments)
+            if allow_native_random
             else None
         )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
@@ -2090,7 +2089,11 @@ class MetalModelRunner:
                     plain_logits,
                     plain_batch,
                     self._sampler,
-                    next_native_rng_key=next_native_rng_key,
+                    native_rng=(
+                        [native_decode_rng[i] for i, _, _ in plain_items]
+                        if native_decode_rng is not None
+                        else None
+                    ),
                 )
                 for plain_index, (decode_index, _, _) in enumerate(plain_items):
                     decode_token_ids[decode_index] = [
@@ -2108,7 +2111,7 @@ class MetalModelRunner:
                 num_decode_tokens,
                 self._sampler,
                 vocab_size=vocab_size,
-                next_native_rng_key=next_native_rng_key,
+                native_rng=native_decode_rng,
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
@@ -2119,7 +2122,7 @@ class MetalModelRunner:
             num_decode_segments,
             self._sampler,
             vocab_size=vocab_size,
-            next_native_rng_key=next_native_rng_key,
+            allow_native_random=allow_native_random,
         )
 
         # ---- update decode state ----
@@ -2811,12 +2814,21 @@ class MetalModelRunner:
             # readmission replaces its history with the scheduler's snapshot.
             preempted = self._request_states[req_id]
             generator = preempted.generator
+            native_seed = preempted.native_seed
             mrope_position_delta = preempted.mrope_position_delta
             self._awaiting_readmission.remove(req_id)
             self._paged_request_seq_lens.pop(req_id, None)
             self._mm_bidi_states.pop(req_id, None)
         else:
             generator = create_request_generator(sampling_params)
+            native_seed = sampling_params.seed
+            if (
+                native_seed is None
+                and self._native_sampling_enabled
+                and new_req.sampling_params is not None
+                and not is_greedy_temperature(sampling_params)
+            ):
+                native_seed = self._native_seed_rng.randrange(-(1 << 63), (1 << 63) - 1)
 
         state = RequestState(
             token_ids=list(new_req.prefill_token_ids),
@@ -2828,6 +2840,7 @@ class MetalModelRunner:
             lora_id=_lora_id_from_request_data(new_req),
             mrope_position_delta=mrope_position_delta,
             num_computed_tokens=new_req.num_computed_tokens,
+            native_seed=native_seed,
         )
         # generated_tokens stays zero until prefill completes, including when
         # replaying committed outputs, so cached chunks keep taking prefill.
@@ -2944,6 +2957,7 @@ class MetalModelRunner:
                     start_pos=computed_tokens,
                     full_prompt_token_ids=None,
                     lora_id=state.lora_id,
+                    native_seed=state.native_seed,
                 ),
                 result_mode="intermediate" if is_intermediate else "final",
             )
@@ -3333,8 +3347,8 @@ class MetalModelRunner:
         ``execute_model`` sees advanced ``generated_tokens`` / seq lens; the
         token VALUES land later via ``DecodePipeline.resolve`` through direct
         ``RequestState`` references (never through runner dicts).
-        Seeded keys use the pre-increment ``generated_tokens`` count, matching
-        the synchronous path's output length even before token backfill.
+        The RNG uses the position captured by the forward, before sequence
+        lengths advance and the pending token is backfilled.
         """
         paged_state = self._execute_model_state
         assert paged_state is not None
@@ -3358,8 +3372,10 @@ class MetalModelRunner:
             logits[0, : len(decode_reqs), :],
             [state.sampling_params for _, state in decode_reqs],
             vocab_size=self._vocab_size,
-            next_native_rng_key=(
-                self._next_native_sample_key if self._native_sampling_enabled else None
+            native_rng=(
+                self._native_decode_rows(decode_reqs, paged_state.decode_segments)
+                if self._native_sampling_enabled
+                else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             allow_seed=True,

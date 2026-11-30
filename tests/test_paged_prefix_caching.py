@@ -240,7 +240,7 @@ class TestSamplingMetadataWithPenalties:
 
         captured_batches: list = []
 
-        def spy_sample(logits_2d, batch, sampler, *, next_native_rng_key=None):
+        def spy_sample(logits_2d, batch, sampler, *, native_rng=None):
             captured_batches.append(batch)
             return _SamplingResult([99])
 

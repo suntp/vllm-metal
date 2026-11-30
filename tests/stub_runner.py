@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from random import Random
 from types import SimpleNamespace
 from typing import Any
 
@@ -240,7 +241,7 @@ def make_stub_runner(
         "use_async_scheduling": True,
         "_sampler": None,
         "_native_sampling_enabled": False,
-        "_native_sampling_step": 0,
+        "_native_seed_rng": Random(0),
         "_structured_output_applier": MetalStructuredOutputApplier(mask_stride=1),
         "_prompt_logprobs_tracker": PromptLogprobsTracker(),
         "_lora": MetalLoRARuntime(),

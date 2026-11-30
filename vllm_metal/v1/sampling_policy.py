@@ -175,8 +175,7 @@ def params_allow_native_random(
     Requests must use plain temperature/top-k/top-p/min-p sampling; the
     mask is built per row, so rows may mix greedy (temperature 0) with
     random sampling and differ in top-k/top-p/min-p. Seeded rows need
-    ``allow_seed`` (their keys are derived from the seed and output
-    position). Requests with structured outputs or ``logit_bias`` stay on
+    ``allow_seed``. Requests with structured outputs or ``logit_bias`` stay on
     the torch path. Synchronous callers can opt into score gathering and
     history processors. An empty batch has no rows to draw for.
     """

@@ -21,7 +21,7 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logits_processors import BatchMinPLogitsProcessor
-from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+from vllm_metal.v1.sampling_batch import NativeSamplingRow, SamplingBatch
 
 VOCAB_SIZE = 151936
 TEMPERATURE = 0.7
@@ -62,7 +62,9 @@ def _time_torch(logits_mx: mx.array, batch: int) -> float:
 def _time_native(logits: mx.array, params: list[SamplingParams]) -> float:
     def step(i: int) -> None:
         tokens = SamplingBatch._native_random_tokens(
-            logits, params, native_sampling_key(SEED, i, domain="engine")
+            logits,
+            params,
+            [NativeSamplingRow(SEED + row, i) for row in range(len(params))],
         )
         mx.eval(tokens)
 

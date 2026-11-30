@@ -4,10 +4,9 @@
 Pure functions: logits in, token IDs out.  No model runner state accessed.
 """
 
-import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import ClassVar, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -44,6 +43,13 @@ from vllm_metal.v1.sampling_policy import (
 )
 
 _EMPTY_LOGITSPROCS = LogitsProcessors()
+
+
+class NativeSamplingRow(NamedTuple):
+    """Request seed and absolute sequence position of the sampled logits row."""
+
+    seed: int | None
+    position: int
 
 
 @dataclass(frozen=True)
@@ -189,7 +195,7 @@ class SamplingBatch:
         """Whether every torch generator belongs to a seeded row.
 
         Seeded rows get their generator from :func:`create_request_generator`;
-        on the native path the seed-derived MLX key replaces it. Any other
+        on the native path the Metal sampler uses the request seed. Any other
         generator is an explicit caller RNG that only torch can honor.
         """
         return all(
@@ -221,70 +227,32 @@ class SamplingBatch:
         sampling_params_list: Sequence[SamplingParams],
         *,
         vocab_size: int,
-        next_native_rng_key: Callable[[], mx.array] | None,
+        native_rng: Sequence[NativeSamplingRow] | None,
         output_lengths: Sequence[int],
         allow_seed: bool = False,
     ) -> mx.array:
         """Build the lazy native token graph for an eligible batch.
 
-        ``output_lengths`` holds the tokens already generated per row. With
-        ``allow_seed`` each seeded row draws from :func:`native_sampling_key`
-        instead of the shared step key; without it, seeded rows are rejected
-        as a gate desync.
-
-        Uses greedy argmax when the batch allows it. Otherwise the shared Metal
-        sampler draws from the first ``vocab_size`` logits to exclude padded
-        LM-head columns. The caller owns evaluation and RNG state.
-        ``next_native_rng_key`` advances the engine counter only when an unseeded
-        random row needs a draw.
-        Raises on batches neither native path admits — the caller must not
-        let those reach here.
+        Greedy rows use argmax. A random batch needs the runner's request
+        seeds and logits positions. The shared Metal draw excludes padded
+        LM-head columns. The caller owns evaluation.
         """
         if params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = params_allow_native_random(
             sampling_params_list, output_lengths, allow_seed=allow_seed
         )
-        if next_native_rng_key is not None and random_eligible:
-            return cls._draw_native_random(
+        if native_rng is not None and random_eligible:
+            return cls._native_random_sample(
                 logits_2d[..., :vocab_size],
                 sampling_params_list,
-                output_lengths,
-                next_native_rng_key,
+                native_rng,
             ).token_ids
-        key_state = "live" if next_native_rng_key is not None else "absent"
+        rng_available = native_rng is not None
         raise RuntimeError(
             "Deferred sampling requires a native-greedy or native-random "
-            f"eligible batch (native sample key {key_state}, random-eligible="
+            f"eligible batch (native RNG available={rng_available}, random-eligible="
             f"{random_eligible}) — gate desync."
-        )
-
-    @classmethod
-    def _draw_native_random(
-        cls,
-        logits: mx.array,
-        params: Sequence[SamplingParams],
-        output_lengths: Sequence[int],
-        next_native_rng_key: Callable[[], mx.array],
-        *,
-        return_processed_logits: bool = False,
-    ) -> _NativeSample:
-        """Derive the native draw keys after eligibility and masking."""
-        row_keys = None
-        if any(sp.seed is not None for sp in params):
-            row_keys = [
-                None if sp.seed is None else native_sampling_key(sp.seed, n)
-                for sp, n in zip(params, output_lengths, strict=True)
-            ]
-        needs_engine_key = any(
-            sp.seed is None and not is_greedy_temperature(sp) for sp in params
-        )
-        return cls._native_random_sample(
-            logits,
-            params,
-            next_native_rng_key() if needs_engine_key else None,
-            row_keys=row_keys,
-            return_processed_logits=return_processed_logits,
         )
 
     @staticmethod
@@ -335,13 +303,11 @@ class SamplingBatch:
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
-        key: mx.array | None,
-        *,
-        row_keys: Sequence[mx.array | None] | None = None,
+        native_rng: Sequence[NativeSamplingRow],
     ) -> mx.array:
-        """Build a token-only draw for the supplied keys."""
+        """Build a token-only draw for the supplied request RNG rows."""
         return cls._native_random_sample(
-            logits_2d, sampling_params_list, key, row_keys=row_keys
+            logits_2d, sampling_params_list, native_rng
         ).token_ids
 
     @classmethod
@@ -349,24 +315,16 @@ class SamplingBatch:
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
-        key: mx.array | None,
+        native_rng: Sequence[NativeSamplingRow],
         *,
-        row_keys: Sequence[mx.array | None] | None = None,
         return_processed_logits: bool = False,
     ) -> _NativeSample:
         """Lazy per-row temperature/top-k/top-p/min-p token ids.
 
-        Rows with an entry in ``row_keys`` (seeded requests) draw over their
-        own row with an MLX key derived from the seed and output position.
-        Draws are reproducible for identical logits, sampling params, seed
-        and position. End-to-end tokens also require a compatible execution
-        environment and batching: batch shape can change logits numerics,
-        and native and torch-fallback paths use different random streams.
-        Other rows share one batched draw with ``key``. Its derivation is
-        stateless, but the runner keeps a global counter, so unseeded draws
-        depend on scheduling, sub-batch order and batch composition and are
-        reproducible only for a fixed request schedule.
-        ``key`` may be ``None`` if no unseeded row needs a random draw.
+        MRv2's draw is keyed by the request's signed seed, the logits row's
+        absolute sequence position and the vocabulary token ID. Batch order
+        does not enter the RNG. End-to-end tokens still depend on logits
+        numerics and the backend used for the draw.
         Greedy rows use zero temperature and break ties by vocabulary ID.
         """
         from vllm_metal.metal import get_ops
@@ -375,11 +333,19 @@ class SamplingBatch:
         top_k: list[int] = []
         top_p: list[float] = []
         min_p: list[float] = []
+        seeds: list[int] = []
+        positions: list[int] = []
         filter_greedy_scores = return_processed_logits and any(
             not is_greedy_temperature(sp) for sp in sampling_params_list
         )
-        for sp in sampling_params_list:
+        for sp, row in zip(sampling_params_list, native_rng, strict=True):
             greedy = is_greedy_temperature(sp)
+            if not greedy and (row.seed is None or row.position < 0):
+                raise RuntimeError(
+                    "Native random sampling requires a seed and position"
+                )
+            seeds.append(0 if row.seed is None else row.seed)
+            positions.append(row.position)
             temperatures.append(0.0 if greedy else sp.temperature)
             if greedy and not filter_greedy_scores:
                 top_k.append(0)
@@ -389,15 +355,6 @@ class SamplingBatch:
                 top_k.append(sp.top_k)
                 top_p.append(sp.top_p)
                 min_p.append(sp.min_p)
-        # Keep request-key ownership above the lazy primitive. Seeded rows use
-        # their own key; unseeded rows retain their position in the batch draw.
-        fallback_key = key if key is not None else mx.zeros((2,), dtype=mx.uint32)
-        row_keys = row_keys if row_keys is not None else [None] * len(temperatures)
-        keys = mx.stack([k if k is not None else fallback_key for k in row_keys])
-        seeds = keys.view(mx.int64).reshape(-1)
-        positions = mx.array(
-            [0 if k is not None else i for i, k in enumerate(row_keys)], dtype=mx.int64
-        )
         values = logits_2d.astype(mx.float32)
         token_ids = None
         filtered_rows = [
@@ -415,8 +372,8 @@ class SamplingBatch:
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         tokens = get_ops().gumbel_sample(
             values,
-            seeds,
-            positions,
+            mx.array(seeds, dtype=mx.int64),
+            mx.array(positions, dtype=mx.int64),
             mx.array(temperatures, dtype=mx.float32),
             token_ids,
         )
@@ -770,22 +727,6 @@ def create_request_generator(
     return generator
 
 
-def native_sampling_key(
-    seed: int, step: int, *, domain: Literal["seed", "engine"] = "seed"
-) -> mx.array:
-    """Stateless MLX key from a seed and zero-based sampling position.
-
-    Seeded rows use the request seed and output length; unseeded rows share
-    the engine seed and runner's native sampling counter in the "engine"
-    domain. The default "seed" domain preserves seeded request keys.
-    """
-    digest = hashlib.blake2b(
-        f"vllm-metal-{domain}:{int(seed)}:{int(step)}".encode(),
-        digest_size=8,
-    ).digest()
-    return mx.random.key(int.from_bytes(digest, "little"))
-
-
 def mlx_greedy_tokens(logits_2d: mx.array) -> mx.array:
     """Lazy native-greedy token ids for pre-sliced 2D logits.
 
@@ -800,7 +741,7 @@ def sample_from_logits(
     batch: SamplingBatch,
     sampler: Sampler,
     *,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    native_rng: Sequence[NativeSamplingRow] | None = None,
 ) -> _SamplingResult:
     """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
 
@@ -819,7 +760,7 @@ def sample_from_logits(
     )
     native_random = (
         not native_greedy
-        and next_native_rng_key is not None
+        and native_rng is not None
         and batch.generators_are_seeded()
         and params_allow_native_random(
             params,
@@ -855,12 +796,11 @@ def sample_from_logits(
             if native_greedy:
                 sample = _NativeSample(mlx_greedy_tokens(native_logits), native_logits)
             else:
-                assert next_native_rng_key is not None
-                sample = SamplingBatch._draw_native_random(
+                assert native_rng is not None
+                sample = SamplingBatch._native_random_sample(
                     native_logits,
                     params,
-                    batch.output_lengths,
-                    next_native_rng_key,
+                    native_rng,
                     return_processed_logits=processed,
                 )
             tokens = sample.token_ids
@@ -900,7 +840,7 @@ def sample_decode_tokens(
     sampler: Sampler,
     *,
     vocab_size: int,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    native_rng: Sequence[NativeSamplingRow] | None = None,
 ) -> _SamplingResult:
     """Sample one token per decode request from evaluated logits.
 
@@ -938,9 +878,7 @@ def sample_decode_tokens(
         vocab_size=vocab_size,
         generators=generators,
     )
-    return sample_from_logits(
-        decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key
-    )
+    return sample_from_logits(decode_logits, batch, sampler, native_rng=native_rng)
 
 
 def sample_prefill_tokens(
@@ -951,7 +889,7 @@ def sample_prefill_tokens(
     sampler: Sampler,
     *,
     vocab_size: int,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    allow_native_random: bool = False,
 ) -> _SamplingResult:
     """Sample from the last logit position of each completed prefill.
 
@@ -1000,9 +938,15 @@ def sample_prefill_tokens(
             if pr.generator is not None
         },
     )
-    result = sample_from_logits(
-        last_logits, batch, sampler, next_native_rng_key=next_native_rng_key
+    native_rng = (
+        [
+            NativeSamplingRow(pr.native_seed, pr.start_pos + len(pr.token_ids) - 1)
+            for pr in final_reqs
+        ]
+        if allow_native_random
+        else None
     )
+    result = sample_from_logits(last_logits, batch, sampler, native_rng=native_rng)
     if len(final_reqs) == len(prefill_reqs):
         return result
 
