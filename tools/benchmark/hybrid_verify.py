@@ -119,6 +119,11 @@ def _rpc(base, method):
     return result
 
 
+def _deferred_steps(base):
+    # vLLM's dev RPC encodes a scalar worker result as a JSON string.
+    return int(_rpc(base, "hybrid_verify_deferred_steps"))
+
+
 def _counters(path):
     keys = {
         "vllm:time_to_first_token_seconds_sum",
@@ -143,11 +148,11 @@ def measure(url, model, inputs, batch, output_tokens, directory, completed, arm)
     before = directory / "before.prom"
     after = directory / "after.prom"
     a = settled_metrics(base, completed, before, arm=label)
-    deferred = _rpc(base, "hybrid_verify_deferred_steps")
+    deferred = _deferred_steps(base)
     start = perf_counter()
     outputs = serve_requests(url, model, inputs, output_tokens, batch)
     elapsed = perf_counter() - start
-    deferred = _rpc(base, "hybrid_verify_deferred_steps") - deferred
+    deferred = _deferred_steps(base) - deferred
     b = settled_metrics(base, completed + len(inputs), after, arm=label)
     x, y = _counters(before), _counters(after)
     delta = {k: y[k] - v for k, v in x.items()}

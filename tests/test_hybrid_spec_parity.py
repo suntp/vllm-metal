@@ -271,6 +271,13 @@ def test_hybrid_trace_joins_worker_rows_to_http_tokens_by_prompt():
 
 
 def test_hybrid_serving_measures_cold_work_after_warmup(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from vllm.entrypoints.serve.dev.rpc.api_router import router
+
     from tools.benchmark import hybrid_verify as bench
 
     def snapshot(base, completed, path, *, arm):
@@ -296,19 +303,30 @@ def test_hybrid_serving_measures_cold_work_after_warmup(monkeypatch, tmp_path):
     )
     times = iter([9.0, 11.0])
     monkeypatch.setattr(bench, "perf_counter", lambda: next(times))
-    submitted = iter((2, 6))
-    monkeypatch.setattr(bench, "_rpc", lambda *args: next(submitted))
-    row = bench.measure(
-        "http://test/v1",
-        "test",
-        [{"input_ids": [1, 2, 3]}] * 2,
-        1,
-        2,
-        tmp_path,
-        1,
-        "target-sync",
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = SimpleNamespace(
+        collective_rpc=AsyncMock(side_effect=[[2], [6]])
     )
-    assert (row["new_q"], row["prefix_hits"], row["output_tokens_s"]) == (6, 0, 2)
+    with TestClient(app) as client:
+
+        def rpc_request(base, endpoint, body):
+            response = client.post(endpoint, json=body)
+            response.raise_for_status()
+            return response.json()
+
+        monkeypatch.setattr(bench, "request", rpc_request)
+        row = bench.measure(
+            "http://test/v1",
+            "test",
+            [{"input_ids": [1, 2, 3]}] * 2,
+            1,
+            2,
+            tmp_path,
+            1,
+            "target-sync",
+        )
+        assert (row["new_q"], row["prefix_hits"], row["output_tokens_s"]) == (6, 0, 2)
     assert row["deferred_decode_steps"] == 4
     assert row["mean_ttft_ms"] == pytest.approx(250)
     assert row["mean_tpot_ms"] == pytest.approx(20)
