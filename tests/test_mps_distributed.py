@@ -234,7 +234,9 @@ def test_output_rank_draws_once_and_followers_commit_the_same_tokens(monkeypatch
     # Row 1 is an intermediate prefill chunk: the authority must keep its
     # no-token marker instead of sampling a token for it.
     logits = torch.tensor([[0.0, 1.0, 9.0], [4.0, 2.0, 1.0], [0.0, 5.0, 1.0]])
-    authority_batch = SimpleNamespace(rank=0, num_reqs=3, sampled=[1, 0, 1], scores=scores)
+    authority_batch = SimpleNamespace(
+        rank=0, num_reqs=3, sampled=[1, 0, 1], scores=scores
+    )
     output = adapter(logits, authority_batch)
     assert draws == [0]
     assert output.sampled_token_ids.flatten().tolist() == [2, 0, 1]
@@ -282,58 +284,29 @@ def test_sampler_authority_rejects_an_unexpected_output_layout(monkeypatch):
     assert broadcasts == [], "a rejected layout must not broadcast"
 
 
-def test_sampler_authority_forwards_state_and_passes_single_rank_through(monkeypatch):
-    adapter, sampler, draws, broadcasts, active = _authority_harness(monkeypatch, 0)
-    assert adapter.penalties_state is sampler.penalties_state
+def _sampler_after_load_model(monkeypatch, tensor_parallel_size, sampler):
+    """Run the real MPSModelRunner.load_model over a stubbed base loader."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    def refused(*args, **kwargs):
-        raise AssertionError("a single-rank group must not broadcast")
+    from vllm_metal.pytorch_backend.runner import MPSModelRunner
 
-    monkeypatch.setattr(tp_sampling_module.dist, "broadcast", refused)
-    active["group"] = SimpleNamespace(
-        world_size=1, rank_in_group=0, rank=3, ranks=[3], cpu_group=object()
+    def stubbed_super_load(self, *args, **kwargs):
+        self.sampler = sampler
+
+    monkeypatch.setattr(GPUModelRunner, "load_model", stubbed_super_load)
+    runner = MPSModelRunner.__new__(MPSModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(device="cpu"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tensor_parallel_size),
     )
-    logits = torch.tensor([[3.0, 1.0]])
-    output = adapter(logits, SimpleNamespace(rank=0, num_reqs=1, sampled=[1], scores=None))
-    assert draws == [0]
-    assert broadcasts == []
-    assert output.sampled_token_ids.flatten().tolist() == [0]
+    runner.load_model()
+    return runner.sampler
 
 
-def _tp_admission_config(enable_batch_sharded_sampling):
-    from vllm_metal.pytorch_backend.distributed import (
-        validate_mps_tensor_parallel_config,
-    )
-
-    return validate_mps_tensor_parallel_config, SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=2,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-            world_size=2,
-            distributed_executor_backend="ray",
-            enable_batch_sharded_sampling=enable_batch_sharded_sampling,
-        ),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="qwen3"),
-            dtype=torch.bfloat16,
-            quantization=None,
-            is_multimodal_model=False,
-        ),
-        scheduler_config=SimpleNamespace(async_scheduling=False),
-        lora_config=None,
-        kv_transfer_config=None,
-        load_config=SimpleNamespace(load_format="auto"),
-        additional_config={"tensor_parallel": {"backend": "jaccl"}},
-    )
-
-
-def test_mps_tp_admission_rejects_explicitly_requested_batch_sharded_sampling():
-    validate, config = _tp_admission_config(True)
-    with pytest.raises(NotImplementedError, match="batch-sharded"):
-        validate(config)
-    # The default and an explicit opt-out both stay admitted before loading.
-    validate(_tp_admission_config(None)[1])
-    validate(_tp_admission_config(False)[1])
+def test_mps_runner_wraps_the_sampler_only_for_the_admitted_tp2_path(monkeypatch):
+    sampler = SimpleNamespace(penalties_state=object())
+    # A TP1 worker keeps the exact sampler the upstream runner constructed.
+    assert _sampler_after_load_model(monkeypatch, 1, sampler) is sampler
+    wrapped = _sampler_after_load_model(monkeypatch, 2, sampler)
+    assert isinstance(wrapped, tp_sampling_module.TPSamplerAuthority)
+    assert wrapped.penalties_state is sampler.penalties_state

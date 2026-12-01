@@ -44,8 +44,6 @@ class TPSamplerAuthority:
         from vllm.distributed import get_tp_group
 
         group = get_tp_group()
-        if group.world_size == 1:
-            return self._sampler(logits, input_batch)
         src = group.ranks[0]
         rows = input_batch.num_reqs
         if group.rank_in_group != 0:
@@ -66,7 +64,9 @@ class TPSamplerAuthority:
             tuple(tokens.shape) != (rows, 1)
             or tokens.dtype != torch.int64
             or output.num_sampled.dtype != torch.int32
+            or tuple(output.num_sampled.shape) != (rows,)
             or output.num_rejected.dtype != torch.int32
+            or tuple(output.num_rejected.shape) != (rows,)
         ):
             raise ValueError(
                 "Unexpected ordinary sampler output layout for TP broadcast: "

@@ -1247,6 +1247,19 @@ print("admission_without_mlx_core")
             MetalPlatform._check_tensor_parallel_config(config, "mps")
         MetalPlatform._check_tensor_parallel_config(config, "mlx")
 
+    def test_mps_tp_admission_rejects_explicitly_requested_batch_sharded_sampling(
+        self,
+    ):
+        config = self._mps_tp_config()
+        config.parallel_config.enable_batch_sharded_sampling = True
+        with pytest.raises(NotImplementedError, match="batch-sharded"):
+            MetalPlatform._check_tensor_parallel_config(config, "mps")
+        # The default and an explicit opt-out stay admitted before loading.
+        config.parallel_config.enable_batch_sharded_sampling = None
+        MetalPlatform._check_tensor_parallel_config(config, "mps")
+        config.parallel_config.enable_batch_sharded_sampling = False
+        MetalPlatform._check_tensor_parallel_config(config, "mps")
+
     def test_mps_defaults_fast_synch_before_worker_configuration(self, monkeypatch):
         self._stub_tp_ray(monkeypatch)
         monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
