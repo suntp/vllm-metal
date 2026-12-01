@@ -48,8 +48,8 @@ text-only n-gram speculation and the Qwen family's native MTP layer.
   partial acceptance re-scans the accepted prefix from the untouched
   pre-span state (see `vllm_metal/attention/impls/gdn_spec.py`). When every
   request in the batch fully accepts its span, no acceptance re-scan runs.
-  A partial acceptance currently re-scans all requests in that batch,
-  including any prefill spans.
+  Only verify requests that reject a draft are re-scanned. Other decode
+  requests and any prefill spans keep their state from the original forward.
 - Hybrid verification requires the lazy GDN kernels
   (`VLLM_METAL_GDN_LAZY_KERNELS`, on by default); disabling them is rejected
   at startup.

@@ -76,6 +76,39 @@ dflash --model ...` instead, retaining the other draft options. The draft-forwar
 and paged-cache diagnostics remain separate because they test different contracts.
 Measure speed separately with the [DSpark serving benchmark](https://github.com/vllm-project/vllm-metal/blob/main/tools/benchmark/dspark_serving_benchmark.py).
 
+### Qwen hybrid verify profiling
+
+For Qwen hybrid verify timing, run the loopback HTTP diagnostic from the source
+checkout. Supply at least four distinct tokenized prompts in a JSON array of
+`{"input_ids": [...]}` objects. Use natural inputs of at least 2,048 tokens per
+request for serving measurements. The output directory must be new.
+
+```bash
+python -m tools.benchmark.hybrid_verify --model /path/to/target \
+  --draft-model /path/to/split-drafter --inputs prompts.json --output-dir run-27b
+```
+
+The three fresh servers run target-only with async scheduling, target-only with
+sync scheduling, and synchronous MTP. Each serves the same greedy requests at
+client concurrency 1 and 4 with prefix caching off. Each client sends a single prompt. A discarded full-length warmup precedes each concurrency. The uninstrumented runs record
+complete output IDs, cold prompt tokens, acceptance, TTFT, TPOT and throughput.
+Supply `--order target-async target-sync mtp-sync mtp-sync target-sync target-async`
+to interleave repetitions. The report compares each repeat with the first run of
+that policy and concurrency, including complete tokens, TTFT, TPOT, throughput,
+and accepted token deltas. Worker serial deltas count actual deferred decode steps.
+
+A separate pass on each synchronous server records actual target top-five rows
+without requesting API logprobs. The report checks mutual top-five parity at
+the first divergence, mixed prefill/verify steps, full acceptance and rescan
+coverage. Phase times include host work and synchronized MLX execution. Target
+forward covers the entire packed batch, including any prefill rows. Sampling
+and rank collection run outside its timer. Use the uninstrumented pass for
+serving performance. The forward-to-sample duration includes all four phases and ordinary
+sampling. It ends before rank collection and the later state-pool write-back. The report checks traced parity and coverage at both concurrencies.
+At concurrency 1, scheduler controls, same-policy repeats and traced/untraced
+tokens must also match exactly. At concurrency 4 these exact comparisons report
+timing-dependent batch differences and their first divergent tokens. The profile is installed only on these loopback workers.
+
 ## Scheduled and requested CI
 
 Parity runs daily at 07:17 UTC on `main`. Users with repository write access can also comment `/ci parity` on an open PR once the workflow is on the default branch.
