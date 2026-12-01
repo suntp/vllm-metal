@@ -12,9 +12,11 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+import vllm.distributed as vllm_dist
 
 from vllm_metal import tensor_bridge
 from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
+from vllm_metal.pytorch_backend import tp_sampling as tp_sampling_module
 from vllm_metal.pytorch_backend.distributed import MPSDeviceCommunicator
 
 
@@ -174,3 +176,94 @@ def test_all_reduce_returns_a_result_without_overwriting_the_input(cpu_transport
     result = cpu_transport.communicator.all_reduce(tensor)
     assert torch.equal(result, tensor * 2 + 10)
     assert torch.equal(tensor, original)
+
+
+def _authority_harness(monkeypatch, rank_in_group):
+    """Sequential two-worker CPU simulation of the sampler authority seam."""
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    from vllm_metal.pytorch_backend.tp_sampling import TPSamplerAuthority
+
+    draws: list[int] = []
+    mailbox: dict[int, torch.Tensor] = {}
+    order = {"slot": 0}
+    active = {"group": None}
+
+    class OrdinarySampler:
+        penalties_state = SimpleNamespace(output_bin_counts=object())
+
+        def __call__(self, logits, input_batch):
+            draws.append(input_batch["rank"])
+            # Encode the drawing worker in the tokens: a follower that drew
+            # anyway would commit visibly different ids.
+            tokens = logits.argmax(-1) + 8 * input_batch["rank"]
+            counts = torch.tensor(input_batch["sampled"], dtype=torch.int32)
+            return SamplerOutput(
+                sampled_token_ids=tokens.view(-1, 1).to(torch.int64),
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=counts,
+                num_rejected=torch.zeros_like(counts),
+            )
+
+    def broadcast(tensor, *, src, group=None):
+        assert group is active["group"].cpu_group and src == active["group"].ranks[0]
+        slot = order["slot"]
+        order["slot"] += 1
+        if active["group"].rank_in_group == 0:
+            mailbox[slot] = tensor.clone()
+        else:
+            tensor.copy_(mailbox[slot])
+
+    def group_for(rank_in_group_):
+        return SimpleNamespace(
+            world_size=2,
+            rank_in_group=rank_in_group_,
+            rank=7 + rank_in_group_,
+            ranks=[7, 9],
+            cpu_group=object(),
+        )
+
+    active["group"] = group_for(rank_in_group)
+    monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: active["group"])
+    monkeypatch.setattr(tp_sampling_module.dist, "broadcast", broadcast)
+    sampler = OrdinarySampler()
+    return TPSamplerAuthority(sampler), sampler, draws, active
+
+
+def test_output_rank_draws_once_and_followers_commit_the_same_tokens(monkeypatch):
+    adapter, _, draws, active = _authority_harness(monkeypatch, rank_in_group=0)
+    # Row 1 is an intermediate prefill chunk: the authority must keep its
+    # no-token marker instead of sampling a token for it.
+    logits = torch.tensor([[0.0, 1.0, 9.0], [4.0, 2.0, 1.0], [0.0, 5.0, 1.0]])
+    output = adapter(logits, {"rank": 0, "sampled": [1, 0, 1]})
+    assert draws == [0]
+    assert output.sampled_token_ids.flatten().tolist() == [2, 0, 1]
+
+    active["group"].rank_in_group = 1
+    active["group"].rank = 9
+    follower = adapter(logits, {"rank": 1, "sampled": [1, 0, 1]})
+    assert draws == [0], "the follower must not consume RNG or draw independently"
+    assert torch.equal(follower.sampled_token_ids, output.sampled_token_ids)
+    assert torch.equal(follower.num_sampled, output.num_sampled)
+    assert follower.num_sampled.tolist() == [1, 0, 1]
+    assert torch.equal(follower.num_rejected, output.num_rejected)
+    assert follower.logprobs_tensors is None and follower.num_nans is None
+
+
+def test_sampler_authority_forwards_state_and_passes_single_rank_through(monkeypatch):
+    adapter, sampler, draws, active = _authority_harness(monkeypatch, rank_in_group=0)
+    assert adapter.penalties_state is sampler.penalties_state
+
+    def refused(*args, **kwargs):
+        raise AssertionError("a single-rank group must not broadcast")
+
+    monkeypatch.setattr(tp_sampling_module.dist, "broadcast", refused)
+    active["group"] = SimpleNamespace(
+        world_size=1, rank_in_group=0, rank=3, ranks=[3], cpu_group=object()
+    )
+    monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: active["group"])
+    logits = torch.tensor([[3.0, 1.0]])
+    output = adapter(logits, {"rank": 0, "sampled": [1]})
+    assert draws == [0]
+    assert output.sampled_token_ids.flatten().tolist() == [0]

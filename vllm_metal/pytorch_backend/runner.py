@@ -6,6 +6,7 @@ from vllm.config import set_current_vllm_config
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_metal.pytorch_backend.bindings import install
+from vllm_metal.pytorch_backend.tp_sampling import TPSamplerAuthority
 
 
 class MPSKVBlockZeroer:
@@ -34,6 +35,14 @@ class MPSModelRunner(GPUModelRunner):
         self.vllm_config.load_config.device = "mps"
         with set_current_vllm_config(self.vllm_config):
             super().load_model(*args, **kwargs)
+        if self.sampler is not None:
+            if self.batch_sharder is not None:
+                raise NotImplementedError(
+                    "MPS tensor-parallel sampling draws once on the output "
+                    "rank; rank-sharded batch sampling is not supported. "
+                    "Unset enable_batch_sharded_sampling."
+                )
+            self.sampler = TPSamplerAuthority(self.sampler)
 
     def initialize_kv_cache(self, kv_cache_config, *args, **kwargs):
         super().initialize_kv_cache(kv_cache_config, *args, **kwargs)

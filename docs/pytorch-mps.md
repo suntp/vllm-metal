@@ -39,9 +39,11 @@ RDMA device, as described in [group bootstrap](distributed.md#tensor-parallel-gr
 Use the current interface mapping on each machine; do not infer RDMA devices
 from IP addresses.
 
-MPS TP2 currently invokes MRv2 sampling on both workers. A request without an
-explicit seed can receive different worker-local seeds if their RNG states
-differ. Use greedy decoding while qualifying this experimental MPS path.
+MPS TP2 samples once on the output rank and broadcasts the committed token
+ids and per-request sample counts to the other worker over the CPU control
+group, so unseeded requests no longer depend on worker-local RNG streams.
+Followers advance penalties and request state from the shared tokens without
+drawing. Rank-sharded batch sampling is rejected on this path.
 
 The device communicator supports all_reduce, all_gather and gather, sharing
 the rank-bound MLX/JACCL bootstrap. Inbound device storage is shared after MPS
