@@ -14,10 +14,14 @@ import mlx.core as mx
 import numpy as np
 import torch
 import torch.distributed as dist
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 
+from vllm_metal.distributed.sampling_status import (
+    raise_if_sample_failed,
+    reporting_sample_failure,
+)
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logits_processors import (
     BatchMinPLogitsProcessor,
@@ -63,24 +67,53 @@ class _NativeSample:
     processed_logits: mx.array | None = None
 
 
+def _broadcast_token_rows(rows: torch.Tensor, tp: GroupCoordinator) -> None:
+    dist.broadcast(rows, src=tp.ranks[0], group=tp.cpu_group)
+
+
+def announce_sample_failure(num_rows: int) -> None:
+    """Meet the token broadcast that followers already wait on; never raise.
+
+    The TP output rank calls this when its sampler failed, then re-raises that
+    error, which came first. A failed exchange carries -1 as the last row's
+    valid length, which is otherwise 0 or 1.
+    """
+    with reporting_sample_failure():
+        tp = get_tp_group()
+        _broadcast_token_rows(
+            torch.full((num_rows or 1, 2), -1, dtype=torch.int64, device="cpu"), tp
+        )
+
+
 def broadcast_sampled_tokens(token_ids: list[list[int]]) -> list[list[int]]:
     """Share one token and its valid length per row over the existing TP CPU group.
 
     The admitted synchronous, non-speculative path emits zero or one token per
     request. All ranks already have the row order from the executor. With PP=1,
-    upstream RayExecutorV2's output_rank is TP rank 0.
+    upstream RayExecutorV2's output_rank is TP rank 0. A follower raises on a
+    failed exchange instead of committing tokens.
     """
     tp = get_tp_group()
-    rows = torch.zeros((len(token_ids), 2), dtype=torch.int64, device="cpu")
+    # Without rows both ranks still exchange one sentinel row.
+    rows = torch.zeros((len(token_ids) or 1, 2), dtype=torch.int64, device="cpu")
     if tp.rank_in_group == 0:
-        for i, tokens in enumerate(token_ids):
-            if len(tokens) > 1:
-                raise ValueError("TP sampling does not support speculative tokens")
-            if tokens:
-                rows[i, 0] = tokens[0]
-                rows[i, 1] = 1
-    dist.broadcast(rows, src=tp.ranks[0], group=tp.cpu_group)
-    return [[token] if length else [] for token, length in rows.tolist()]
+        try:
+            for i, tokens in enumerate(token_ids):
+                if len(tokens) > 1:
+                    raise ValueError("TP sampling does not support speculative tokens")
+                if tokens:
+                    rows[i, 0] = tokens[0]
+                    rows[i, 1] = 1
+        except Exception:
+            # Followers already wait on these rows.
+            with reporting_sample_failure():
+                rows[-1, 1] = -1
+                _broadcast_token_rows(rows, tp)
+            raise
+    _broadcast_token_rows(rows, tp)
+    raise_if_sample_failed(rows, src=tp.ranks[0])
+    sampled = rows[: len(token_ids)].tolist()
+    return [[token] if length else [] for token, length in sampled]
 
 
 class SamplingBatch:

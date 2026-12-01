@@ -5717,3 +5717,56 @@ def test_tp_sampling_lifecycle_and_collective_order(
     else:
         assert not native_draw_ranks
     assert runtimes[0].releases == [["a", "b"], ["a"]]
+
+    # One greedy step covers the failure path shared by all sampling modes.
+    if temperature:
+        return
+
+    def failing_sample(*args, **kwargs):
+        raise RuntimeError("output rank draw failed")
+
+    run(step({"c": 2}, new=[new_request("c", [5, 6], 31)]))
+    decoded = list(runners[0]._request_states["c"].token_ids)
+    monkeypatch.setattr(sampling_module, "sample_from_logits", failing_sample)
+    failing_step = step(
+        {"c": 1, "b": 2},
+        new=[new_request("b", [5, 6], 37)],
+        cached=["c"],
+        computed=[2],
+    )
+    for rank, match in ((0, "output rank draw failed"), (1, "failed to sample")):
+        active_rank = rank
+        with pytest.raises(RuntimeError, match=match):
+            runners[rank].execute_model(deepcopy(failing_step))
+            runners[rank].sample_tokens(None)
+        assert not pending_work[rank]
+        states = runners[rank]._request_states
+        assert states["c"].token_ids == decoded and states["b"].token_ids == [5, 6]
+    assert messages[-1].shape == (2, 2) and messages[-1][-1, 1].item() == -1
+    assert events[0] == events[1] and received == len(messages)
+
+
+def test_tp_token_broadcast_does_not_retry_transport_errors(monkeypatch) -> None:
+    """A failed broadcast is raised as is, never announced as a failed sample."""
+    attempts: list[tuple[int, ...]] = []
+    transport_error = RuntimeError("gloo send failed")
+
+    def broadcast(value, *, src, group):
+        attempts.append(tuple(value.shape))
+        raise transport_error
+
+    monkeypatch.setattr(sampling_module.dist, "broadcast", broadcast)
+    monkeypatch.setattr(
+        sampling_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, ranks=[0, 1], cpu_group=object()),
+    )
+    with pytest.raises(RuntimeError) as info:
+        sampling_module.broadcast_sampled_tokens([[3], []])
+    assert info.value is transport_error and attempts == [(2, 2)]
+
+    # A rejection before the broadcast reuses its rows for one announcement, and
+    # a failed announcement does not hide the rejection that came first.
+    with pytest.raises(ValueError, match="speculative tokens"):
+        sampling_module.broadcast_sampled_tokens([[3, 4]])
+    assert attempts == [(2, 2), (1, 2)]

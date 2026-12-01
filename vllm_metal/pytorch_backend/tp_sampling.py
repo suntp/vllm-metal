@@ -9,6 +9,11 @@ import torch
 import torch.distributed as dist
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from vllm_metal.distributed.sampling_status import (
+    raise_if_sample_failed,
+    reporting_sample_failure,
+)
+
 
 class TPSamplerAuthority:
     """Draw once on the output rank and commit identical tokens everywhere.
@@ -29,7 +34,11 @@ class TPSamplerAuthority:
 
     The admitted ordinary-sampling ABI is fixed: ``sampled_token_ids`` is
     ``[num_reqs, 1]`` int64 and both counts are ``[num_reqs]`` int32, with
-    every rank owning the same global batch.
+    every rank owning the same global batch. The broadcast is those three rows
+    flattened. Followers wait in it, so an output rank that fails to sample or
+    to validate its output still meets it once, marking the failure with ``-1``
+    in the last cell (the last request's ``num_rejected``, never negative), and
+    each follower then raises instead of committing tokens.
     """
 
     def __init__(self, sampler: Any) -> None:
@@ -46,10 +55,15 @@ class TPSamplerAuthority:
         group = get_tp_group()
         src = group.ranks[0]
         rows = input_batch.num_reqs
+        # The last cell is the last request's num_rejected, never negative in the
+        # ordinary path; a failed exchange puts -1 there. Without request rows
+        # both ranks still exchange that one cell.
+        size = 3 * rows or 1
         if group.rank_in_group != 0:
-            payload = torch.empty(3 * rows, dtype=torch.int64, device="cpu")
+            payload = torch.empty(size, dtype=torch.int64, device="cpu")
             dist.broadcast(payload, src=src, group=group.cpu_group)
-            payload = payload.to(logits.device)
+            raise_if_sample_failed(payload, src=src)
+            payload = payload[: 3 * rows].to(logits.device)
             tokens, counts = payload[:rows], payload[rows:]
             return SamplerOutput(
                 sampled_token_ids=tokens.view(rows, 1),
@@ -58,27 +72,36 @@ class TPSamplerAuthority:
                 num_sampled=counts[:rows].to(torch.int32),
                 num_rejected=counts[rows:].to(torch.int32),
             )
-        output = self._sampler(logits, input_batch)
-        tokens = output.sampled_token_ids
-        if (
-            tuple(tokens.shape) != (rows, 1)
-            or tokens.dtype != torch.int64
-            or output.num_sampled.dtype != torch.int32
-            or tuple(output.num_sampled.shape) != (rows,)
-            or output.num_rejected.dtype != torch.int32
-            or tuple(output.num_rejected.shape) != (rows,)
-        ):
-            raise ValueError(
-                "Unexpected ordinary sampler output layout for TP broadcast: "
-                f"tokens {tuple(tokens.shape)}/{tokens.dtype}, counts "
-                f"{output.num_sampled.dtype}/{output.num_rejected.dtype}"
-            )
-        payload = torch.cat(
-            [
-                tokens.reshape(-1),
-                output.num_sampled.to(torch.int64),
-                output.num_rejected.to(torch.int64),
-            ]
-        ).to("cpu")
+        try:
+            output = self._sampler(logits, input_batch)
+            tokens = output.sampled_token_ids
+            if (
+                tuple(tokens.shape) != (rows, 1)
+                or tokens.dtype != torch.int64
+                or output.num_sampled.dtype != torch.int32
+                or tuple(output.num_sampled.shape) != (rows,)
+                or output.num_rejected.dtype != torch.int32
+                or tuple(output.num_rejected.shape) != (rows,)
+            ):
+                raise ValueError(
+                    "Unexpected ordinary sampler output layout for TP broadcast: "
+                    f"tokens {tuple(tokens.shape)}/{tokens.dtype}, counts "
+                    f"{output.num_sampled.dtype}/{output.num_rejected.dtype}"
+                )
+            payload = torch.cat(
+                [
+                    tokens.reshape(-1),
+                    output.num_sampled.to(torch.int64),
+                    output.num_rejected.to(torch.int64),
+                ]
+            ).to("cpu")
+        except Exception:
+            # Followers already wait in this broadcast.
+            with reporting_sample_failure():
+                payload = torch.full((size,), -1, dtype=torch.int64, device="cpu")
+                dist.broadcast(payload, src=src, group=group.cpu_group)
+            raise
+        if not rows:
+            payload = torch.zeros(size, dtype=torch.int64, device="cpu")
         dist.broadcast(payload, src=src, group=group.cpu_group)
         return output

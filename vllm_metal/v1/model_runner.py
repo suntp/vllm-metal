@@ -129,6 +129,7 @@ from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
     _SamplingResult,
+    announce_sample_failure,
     broadcast_sampled_tokens,
     create_request_generator,
     native_sampling_key,
@@ -2121,40 +2122,50 @@ class MetalModelRunner:
                             plain_result.logprobs.slice_request(plain_index, 1)
                         )
             decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
-        elif self._is_tp_output_rank:
-            decode_result = sample_decode_tokens(
-                logits,
-                decode_reqs,
-                num_decode_tokens,
-                self._sampler,
-                vocab_size=vocab_size,
-                next_native_rng_key=next_native_rng_key,
-            )
-            decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
-            decode_logprobs = decode_result.logprobs
-        prefill_result = (
-            sample_prefill_tokens(
-                logits,
-                prefill_reqs,
-                logits_cu_seqlens,
-                num_decode_segments,
-                self._sampler,
-                vocab_size=vocab_size,
-                next_native_rng_key=next_native_rng_key,
-            )
-            if self._is_tp_output_rank
-            else _SamplingResult([0] * len(prefill_reqs))
-        )
-        if self.tp is not None:
-            token_rows = broadcast_sampled_tokens(
-                decode_token_ids
-                + [
-                    [token] if pr.prompt_len is not None else []
-                    for token, pr in zip(
-                        prefill_result.token_ids, prefill_reqs, strict=True
+        # Followers never draw: they offer one empty row per request below.
+        num_rows = len(decode_reqs) + len(prefill_reqs)
+        offered_rows: list[list[int]] = []
+        if self._is_tp_output_rank:
+            try:
+                if not has_scheduled_drafts:
+                    decode_result = sample_decode_tokens(
+                        logits,
+                        decode_reqs,
+                        num_decode_tokens,
+                        self._sampler,
+                        vocab_size=vocab_size,
+                        next_native_rng_key=next_native_rng_key,
                     )
-                ]
-            )
+                    decode_token_ids = [
+                        [token_id] for token_id in decode_result.token_ids
+                    ]
+                    decode_logprobs = decode_result.logprobs
+                prefill_result = sample_prefill_tokens(
+                    logits,
+                    prefill_reqs,
+                    logits_cu_seqlens,
+                    num_decode_segments,
+                    self._sampler,
+                    vocab_size=vocab_size,
+                    next_native_rng_key=next_native_rng_key,
+                )
+                if self.tp is not None:
+                    offered_rows = decode_token_ids + [
+                        [token] if pr.prompt_len is not None else []
+                        for token, pr in zip(
+                            prefill_result.token_ids, prefill_reqs, strict=True
+                        )
+                    ]
+            except Exception:
+                if self.tp is not None:
+                    # Followers already wait in this step's token broadcast.
+                    announce_sample_failure(num_rows)
+                raise
+        else:
+            prefill_result = _SamplingResult([0] * len(prefill_reqs))
+            offered_rows = [[]] * num_rows
+        if self.tp is not None:
+            token_rows = broadcast_sampled_tokens(offered_rows)
             decode_token_ids = token_rows[: len(decode_reqs)]
             prefill_result = _SamplingResult(
                 [row[0] if row else 0 for row in token_rows[len(decode_reqs) :]],
