@@ -24,6 +24,11 @@ def validate_mps_tensor_parallel_config(config: VllmConfig) -> None:
     )
 
     parallel = config.parallel_config
+    if parallel.enable_batch_sharded_sampling:
+        raise NotImplementedError(
+            "MPS TP samples once on the output rank; explicitly requested "
+            "batch-sharded sampling is not supported"
+        )
     validate_tensor_parallel_config(parallel)
     model = config.model_config
     if (

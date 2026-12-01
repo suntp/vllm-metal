@@ -178,81 +178,112 @@ def test_all_reduce_returns_a_result_without_overwriting_the_input(cpu_transport
     assert torch.equal(tensor, original)
 
 
-def _authority_harness(monkeypatch, rank_in_group):
+def _authority_harness(monkeypatch, rank_in_group, sampler=None):
     """Sequential two-worker CPU simulation of the sampler authority seam."""
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     from vllm_metal.pytorch_backend.tp_sampling import TPSamplerAuthority
 
     draws: list[int] = []
-    mailbox: dict[int, torch.Tensor] = {}
-    order = {"slot": 0}
+    broadcasts: list[tuple[int, tuple[int, ...]]] = []
+    mailbox: list[torch.Tensor] = []
     active = {"group": None}
 
     class OrdinarySampler:
         penalties_state = SimpleNamespace(output_bin_counts=object())
 
         def __call__(self, logits, input_batch):
-            draws.append(input_batch["rank"])
+            draws.append(input_batch.rank)
             # Encode the drawing worker in the tokens: a follower that drew
             # anyway would commit visibly different ids.
-            tokens = logits.argmax(-1) + 8 * input_batch["rank"]
-            counts = torch.tensor(input_batch["sampled"], dtype=torch.int32)
+            tokens = logits.argmax(-1) + 8 * input_batch.rank
+            counts = torch.tensor(input_batch.sampled, dtype=torch.int32)
             return SamplerOutput(
                 sampled_token_ids=tokens.view(-1, 1).to(torch.int64),
-                logprobs_tensors=None,
-                num_nans=None,
+                logprobs_tensors=input_batch.scores,
+                num_nans=torch.zeros_like(counts) if input_batch.scores else None,
                 num_sampled=counts,
                 num_rejected=torch.zeros_like(counts),
             )
 
     def broadcast(tensor, *, src, group=None):
         assert group is active["group"].cpu_group and src == active["group"].ranks[0]
-        slot = order["slot"]
-        order["slot"] += 1
+        assert tensor.device.type == "cpu"
+        broadcasts.append((active["group"].rank_in_group, tuple(tensor.shape)))
         if active["group"].rank_in_group == 0:
-            mailbox[slot] = tensor.clone()
+            mailbox.append(tensor.clone())
         else:
-            tensor.copy_(mailbox[slot])
+            tensor.copy_(mailbox[-1])
 
-    def group_for(rank_in_group_):
-        return SimpleNamespace(
-            world_size=2,
-            rank_in_group=rank_in_group_,
-            rank=7 + rank_in_group_,
-            ranks=[7, 9],
-            cpu_group=object(),
-        )
-
-    active["group"] = group_for(rank_in_group)
+    active["group"] = SimpleNamespace(
+        world_size=2,
+        rank_in_group=rank_in_group,
+        rank=7 + rank_in_group,
+        ranks=[7, 9],
+        cpu_group=object(),
+    )
     monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: active["group"])
     monkeypatch.setattr(tp_sampling_module.dist, "broadcast", broadcast)
-    sampler = OrdinarySampler()
-    return TPSamplerAuthority(sampler), sampler, draws, active
+    sampler = sampler or OrdinarySampler()
+    return TPSamplerAuthority(sampler), sampler, draws, broadcasts, active
 
 
 def test_output_rank_draws_once_and_followers_commit_the_same_tokens(monkeypatch):
-    adapter, _, draws, active = _authority_harness(monkeypatch, rank_in_group=0)
+    adapter, _, draws, broadcasts, active = _authority_harness(monkeypatch, 0)
+    scores = SimpleNamespace(logprob_token_ids=object())
     # Row 1 is an intermediate prefill chunk: the authority must keep its
     # no-token marker instead of sampling a token for it.
     logits = torch.tensor([[0.0, 1.0, 9.0], [4.0, 2.0, 1.0], [0.0, 5.0, 1.0]])
-    output = adapter(logits, {"rank": 0, "sampled": [1, 0, 1]})
+    authority_batch = SimpleNamespace(rank=0, num_reqs=3, sampled=[1, 0, 1], scores=scores)
+    output = adapter(logits, authority_batch)
     assert draws == [0]
     assert output.sampled_token_ids.flatten().tolist() == [2, 0, 1]
+    # The authority keeps its own scores and NaN counts.
+    assert output.logprobs_tensors is scores and output.num_nans is not None
 
     active["group"].rank_in_group = 1
     active["group"].rank = 9
-    follower = adapter(logits, {"rank": 1, "sampled": [1, 0, 1]})
+    follower = adapter(
+        logits, SimpleNamespace(rank=1, num_reqs=3, sampled=[1, 0, 1], scores=None)
+    )
     assert draws == [0], "the follower must not consume RNG or draw independently"
+    # One packed broadcast per worker per step: tokens plus both counts.
+    assert broadcasts == [(0, (9,)), (1, (9,))]
+    assert follower.sampled_token_ids.dtype == torch.int64
+    assert follower.sampled_token_ids.shape == (3, 1)
     assert torch.equal(follower.sampled_token_ids, output.sampled_token_ids)
-    assert torch.equal(follower.num_sampled, output.num_sampled)
+    assert follower.num_sampled.dtype == torch.int32
     assert follower.num_sampled.tolist() == [1, 0, 1]
+    assert follower.num_rejected.dtype == torch.int32
     assert torch.equal(follower.num_rejected, output.num_rejected)
     assert follower.logprobs_tensors is None and follower.num_nans is None
 
 
+def test_sampler_authority_rejects_an_unexpected_output_layout(monkeypatch):
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    class WrongAbiSampler:
+        def __call__(self, logits, input_batch):
+            return SamplerOutput(
+                sampled_token_ids=logits.argmax(-1).view(-1, 1).to(torch.int32),
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=torch.ones(input_batch.num_reqs, dtype=torch.int32),
+                num_rejected=torch.zeros(input_batch.num_reqs, dtype=torch.int32),
+            )
+
+    adapter, _, draws, broadcasts, _ = _authority_harness(
+        monkeypatch, 0, sampler=WrongAbiSampler()
+    )
+    logits = torch.tensor([[1.0, 3.0]])
+    batch = SimpleNamespace(rank=0, num_reqs=2, sampled=[1, 1], scores=None)
+    with pytest.raises(ValueError, match="ordinary sampler output layout"):
+        adapter(logits, batch)
+    assert broadcasts == [], "a rejected layout must not broadcast"
+
+
 def test_sampler_authority_forwards_state_and_passes_single_rank_through(monkeypatch):
-    adapter, sampler, draws, active = _authority_harness(monkeypatch, rank_in_group=0)
+    adapter, sampler, draws, broadcasts, active = _authority_harness(monkeypatch, 0)
     assert adapter.penalties_state is sampler.penalties_state
 
     def refused(*args, **kwargs):
@@ -262,8 +293,47 @@ def test_sampler_authority_forwards_state_and_passes_single_rank_through(monkeyp
     active["group"] = SimpleNamespace(
         world_size=1, rank_in_group=0, rank=3, ranks=[3], cpu_group=object()
     )
-    monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: active["group"])
     logits = torch.tensor([[3.0, 1.0]])
-    output = adapter(logits, {"rank": 0, "sampled": [1]})
+    output = adapter(logits, SimpleNamespace(rank=0, num_reqs=1, sampled=[1], scores=None))
     assert draws == [0]
+    assert broadcasts == []
     assert output.sampled_token_ids.flatten().tolist() == [0]
+
+
+def _tp_admission_config(enable_batch_sharded_sampling):
+    from vllm_metal.pytorch_backend.distributed import (
+        validate_mps_tensor_parallel_config,
+    )
+
+    return validate_mps_tensor_parallel_config, SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            world_size=2,
+            distributed_executor_backend="ray",
+            enable_batch_sharded_sampling=enable_batch_sharded_sampling,
+        ),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen3"),
+            dtype=torch.bfloat16,
+            quantization=None,
+            is_multimodal_model=False,
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        lora_config=None,
+        kv_transfer_config=None,
+        load_config=SimpleNamespace(load_format="auto"),
+        additional_config={"tensor_parallel": {"backend": "jaccl"}},
+    )
+
+
+def test_mps_tp_admission_rejects_explicitly_requested_batch_sharded_sampling():
+    validate, config = _tp_admission_config(True)
+    with pytest.raises(NotImplementedError, match="batch-sharded"):
+        validate(config)
+    # The default and an explicit opt-out both stay admitted before loading.
+    validate(_tp_admission_config(None)[1])
+    validate(_tp_admission_config(False)[1])
