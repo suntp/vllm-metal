@@ -59,7 +59,8 @@ startup, after the weights load, with the breakdown and the fix. 8 GiB was
 enough for the Qwen3-32B benchmark in #737.
 
 With `--kv-cache-memory-bytes` the KV cache keeps that size and the pool is
-extra memory on top of it. The default pool is at most a quarter of the KV
+extra memory on top of it. With Qwen MTP enabled, the explicit KV budget
+covers both the target and the request-local draft cache. The default pool is at most a quarter of the KV
 cache, or one host chunk if that is larger. For example, an 8 GiB KV cache with
 the default chunk size gets a pool of up to 2 GiB, so the two need up to 10 GiB
 plus weights and activations.

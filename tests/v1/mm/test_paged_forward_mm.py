@@ -1092,6 +1092,8 @@ class TestMmSelectiveLogits:
         runner._drafter = QwenMTPProposer(
             drafter=None, controller=runner._spec_decode_controller
         )
+        # This mixed window already has drafts from a worker with KV capacity.
+        runner._drafter.cache_budget.limit_bytes = 1 << 20
         state = RequestState(
             token_ids=[1] * 6,
             prompt_len=5,
