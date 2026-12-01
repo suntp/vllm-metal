@@ -731,7 +731,7 @@ instantiate_paged_attention_nax_d512(bfloat16_t);
 // these two function-constant specializations. Tail tiles remain guarded.
 constant bool nax_gqa_skip_bounds [[function_constant(42)]];
 
-template <typename T, int BLOCK_SIZE, int GROUP_SIZE,
+template <typename T, int HEAD_SIZE, int BLOCK_SIZE, int GROUP_SIZE,
           int HEADS_PER_TG = GROUP_SIZE>
 [[kernel, max_total_threads_per_threadgroup(32 * HEADS_PER_TG)]]
 void paged_attention_nax_grouped_full(
@@ -757,19 +757,16 @@ void paged_attention_nax_grouped_full(
     uint3 tgpg [[threadgroups_per_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
 {
-  constexpr int HEAD_SIZE = 256;
   constexpr int BQ = 16;
   constexpr int TILE_KV = 32;
   constexpr int TD = HEAD_SIZE / 16;
-  static_assert((GROUP_SIZE == 4 && (BLOCK_SIZE == 16 || BLOCK_SIZE == 32) &&
-                 (HEADS_PER_TG == 2 || HEADS_PER_TG == 4)) ||
-                (GROUP_SIZE == 6 && BLOCK_SIZE == 16 &&
-                 (HEADS_PER_TG == 2 || HEADS_PER_TG == 3 || HEADS_PER_TG == 6)) ||
-                (GROUP_SIZE == 8 && BLOCK_SIZE == 32 &&
-                 (HEADS_PER_TG == 2 || HEADS_PER_TG == 4 || HEADS_PER_TG == 8)),
+  static_assert(BLOCK_SIZE == 16 || BLOCK_SIZE == 32);
+  static_assert((HEAD_SIZE == 128 && (GROUP_SIZE == 2 || GROUP_SIZE == 4)) ||
+                (HEAD_SIZE == 256 &&
+                 (GROUP_SIZE == 4 || (GROUP_SIZE == 6 && BLOCK_SIZE == 16) ||
+                  (GROUP_SIZE == 8 && BLOCK_SIZE == 32))),
                 "unsupported grouped NAX layout");
-
-  static_assert(HEADS_PER_TG > 0 && GROUP_SIZE % HEADS_PER_TG == 0,
+  static_assert(HEADS_PER_TG > 1 && GROUP_SIZE % HEADS_PER_TG == 0,
                 "threadgroups must partition the original KV-head group");
   // The group width may be smaller than the model's GQA ratio. Each SG
   // still owns one head; smaller groups partition one KV head without
@@ -902,11 +899,11 @@ void paged_attention_nax_grouped_full(
 }
 
 #define instantiate_paged_attention_nax_grouped_full(                        \
-    type, block_size, ratio, width)                                          \
-  template [[host_name("paged_attention_nax_" #type "_hs256_bs" #block_size  \
-                       "_gqa" #ratio "_h" #width "_full")]]                  \
+    type, head_size, block_size, ratio, width)                               \
+  template [[host_name("paged_attention_nax_" #type "_hs" #head_size         \
+                       "_bs" #block_size "_gqa" #ratio "_h" #width "_full")]]\
   [[kernel]] void paged_attention_nax_grouped_full<                          \
-      type, block_size, ratio, width>(                                       \
+      type, head_size, block_size, ratio, width>(                            \
       device type *out [[buffer(2)]],                                        \
       device const type *q [[buffer(3)]],                                    \
       device const type *k_cache [[buffer(4)]],                              \
@@ -929,13 +926,19 @@ void paged_attention_nax_grouped_full(
       uint3 tgpg [[threadgroups_per_grid]],                                  \
       uint sg_idx [[simdgroup_index_in_threadgroup]]);
 
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 4, 2);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 4, 4);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 4, 2);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 4, 4);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 2);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 3);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 6);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 8, 2);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 8, 4);
-instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 8, 8);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 128, 16, 2, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 128, 32, 2, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 128, 16, 4, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 128, 16, 4, 4);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 128, 32, 4, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 128, 32, 4, 4);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 16, 4, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 16, 4, 4);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 32, 4, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 32, 4, 4);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 16, 6, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 16, 6, 3);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 16, 6, 6);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 32, 8, 2);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 32, 8, 4);
+instantiate_paged_attention_nax_grouped_full(bfloat16_t, 256, 32, 8, 8);

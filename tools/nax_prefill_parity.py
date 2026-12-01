@@ -9,7 +9,7 @@ silently skips itself is worse than no check. Run it on an M5 before touching
     python tools/nax_prefill_parity.py
     VLLM_METAL_NAX_GQA_PREFILL=0 python tools/nax_prefill_parity.py
 
-The default run includes GQA4/GQA6/GQA8 head groups and tails. Run the second command
+The default run includes GQA2/GQA4/GQA6/GQA8 head groups and tails. Run the second command
 in a fresh process for the upstream control; the feature flag is read at load.
 
 Covers every compiled specialization -- {float16, bfloat16} x head_size
@@ -296,6 +296,27 @@ def _grouped_cases() -> list[Case]:
             (24, 4, 16, 784, 144, 31360, 20, 3, (3, 3)),
         )
     )
+    cases.extend(
+        Case(
+            mx.bfloat16,
+            128,
+            page,
+            f"grouped-d128-gqa{heads // 8}-h{width}",
+            seqs=((q, 8192),),
+            poison_padding=True,
+            q_heads=heads,
+            kv_heads=8,
+            cache_page=17 * page,
+            expected_widths=(width, 1 if heads == 16 else width),
+            planning_cores=cores,
+        )
+        for page in (16, 32)
+        for heads, q, cores, width in (
+            (16, 16, 40, 2),
+            (32, 16, 40, 2),
+            (32, 63, 10, 4),
+        )
+    )
     for dtype, d, page, window, softcap, sinks in [
         (mx.float16, 256, 16, -1, 0.0, False),
         (mx.bfloat16, 128, 16, -1, 0.0, False),
@@ -473,6 +494,7 @@ def _check_case(ops, case: Case) -> tuple[bool, str]:
             ops, case, built, enabled=True, split_hint=hint
         )
         grouped = nax_dispatch in (
+            "nax_gqa2_prefill",
             "nax_gqa4_prefill",
             "nax_gqa6_prefill",
             "nax_gqa8_prefill",

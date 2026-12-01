@@ -95,10 +95,14 @@ inline int nax_prefill_width(
   const double grouped_scan = sequence.query_tokens % kNaxGroupedBQ == 0 ? scan : guarded_scan;
   const auto ordinary = nax_sequence_work(sequence, heads, kNaxBQ, upstream_split);
   const double ordinary_cost = std::max(bulk(ordinary.weighted_visits(), 1), ordinary_scan);
-  // Half-width bulk is at most 7/8 (GQA4), 5/6 (GQA6), or 13/16 (GQA8) of ordinary bulk.
+  // At h2 the KV-read factor is 7/8 of h1. The grouped tile visits no more KV
+  // tiles per SIMD group than the ordinary tile.
   // All grouped widths share this scan floor, so it alone can veto admission.
   if (grouped_scan >= (1. - kMinimumGain) * ordinary_cost) return 1;
 
+  // With only two heads per KV head, retain the ordinary full-tile split
+  // pipeline. Against the unsplit pipeline, h2 is the sole grouped width.
+  if (ratio == 2) return upstream_split ? 1 : 2;
   const auto grouped = nax_sequence_work(sequence, heads, kNaxGroupedBQ, true);
   const double tile_work = grouped.weighted_visits();
   // Half width has cheaper bulk than h2. At the scan floor they tie and h2 wins.
