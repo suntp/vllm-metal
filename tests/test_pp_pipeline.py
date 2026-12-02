@@ -7,9 +7,6 @@ with a tiny stub backbone whose ``.layers`` is a list of sentinels; the
 mlx_lm contract tests build a micro ``qwen3.Model`` from args in-process.
 """
 
-import os
-import tempfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -20,7 +17,6 @@ from mlx_lm.models import qwen3
 from vllm_metal.distributed.pipeline import (
     PipelinedModel,
     PipelineGroup,
-    _ring_hosts,
     apply_pipeline_split,
     is_non_last_stage,
 )
@@ -52,18 +48,6 @@ def _make_model(n_layers: int) -> SimpleNamespace:
         norm=sentinel_norm,
     )
     return SimpleNamespace(model=backbone)
-
-
-def _use_ring_temp_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Keep bootstrap hostfiles inside pytest's managed temporary directory."""
-
-    def mkstemp(*, prefix: str, suffix: str) -> tuple[int, str]:
-        return tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=tmp_path)
-
-    monkeypatch.setattr(
-        "vllm_metal.distributed.pipeline.tempfile",
-        SimpleNamespace(mkstemp=mkstemp),
-    )
 
 
 class TestPipelineGroupRankFlags:
@@ -164,89 +148,18 @@ class TestApplyPipelineSplit:
             apply_pipeline_split(_make_model(2), _pp(2, 3))
 
 
-class TestRingHosts:
-    def test_single_node_distinct_ports(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Two stages co-located on one Mac: same IP, distinct port per rank
-        # (default base port 32323).
-        monkeypatch.delenv("VLLM_METAL_RING_BASE_PORT", raising=False)
-        hosts = _ring_hosts(["10.0.0.5", "10.0.0.5"])
-        assert hosts == [["10.0.0.5:32323"], ["10.0.0.5:32324"]]
+def test_pipeline_bootstrap_uses_shared_ring(monkeypatch):
+    group = _FakeGroup(rank=1, size=2)
 
-    def test_multi_node_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Each stage on its own Mac: real per-rank IPs, one entry per rank.
-        # The base port is read per call, so the env override takes effect
-        # without reimporting the module.
-        monkeypatch.setenv("VLLM_METAL_RING_BASE_PORT", "40000")
-        hosts = _ring_hosts(["10.0.0.5", "10.0.0.6", "10.0.0.7"])
-        assert hosts == [
-            ["10.0.0.5:40000"],
-            ["10.0.0.6:40001"],
-            ["10.0.0.7:40002"],
-        ]
+    def init_ring(rank, peer_ips):
+        assert rank == 1
+        assert peer_ips == ["10.0.0.5", "10.0.0.6"]
+        return group
 
-    def test_rejects_privileged_base_port(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("VLLM_METAL_RING_BASE_PORT", "80")
-        with pytest.raises(ValueError, match="user-port range"):
-            _ring_hosts(["10.0.0.5"])
-
-    def test_rejects_port_range_overflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_RING_BASE_PORT", "65535")
-        with pytest.raises(ValueError, match="too high for the pipeline size"):
-            _ring_hosts(["10.0.0.5", "10.0.0.6"])
-
-
-class TestBootstrapRing:
-    def test_restores_bootstrap_state_after_success(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        _use_ring_temp_dir(monkeypatch, tmp_path)
-        monkeypatch.setenv("MLX_RANK", "original-rank")
-        monkeypatch.setenv("MLX_HOSTFILE", "original-hostfile")
-        hostfile: Path | None = None
-
-        def fake_init(*, backend: str) -> _FakeGroup:
-            nonlocal hostfile
-            hostfile = Path(os.environ["MLX_HOSTFILE"])
-            assert hostfile.exists()
-            assert os.environ["MLX_RANK"] == "1"
-            return _FakeGroup(rank=1, size=2)
-
-        monkeypatch.setattr(mx.distributed, "init", fake_init)
-
-        PipelineGroup.bootstrap_ring(rank=1, peer_ips=["10.0.0.5", "10.0.0.6"])
-
-        assert hostfile is not None
-        assert not hostfile.exists()
-        assert os.environ["MLX_RANK"] == "original-rank"
-        assert os.environ["MLX_HOSTFILE"] == "original-hostfile"
-
-    def test_cleans_bootstrap_state_and_preserves_init_error(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        _use_ring_temp_dir(monkeypatch, tmp_path)
-        monkeypatch.delenv("MLX_RANK", raising=False)
-        monkeypatch.delenv("MLX_HOSTFILE", raising=False)
-        hostfile: Path | None = None
-        expected_error = RuntimeError("ring initialization failed")
-
-        def failing_init(*, backend: str) -> _FakeGroup:
-            nonlocal hostfile
-            hostfile = Path(os.environ["MLX_HOSTFILE"])
-            assert hostfile.exists()
-            raise expected_error
-
-        monkeypatch.setattr(mx.distributed, "init", failing_init)
-
-        with pytest.raises(RuntimeError) as raised:
-            PipelineGroup.bootstrap_ring(rank=0, peer_ips=["10.0.0.5", "10.0.0.6"])
-
-        assert raised.value is expected_error
-        assert hostfile is not None
-        assert not hostfile.exists()
-        assert "MLX_RANK" not in os.environ
-        assert "MLX_HOSTFILE" not in os.environ
+    monkeypatch.setattr("vllm_metal.distributed.pipeline.init_ring_group", init_ring)
+    pp = PipelineGroup.bootstrap_ring(1, ["10.0.0.5", "10.0.0.6"])
+    assert pp.group is group
+    assert pp.rank == 1 and pp.is_last
 
 
 class _StubLayer(nn.Module):
