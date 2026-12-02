@@ -51,6 +51,7 @@ from vllm_metal.utils import CommitProbe, probe_commit
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -682,6 +683,18 @@ class ModelCachePolicy:
 
     def _initialize_upstream_storage(self, kv_cache_config: KVCacheConfig) -> None:
         self.validate_paged_attention_support()
+        drafter = self._runner._drafter
+        if isinstance(drafter, QwenMTPProposer):
+            # All layer views alias the same physical allocation.
+            target_bytes = kv_cache_config.kv_cache_tensors[0].size
+            drafter.cache_budget.bind_target(target_bytes)
+            logger.info(
+                "Qwen MTP KV backing: %d bytes target, %d bytes available "
+                "for request-local draft KV (combined budget %d bytes)",
+                target_bytes,
+                drafter.cache_budget.limit_bytes,
+                drafter.cache_budget.total_bytes,
+            )
         if self._runner.is_hybrid:
             runtime = self._build_hybrid_backend()
             runtime.initialize_from_config(kv_cache_config)
@@ -706,7 +719,6 @@ class ModelCachePolicy:
         self._runner.install_paged_attention_runtime(runtime, block_size=block_size)
         from vllm_metal.v1.draft_model_proposer import DraftModelProposer
 
-        drafter = self._runner._drafter
         if isinstance(drafter, DraftModelProposer):
             drafter.bind_paged_cache(
                 storage=runtime.storage,
@@ -920,6 +932,13 @@ class WorkerCachePlanner:
             if self._worker.vllm_config.cache_config.num_gpu_blocks_override is None:
                 self._validate_paged_attention_plan(plan)
             budget = plan.kv_budget
+            drafter = getattr(self._worker.model_runner, "_drafter", None)
+            if isinstance(drafter, QwenMTPProposer):
+                # Offload and the residency probe have already sized the
+                # combined KV budget. Only the target share goes to vLLM.
+                budget = drafter.reserve_kv_budget(
+                    budget, plan.per_block_bytes, self._worker.vllm_config
+                )
             logger.info(
                 "Upstream cache layout: reporting %.2f GB KV budget; "
                 "runtime allocation deferred until vLLM KVCacheConfig",

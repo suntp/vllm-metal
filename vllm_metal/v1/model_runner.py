@@ -1112,6 +1112,8 @@ class MetalModelRunner:
             raise RuntimeError("Cannot release the KV cache while a step is in flight.")
         if self._paged_attention_runtime is not None:
             self._paged_attention_runtime.release_kv_memory()
+        if isinstance(self._drafter, QwenMTPProposer):
+            self._drafter.clear_cache()
         if (connector := self._offloading_connector()) is not None:
             connector.release_host_pool()
 

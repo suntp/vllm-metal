@@ -13,7 +13,12 @@ pytest.importorskip("vllm", reason="vllm not installed")
 
 from vllm_metal.config import MetalConfig  # noqa: E402
 from vllm_metal.utils import CommitProbe  # noqa: E402
-from vllm_metal.v1.cache_policy import WorkerCachePlanner  # noqa: E402
+from vllm_metal.v1.cache_policy import (  # noqa: E402
+    ModelCachePolicy,
+    WorkerCachePlanner,
+)
+from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer  # noqa: E402
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController  # noqa: E402
 from vllm_metal.v1.worker import MetalWorker  # noqa: E402
 
 _GB = 1_000_000_000
@@ -86,6 +91,68 @@ def _fixed_device(monkeypatch) -> None:
     )
     monkeypatch.setattr(WorkerCachePlanner, "_metal_limit_bytes", lambda _: 10 * _GB)
     monkeypatch.setattr(WorkerCachePlanner, "get_model_memory_usage", lambda _: _GB)
+
+
+@pytest.mark.parametrize("sizing", ["explicit", "auto", "paging"])
+@pytest.mark.parametrize("context,concurrency", [(8192, 4), (262144, 256)])
+def test_qwen_mtp_shares_the_final_cache_budget(
+    monkeypatch, sizing, context, concurrency
+):
+    planner = _planner(None, max_model_len=context)
+    worker = planner._worker
+    config = worker.vllm_config
+    config.scheduler_config = SimpleNamespace(max_num_seqs=concurrency)
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    explicit = 8 * 2**30 if sizing == "explicit" else None
+    config.cache_config.kv_cache_memory_bytes = explicit
+    # 16 full-attention target layers and one matching draft layer.
+    config.cache_config.block_size = 800
+    worker.get_cache_block_size_bytes = lambda: 16 * 4096 * 800
+    drafter = QwenMTPProposer(
+        drafter=object(), controller=SpeculativeDecodeController()
+    )
+    monkeypatch.setattr(drafter, "_kv_bytes_per_token", lambda: 4096)
+    worker.model_runner._drafter = drafter
+    total = explicit or 3 * _GB
+    if sizing == "paging":
+        total = 512 * 2**20
+        _paging_probe(monkeypatch, free=total + 2**30)
+    target = planner.determine_available_memory()
+    chunk = 2**20
+    # 8192 + 2 speculative positions can occupy 33 chunks per request.
+    chunks = total // 17 // chunk
+    if context == 8192:
+        chunks = min(chunks, 33 * 4)
+    reserve = chunks * chunk
+    assert target == total - reserve
+    assert drafter.cache_budget.total_bytes == total
+    assert drafter.cache_budget.limit_bytes == reserve
+    # vLLM's override can give *each aliased view* a size larger than the
+    # advertised target share. Check it before the first backing allocation.
+    worker.model_runner.model = object()
+    worker.model_runner.paged_attention_runtime = None
+    worker.model_runner._pooling_backend = None
+    worker.model_runner.cache_config = config.cache_config
+    worker.model_runner.install_paged_attention_runtime = MagicMock()
+    worker.model_runner.install_drafter = MagicMock()
+    policy = ModelCachePolicy(worker.model_runner, MagicMock())
+    monkeypatch.setattr(policy, "validate_paged_attention_support", lambda: None)
+    build = MagicMock()
+    monkeypatch.setattr(policy, "_build_hybrid_backend", build)
+    layout = SimpleNamespace(
+        num_blocks=1,
+        kv_cache_tensors=[SimpleNamespace(size=total + 1) for _ in range(2)],
+    )
+    for hybrid_target in (False, True):
+        worker.model_runner.is_hybrid = hybrid_target
+        with pytest.raises(ValueError, match="exceeds the combined"):
+            policy.initialize_kv_cache(layout)
+    build.assert_not_called()
+    for view in layout.kv_cache_tensors:
+        view.size = total - chunk // 2
+    policy.initialize_kv_cache(layout)
+    assert drafter.cache_budget.limit_bytes == chunk // 2
+    build.return_value.initialize_from_config.assert_called_once_with(layout)
 
 
 def test_offload_off_matches_upstream() -> None:

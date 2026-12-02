@@ -89,12 +89,25 @@ vLLM can also use that revision to look up the target's draft configuration.
 For a tag that exists only in the split repository, pass its pinned local
 snapshot path in `qwen_mtp_drafter` and omit the speculative revision.
 
-Each active drafter cache grows outside the scheduler's target KV pool. Its
-payload per cached token is `2 × MTP layers × KV heads × head dimension × bytes per element`.
-For Qwen3.8-27B with one layer, four KV heads, head dimension 256 and BF16 KV,
-allow 4 KiB per token, or 128 MiB for 32,768 cached tokens per request.
-The MLX cache also allocates in chunks and temporarily holds draft lookahead.
-Allow headroom for the sum across active requests when sizing the target KV pool.
+Each active Qwen drafter keeps request-local KV in the same byte budget as
+the target pool. This applies to automatic sizing and to an explicit
+`--kv-cache-memory-bytes`. Startup reports the target backing and the draft
+allowance. The planner splits the budget in proportion to the target and
+draft attention bytes per token, capped by the configured context length,
+lookahead and concurrency. It hands the target share to vLLM for layout and
+automatic context-length selection. A block-count override can reduce the
+remaining draft allowance. If the target override alone exceeds the combined
+budget, startup reports the required bytes and stops.
+
+The runtime charges the actual K/V backing (including chunk rounding and
+draft lookahead). For Qwen3.8-27B, one BF16 MTP layer with four KV heads of
+dimension 256 costs 4 KiB per cached position. Trimming a rejected draft
+keeps its allocated capacity charged. If an append cannot fit, the target
+still returns its committed tokens. The affected request skips that round
+of drafting and can start a new draft cache from a later target row.
+With zero draft allowance, eligible requests use target decoding throughout.
+Completion, cancellation and preemption release the request’s draft backing. Model weights,
+activations and temporary MLX buffers are separate from the KV budget.
 
 ## Gemma4 MTP
 

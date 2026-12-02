@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,8 +17,10 @@ from mlx_vlm.speculative.drafters.qwen3_5_mtp.qwen3_5_mtp import (
 )
 from vllm import SamplingParams
 
+from tests.stub_runner import make_stub_runner
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.v1.proposer import ProposeContext
+from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
     drafter_source,
@@ -30,7 +33,7 @@ VOCAB = 64
 K = 3
 
 
-def _drafter() -> Qwen3_5MTPDraftModel:
+def _drafter(layers: int = 1) -> Qwen3_5MTPDraftModel:
     mx.random.seed(0)
     config = Qwen3_5MTPConfig.from_dict(
         {
@@ -51,7 +54,7 @@ def _drafter() -> Qwen3_5MTPDraftModel:
                 "linear_conv_kernel_dim": 4,
                 "max_position_embeddings": 512,
                 "tie_word_embeddings": False,
-                "mtp_num_hidden_layers": 1,
+                "mtp_num_hidden_layers": layers,
             }
         }
     )
@@ -65,8 +68,12 @@ def _drafter() -> Qwen3_5MTPDraftModel:
     return drafter
 
 
-def _proposer(drafter):
-    return QwenMTPProposer(drafter=drafter, controller=SpeculativeDecodeController())
+def _proposer(drafter, budget=16 * 2**20):
+    proposer = QwenMTPProposer(
+        drafter=drafter, controller=SpeculativeDecodeController()
+    )
+    proposer.cache_budget.limit_bytes = budget
+    return proposer
 
 
 def _request_state(max_tokens=None, generated_tokens=0, *, min_tokens=0, temperature=0):
@@ -374,6 +381,111 @@ def test_finished_request_id_starts_fresh(drafter) -> None:
     expected = fresh.propose(_prefill_ctx("r", [7, 8], 0, mx.zeros((2, HIDDEN)), 9))
     assert _drafts(reused) == _drafts(expected)
     assert proposer._states["r"].cache[0].offset == fresh._states["r"].cache[0].offset
+
+
+def test_budget_uses_the_loaded_kv_geometry(drafter):
+    proposer = _proposer(drafter)
+    row_bytes = proposer._kv_bytes_per_token()
+    assert row_bytes == 128  # One layer, K + V, 1 KV head, width 16, FP32.
+    assert proposer.cache_budget.used_bytes == 0
+    proposer.propose(_prefill_ctx("r", [2, 5], 0, mx.ones((2, HIDDEN)), 3))
+    assert proposer.cache_budget.used_bytes == 256 * row_bytes
+
+
+def test_budget_charges_allocated_buffers_across_growth_and_trim():
+    # K and V may have different element sizes or head dimensions.
+    budget = QwenMTPKVCacheBudget()
+    (cache,) = budget.make_cache(1)
+    token_bytes = 2 * (16 * 2 + 8 * 4)
+    budget.limit_bytes = 512 * token_bytes
+
+    def append(length):
+        return cache.update_and_fetch(
+            mx.ones((1, 2, length, 16), mx.bfloat16),
+            mx.ones((1, 2, length, 8), mx.float32),
+        )
+
+    append(128)
+    assert cache.nbytes == budget.used_bytes == 256 * token_bytes
+    append(300)  # Native append rounds the input; budgeted growth rounds the total.
+    assert cache.offset == 428
+    assert cache.nbytes == budget.used_bytes == 512 * token_bytes
+    cache.trim(172)
+    assert cache.offset == 256 and budget.used_bytes == cache.nbytes
+    append(256)
+    with pytest.raises(DraftKVFullError):
+        append(1)
+    assert cache.offset == 512
+    assert budget.used_bytes == cache.nbytes == budget.peak_bytes == budget.limit_bytes
+    assert budget.denied_growths == 1
+
+
+def test_budget_pressure_skips_only_the_affected_request(drafter):
+    chunk_bytes = 256 * 2 * 16 * 4  # Tiny drafter uses one FP32 KV head.
+    proposer = _proposer(drafter, budget=2 * chunk_bytes)
+    ctx = _prefill_ctx("kept", [1, 2], 0, mx.ones((2, HIDDEN)), 3)
+    drafts = _drafts(proposer.propose(ctx))["kept"]
+    verify = _verify_ctx("kept", 3, drafts, [4], 2, mx.ones((K + 1, HIDDEN)))
+    prefill = _prefill_ctx("wide", [5] * 256, 0, mx.ones((256, HIDDEN)), 6)
+    mixed = replace(
+        verify,
+        target_hidden_states=mx.ones((K + 1 + 256, HIDDEN)),
+        prefill_reqs=prefill.prefill_reqs,
+        prefill_token_ids=prefill.prefill_token_ids,
+        prefill_result_modes=prefill.prefill_result_modes,
+        request_states={**verify.request_states, **prefill.request_states},
+        cu_seqlens=[0, K + 1, K + 1 + 256],
+    )
+    # The last prefill fits; its very first lookahead would grow a third chunk.
+    expected = _proposer(drafter)
+    expected.propose(ctx)
+    assert _drafts(proposer.propose(mixed)) == _drafts(expected.propose(verify))
+    assert set(proposer._states) == {"kept"}
+    budget = proposer.cache_budget
+    assert budget.denied_growths == 1
+    assert budget.used_bytes == chunk_bytes and budget.peak_bytes == 2 * chunk_bytes
+    for actual, wanted in zip(
+        proposer._states["kept"].cache[0].state,
+        expected._states["kept"].cache[0].state,
+        strict=True,
+    ):
+        assert mx.array_equal(actual, wanted)
+
+    # The actual runner evicts private KV on preemption. A new row may now
+    # draft at its absolute target position, even after a long prefix hit.
+    runner = make_stub_runner(_drafter=proposer)
+    runner._reconcile_request_lifecycle(set(), preempted_req_ids={"kept"})
+    assert budget.used_bytes == 0
+    resumed = _prefill_ctx("wide", [7, 8], 10000, mx.ones((2, HIDDEN)), 9)
+    assert _drafts(proposer.propose(resumed)) == _drafts(
+        _proposer(drafter).propose(resumed)
+    )
+    assert budget.used_bytes == chunk_bytes
+    proposer.propose(replace(ctx, finished_req_ids={"wide", "kept"}))
+    assert budget.used_bytes == chunk_bytes and set(proposer._states) == {"kept"}
+    runner.release_kv_cache_memory()
+    assert budget.used_bytes == 0 and not proposer._states
+    runner.restore_kv_cache_memory()
+    assert _drafts(proposer.propose(ctx))["kept"] == drafts
+
+
+def test_zero_draft_allowance_uses_target_only(drafter):
+    proposer = _proposer(drafter, budget=0)
+    ctx = _prefill_ctx("r", [1, 2], 0, mx.ones((2, HIDDEN)), 3)
+    assert not proposer.needs_target_hidden_states(
+        decode_segments=[], has_final_prefill=True
+    )
+    assert proposer.propose(ctx) is None
+    assert not proposer._states and proposer.cache_budget.used_bytes == 0
+
+
+def test_partial_multilayer_allocation_releases_its_charge():
+    proposer = _proposer(_drafter(layers=2), budget=256 * 2 * 16 * 4)
+    ctx = _prefill_ctx("r", [1, 2], 0, mx.ones((2, HIDDEN)), 3)
+    assert proposer.propose(ctx) is None
+    assert proposer.cache_budget.denied_growths == 1
+    assert proposer.cache_budget.peak_bytes == proposer.cache_budget.limit_bytes
+    assert proposer.cache_budget.used_bytes == 0 and not proposer._states
 
 
 def test_is_qwen_mtp_matches_draft_model_type() -> None:
