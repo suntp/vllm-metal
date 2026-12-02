@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Speculative workers for tools.check_parity.
 
-Unlike requesting sample logprobs, observing target rows inside the runner
-keeps greedy drafting enabled. This diagnostic is not a performance benchmark.
+Read the target rows inside the runner to score emitted tokens independently.
+Use a separate serving run for performance measurements.
 Each engine runs in a separate process to release Metal allocations.
 Use --audit-continuations for strict native replay on every emitted prefix.
 """

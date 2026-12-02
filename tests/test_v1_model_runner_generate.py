@@ -265,6 +265,22 @@ class TestV1MetalModelRunnerGenerate:
         with pytest.raises(NotImplementedError, match="custom logits processors"):
             mr.MetalModelRunner(vllm_config)
 
+    def test_init_enables_scored_drafts_for_qwen_mtp(self, monkeypatch, runner_config):
+        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
+        runner_config.speculative_config = SimpleNamespace(
+            method="mtp",
+            uses_draft_model=lambda: False,
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+            ),
+        )
+        runner = mr.MetalModelRunner(runner_config)
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0, logprobs=0),
+            generated_tokens=1,
+        )
+        assert runner._spec_decode_controller.can_draft_greedy("req", state, [1])
+
     @pytest.mark.parametrize(
         "logprobs_mode",
         ["raw_logprobs", "raw_logits", "processed_logprobs", "processed_logits"],
@@ -1284,6 +1300,74 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             block_ids=((0,),),
         )
         assert draft_token_ids == DraftTokenIds(["p0"], [[43]])
+
+    @pytest.mark.parametrize(
+        "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
+    )
+    def test_qwen_verify_scores_only_emitted_target_rows(self, mode):
+        runner = self._make_runner()
+        runner._sampler = Sampler(logprobs_mode=mode)
+        spec = SimpleNamespace(
+            method="mtp",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+            ),
+        )
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
+        # Consecutive packed windows have different acceptance depths and score widths.
+        cases = [
+            ("unscored", (2,), [2, 1], None, [2, 1]),
+            ("accepted", (7, 8), [7, 8, 9], 5, [7, 8, 9]),
+            ("partial", (4, 12), [4, 10, 15], 0, [4, 10]),
+            ("rejected", (2,), [3, 1], 5, [3]),
+            ("plain", (), [13], 1, [13]),
+        ]
+        requests, segments, rows = [], [], []
+        for rid, drafts, targets, k, _ in cases:
+            state = self._make_state([1, 6])
+            state.sampling_params = SamplingParams(temperature=0, logprobs=k)
+            requests.append((rid, state))
+            segments.append(
+                mr.PagedDecodeSegment(
+                    req_id=rid,
+                    input_token_ids=(6, *drafts),
+                    start_row=len(rows),
+                    num_query_tokens=len(targets),
+                    draft_token_ids=drafts,
+                    cache_start_pos=1,
+                    block_ids=((0,),),
+                )
+            )
+            for token in targets:
+                row = np.arange(16, dtype=np.float32) / 16
+                row[token] = 3.0 + len(rows) / 4
+                rows.append(row)
+        scheduler = self._make_scheduler_output(
+            {s.req_id: s.num_query_tokens for s in segments},
+            {s.req_id: list(s.draft_token_ids) for s in segments if s.draft_token_ids},
+        )
+        self._install_paged_state(
+            runner, requests, tuple(segments), mx.array(np.array(rows)[None]), scheduler
+        )
+        output = runner.sample_tokens(grammar_output=None)
+        assert output is not None and output.logprobs is not None
+        assert output.sampled_token_ids == [emitted for _, _, _, _, emitted in cases]
+        for i, (_, _, _, k, emitted) in enumerate(cases):
+            if k is None:
+                continue
+            scores = output.logprobs.slice_request(i, len(emitted))
+            for j, token in enumerate(emitted):
+                row = rows[segments[i].start_row + j].astype(np.float64)
+                ids = [token, *np.argsort(-row)[:k]]
+                expected = (
+                    row if mode.endswith("_logits") else row - np.logaddexp.reduce(row)
+                )
+                assert scores.logprob_token_ids[j, : k + 1].tolist() == ids
+                np.testing.assert_allclose(
+                    scores.logprobs[j, : k + 1], expected[ids], atol=1e-6
+                )
+                assert scores.sampled_token_ranks[j] == 1
+                assert np.isneginf(scores.logprobs[j, k + 1 :]).all()
 
     def test_rejects_first_mismatched_draft_and_stops_before_bonus(self) -> None:
         runner = self._make_runner()

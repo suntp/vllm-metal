@@ -101,8 +101,7 @@ class HybridVerifyProbe:
             steps[-1]["forward_to_sample_return_ms"] = (
                 perf_counter_ns() - forward_start
             ) / 1e6
-            # Scoring is outside every phase timer. Asking the HTTP API for
-            # logprobs here would disable speculation on these requests.
+            # Score the target rows independently, outside every phase timer.
             for rid, row, token, _, _ in emitted_target_rows(runner, state, lengths):
                 scores = score_token(np.asarray(row.astype(mx.float32)), token, top_k=5)
                 requests[rid]["tokens"].append(token)
