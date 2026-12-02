@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from threading import Condition
@@ -23,6 +24,7 @@ from mlx_lm.models.qwen3_5_moe import Model as MoeModel
 
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.runtime.families.gdn import build_gdn_hybrid_plan
+from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.config import non_affine_quantization_paths
 from vllm_metal.distributed.models import tensor_parallel_model_adapter
 from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
@@ -149,6 +151,33 @@ def _close(actual, expected):
     )
 
 
+def _assert_tp_startup_is_inert(monkeypatch, shards, world):
+    from vllm_metal.v1.model_lifecycle import ModelLifecycle
+
+    def unexpected_collective(*_, **__):
+        pytest.fail("TP capability query entered a collective")
+
+    monkeypatch.setattr(mx.distributed, "all_sum", unexpected_collective)
+    monkeypatch.setattr(mx.distributed, "all_gather", unexpected_collective)
+    monkeypatch.setattr(
+        mx, "eval", lambda *_: pytest.fail("TP capability probe evaluated a forward")
+    )
+    monkeypatch.setattr(
+        CompiledMLPBlocks,
+        "install",
+        lambda *_: pytest.fail("TP lifecycle attempted collective MLP compilation"),
+    )
+    for shard, group, adapter in zip(shards, world.groups, world.adapters, strict=True):
+        assert adapter.supports_selective_logits(shard)
+        runner = SimpleNamespace(
+            tp=_tp(group),
+            _is_pooling=False,
+            vllm_config=SimpleNamespace(lora_config=None),
+            _forward_model=shard,
+        )
+        ModelLifecycle(runner, adapter).install_decode_dispatch()
+
+
 def _qwen3_model(**overrides):
     args = {
         "model_type": "qwen3",
@@ -202,6 +231,7 @@ def test_qwen3_reuses_tp_contract_with_replicated_quantized_head(monkeypatch):
             world.adapters[rank].project_logits(shard, hidden, logits_indices=rows),
             expected,
         )
+    _assert_tp_startup_is_inert(monkeypatch, shards, world)
 
 
 def test_qwen3_rejects_zero_kv_head_split_before_mutation():
@@ -345,6 +375,37 @@ def test_singleton_sharding_preserves_weights_and_forward():
     _close(model(tokens), expected)
 
 
+def test_safetensors_load_shards_without_evaluating_full_weights(monkeypatch, tmp_path):
+    from vllm_metal.v1.model_lifecycle import LoadedGenerationModel, ModelLifecycle
+
+    reference = _model()
+    (tmp_path / "config.json").write_text(json.dumps(asdict(reference.args)))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(reference.parameters()))
+    )
+    runner = SimpleNamespace(tp=_tp(_Group(1, 2)))
+    adapter = DefaultModelAdapter()
+    lifecycle = ModelLifecycle(runner, adapter)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            mx, "eval", lambda *_: pytest.fail("Loader evaluated full weights")
+        )
+        loaded = lifecycle._load_mlx_lm_text_model(str(tmp_path), lazy=False)
+        lifecycle._install_generation_model(
+            LoadedGenerationModel(loaded, asdict(reference.language_model.args)),
+            SimpleNamespace(is_vlm=False),
+        )
+    assert adapter.tensor_parallel_model(loaded).local_attention_dims() == (12, 2, 4)
+    _close(
+        loaded.layers[1].self_attn.q_proj.weight,
+        mx.split(reference.layers[1].self_attn.q_proj.weight, 2)[1],
+    )
+    _close(
+        loaded.language_model.lm_head.weight,
+        mx.split(reference.language_model.lm_head.weight, 2)[1],
+    )
+
+
 def test_paged_gdn_projection_reduces_head_shards_once(monkeypatch):
     reference = _model()
     world = _Collectives(monkeypatch, 2)
@@ -431,6 +492,8 @@ def test_split_head_gathers_selected_rows_in_vocab_order(monkeypatch, tied, quan
         # Two blocks each reduce attention and MLP outputs; untied heads gather.
         assert len(world.rounds) - start == (4 if tied else 5)
         assert len({group.step for group in world.groups}) == 1
+
+    _assert_tp_startup_is_inert(monkeypatch, shards, world)
 
 
 @pytest.mark.parametrize(

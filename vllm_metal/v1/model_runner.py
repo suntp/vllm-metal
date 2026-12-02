@@ -146,6 +146,7 @@ from vllm_metal.v1.spec_decode import (
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 if TYPE_CHECKING:
+    from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
     from vllm_metal.moe_offload import ExpertStore
     from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
@@ -500,6 +501,7 @@ class MetalModelRunner:
         # > 1). None means single-stage: the forward and sampling paths run
         # exactly as before, with no cross-stage send/recv.
         self.pp: PipelineGroup | None = None
+        self.tp: TensorParallelGroup | None = None
         # PP-aware forward wrapper for this stage, built in apply_pipeline_split
         # when pp.size > 1; stays None on the single-stage path.
         self._pp_model: PipelinedModel | None = None

@@ -79,6 +79,24 @@ def load_stt_model(model_name: str, dtype: torch.dtype) -> Any:
     return model
 
 
+def _validate_tp_loading(runner: MetalModelRunner) -> int:
+    """Validate the worker group before any backend can load weights."""
+    tp = runner.tp
+    size = runner.vllm_config.parallel_config.tensor_parallel_size
+    if (tp.size if tp is not None else 1) != size:
+        raise ValueError(f"Loading with TP={size} requires a matching worker TP group")
+    if size > 1 and (
+        runner._is_pooling
+        or (runner.pp is not None and runner.pp.size > 1)
+        or runner.vllm_config.lora_config is not None
+        or runner.vllm_config.speculative_config is not None
+    ):
+        raise NotImplementedError(
+            "Metal TP supports text generation without pooling, PP, LoRA or speculation"
+        )
+    return size
+
+
 @dataclass(frozen=True, slots=True)
 class GenerationLoadRequest:
     """Immutable load-time view of the runner config."""
@@ -145,11 +163,11 @@ class GenerationLoadRequest:
             )
         )
 
-        # A pipeline-parallel stage prunes its non-owned layers right after load, so
-        # the generic MLX loaders stay lazy until the stage-owned weights are known.
-        # The custom GGUF and AWQ loaders cannot honor this contract.
+        tp_size = _validate_tp_loading(runner)
+        if tp_size > 1 and is_vlm:
+            raise NotImplementedError("Metal TP loading requires a text-only backbone")
         pp = runner.pp
-        lazy_weights = pp is not None and pp.size > 1
+        lazy_weights = (pp is not None and pp.size > 1) or tp_size > 1
 
         return cls(
             model_name=(
@@ -195,7 +213,11 @@ class ModelLifecycle:
 
         loaded_encoder_model = self._load_encoder_pooling()
         if loaded_encoder_model is not None:
+            self._model_adapter.configure_tensor_parallel(
+                loaded_encoder_model.model, None, provider="mlx-lm"
+            )
             self._install_encoder_pooling_model(loaded_encoder_model)
+            self.checkpoint_dir = None
             return
 
         request = GenerationLoadRequest.from_runner(self._runner, self._model_adapter)
@@ -205,13 +227,22 @@ class ModelLifecycle:
         # generation needs the head, so those loads keep failing strict load on
         # a headless checkpoint instead of the first forward pass.
         architectures = getattr(request.hf_config, "architectures", None) or ()
-        with headless_load_scope(
-            enabled=self._runner._is_pooling
-            and (
-                is_embed_pooling_architecture(architectures) or D3_ARCH in architectures
-            )
-        ):
-            loaded_model = self._load_generation(request)
+        previous_checkpoint = self.checkpoint_dir
+        self.checkpoint_dir = None
+        try:
+            with headless_load_scope(
+                enabled=self._runner._is_pooling
+                and (
+                    is_embed_pooling_architecture(architectures)
+                    or D3_ARCH in architectures
+                )
+            ):
+                loaded_model = self._load_generation(request)
+            self._install_generation_model(loaded_model, request)
+        except Exception:
+            # Loaders record their source before the candidate's TP bind.
+            self.checkpoint_dir = previous_checkpoint
+            raise
 
         # The uni executor loads the weights before constructing its disk tiers.
         # A Hub GGUF selector has resolved to the exact file used by the loader.
@@ -223,8 +254,6 @@ class ModelLifecycle:
                 tier["gguf_weights_path"] = (
                     request.gguf_source.weights_path if request.gguf_source else None
                 )
-
-        self._install_generation_model(loaded_model, request)
 
         # Runtime extensions may depend on dimensions derived from model_args.
         self.resolve_model_dims()
@@ -244,6 +273,10 @@ class ModelLifecycle:
 
     def install_decode_dispatch(self) -> None:
         """Install the compiled-MLP decode dispatch."""
+        tp = self._runner.tp
+        if tp is not None and tp.size > 1:
+            # Collective tracing/order is not qualified for either model family.
+            return
         if self._runner._is_pooling:
             # Pooling runners never decode; their backends may also wrap the
             # model in non-nn.Module shims the installer must not walk.
@@ -273,6 +306,7 @@ class ModelLifecycle:
         ):
             return None
 
+        _validate_tp_loading(runner)
         if runner.pp is not None and runner.pp.size > 1:
             raise NotImplementedError(
                 "Metal encoder pooling does not support pipeline parallelism yet."
@@ -410,6 +444,22 @@ class ModelLifecycle:
         )
 
         expert_cache_bytes = get_config().moe_expert_cache_bytes
+        tp = self._runner.tp
+        if (
+            tp is not None
+            and tp.size > 1
+            and (
+                is_gguf
+                or is_vlm
+                or use_mlx_vlm
+                or awq_loader is not None
+                or expert_cache_bytes
+            )
+        ):
+            raise NotImplementedError(
+                "Metal TP requires lazy mlx-lm text weights without GGUF, AWQ "
+                "or expert offloading"
+            )
         if expert_cache_bytes and (is_gguf or use_mlx_vlm or awq_loader is not None):
             raise NotImplementedError(
                 "MoE expert offloading supports mlx-lm text checkpoints only, "
@@ -508,6 +558,8 @@ class ModelLifecycle:
         token: str | bool | None = None,
         cache_dir: str | None = None,
     ) -> Any:
+        tp = self._runner.tp
+        shard_weights = tp is not None and tp.size > 1
         model_path = resolve_mlx_lm_model_path(
             model_name, revision=revision, token=token, cache_dir=cache_dir
         )
@@ -515,9 +567,11 @@ class ModelLifecycle:
         # (d3's readout), so remember the directory the loader actually used:
         # re-resolving it from the config string needs the Hub and rejects any
         # snapshot that is missing a file the loader never asked for.
-        self.checkpoint_dir = model_path
         with _mlx_lm_compatible_model_path(model_path) as compatible_model_name:
-            model, _ = mlx_lm_load_model(compatible_model_name, lazy=lazy)
+            model, _ = mlx_lm_load_model(
+                compatible_model_name, lazy=lazy or shard_weights
+            )
+        self.checkpoint_dir = model_path
         return model
 
     def _install_generation_model(
@@ -528,9 +582,7 @@ class ModelLifecycle:
         """Install loaded generation state used by runner execution paths."""
 
         runner = self._runner
-        runner.model = loaded_model.model
-        runner._is_vlm = request.is_vlm
-
+        vocab_size = int(loaded_model.model_args["vocab_size"])
         # Adapter state follows the effective VLM mode, not the raw config flag.
         multimodal_adapter = (
             self._model_adapter.build_multimodal_adapter(
@@ -539,6 +591,13 @@ class ModelLifecycle:
             if request.is_vlm
             else None
         )
+        # TP admission selects mlx-lm. Publish the binding only once the new
+        # model and its metadata are ready to replace the current model.
+        self._model_adapter.configure_tensor_parallel(
+            loaded_model.model, runner.tp, provider="mlx-lm"
+        )
+        runner.model = loaded_model.model
+        runner._is_vlm = request.is_vlm
         runner._multimodal_adapter = multimodal_adapter
         runner.encoder_cache = (
             EncoderCache() if multimodal_adapter is not None else None
@@ -546,7 +605,7 @@ class ModelLifecycle:
 
         # Dimension resolution reads model_args immediately after this phase.
         runner.model_args = loaded_model.model_args
-        runner._vocab_size = int(loaded_model.model_args["vocab_size"])
+        runner._vocab_size = vocab_size
         logger.debug("Model args: %s", loaded_model.model_args)
 
     def _install_runner_attention_dims(
@@ -585,6 +644,18 @@ class ModelLifecycle:
         runner.num_kv_heads = int(num_kv_heads)
         runner.hidden_size = int(hidden_size) if hidden_size is not None else None
         runner.head_dim = int(head_dim)
+
+        if runner.tp is not None and runner.tp.size > 1:
+            tp_model = self._model_adapter.tensor_parallel_model(runner.model)
+            if tp_model is None:
+                raise ValueError(
+                    "TP cache setup requires the loaded model's TP contract"
+                )
+            (
+                runner.num_attention_heads,
+                runner.num_kv_heads,
+                runner.head_dim,
+            ) = tp_model.local_attention_dims()
 
         if runner.is_mla:
             runner.num_kv_heads = 1
@@ -676,11 +747,25 @@ class ModelLifecycle:
             model_cls, _ = model_config.registry.resolve_model_cls(
                 model_config.architecture, model_config=model_config
             )
-            plan = build_hybrid_runtime_plan(
-                args,
-                self._runner.num_layers,
-                model_cls.get_mamba_state_dtype_from_config(self._runner.vllm_config),
+            state_dtypes = model_cls.get_mamba_state_dtype_from_config(
+                self._runner.vllm_config
             )
+            tp = self._runner.tp
+            if tp is not None and tp.size > 1:
+                tp_model = self._model_adapter.tensor_parallel_model(self._runner.model)
+                if tp_model is None:
+                    raise ValueError(
+                        "TP state setup requires the loaded model's TP contract"
+                    )
+                plan = tp_model.build_hybrid_plan(
+                    args,
+                    self._runner.num_layers,
+                    state_dtypes,
+                )
+            else:
+                plan = build_hybrid_runtime_plan(
+                    args, self._runner.num_layers, state_dtypes
+                )
             if plan.family.label == "gdn":
                 conv, ssm = plan.state_dtypes
                 if ssm != torch.float32 and not (model_config.dtype == conv == ssm):

@@ -10,11 +10,11 @@ import pytest
 import torch
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 
+from tests.stub_runner import make_stub_runner
 from vllm_metal.compat import ensure_lfm2_vl_torch_outputs
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange
 from vllm_metal.multimodal.lfm2_vl import Lfm2VlMultimodalAdapter
 from vllm_metal.v1 import model_lifecycle
-from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
 
 @pytest.fixture
@@ -123,12 +123,12 @@ def test_model_load_preserves_processor_pixels_in_requested_format(
         model_lifecycle, "mlx_vlm_model_path", lambda *_, **__: tmp_path
     )
     monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", lambda *_, **__: model)
-    runner = SimpleNamespace(
+    runner = make_stub_runner(
         model_config=SimpleNamespace(
             revision=None, hf_config=SimpleNamespace(model_type=model_type)
         )
     )
-    lifecycle = model_lifecycle.ModelLifecycle(runner, DefaultModelAdapter())
+    lifecycle = model_lifecycle.ModelLifecycle(runner, runner._model_adapter)
     assert lifecycle._load_generation_model("lfm2-checkpoint", is_vlm=True) is model
     pixels = processor(return_tensors=tensor_type)["pixel_values"]
     if tensor_type == "pt":
