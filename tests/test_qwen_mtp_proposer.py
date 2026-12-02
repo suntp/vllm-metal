@@ -17,7 +17,7 @@ from mlx_vlm.speculative.drafters.qwen3_5_mtp.qwen3_5_mtp import (
 )
 from vllm import SamplingParams
 
-from tests.stub_runner import make_stub_runner
+from tests.stub_runner import make_stub_runner, qwen_mtp_spec_config
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
@@ -70,7 +70,7 @@ def _drafter(layers: int = 1) -> Qwen3_5MTPDraftModel:
 
 def _proposer(drafter, budget=16 * 2**20):
     proposer = QwenMTPProposer(
-        drafter=drafter, controller=SpeculativeDecodeController()
+        drafter=drafter, controller=SpeculativeDecodeController(qwen_mtp_spec_config())
     )
     proposer.cache_budget.limit_bytes = budget
     return proposer
@@ -156,7 +156,8 @@ def drafter():
 
 
 @pytest.mark.parametrize("accepted", [0, 1, K])
-def test_incremental_cache_matches_single_pass(drafter, accepted) -> None:
+@pytest.mark.parametrize("temperature", [0, 0.7])
+def test_incremental_cache_matches_single_pass(drafter, accepted, temperature) -> None:
     """Chunked prefill + a verify step leave the same cache and drafts as one
     prefill over the committed tokens, whatever the target accepted."""
     mx.random.seed(1)
@@ -165,15 +166,31 @@ def test_incremental_cache_matches_single_pass(drafter, accepted) -> None:
     first = 17
 
     incremental = _proposer(drafter)
+    request = _request_state(temperature=temperature)
     split = 5
     assert (
         incremental.propose(
-            _prefill_ctx("r", prompt[:split], 0, hidden[:split], 0, final=False)
+            _prefill_ctx(
+                "r",
+                prompt[:split],
+                0,
+                hidden[:split],
+                0,
+                final=False,
+                request_state=request,
+            )
         )
         is None
     )
     out = incremental.propose(
-        _prefill_ctx("r", prompt[split:], split, hidden[split : len(prompt)], first)
+        _prefill_ctx(
+            "r",
+            prompt[split:],
+            split,
+            hidden[split : len(prompt)],
+            first,
+            request_state=request,
+        )
     )
     drafts = _drafts(out)["r"]
     assert len(drafts) == K
@@ -184,7 +201,15 @@ def test_incremental_cache_matches_single_pass(drafter, accepted) -> None:
     verify_rows = hidden[len(prompt) : len(prompt) + K + 1]
     after_verify = _drafts(
         incremental.propose(
-            _verify_ctx("r", first, drafts, sampled, len(prompt), verify_rows)
+            _verify_ctx(
+                "r",
+                first,
+                drafts,
+                sampled,
+                len(prompt),
+                verify_rows,
+                request_state=request,
+            )
         )
     )["r"]
 
@@ -362,7 +387,7 @@ def test_ineligible_request_keeps_no_drafter_cache(drafter) -> None:
             0,
             mx.zeros((3, HIDDEN)),
             4,
-            request_state=_request_state(temperature=1),
+            request_state=_request_state(temperature=1, min_tokens=5),
         )
     )
     assert out is None

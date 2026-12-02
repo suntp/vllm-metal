@@ -8,7 +8,7 @@ import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -43,6 +43,10 @@ from vllm_metal.v1.sampling_policy import (
     params_allow_native_random,
     returns_logits,
 )
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.model_runner import RequestState
+
 
 _EMPTY_LOGITSPROCS = LogitsProcessors()
 
@@ -114,6 +118,31 @@ class SamplingBatch:
             sampling_params.top_k <= 0 for sampling_params in self.sampling_params_list
         )
         self.no_penalties = not any(map(has_penalties, self.sampling_params_list))
+
+    @classmethod
+    def from_decode_states(
+        cls,
+        states: Sequence["RequestState"],
+        *,
+        vocab_size: int,
+        accepted_prefixes: Sequence[list[int]] | None = None,
+    ) -> "SamplingBatch":
+        """Build ordinary decode histories, including any drafts accepted this step."""
+        outputs = [state.token_ids[state.prompt_len :] for state in states]
+        if accepted_prefixes is not None:
+            for history, prefix in zip(outputs, accepted_prefixes, strict=True):
+                history.extend(prefix)
+        return cls(
+            [state.sampling_params for state in states],
+            [state.token_ids[: state.prompt_len] for state in states],
+            outputs,
+            vocab_size=vocab_size,
+            generators={
+                i: state.generator
+                for i, state in enumerate(states)
+                if state.generator is not None
+            },
+        )
 
     @property
     def max_num_logprobs(self) -> int | None:
@@ -912,7 +941,7 @@ def sample_from_logits(
 
 def sample_decode_tokens(
     logits: mx.array,
-    decode_reqs: list[tuple[str, object]],
+    decode_reqs: Sequence[tuple[str, "RequestState"]],
     num_decode: int,
     sampler: Sampler,
     *,
@@ -935,25 +964,8 @@ def sample_decode_tokens(
 
     decode_logits = logits[0, :num_decode, :]  # (num_decode, vocab)
 
-    sampling_params_list = [state.sampling_params for _, state in decode_reqs]
-    prompt_token_ids_list = [
-        state.token_ids[: state.prompt_len] for _, state in decode_reqs
-    ]
-    output_tokens_list = [
-        state.token_ids[state.prompt_len :] for _, state in decode_reqs
-    ]
-    generators = {
-        i: state.generator
-        for i, (_, state) in enumerate(decode_reqs)
-        if state.generator is not None
-    }
-
-    batch = SamplingBatch(
-        sampling_params_list,
-        prompt_token_ids_list,
-        output_tokens_list,
-        vocab_size=vocab_size,
-        generators=generators,
+    batch = SamplingBatch.from_decode_states(
+        [state for _, state in decode_reqs], vocab_size=vocab_size
     )
     return sample_from_logits(
         decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key

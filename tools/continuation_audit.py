@@ -68,7 +68,7 @@ def score_token(scores: np.ndarray, token: int, *, top_k: int = 5) -> dict:
 def decision_kinds(drafts: list[int], emitted: list[int]) -> list[str]:
     """Label the accepted prefix and its correction or bonus before output trimming."""
     if not emitted or len(emitted) > len(drafts) + 1:
-        raise ValueError("Invalid number of greedy verification outputs")
+        raise ValueError("Invalid number of verification outputs")
     if not drafts:
         return ["decode"]
     accepted = len(emitted) - 1

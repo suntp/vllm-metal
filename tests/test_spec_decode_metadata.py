@@ -11,6 +11,7 @@ import pytest
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
+from tests.stub_runner import qwen_mtp_spec_config
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -196,9 +197,7 @@ class TestSpecDecodePolicy:
         self, generated, max_tokens, eligible
     ) -> None:
         state = _request_state(generated_tokens=generated, max_tokens=max_tokens)
-        assert (
-            SpeculativeDecodeController().can_draft_greedy("r0", state, [1]) is eligible
-        )
+        assert SpeculativeDecodeController().can_draft(state, [1]) is eligible
 
     @pytest.mark.parametrize(
         "params",
@@ -212,15 +211,15 @@ class TestSpecDecodePolicy:
         self, params: SamplingParams
     ) -> None:
         state = SimpleNamespace(sampling_params=params, generated_tokens=1)
-        assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
+        assert not SpeculativeDecodeController().can_draft(state, [1])
 
     def test_min_tokens_request_is_drafted_once_reached(self) -> None:
         params = SamplingParams(temperature=0.0, min_tokens=2)
         controller = SpeculativeDecodeController()
         pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
         reached = SimpleNamespace(sampling_params=params, generated_tokens=2)
-        assert not controller.can_draft_greedy("r0", pending, [1])
-        assert controller.can_draft_greedy("r0", reached, [1])
+        assert not controller.can_draft(pending, [1])
+        assert controller.can_draft(reached, [1])
 
     @pytest.mark.parametrize(
         "sampled,ignore_eos,stop_tokens,eligible",
@@ -249,10 +248,7 @@ class TestSpecDecodePolicy:
             temperature=0, ignore_eos=ignore_eos, stop_token_ids=stop_tokens
         )
         state.sampling_params.update_from_generation_config({}, eos_token_id=2)
-        assert (
-            SpeculativeDecodeController().can_draft_greedy("r0", state, sampled)
-            is eligible
-        )
+        assert SpeculativeDecodeController().can_draft(state, sampled) is eligible
 
     @pytest.mark.parametrize(
         "token_id,eligible", [(2, False), (8, True)], ids=["eos", "live"]
@@ -503,6 +499,75 @@ class TestGemma4MTPDraftSeeds:
         )
 
 
+class TestVerifySampledQwen:
+    def test_sampled_qwen_acceptance_correction_and_bonus_follow_target_mass(self):
+        spec = qwen_mtp_spec_config()
+        controller = SpeculativeDecodeController(spec)
+        count = 512
+        params = SamplingParams(temperature=1.0)
+        state = SimpleNamespace(
+            sampling_params=params,
+            generated_tokens=1,
+            token_ids=[1, 0],
+            prompt_len=1,
+            generator=None,
+        )
+        requests = [(str(i), state) for i in range(count)]
+        segments = [
+            PagedDecodeSegment(rid, (0, 0), 2 * i, 2, (0,), 1, ((0,),))
+            for i, (rid, _) in enumerate(requests)
+        ]
+        # Token 0 is the draft. Rejections must preserve the relative mass of
+        # both alternatives, and accepted requests draw from the bonus row.
+        # The final column is outside the vocabulary.
+        logits = mx.tile(
+            mx.log(mx.array([[0.62, 0.26, 0.12, 100], [0.18, 0.24, 0.58, 100]])),
+            (count, 1),
+        )
+        keys = iter([mx.random.key(17), mx.random.key(81)])
+        tokens = controller.verify(
+            logits[None],
+            requests,
+            segments,
+            sampler=None,
+            vocab_size=3,
+            next_native_rng_key=lambda: next(keys),
+        )
+        assert all(row in ([1], [2], [0, 0], [0, 1], [0, 2]) for row in tokens)
+        accepted = sum(len(row) == 2 for row in tokens)
+        assert accepted / count == pytest.approx(0.62, abs=0.08)
+        assert tokens.count([2]) / count == pytest.approx(0.12, abs=0.045)
+        assert tokens.count([0, 0]) / accepted == pytest.approx(0.18, abs=0.075)
+        assert tokens.count([0, 2]) / accepted == pytest.approx(0.58, abs=0.09)
+
+    @pytest.mark.parametrize(
+        ("overrides", "eligible"),
+        [
+            ({}, True),
+            ({"seed": 73, "top_k": 7, "top_p": 0.9, "min_p": 0.02}, True),
+            ({"temperature": 0.00001, "top_k": 1}, True),
+            ({"logprobs": 0}, False),
+            ({"logprobs": 5}, False),
+            ({"logprob_token_ids": [3]}, False),
+            ({"presence_penalty": 0.5}, False),
+            ({"allowed_token_ids": [1, 2]}, False),
+            ({"logit_bias": {2: 1.0}}, False),
+            ({"min_tokens": 4}, False),
+            (
+                {"structured_outputs": StructuredOutputsParams(choice=["yes", "no"])},
+                False,
+            ),
+        ],
+    )
+    def test_only_plain_sampled_qwen_can_draft(self, overrides, eligible):
+        spec = qwen_mtp_spec_config()
+        state = _request_state()
+        state.sampling_params = SamplingParams(**({"temperature": 0.7} | overrides))
+        assert SpeculativeDecodeController(spec).can_draft(state, [1]) is eligible
+        for other in (None, _gemma4_mtp_speculative_config()):
+            assert not SpeculativeDecodeController(other).can_draft(state, [1])
+
+
 class TestVerifyGreedySpecDecode:
     @pytest.mark.parametrize(
         ("overrides", "eligible"),
@@ -525,19 +590,11 @@ class TestVerifyGreedySpecDecode:
     def test_topk_output_logprobs_only_admit_plain_greedy_qwen(
         self, overrides, eligible
     ):
-        spec = SimpleNamespace(
-            method="mtp",
-            draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
-            ),
-        )
+        spec = qwen_mtp_spec_config()
         state = _request_state()
         state.sampling_params = SamplingParams(**({"temperature": 0.0} | overrides))
-        assert (
-            SpeculativeDecodeController(spec).can_draft_greedy("r", state, [1])
-            is eligible
-        )
-        assert not SpeculativeDecodeController().can_draft_greedy("r", state, [1])
+        assert SpeculativeDecodeController(spec).can_draft(state, [1]) is eligible
+        assert not SpeculativeDecodeController().can_draft(state, [1])
 
     def test_specific_token_logprobs_are_not_draft_eligible(self) -> None:
         state = SimpleNamespace(
@@ -548,7 +605,7 @@ class TestVerifyGreedySpecDecode:
             generated_tokens=1,
         )
 
-        assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
+        assert not SpeculativeDecodeController().can_draft(state, [1])
 
     def test_accepts_all_drafts_and_emits_bonus_token(self) -> None:
         segment = PagedDecodeSegment(

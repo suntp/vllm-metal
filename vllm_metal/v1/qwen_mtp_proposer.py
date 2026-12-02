@@ -252,9 +252,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         for (req_id, request), segment, sampled in zip(
             ctx.decode_reqs, ctx.decode_segments, ctx.decode_token_ids, strict=True
         ):
-            if not sampled or not self._controller.can_draft_greedy(
-                req_id, request, sampled
-            ):
+            if not sampled or not self._controller.can_draft(request, sampled):
                 continue
             state = self._state_at(req_id, segment.cache_start_pos, prefill=False)
             rows = hidden[
@@ -276,8 +274,8 @@ class QwenMTPProposer(NoOwnKVProposer):
         ):
             final = mode != "intermediate"
             request = ctx.request_states.get(prefill.req_id)
-            if request is None or not self._controller.can_draft_greedy(
-                prefill.req_id, request, (sampled_token,) if final else ()
+            if request is None or not self._controller.can_draft(
+                request, (sampled_token,) if final else ()
             ):
                 continue
             state = self._state_at(prefill.req_id, prefill.start_pos, prefill=True)

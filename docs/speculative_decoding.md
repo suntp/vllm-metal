@@ -23,10 +23,13 @@ scheduler-owned prefix reuse and verifies greedy proposals on the target.
 
 These methods currently have these Metal-specific constraints:
 
-- Only plain greedy requests (`temperature=0`, without penalties, token
-  constraints, or sample logprobs) are drafted. Qwen MTP also drafts plain
-  greedy requests that ask for output top-k logprobs. Other requests use
-  ordinary decoding.
+- All methods draft plain greedy requests (`temperature=0`). Qwen MTP also
+  drafts greedy requests with output top-k logprobs and random requests with
+  temperature, top-k, top-p, min-p and optional seed. Its draft tokens are
+  greedy. For a random request the target samples each position, accepting
+  matching drafts until it emits a correction or a bonus token. Random requests
+  asking for output logprobs, and requests with penalties, token constraints or
+  pending `min_tokens`, use ordinary decoding.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.

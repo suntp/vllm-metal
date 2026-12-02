@@ -194,13 +194,13 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     runner = SimpleNamespace(
         use_async_scheduling=False,
         _drafter=Mock(spec=QwenMTPProposer),
-        _spec_decode_controller=SimpleNamespace(verify_greedy=verify),
+        _spec_decode_controller=SimpleNamespace(verify=verify),
         _start_paged_forward=Mock(),
         _execute_model_state=state,
     )
 
     def sample():
-        (ids,) = runner._spec_decode_controller.verify_greedy(
+        (ids,) = runner._spec_decode_controller.verify(
             None, state.decode_reqs, state.decode_segments
         )
         req.token_ids.extend(ids)
@@ -223,7 +223,7 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     assert runner._sample_paged_batch() == "sampled"
     observed = worker.finish_hybrid_verify_trace()
     assert runner._sample_paged_batch is sample
-    assert runner._spec_decode_controller.verify_greedy is verify
+    assert runner._spec_decode_controller.verify is verify
     assert runner._drafter.propose is original_propose
     result = summarize_steps(observed["steps"])
     step = observed["steps"][0]

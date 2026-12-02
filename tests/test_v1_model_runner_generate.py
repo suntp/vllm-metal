@@ -30,6 +30,7 @@ from tests.stub_runner import (
     make_nemotron_hybrid_plan,
     make_state_cache,
     make_stub_runner,
+    qwen_mtp_spec_config,
 )
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import clear_context, get_context
@@ -279,7 +280,7 @@ class TestV1MetalModelRunnerGenerate:
             sampling_params=SamplingParams(temperature=0, logprobs=0),
             generated_tokens=1,
         )
-        assert runner._spec_decode_controller.can_draft_greedy("req", state, [1])
+        assert runner._spec_decode_controller.can_draft(state, [1])
 
     @pytest.mark.parametrize(
         "logprobs_mode",
@@ -1307,12 +1308,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     def test_qwen_verify_scores_only_emitted_target_rows(self, mode):
         runner = self._make_runner()
         runner._sampler = Sampler(logprobs_mode=mode)
-        spec = SimpleNamespace(
-            method="mtp",
-            draft_model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
-            ),
-        )
+        spec = qwen_mtp_spec_config()
         runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
         # Consecutive packed windows have different acceptance depths and score widths.
         cases = [
@@ -1401,6 +1397,103 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert req_state.token_ids == [1, 6, 7, 5]
         assert req_state.generated_tokens == 3
         assert runner._paged_request_seq_lens["r0"] == 3
+
+    @pytest.mark.parametrize("native", [True, False], ids=["mlx", "torch"])
+    def test_sampled_qwen_matches_seeded_target_through_rejection_and_bonus(
+        self, native
+    ) -> None:
+        runner = self._make_runner()
+        runner._native_sampling_enabled = native
+        runner.model_config.seed = 91
+        runner._sampler = Sampler(logprobs_mode="raw_logprobs")
+        spec = qwen_mtp_spec_config()
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
+        requests, segments, rows, expected, rng_states = [], [], [], [], []
+        # Interleave sampled, plain, and scored greedy rows. Each sampled
+        # window stops at a different depth. Reference draws are single-token
+        # decode calls on the exact same target logits, history and seed.
+        for i, (kind, depth) in enumerate(
+            [
+                ("sampled", 0),
+                ("greedy", 2),
+                ("plain", 0),
+                ("sampled", 1),
+                ("sampled", 2),
+            ]
+        ):
+            rid = f"r{i}"
+            greedy = kind == "greedy"
+            seed = 105 + i
+            params = (
+                SamplingParams(temperature=0, logprobs=0)
+                if greedy
+                else SamplingParams(temperature=0.8, top_k=5, top_p=0.9, seed=seed)
+            )
+            state = self._make_state([1, 6, 4])
+            state.sampling_params = params
+            state.generator = mr.create_request_generator(params)
+            reference_rng = mr.create_request_generator(params)
+            width = 0 if kind == "plain" else 2
+            span = [
+                np.roll(np.linspace(-1, 1, 16, dtype=np.float32), i + j)
+                for j in range(width + 1)
+            ]
+            emitted = []
+            for row in span[: depth + 1]:
+                reference_batch = mr.SamplingBatch(
+                    [params],
+                    [[1]],
+                    [[6, 4, *emitted]],
+                    vocab_size=16,
+                    generators={0: reference_rng} if reference_rng is not None else {},
+                )
+                result = mr.sample_from_logits(
+                    mx.array(row[None]),
+                    reference_batch,
+                    runner._sampler,
+                    next_native_rng_key=runner._next_native_sample_key
+                    if native
+                    else None,
+                )
+                token = result.token_ids[0]
+                emitted.append(token)
+            drafts = tuple(
+                emitted[j] if j < depth else (emitted[-1] + 1) % 16
+                for j in range(width)
+            )
+            requests.append((rid, state))
+            segments.append(
+                mr.PagedDecodeSegment(
+                    rid, (4, *drafts), len(rows), width + 1, drafts, 2, ((0,),)
+                )
+            )
+            rows.extend(span)
+            expected.append(emitted)
+            rng_states.append(
+                reference_rng.get_state() if reference_rng is not None else None
+            )
+        scheduler = self._make_scheduler_output(
+            {s.req_id: s.num_query_tokens for s in segments},
+            {s.req_id: list(s.draft_token_ids) for s in segments if s.draft_token_ids},
+        )
+        self._install_paged_state(
+            runner, requests, tuple(segments), mx.array(np.stack(rows)[None]), scheduler
+        )
+        output = runner.sample_tokens(grammar_output=None)
+        assert output is not None and output.sampled_token_ids == expected
+        assert output.logprobs is not None
+        assert (
+            output.logprobs.slice_request(1, 3).logprob_token_ids[:, 0].tolist()
+            == expected[1]
+        )
+        for (rid, state), emitted, rng in zip(
+            requests, expected, rng_states, strict=True
+        ):
+            assert state.token_ids == [1, 6, 4, *emitted]
+            assert runner._paged_request_seq_lens[rid] == 2 + len(emitted)
+            if rng is not None:
+                assert torch.equal(state.generator.get_state(), rng)
+        assert runner._native_sampling_step == 0
 
     def test_mixed_batch_keeps_plain_decode_request(self) -> None:
         runner = self._make_runner()
