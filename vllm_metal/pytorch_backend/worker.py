@@ -10,7 +10,7 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm_metal.pytorch_backend.attention import MPSAttentionBackend
 from vllm_metal.pytorch_backend.mps_ops import _load_mps_module
 from vllm_metal.pytorch_backend.runner import MPSModelRunner
-from vllm_metal.v1.worker import MetalWorker, init_worker_distributed_environment
+from vllm_metal.v1.worker import MetalWorker
 
 # PyTorch's MPS allocator rounds large heaps up to this size (kRoundLarge).
 _MPS_HEAP_ALIGNMENT = 2 << 20
@@ -93,7 +93,7 @@ class MPSWorker(MetalWorker):
     model_runner_cls = MPSModelRunner
     is_omni = False
 
-    def init_device(self):
+    def _init_device(self):
         import vllm_metal.pytorch_backend.rotary  # noqa: F401
 
         if not torch.backends.mps.is_available():
@@ -110,12 +110,7 @@ class MPSWorker(MetalWorker):
                 self.cache_config.resolved_gpu_memory_utilization
             )
         self.device = torch.device("mps:0")
-        init_worker_distributed_environment(
-            self.vllm_config,
-            self.rank,
-            self.distributed_init_method,
-            self.local_rank,
-        )
+        self.init_distributed_environment()
         set_random_seed(self.model_config.seed)
         self.model_runner = self.model_runner_cls(self.vllm_config)
 

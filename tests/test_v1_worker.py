@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -53,6 +54,32 @@ from vllm_metal.v1.kv_offload.connector import (  # noqa: E402
     MetalOffloadingConnector,
 )
 from vllm_metal.v1.worker import MetalWorker  # noqa: E402
+
+
+@pytest.mark.parametrize("explicit", [None, "0"])
+def test_fast_synch_is_configured_before_worker_base_init(
+    monkeypatch, caplog, explicit
+):
+    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
+    if explicit is not None:
+        monkeypatch.setenv("MLX_METAL_FAST_SYNCH", explicit)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=2), additional_config={}
+    )
+    observed = []
+
+    def init_base(worker, *, vllm_config, **kwargs):
+        observed.append(os.environ.get("MLX_METAL_FAST_SYNCH"))
+        worker.parallel_config = vllm_config.parallel_config
+
+    monkeypatch.setattr(worker_base.WorkerBase, "__init__", init_base)
+    monkeypatch.setattr(worker_mod, "get_config", lambda: MetalConfig(mlx_device="cpu"))
+
+    MetalWorker(config, local_rank=0, rank=1, distributed_init_method="unused")
+
+    assert observed == [explicit or "1"]
+    if explicit == "0":
+        assert "will be slow" in caplog.text
 
 
 class TestKVCacheLayoutRpcs:
@@ -167,7 +194,7 @@ class TestWorkerRunnerBoundaryDelegation:
         worker.distributed_init_method = "unused"
         monkeypatch.setattr(worker_module, "set_wired_limit", lambda: None)
         monkeypatch.setattr(
-            worker_module, "init_worker_distributed_environment", lambda *_: None
+            worker_module, "init_worker_distributed_environment", lambda *_, **kw: None
         )
         resolve = MagicMock(return_value="org/model")
         detect = MagicMock(return_value=True)
@@ -788,6 +815,60 @@ class TestHybridPlanGuard:
 
 class TestShutdownClosesConnectorStep:
     """The connector step must end before the transfer group is torn down."""
+
+    def test_shutdown_releases_tp_and_control_groups(self, monkeypatch) -> None:
+        error = RuntimeError("expert store could not close")
+        expert_store = SimpleNamespace(close=MagicMock(side_effect=[error, None]))
+        worker = _make_worker(SimpleNamespace(_expert_store=expert_store))
+        worker._metal_profiler = None
+        worker.tp = object()
+        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: False)
+        cleanup = MagicMock()
+        worker._tp_cleanup.callback(cleanup)
+
+        with pytest.raises(RuntimeError) as raised:
+            MetalWorker.shutdown(worker)
+        assert raised.value is error
+        cleanup.assert_called_once()
+        MetalWorker.shutdown(worker)
+
+        assert worker.tp is None
+        assert worker.model_runner is None
+        cleanup.assert_called_once()
+
+    def test_mps_runner_failure_releases_the_group_bound_during_init(self, monkeypatch):
+        from vllm_metal.pytorch_backend import worker as mps_worker
+
+        worker = mps_worker.MPSWorker.__new__(mps_worker.MPSWorker)
+        worker.vllm_config = SimpleNamespace()
+        worker.model_config = SimpleNamespace(seed=0)
+        worker.rank = worker.local_rank = 0
+        worker.distributed_init_method = "unused"
+        group = object()
+        cleanup = MagicMock()
+        error = RuntimeError("runner setup failed")
+
+        def bootstrap(*_, tp_cleanup, **kwargs):
+            tp_cleanup.callback(cleanup)
+            return group
+
+        def make_runner(config):
+            assert worker.tp is group
+            raise error
+
+        worker.model_runner_cls = make_runner
+        monkeypatch.setenv("PYTORCH_MPS_LOW_WATERMARK_RATIO", "1.0")
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+        monkeypatch.setattr(mps_worker, "configure_mps", lambda *a, **kw: None)
+        monkeypatch.setattr(mps_worker, "set_random_seed", lambda seed: None)
+        monkeypatch.setattr(
+            worker_mod, "init_worker_distributed_environment", bootstrap
+        )
+        with pytest.raises(RuntimeError) as raised:
+            worker.init_device()
+        assert raised.value is error
+        assert worker.tp is None
+        cleanup.assert_called_once()
 
     def test_step_closes_before_kv_transfer_shutdown(self, monkeypatch) -> None:
         order: list[str] = []

@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import faulthandler
 import logging
 import secrets
-from collections.abc import Callable, Iterable, Mapping
+import sys
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -163,6 +166,51 @@ def _jaccl_all_gather_factory(
     return factory
 
 
+@contextmanager
+def _tp_init_watchdog(
+    *,
+    backend: str,
+    rank: int,
+    peer_ips: list[str],
+    coordinator: str,
+) -> Iterator[None]:
+    """Kill the worker if native MLX TP init blocks past the timeout.
+
+    Native JACCL/ring ``mx.distributed.init`` holds the GIL, so this arms
+    ``faulthandler.dump_traceback_later`` (a C thread) to dump stacks and
+    ``_exit(1)``. The membership ``all_gather`` is lazy; ``mx.eval`` on that
+    array releases the GIL while the collective runs. Timeout ``_exit(1)``
+    skips Python ``finally`` handlers, so ``mlx_group_*.json`` cleanup is
+    guaranteed only for normal completion and exceptions. That call is
+    process-global; this overrides any outer arming for the init window
+    only and does not restore it.
+    """
+    timeout = envs.VLLM_METAL_TP_INIT_TIMEOUT
+    if timeout <= 0:
+        yield
+        return
+
+    logger.info(
+        "MLX TP native init watchdog armed for %ds: backend=%s rank=%d "
+        "peers=%s coordinator=%s. Check for stale peers or a down RDMA "
+        "link, then restart workers in fresh processes.",
+        timeout,
+        backend,
+        rank,
+        peer_ips,
+        coordinator,
+    )
+    for log in (logger, logging.getLogger()):
+        for handler in log.handlers:
+            handler.flush()
+    sys.stderr.flush()
+    faulthandler.dump_traceback_later(timeout, exit=True, file=sys.stderr)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
 def _jaccl_matrix(peers: list[dict[str, Any]]) -> list[list[str | list[str] | None]]:
     """Order host-addressed RDMA devices by the actual vLLM worker ranks."""
     ips = [p["ip"] for p in peers]
@@ -265,41 +313,50 @@ def init_tensor_parallel_group(
     import mlx.core as mx
 
     _bootstrap_attempted = True
-    if backend == "ring":
-        group = init_ring_group(tp.rank_in_group, peer_ips)
-    else:
-        with bootstrap_environment(
-            "MLX_IBV_DEVICES",
-            devices,
-            {
-                "MLX_RANK": str(tp.rank_in_group),
-                # The vLLM TP Gloo group supplies JACCL's side channel.
-                "MLX_JACCL_COORDINATOR": None,
-                # Standalone JACCL aliases take precedence over MLX_*.
-                "JACCL_RANK": None,
-                "JACCL_IBV_DEVICES": None,
-                "JACCL_COORDINATOR": None,
-                # This entry point supplies a full mesh. Inherited launcher
-                # flags must not select different JACCL algorithms per rank.
-                "JACCL_RING": None,
-                "MLX_JACCL_RING": None,
-            },
-        ):
-            group = mx.distributed.init(
-                strict=True,
-                backend="jaccl",
-                all_gather_factory=_jaccl_all_gather_factory(tp),
-            )
-            validate_group(group, tp.rank_in_group, tp.world_size, backend)
-
-    # The nonce binds each native peer to this Gloo bootstrap, rather than a
-    # cached group from a different worker cohort with the same rank numbers.
-    members = mx.distributed.all_gather(
-        mx.array([tp.rank, peer["nonce"]], dtype=mx.int32),
-        group=group,
-        stream=mx.cpu,
+    coordinator = (
+        f"{peer_ips[0]}:{peer['base_port']}" if backend == "ring" else "vLLM TP Gloo"
     )
-    mx.eval(members)
+    with _tp_init_watchdog(
+        backend=backend,
+        rank=tp.rank_in_group,
+        peer_ips=peer_ips,
+        coordinator=coordinator,
+    ):
+        if backend == "ring":
+            group = init_ring_group(tp.rank_in_group, peer_ips)
+        else:
+            with bootstrap_environment(
+                "MLX_IBV_DEVICES",
+                devices,
+                {
+                    "MLX_RANK": str(tp.rank_in_group),
+                    # The vLLM TP Gloo group supplies JACCL's side channel.
+                    "MLX_JACCL_COORDINATOR": None,
+                    # Standalone JACCL aliases take precedence over MLX_*.
+                    "JACCL_RANK": None,
+                    "JACCL_IBV_DEVICES": None,
+                    "JACCL_COORDINATOR": None,
+                    # This entry point supplies a full mesh. Inherited launcher
+                    # flags must not select different JACCL algorithms per rank.
+                    "JACCL_RING": None,
+                    "MLX_JACCL_RING": None,
+                },
+            ):
+                group = mx.distributed.init(
+                    strict=True,
+                    backend="jaccl",
+                    all_gather_factory=_jaccl_all_gather_factory(tp),
+                )
+                validate_group(group, tp.rank_in_group, tp.world_size, backend)
+
+        # The nonce binds each native peer to this Gloo bootstrap, rather than a
+        # cached group from a different worker cohort with the same rank numbers.
+        members = mx.distributed.all_gather(
+            mx.array([tp.rank, peer["nonce"]], dtype=mx.int32),
+            group=group,
+            stream=mx.cpu,
+        )
+        mx.eval(members)
     expected_members = [value for p in peers for value in (p["rank"], p["nonce"])]
     if members.tolist() != expected_members:
         raise RuntimeError(
