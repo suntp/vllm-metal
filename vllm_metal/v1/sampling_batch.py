@@ -7,6 +7,7 @@ Pure functions: logits in, token IDs out.  No model runner state accessed.
 import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import ClassVar, Literal
 
 import mlx.core as mx
@@ -133,8 +134,9 @@ class SamplingBatch:
     @staticmethod
     def merge_logprobs_rows(
         rows: Sequence[LogprobsLists | None],
+        sampled_tokens: Sequence[Sequence[int]] | None = None,
     ) -> LogprobsLists | None:
-        """Merge per-request sample logprobs from sampling calls."""
+        """Pack score rows for vLLM's per-request slice, including unscored slots."""
         present_rows = [row for row in rows if row is not None]
         if not present_rows:
             return None
@@ -144,15 +146,30 @@ class SamplingBatch:
         logprob_rows: list[np.ndarray] = []
         rank_rows: list[np.ndarray] = []
 
-        for row in rows:
+        lengths = (
+            [len(ids) for ids in sampled_tokens]
+            if sampled_tokens is not None
+            else [row.logprobs.shape[0] if row is not None else 1 for row in rows]
+        )
+        # Ordinary decode uses request indices, including one placeholder for
+        # each intermediate prefill. A verify step needs true token offsets.
+        offsets = (
+            list(accumulate(lengths, initial=0))
+            if any(n > 1 for n in lengths)
+            else None
+        )
+        for row, length in zip(rows, lengths, strict=True):
             if row is None:
-                token_rows.append(np.zeros((1, max_width), dtype=np.int32))
+                count = length if offsets is not None else 1
+                token_rows.append(np.zeros((count, max_width), dtype=np.int32))
                 logprob_rows.append(
-                    np.full((1, max_width), float("-inf"), dtype=np.float32)
+                    np.full((count, max_width), float("-inf"), dtype=np.float32)
                 )
-                rank_rows.append(np.zeros((1,), dtype=np.int32))
+                rank_rows.append(np.zeros(count, dtype=np.int32))
                 continue
 
+            if row.logprobs.shape[0] != length:
+                raise ValueError("Score rows must match the number of generated tokens")
             token_ids = row.logprob_token_ids
             logprobs = row.logprobs
             if token_ids.shape[1] < max_width:
@@ -178,7 +195,7 @@ class SamplingBatch:
             logprob_token_ids=np.concatenate(token_rows, axis=0),
             logprobs=np.concatenate(logprob_rows, axis=0),
             sampled_token_ranks=np.concatenate(rank_rows, axis=0),
-            cu_num_generated_tokens=None,
+            cu_num_generated_tokens=offsets,
         )
 
     @property

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
@@ -504,6 +504,41 @@ class TestGemma4MTPDraftSeeds:
 
 
 class TestVerifyGreedySpecDecode:
+    @pytest.mark.parametrize(
+        ("overrides", "eligible"),
+        [
+            ({"logprobs": 0}, True),
+            ({"logprobs": 5}, True),
+            ({"logprobs": -1}, False),
+            ({"logprobs": 2, "logprob_token_ids": [2, 3]}, False),
+            ({"logprobs": 2, "temperature": 0.8}, False),
+            ({"logprobs": 0, "repetition_penalty": 1.1}, False),
+            (
+                {
+                    "logprobs": 1,
+                    "structured_outputs": StructuredOutputsParams(choice=["yes", "no"]),
+                },
+                False,
+            ),
+        ],
+    )
+    def test_topk_output_logprobs_only_admit_plain_greedy_qwen(
+        self, overrides, eligible
+    ):
+        spec = SimpleNamespace(
+            method="mtp",
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+            ),
+        )
+        state = _request_state()
+        state.sampling_params = SamplingParams(**({"temperature": 0.0} | overrides))
+        assert (
+            SpeculativeDecodeController(spec).can_draft_greedy("r", state, [1])
+            is eligible
+        )
+        assert not SpeculativeDecodeController().can_draft_greedy("r", state, [1])
+
     def test_specific_token_logprobs_are_not_draft_eligible(self) -> None:
         state = SimpleNamespace(
             sampling_params=SamplingParams(

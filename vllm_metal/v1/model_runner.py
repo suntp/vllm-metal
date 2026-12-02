@@ -141,6 +141,7 @@ from vllm_metal.v1.sampling_policy import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+    gather_verified_logprobs,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -273,7 +274,9 @@ class _ExecutionBatch:
 
     def merged_logprobs(self) -> LogprobsLists | None:
         """Merge per-output-slot logprobs for ``ModelRunnerOutput``."""
-        return SamplingBatch.merge_logprobs_rows(self.sample_logprobs)
+        return SamplingBatch.merge_logprobs_rows(
+            self.sample_logprobs, self.sampled_tokens
+        )
 
     def has_paged_work(self) -> bool:
         """Return whether this step has any paged execution work."""
@@ -406,7 +409,9 @@ class MetalModelRunner:
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
-        self._spec_decode_controller = SpeculativeDecodeController()
+        self._spec_decode_controller = SpeculativeDecodeController(
+            vllm_config.speculative_config
+        )
 
         self.model: Any = None
         self.model_args: dict[str, Any] = {}
@@ -2033,7 +2038,7 @@ class MetalModelRunner:
             else None
         )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
-        decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
+        decode_logprobs_rows: dict[int, LogprobsLists] = {}
         if has_scheduled_drafts:
             spec_items = [
                 (i, req, segment)
@@ -2048,12 +2053,19 @@ class MetalModelRunner:
                     [req for _, req, _ in spec_items],
                     [segment for _, _, segment in spec_items],
                 )
-                for (decode_index, _, _), sampled_ids in zip(
+                scored_spans: dict[int, tuple[int, list[int], int]] = {}
+                for (decode_index, (_, req_state), segment), sampled_ids in zip(
                     spec_items,
                     spec_token_ids,
                     strict=True,
                 ):
                     decode_token_ids[decode_index] = sampled_ids
+                    if (k := req_state.sampling_params.logprobs) is not None:
+                        scored_spans[decode_index] = (segment.start_row, sampled_ids, k)
+                if scored_spans:
+                    decode_logprobs_rows = gather_verified_logprobs(
+                        logits, scored_spans, self._sampler.logprobs_mode
+                    )
 
             plain_items = [
                 (i, req, segment)
@@ -2102,7 +2114,6 @@ class MetalModelRunner:
                         decode_logprobs_rows[decode_index] = (
                             plain_result.logprobs.slice_request(plain_index, 1)
                         )
-            decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
         else:
             decode_result = sample_decode_tokens(
                 logits,
@@ -2113,7 +2124,11 @@ class MetalModelRunner:
                 next_native_rng_key=next_native_rng_key,
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
-            decode_logprobs = decode_result.logprobs
+            if decode_result.logprobs is not None:
+                decode_logprobs_rows = {
+                    i: decode_result.logprobs.slice_request(i, 1)
+                    for i in range(len(decode_reqs))
+                }
         prefill_result = sample_prefill_tokens(
             logits,
             prefill_reqs,
@@ -2187,12 +2202,7 @@ class MetalModelRunner:
                 req_state.mrope_position_delta = mm_delta
 
         for i, (req_id, _) in enumerate(batch.paged_decode_reqs):
-            logprobs = (
-                decode_logprobs.slice_request(i, 1)
-                if decode_logprobs is not None
-                else None
-            )
-            batch.add_output(req_id, decode_token_ids[i], logprobs)
+            batch.add_output(req_id, decode_token_ids[i], decode_logprobs_rows.get(i))
 
         num_speculative_tokens = scheduler_output.num_spec_tokens_to_schedule
         draft_ctx = ProposeContext(

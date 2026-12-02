@@ -24,8 +24,9 @@ scheduler-owned prefix reuse and verifies greedy proposals on the target.
 These methods currently have these Metal-specific constraints:
 
 - Only plain greedy requests (`temperature=0`, without penalties, token
-  constraints, or sample logprobs) are drafted. Other requests run without
-  speculation.
+  constraints, or sample logprobs) are drafted. Qwen MTP also drafts plain
+  greedy requests that ask for output top-k logprobs. Other requests use
+  ordinary decoding.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.
@@ -88,6 +89,13 @@ shards unused for text generation. A split drafter must declare
 vLLM can also use that revision to look up the target's draft configuration.
 For a tag that exists only in the split repository, pass its pinned local
 snapshot path in `qwen_mtp_drafter` and omit the speculative revision.
+
+Set `logprobs=0` for the emitted token's score, or a positive `logprobs` up
+to the server limit for the top alternatives as well. Greedy Qwen MTP scores
+the target rows for accepted drafts and the correction or bonus token, in the
+configured `--logprobs-mode`. Prompt scores follow the regular prefill path.
+Specific output token-ID scoring and structured output with scores retain
+their existing eligibility rules.
 
 Each active Qwen drafter keeps request-local KV in the same byte budget as
 the target pool. This applies to automatic sizing and to an explicit

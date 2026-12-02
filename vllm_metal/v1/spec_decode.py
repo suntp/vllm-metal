@@ -11,11 +11,18 @@ import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
-from vllm_metal.v1.sampling_policy import params_allow_native_greedy
+from vllm_metal.v1.sampling_policy import (
+    has_structured_outputs,
+    needs_sample_logprobs,
+    params_allow_native_greedy,
+    returns_logits,
+)
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
+    from vllm.v1.outputs import LogprobsLists
 
     from vllm_metal.v1.model_runner import RequestState
 
@@ -74,8 +81,38 @@ class PagedDecodeSegment:
         return self.start_row + len(self.draft_token_ids)
 
 
+def gather_verified_logprobs(
+    logits: mx.array,
+    scored_spans: dict[int, tuple[int, list[int], int]],
+    logprobs_mode: str,
+) -> dict[int, LogprobsLists]:
+    """Gather (target start row, emitted tokens, top-k) spans in one MLX batch."""
+    target_rows: list[int] = []
+    token_ids: list[int] = []
+    topks: list[int] = []
+    slices: dict[int, tuple[int, int]] = {}
+    for index, (start, emitted, topk) in scored_spans.items():
+        length = len(emitted)
+        slices[index] = (len(token_ids), length)
+        target_rows.extend(range(start, start + length))
+        token_ids.extend(emitted)
+        topks.extend([topk] * length)
+    scores = gather_native_logprobs(
+        logits[0, mx.array(target_rows)],
+        mx.array(token_ids),
+        topks,
+        logits_mode=returns_logits(logprobs_mode),
+    ).tolists()
+    return {
+        index: scores.slice_request(start, n) for index, (start, n) in slices.items()
+    }
+
+
 class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""
+
+    def __init__(self, speculative_config: SpeculativeConfig | None = None) -> None:
+        self._qwen_output_logprobs = is_qwen_mtp(speculative_config)
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -448,19 +485,28 @@ class SpeculativeDecodeController:
         # must reproduce plain argmax sampling exactly. The verifier keeps
         # this strict profile even if the native gates later admit more
         # features for ordinary synchronous sampling.
+        params = [state.sampling_params for _, state in decode_reqs]
+        allow_logprobs = self._qwen_output_logprobs and all(
+            p.logprob_token_ids is None and not has_structured_outputs(p)
+            for p in params
+            if needs_sample_logprobs(p)
+        )
         if not params_allow_native_greedy(
-            [state.sampling_params for _, state in decode_reqs],
+            params,
             [state.generated_tokens for _, state in decode_reqs],
+            allow_logprobs=allow_logprobs,
         ):
             raise NotImplementedError(
                 "Speculative decode verification on Metal currently "
                 "supports greedy sampling only (temperature=0, no "
-                "penalties, constraints, logprobs, or logit_bias, and "
-                "not before a request reaches min_tokens)."
+                "penalties, constraints, or logit_bias, and "
+                "not before a request reaches min_tokens). Only plain greedy "
+                "Qwen MTP supports output top-k logprobs during verification."
             )
 
 
 __all__ = [
     "PagedDecodeSegment",
     "SpeculativeDecodeController",
+    "gather_verified_logprobs",
 ]

@@ -60,10 +60,9 @@ the rank bound. Reports compare target-only and speculative serving with native 
 and speculative serving with the same-batch target-only run. `summary.json`
 keeps `EXACT`, `TOP_K_MATCH`, and `FAIL` counts separate for every comparison.
 
-Workers run serially in separate processes. The speculative worker observes the
-actual target verification rows instead of requesting sample logprobs, which
-would disable drafting. This observation changes execution timing, so these
-runs are only correctness checks. Checkpoint paths are resolved once for all
+Workers run serially in separate processes. The speculative worker scores
+each emitted token from its target verification row. This observation changes
+execution timing, so these runs are only correctness checks. Checkpoint paths are resolved once for all
 workers, and a speculative run must exercise draft verification.
 
 Use `--audit-continuations` to additionally replay every emitted prefix through

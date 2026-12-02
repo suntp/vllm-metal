@@ -1226,6 +1226,33 @@ class TestV1SamplingBatch:
         assert output.logprobs.logprob_token_ids.shape == (2, 3)
         assert output.logprobs.slice_request(1, 1).logprob_token_ids[0, 0] == 7
 
+    def test_variable_length_output_logprobs_follow_each_request(self) -> None:
+        def scored(tokens: list[int]) -> LogprobsLists:
+            ids = np.array(tokens, dtype=np.int32)[:, None]
+            return LogprobsLists(
+                ids, -ids.astype(np.float32), np.ones(len(ids), np.int32)
+            )
+
+        batch = _ExecutionBatch()
+        batch.add_output("accepted", [11, 12, 13], scored([11, 12, 13]))
+        batch.add_output("unscored", [21, 22, 23])
+        batch.add_output("intermediate", [])
+        batch.add_output("corrected", [42], scored([42]))
+        output = batch.to_model_runner_output()
+        scores = output.logprobs
+        assert scores is not None
+        # The scheduler slices by request index and the number of emitted tokens.
+        corrected = scores.slice_request(3, 1)
+        assert corrected.logprob_token_ids[:, 0].tolist() == [42]
+        assert corrected.logprobs[:, 0].tolist() == [-42.0]
+        assert scores.slice_request(0, 3).logprob_token_ids[:, 0].tolist() == [
+            11,
+            12,
+            13,
+        ]
+        assert np.isneginf(scores.slice_request(1, 3).logprobs).all()
+        assert scores.slice_request(2, 0).logprobs.size == 0
+
     def test_logprobs_flow_through_request_output_processing(self) -> None:
         sampling_params = SamplingParams(
             temperature=0.0,
