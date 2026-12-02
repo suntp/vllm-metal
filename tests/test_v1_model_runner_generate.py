@@ -24,6 +24,7 @@ from vllm.v1.token_buffer import TokenBuffer
 import vllm_metal.attention.impls.mm_prefix as mm_prefix_module
 import vllm_metal.envs as metal_envs
 import vllm_metal.v1.model_runner as mr
+import vllm_metal.v1.sampling_batch as sampling_module
 from tests.stub_runner import (
     admit_prefill_request,
     make_gdn_hybrid_plan,
@@ -5539,3 +5540,29 @@ class TestRequestAdmission:
 
         assert state.token_ids == [1, 2, 3, 4, 5, 6, 7]
         assert forward.call_args.args[2] == [("r", state)]
+
+
+def test_tp_token_broadcast_does_not_retry_transport_errors(monkeypatch) -> None:
+    """A failed broadcast is raised as is, never announced as a failed sample."""
+    attempts: list[tuple[int, ...]] = []
+    transport_error = RuntimeError("gloo send failed")
+
+    def broadcast(value, *, src, group):
+        attempts.append(tuple(value.shape))
+        raise transport_error
+
+    monkeypatch.setattr(sampling_module.dist, "broadcast", broadcast)
+    monkeypatch.setattr(
+        sampling_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, ranks=[0, 1], cpu_group=object()),
+    )
+    with pytest.raises(RuntimeError) as info:
+        sampling_module.broadcast_sampled_tokens([[3], []])
+    assert info.value is transport_error and attempts == [(2, 2)]
+
+    # A rejection before the broadcast reuses its rows for one announcement, and
+    # a failed announcement does not hide the rejection that came first.
+    with pytest.raises(ValueError, match="speculative tokens"):
+        sampling_module.broadcast_sampled_tokens([[3, 4]])
+    assert attempts == [(2, 2), (1, 2)]
