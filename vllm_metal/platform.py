@@ -139,6 +139,12 @@ class MetalPlatform(Platform):
     _dp_ray_hook_registered: bool = False
 
     @classmethod
+    def get_device_communicator_cls(cls) -> str:
+        if envs.VLLM_METAL_BACKEND == "mps":
+            return "vllm_metal.pytorch_backend.distributed.MPSDeviceCommunicator"
+        return super().get_device_communicator_cls()
+
+    @classmethod
     def import_ir_kernels(cls) -> None:
         super().import_ir_kernels()
         if envs.VLLM_METAL_BACKEND == "mps":
