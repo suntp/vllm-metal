@@ -165,6 +165,15 @@ def make_cache_config(**kwargs: Any) -> CacheConfig:
     return cache_config
 
 
+def qwen_mtp_spec_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        method="mtp",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+        ),
+    )
+
+
 def make_stub_runner(
     *,
     model_args: dict[str, Any] | None = None,

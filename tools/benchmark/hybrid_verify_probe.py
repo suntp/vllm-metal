@@ -63,7 +63,7 @@ class HybridVerifyProbe:
         forward_start = 0
         start_forward = runner._start_paged_forward
         sample = runner._sample_paged_batch
-        verify = runner._spec_decode_controller.verify_greedy
+        verify = runner._spec_decode_controller.verify
         rollback = model_runner.apply_spec_decode_acceptance
 
         def forward(*args, **kwargs):
@@ -123,7 +123,7 @@ class HybridVerifyProbe:
             for obj, name, hook in (
                 (runner, "_start_paged_forward", forward),
                 (runner, "_sample_paged_batch", sample_and_record),
-                (runner._spec_decode_controller, "verify_greedy", verify_tokens),
+                (runner._spec_decode_controller, "verify", verify_tokens),
                 (model_runner, "apply_spec_decode_acceptance", correct_state),
             ):
                 stack.enter_context(patch.object(obj, name, hook))

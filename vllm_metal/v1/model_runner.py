@@ -2028,8 +2028,7 @@ class MetalModelRunner:
 
         # ---- sample tokens ----
         vocab_size = self._vocab_size
-        # Draft rows use the greedy verifier below. Only plain decode rows
-        # and completed prefills can use the native sampling key.
+        # Sampled verification follows the same backend choice as ordinary decode.
         next_native_rng_key = (
             self._next_native_sample_key
             if self._native_sampling_enabled
@@ -2048,10 +2047,13 @@ class MetalModelRunner:
                 if segment.draft_token_ids
             ]
             if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify_greedy(
+                spec_token_ids = self._spec_decode_controller.verify(
                     logits,
                     [req for _, req, _ in spec_items],
                     [segment for _, _, segment in spec_items],
+                    sampler=self._sampler,
+                    vocab_size=vocab_size,
+                    next_native_rng_key=next_native_rng_key,
                 )
                 scored_spans: dict[int, tuple[int, list[int], int]] = {}
                 for (decode_index, (_, req_state), segment), sampled_ids in zip(
@@ -2078,27 +2080,8 @@ class MetalModelRunner:
                 plain_logits = mx.stack(
                     [logits[0, segment.start_row, :] for _, _, segment in plain_items]
                 )
-                plain_reqs = [req for _, req, _ in plain_items]
-                sampling_params_list = [
-                    state.sampling_params for _, state in plain_reqs
-                ]
-                prompt_token_ids_list = [
-                    state.token_ids[: state.prompt_len] for _, state in plain_reqs
-                ]
-                output_tokens_list = [
-                    state.token_ids[state.prompt_len :] for _, state in plain_reqs
-                ]
-                generators = {
-                    i: state.generator
-                    for i, (_, state) in enumerate(plain_reqs)
-                    if state.generator is not None
-                }
-                plain_batch = SamplingBatch(
-                    sampling_params_list,
-                    prompt_token_ids_list,
-                    output_tokens_list,
-                    vocab_size=vocab_size,
-                    generators=generators,
+                plain_batch = SamplingBatch.from_decode_states(
+                    [state for _, (_, state), _ in plain_items], vocab_size=vocab_size
                 )
                 plain_result = sample_from_logits(
                     plain_logits,

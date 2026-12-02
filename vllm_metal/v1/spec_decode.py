@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -13,10 +13,12 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
+from vllm_metal.v1.sampling_batch import SamplingBatch, sample_from_logits
 from vllm_metal.v1.sampling_policy import (
     has_structured_outputs,
-    needs_sample_logprobs,
+    is_greedy_temperature,
     params_allow_native_greedy,
+    params_allow_native_random,
     returns_logits,
 )
 
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import LogprobsLists
 
     from vllm_metal.v1.model_runner import RequestState
+    from vllm_metal.v1.sampling import Sampler
 
 
 class _PagedDecodeStateLike(Protocol):
@@ -112,7 +115,7 @@ class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""
 
     def __init__(self, speculative_config: SpeculativeConfig | None = None) -> None:
-        self._qwen_output_logprobs = is_qwen_mtp(speculative_config)
+        self._qwen_mtp = is_qwen_mtp(speculative_config)
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -244,7 +247,7 @@ class SpeculativeDecodeController:
                 )
             draft_reqs.append((req_id, request_by_id[req_id]))
 
-        self._validate_greedy_sampling(draft_reqs)
+        self._validate_sampling(draft_reqs)
 
     def build_decode_segments(
         self,
@@ -292,6 +295,75 @@ class SpeculativeDecodeController:
 
         return tuple(segments)
 
+    def verify(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, RequestState]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        sampler: Sampler,
+        vocab_size: int,
+        next_native_rng_key: Callable[[], mx.array] | None,
+    ) -> list[list[int]]:
+        """Verify deterministic proposals against draws from the target sampler."""
+        if not self._qwen_mtp or all(
+            is_greedy_temperature(state.sampling_params) for _, state in decode_reqs
+        ):
+            return self.verify_greedy(logits, decode_reqs, decode_segments)
+
+        self._validate_sampling(decode_reqs)
+        greedy = []
+        active = []
+        for i, ((req_id, state), segment) in enumerate(
+            zip(decode_reqs, decode_segments, strict=True)
+        ):
+            if req_id != segment.req_id:
+                raise ValueError(
+                    f"Mismatched verify request: {req_id!r} != {segment.req_id!r}"
+                )
+            if is_greedy_temperature(state.sampling_params):
+                greedy.append(i)
+            else:
+                active.append(i)
+
+        emitted: list[list[int]] = [[] for _ in decode_reqs]
+        if greedy:
+            greedy_ids = self.verify_greedy(
+                logits,
+                [decode_reqs[i] for i in greedy],
+                [decode_segments[i] for i in greedy],
+            )
+            for i, ids in zip(greedy, greedy_ids, strict=True):
+                emitted[i] = ids
+
+        # Only a matching draft makes the next row a valid target conditional.
+        # Draw each depth together so a rejection never spends the request's
+        # stateful torch RNG on discarded rows. MLX sees the same output positions
+        # as ordinary single-token decode for its stateless seeded draws.
+        depth = 0
+        while active:
+            rows = [decode_segments[i].start_row + depth for i in active]
+            batch = SamplingBatch.from_decode_states(
+                [decode_reqs[i][1] for i in active],
+                vocab_size=vocab_size,
+                accepted_prefixes=[emitted[i] for i in active],
+            )
+            tokens = sample_from_logits(
+                logits[0, mx.array(rows)],
+                batch,
+                sampler,
+                next_native_rng_key=next_native_rng_key,
+            ).token_ids
+            matched = []
+            for i, token in zip(active, tokens, strict=True):
+                emitted[i].append(token)
+                drafts = decode_segments[i].draft_token_ids
+                if depth < len(drafts) and token == drafts[depth]:
+                    matched.append(i)
+            active = matched
+            depth += 1
+        return emitted
+
     def verify_greedy(
         self,
         logits: mx.array,
@@ -312,7 +384,7 @@ class SpeculativeDecodeController:
                     f"metadata: {req_id!r} != {segment.req_id!r}"
                 )
 
-        self._validate_greedy_sampling(decode_reqs)
+        self._validate_sampling(decode_reqs, greedy_only=True)
 
         num_decode_rows = max(
             segment.start_row + segment.num_query_tokens for segment in decode_segments
@@ -366,7 +438,7 @@ class SpeculativeDecodeController:
             decode_token_ids,
             strict=True,
         ):
-            if not sampled_ids or not self.can_draft_greedy(req_id, state, sampled_ids):
+            if not sampled_ids or not self.can_draft(state, sampled_ids):
                 continue
             accepted_offset = len(sampled_ids) - 1
             seeds.append(
@@ -385,9 +457,7 @@ class SpeculativeDecodeController:
             if result_mode == "intermediate":
                 continue
             state = request_states.get(prefill.req_id)
-            if state is None or not self.can_draft_greedy(
-                prefill.req_id, state, (token_id,)
-            ):
+            if state is None or not self.can_draft(state, (token_id,)):
                 continue
             prefill_end = cu_seqlens[num_decode_segments + i + 1]
             seeds.append(
@@ -402,13 +472,12 @@ class SpeculativeDecodeController:
 
         return tuple(seeds)
 
-    def can_draft_greedy(
+    def can_draft(
         self,
-        req_id: str,
         request_state: _SpecDecodeRequestStateLike,
         sampled_ids: Sequence[int],
     ) -> bool:
-        """Whether a request may be drafted under greedy-only spec decode."""
+        """Whether the proposer can draft the next step for this request."""
         # Sampling updates the output count before the scheduler retires a request.
         sampling_params = request_state.sampling_params
         max_tokens = sampling_params.max_tokens
@@ -422,11 +491,7 @@ class SpeculativeDecodeController:
             token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
         ):
             return False
-        try:
-            self._validate_greedy_sampling([(req_id, request_state)])
-        except NotImplementedError:
-            return False
-        return True
+        return self._allows_sampling(request_state)
 
     def draft_eligible_requests(
         self,
@@ -441,7 +506,7 @@ class SpeculativeDecodeController:
 
         Shared eligibility filter for block-draft, draft-model and n-gram
         proposers: skip decode rows that did not sample this step, skip
-        finished or non-greedy requests via :meth:`can_draft_greedy`, skip
+        finished or ineligible requests via :meth:`can_draft`, skip
         intermediate prefill chunks, and de-duplicate prefill rows whose
         ``req_id`` was already admitted through decode.
 
@@ -458,7 +523,7 @@ class SpeculativeDecodeController:
         ):
             if not sampled_ids:
                 continue
-            if not self.can_draft_greedy(req_id, state, sampled_ids):
+            if not self.can_draft(state, sampled_ids):
                 continue
             eligible.append((req_id, state))  # type: ignore[arg-type]
             seen.add(req_id)
@@ -469,40 +534,44 @@ class SpeculativeDecodeController:
             if result_mode == "intermediate" or prefill.req_id in seen:
                 continue
             state = request_states.get(prefill.req_id)
-            if state is None or not self.can_draft_greedy(
-                prefill.req_id, state, (prefill_token_ids[i],)
-            ):
+            if state is None or not self.can_draft(state, (prefill_token_ids[i],)):
                 continue
             eligible.append((prefill.req_id, state))  # type: ignore[arg-type]
 
         return eligible
 
-    def _validate_greedy_sampling(
+    def _allows_sampling(
+        self, state: _SpecDecodeRequestStateLike, *, greedy_only: bool = False
+    ) -> bool:
+        params = state.sampling_params
+        lengths = [state.generated_tokens]
+        if not is_greedy_temperature(params):
+            return (
+                self._qwen_mtp
+                and not greedy_only
+                and params_allow_native_random([params], lengths, allow_seed=True)
+            )
+        return params_allow_native_greedy(
+            [params],
+            lengths,
+            allow_logprobs=self._qwen_mtp
+            and params.logprob_token_ids is None
+            and not has_structured_outputs(params),
+        )
+
+    def _validate_sampling(
         self,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        *,
+        greedy_only: bool = False,
     ) -> None:
-        # Same greedy-only contract as the native greedy gate: verification
-        # must reproduce plain argmax sampling exactly. The verifier keeps
-        # this strict profile even if the native gates later admit more
-        # features for ordinary synchronous sampling.
-        params = [state.sampling_params for _, state in decode_reqs]
-        allow_logprobs = self._qwen_output_logprobs and all(
-            p.logprob_token_ids is None and not has_structured_outputs(p)
-            for p in params
-            if needs_sample_logprobs(p)
-        )
-        if not params_allow_native_greedy(
-            params,
-            [state.generated_tokens for _, state in decode_reqs],
-            allow_logprobs=allow_logprobs,
-        ):
-            raise NotImplementedError(
-                "Speculative decode verification on Metal currently "
-                "supports greedy sampling only (temperature=0, no "
-                "penalties, constraints, or logit_bias, and "
-                "not before a request reaches min_tokens). Only plain greedy "
-                "Qwen MTP supports output top-k logprobs during verification."
-            )
+        for req_id, state in decode_reqs:
+            if not self._allows_sampling(state, greedy_only=greedy_only):
+                raise NotImplementedError(
+                    f"Unsupported speculative sampling parameters for {req_id!r}. "
+                    "Metal supports plain greedy sampling. Qwen MTP also supports "
+                    "greedy output top-k logprobs and plain random sampling."
+                )
 
 
 __all__ = [

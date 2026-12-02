@@ -495,7 +495,7 @@ class DraftModelProposer(NoOwnKVProposer):
     def _collect_draft_plans(
         self, ctx: ProposeContext, num_speculative_tokens: int
     ) -> list[_DraftPlan]:
-        # can_draft_greedy/draft_eligible_requests decide *drafting*
+        # can_draft/draft_eligible_requests decide *drafting*
         # eligibility only here (greedy + non-intermediate prefill +
         # greedy-only sampling); ingest itself runs for every active row
         # regardless -- see module docstring.
