@@ -3,11 +3,50 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
+import sys
 
 import pytest
 
 import vllm_metal.envs as envs
+
+
+@pytest.mark.parametrize(
+    "tp_size, explicit, expected",
+    [(2, None, "1"), (1, None, None), (1, "0", "0"), (2, "0", "0"), (2, "1", "1")],
+)
+def test_fast_synch_defaults_only_for_tp(
+    monkeypatch, caplog, tp_size, explicit, expected
+):
+    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
+    monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+    if explicit is not None:
+        monkeypatch.setenv("MLX_METAL_FAST_SYNCH", explicit)
+    with caplog.at_level(logging.INFO, logger="vllm_metal.envs"):
+        envs.configure_mlx_fast_synch(tp_size)
+
+    assert os.environ.get("MLX_METAL_FAST_SYNCH") == expected
+    assert "mlx.core" not in sys.modules
+    assert ("defaulting MLX_METAL_FAST_SYNCH=1" in caplog.text) == (
+        tp_size > 1 and explicit is None
+    )
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert bool(warnings) == (tp_size > 1 and explicit == "0")
+    if warnings:
+        assert "will be slow" in warnings[0]
+
+
+def test_fast_synch_warns_when_mlx_may_have_cached_the_old_value(monkeypatch, caplog):
+    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
+    monkeypatch.setitem(sys.modules, "mlx.core", object())
+
+    envs.configure_mlx_fast_synch(2)
+
+    assert os.environ["MLX_METAL_FAST_SYNCH"] == "1"
+    assert "may already be cached" in caplog.text
+    assert "Restart with MLX_METAL_FAST_SYNCH=1" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -40,6 +79,17 @@ import vllm_metal.envs as envs
             "65536",
             "VLLM_METAL_RING_BASE_PORT must be in [1024, 65535] "
             "(the user-port range), got '65536'",
+        ),
+        (
+            "VLLM_METAL_TP_INIT_TIMEOUT",
+            "timeout",
+            "VLLM_METAL_TP_INIT_TIMEOUT must be an integer, got 'timeout'",
+        ),
+        (
+            "VLLM_METAL_TP_INIT_TIMEOUT",
+            "-1",
+            "VLLM_METAL_TP_INIT_TIMEOUT must be at least 0 "
+            "(0 disables the native TP init watchdog), got '-1'",
         ),
         (
             "VLLM_METAL_MM_PREFIX_PATH",
@@ -93,6 +143,9 @@ def test_a_bad_value_names_the_variable_and_the_value(
         ("VLLM_METAL_RING_BASE_PORT", "40000", 40000),
         ("VLLM_METAL_RING_BASE_PORT", "1024", 1024),
         ("VLLM_METAL_RING_BASE_PORT", "65535", 65535),
+        ("VLLM_METAL_TP_INIT_TIMEOUT", "0", 0),
+        ("VLLM_METAL_TP_INIT_TIMEOUT", "60", 60),
+        ("VLLM_METAL_TP_INIT_TIMEOUT", "300", 300),
         ("VLLM_METAL_MM_PREFIX_PATH", "recompute", "recompute"),
         ("VLLM_METAL_MULTIMODAL_MODE", "text-only", "text-only"),
         ("VLLM_MLX_DEVICE", "cpu", "cpu"),
@@ -117,6 +170,14 @@ def test_a_good_value_parses(
     monkeypatch.setenv(name, value)
 
     assert getattr(envs, name) == expected
+
+
+def test_tp_init_timeout_defaults_to_five_minutes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_METAL_TP_INIT_TIMEOUT", raising=False)
+
+    assert envs.VLLM_METAL_TP_INIT_TIMEOUT == 300
 
 
 @pytest.mark.parametrize(

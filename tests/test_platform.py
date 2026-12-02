@@ -2366,21 +2366,15 @@ class TestMetalPlatform:
 
         monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
         monkeypatch.setattr(
-            worker_module, "init_worker_distributed_environment", lambda *_: None
+            worker_module.MPSWorker, "init_distributed_environment", lambda self: None
         )
         monkeypatch.setattr(worker_module, "set_random_seed", lambda _: None)
-        worker_module.MPSWorker.init_device(
-            SimpleNamespace(
-                vllm_config=config,
-                cache_config=config.cache_config,
-                model_config=config.model_config,
-                is_omni=False,
-                rank=0,
-                local_rank=0,
-                distributed_init_method="unused",
-                model_runner_cls=lambda _: None,
-            )
-        )
+        worker = worker_module.MPSWorker.__new__(worker_module.MPSWorker)
+        worker.vllm_config = config
+        worker.cache_config = config.cache_config
+        worker.model_config = config.model_config
+        worker.model_runner_cls = lambda _: None
+        worker.init_device()
         # An exported watermark always wins.
         assert watermarks() == (
             exported or {"PYTORCH_MPS_LOW_WATERMARK_RATIO": resolved}

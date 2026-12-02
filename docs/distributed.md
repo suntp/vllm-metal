@@ -201,3 +201,28 @@ DP helps **under concurrency**, not single-stream latency, and stays below the 2
 - **Requires a running Ray cluster.** DP registers the worker hook by initializing Ray itself; it fails loud if no cluster is reachable, or if Ray was already initialized by something else (do not pre-`ray.init` before serving).
 - **Validated at 2 Macs.** More nodes (one replica each) should work but are untested.
 - **Rejected combinations** (fail fast at config time): DP+PP, DP+TP, DP+MoE, DP+multimodal (the multimodal tensor-IPC path is DP=1 only), DP+speculative-decoding, DP+LoRA, DP+STT, `--data-parallel-external-lb` / `--data-parallel-hybrid-lb`, and any `--data-parallel-size-local` other than 1 (including the external-DP sentinel 0).
+
+## Tensor-parallel group bootstrap
+
+Metal workers initialize vLLM's Gloo world and model-parallel groups before
+binding an MLX group to the TP ranks. A worker releases the TP control groups
+it created on startup failure or shutdown. Groups that were already initialized
+stay under their original owner's control.
+
+The TCP ring uses the pipeline ring's per-rank host and port convention.
+For JACCL, each source host maps its peers to its **own local RDMA devices**.
+A list specifies wire order. Corresponding positions must describe the same
+physical connection on both hosts, and every mesh edge needs the same wire
+count. JACCL exchanges its setup bytes over the vLLM TP Gloo group.
+
+Group binding requires one worker per host, PP=DP=PCP=DCP=1 and world size
+equal to TP size. Native MLX groups live for the lifetime of the process. A
+new native initialization attempt requires a fresh worker.
+
+vLLM's `distributed_timeout_seconds` controls the Gloo rendezvous.
+`VLLM_METAL_TP_INIT_TIMEOUT` covers native ring or JACCL initialization and
+the first membership collective. Its default is 300 seconds, and 0 disables it.
+The watchdog uses the worker process's faulthandler timer. On expiry it dumps
+thread stacks and exits that worker immediately. The exit skips Python cleanup
+and may leave a temporary group file. Check that the previous worker has exited
+and its RDMA queues are gone before restarting.

@@ -5,7 +5,9 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import ExitStack
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +16,7 @@ import pytest
 
 from vllm_metal.distributed import bootstrap
 from vllm_metal.distributed import tensor_parallel as tp_mod
+from vllm_metal.distributed import worker as worker_dist
 
 
 class _FakeGroup:
@@ -60,6 +63,7 @@ def control(monkeypatch):
         tensor_parallel_size=2,
         pipeline_parallel_size=1,
         data_parallel_size=1,
+        distributed_timeout_seconds=None,
         prefill_context_parallel_size=1,
         decode_context_parallel_size=1,
         distributed_executor_backend="ray",
@@ -441,3 +445,145 @@ def test_jaccl_rejects_singleton_and_cleans_state(control, mlx, tmp_path):
         _init(control, backend="jaccl", jaccl_devices=topology)
     assert not list(tmp_path.iterdir())
     mlx.distributed.all_gather.assert_not_called()
+
+
+@pytest.fixture
+def upstream(monkeypatch, control):
+    """Mock vLLM lifecycle calls without importing model/device dependencies."""
+    events = []
+    distributed = ModuleType("vllm.distributed")
+    state = ModuleType("vllm.distributed.parallel_state")
+    distributed.init_distributed_environment = Mock(
+        side_effect=lambda *a, **kw: events.append("gloo")
+    )
+    distributed.ensure_model_parallel_initialized = Mock(
+        side_effect=lambda *a: events.append("parallel_state")
+    )
+    state.get_tp_group = Mock(return_value=control.group)
+    state.model_parallel_is_initialized = lambda: "parallel_state" in events
+    monkeypatch.setattr(tp_mod.dist, "is_initialized", lambda: "gloo" in events)
+    state.destroy_model_parallel = Mock(
+        side_effect=lambda: events.append("destroy_model")
+    )
+    state.destroy_distributed_environment = Mock(
+        side_effect=lambda: events.append("destroy_world")
+    )
+    monkeypatch.setitem(sys.modules, "vllm.distributed", distributed)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", state)
+    return SimpleNamespace(events=events, distributed=distributed, state=state)
+
+
+def _init_worker(control, **kwargs):
+    return worker_dist.init_worker_distributed_environment(
+        SimpleNamespace(parallel_config=control.config, additional_config={}),
+        1,
+        "tcp://head:1234",
+        0,
+        **kwargs,
+    )
+
+
+def test_worker_initializes_vllm_before_mlx(control, mlx, upstream):
+    control.config.distributed_timeout_seconds = 17
+
+    def initialize(**kwargs):
+        assert upstream.events == ["gloo", "parallel_state"]
+        upstream.events.append("mlx")
+        return _FakeGroup()
+
+    mlx.distributed.init.side_effect = initialize
+    assert _init_worker(control, tensor_parallel_backend="ring").rank == 1
+    upstream.distributed.init_distributed_environment.assert_called_once_with(
+        2, 1, "tcp://head:1234", 0, backend="gloo", timeout=timedelta(seconds=17)
+    )
+    upstream.distributed.ensure_model_parallel_initialized.assert_called_once_with(2, 1)
+    assert upstream.events == ["gloo", "parallel_state", "mlx"]
+
+
+@pytest.mark.parametrize("fails_at", ["gloo", "parallel_state", "mlx"])
+def test_worker_cleans_partial_startup_and_preserves_error(
+    control, mlx, upstream, fails_at
+):
+    error = RuntimeError("bootstrap failed")
+    calls = {
+        "gloo": upstream.distributed.init_distributed_environment,
+        "parallel_state": upstream.distributed.ensure_model_parallel_initialized,
+        "mlx": mlx.distributed.init,
+    }
+    calls[fails_at].side_effect = error
+    # Teardown must continue even when destruction of a partial group fails.
+    upstream.state.destroy_model_parallel.side_effect = RuntimeError("partial group")
+    with pytest.raises(RuntimeError) as raised:
+        _init_worker(control, tensor_parallel_backend="ring")
+    assert raised.value is error
+    if fails_at == "gloo":
+        upstream.state.destroy_model_parallel.assert_not_called()
+    else:
+        upstream.state.destroy_model_parallel.assert_called_once()
+    upstream.state.destroy_distributed_environment.assert_called_once()
+
+
+def test_worker_serving_defaults_to_ring(control, mlx, upstream):
+    assert _init_worker(control).rank == 1
+    assert upstream.events == ["gloo", "parallel_state"]
+    mlx.distributed.init.assert_called_once_with(strict=True, backend="ring")
+
+
+def test_failed_worker_rebind_preserves_the_live_control_groups(control, mlx, upstream):
+    _init_worker(control)
+    with pytest.raises(RuntimeError, match="already attempted"):
+        _init_worker(control)
+    upstream.state.destroy_model_parallel.assert_not_called()
+    upstream.state.destroy_distributed_environment.assert_not_called()
+
+
+def test_worker_releases_its_model_groups_over_a_borrowed_world(control, mlx, upstream):
+    upstream.events.append("gloo")
+    with ExitStack() as owner:
+        assert _init_worker(control, tp_cleanup=owner).size == 2
+        upstream.state.destroy_model_parallel.assert_not_called()
+    upstream.state.destroy_model_parallel.assert_called_once()
+    upstream.state.destroy_distributed_environment.assert_not_called()
+
+
+def test_worker_serving_passes_jaccl_topology(control, upstream, monkeypatch):
+    topology = {"node-a": {"node-b": "rdma_en6"}, "node-b": {"node-a": "rdma_en6"}}
+    initialize = Mock(return_value="bound")
+    monkeypatch.setattr(worker_dist, "init_tensor_parallel_group", initialize)
+    result = worker_dist.init_worker_distributed_environment(
+        SimpleNamespace(
+            parallel_config=control.config,
+            additional_config={
+                "tensor_parallel": {"backend": "jaccl", "jaccl_devices": topology}
+            },
+        ),
+        1,
+        "tcp://head:1234",
+        0,
+    )
+    assert result == "bound"
+    initialize.assert_called_once_with(
+        control.config, control.group, backend="jaccl", jaccl_devices=topology
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        None,
+        {"backend": "mpi"},
+        {"backend": "jaccl"},
+        {"jaccl_devices": {}},
+        {"typo": 1},
+    ],
+)
+def test_serving_rejects_invalid_bootstrap_options(options):
+    with pytest.raises(ValueError, match="tensor_parallel"):
+        tp_mod.tensor_parallel_options({"tensor_parallel": options})
+
+
+def test_worker_tp1_keeps_existing_control_plane_only(control, mlx, upstream):
+    control.config.tensor_parallel_size = control.config.world_size = 1
+    assert _init_worker(control) is None
+    assert upstream.events == ["gloo", "parallel_state"]
+    mlx.distributed.init.assert_not_called()
