@@ -32,7 +32,9 @@ TQ_PREFILL_MODES = ("auto", "0", "1")
 logger = logging.getLogger(__name__)
 
 
-def configure_mlx_fast_synch(tensor_parallel_size: int) -> str | None:
+def configure_mlx_fast_synch(
+    tensor_parallel_size: int, *, warn_if_imported: bool = True
+) -> str | None:
     """Default Metal TP's CPU/GPU fence mode before worker/device startup."""
     if tensor_parallel_size <= 1:
         return None
@@ -41,7 +43,7 @@ def configure_mlx_fast_synch(tensor_parallel_size: int) -> str | None:
     if value is None:
         # MLX caches this on the first Metal fence. An import is only an
         # indication that it may already have happened.
-        if "mlx.core" in sys.modules:
+        if warn_if_imported and "mlx.core" in sys.modules:
             logger.warning(
                 "Metal TP: MLX is already imported; its Metal synchronization "
                 "mode may already be cached. Setting %s now may be too late "

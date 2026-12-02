@@ -119,7 +119,10 @@ def validate_tensor_parallel_config(parallel_config: ParallelConfig) -> None:
             "Metal tensor parallelism requires 'mp' or 'ray'; 'uni' runs a "
             "single process and cannot place TP workers."
         )
-    if parallel_config.distributed_executor_backend not in ("mp", "ray"):
+    executor = parallel_config.distributed_executor_backend
+    if executor not in ("mp", "ray") and not (
+        isinstance(executor, type) and parallel_config.use_ray
+    ):
         raise NotImplementedError("MLX TP group initialization requires 'mp' or 'ray'")
     if (
         parallel_config.pipeline_parallel_size != 1

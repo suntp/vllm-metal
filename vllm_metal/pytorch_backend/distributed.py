@@ -37,7 +37,7 @@ def validate_mps_tensor_parallel_config(config: VllmConfig) -> None:
         or model.quantization is not None
         or getattr(model, "is_multimodal_model", False)
         or parallel.tensor_parallel_size != 2
-        or parallel.distributed_executor_backend != "ray"
+        or not parallel.use_ray
         or config.scheduler_config.async_scheduling
         or config.lora_config is not None
         or config.speculative_config is not None
