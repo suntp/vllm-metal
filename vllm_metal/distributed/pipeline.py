@@ -16,12 +16,7 @@ pure ``get_pp_indices`` helper for the layer split rather than reinventing it.
 
 from __future__ import annotations
 
-import json
-import logging
-import os
-import tempfile
 from functools import cached_property
-from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -30,30 +25,7 @@ from mlx.core.distributed import Group
 from mlx.utils import tree_flatten
 from vllm.distributed.utils import get_pp_indices
 
-import vllm_metal.envs as envs
-
-logger = logging.getLogger(__name__)
-
-
-def _ring_hosts(peer_ips: list[str]) -> list[list[str]]:
-    """Build the MLX ring hostfile body from per-rank node IPs.
-
-    ``peer_ips[r]`` is the IP of the node hosting rank ``r`` — identical on a
-    single node, distinct across Macs. The ring backend wants a bare list of
-    ``["ip:port"]`` lists, one per rank in rank order. Rank ``r`` listens on
-    ``VLLM_METAL_RING_BASE_PORT + r`` (default base 32323, the mlx.launch
-    ``starting_port``), so co-located ranks still get distinct ports; set the
-    same base on every node to move the ring off a busy port. The env var is
-    read per call, like every other vllm_metal env knob.
-    """
-    base_port = envs.VLLM_METAL_RING_BASE_PORT  # envs checks [1024, 65535]
-    max_port = base_port + len(peer_ips) - 1
-    if max_port > 65535:
-        raise ValueError(
-            "VLLM_METAL_RING_BASE_PORT is too high for the pipeline size: "
-            f"base {base_port} with {len(peer_ips)} ranks would use port {max_port}"
-        )
-    return [[f"{ip}:{base_port + r}"] for r, ip in enumerate(peer_ips)]
+from vllm_metal.distributed.bootstrap import init_ring_group
 
 
 class PipelineGroup:
@@ -74,69 +46,8 @@ class PipelineGroup:
 
     @classmethod
     def bootstrap_ring(cls, rank: int, peer_ips: list[str]) -> PipelineGroup:
-        """Form the MLX ring across ``peer_ips`` (one per rank), then init.
-
-        The vLLM engine spawns one worker process per pipeline stage (the
-        ``mp``/``ray`` executor), so — unlike the standalone ``mlx.launch``
-        harness — no launcher injects the ring environment. The compiled ring
-        backend reads two variables: ``MLX_RANK`` and ``MLX_HOSTFILE`` (a path
-        to a JSON file whose root is a bare list of ``["ip:port"]`` lists, one
-        per rank in rank order). ``peer_ips[r]`` is the IP of the node hosting
-        rank ``r`` — identical on a single node, distinct across Macs — so the
-        same code path serves single- and multi-node. The caller discovers
-        these IPs (e.g. an ``all_gather`` of each worker's address over the
-        control-plane group). Each worker writes its own copy of the (identical)
-        hostfile and points ``MLX_HOSTFILE`` at it; the backend selects this
-        worker's slot via ``MLX_RANK``. MLX consumes both variables during
-        synchronous ring initialization, after which the temporary hostfile is
-        removed and the process environment is restored.
-
-        Fails loud if the formed group's size does not match ``len(peer_ips)``
-        (e.g. ``MLX_RANK``/``MLX_HOSTFILE`` never reached the backend, or a node
-        IP in the hostfile was unreachable).
-        """
-        world_size = len(peer_ips)
-        hosts = _ring_hosts(peer_ips)
-        previous_env = {
-            name: os.environ.get(name) for name in ("MLX_RANK", "MLX_HOSTFILE")
-        }
-        fd, path = tempfile.mkstemp(prefix=f"mlx_ring_rank{rank}_", suffix=".json")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(hosts, f)
-            os.environ["MLX_RANK"] = str(rank)
-            os.environ["MLX_HOSTFILE"] = path
-            logger.info(
-                "MLX ring bootstrap: rank=%d/%d hosts=%s hostfile=%s",
-                rank,
-                world_size,
-                [h[0] for h in hosts],
-                path,
-            )
-
-            # Form the real ring group from the MLX_RANK / MLX_HOSTFILE env set
-            # above. backend="ring" pins the transport: the default "any" takes
-            # the first backend that initializes (e.g. a singleton MPI group
-            # when libmpi is present), which would fail the size check below
-            # with a misleading hint.
-            pp = cls(mx.distributed.init(backend="ring"))
-            if pp.size != world_size:
-                raise RuntimeError(
-                    "MLX ring did not form the expected pipeline group: "
-                    f"got size {pp.size}, expected {world_size}. Check that "
-                    "MLX_RANK/MLX_HOSTFILE reached the ring backend and that every "
-                    "node IP in the hostfile is reachable."
-                )
-            return pp
-        finally:
-            try:
-                Path(path).unlink(missing_ok=True)
-            finally:
-                for name, previous_value in previous_env.items():
-                    if previous_value is None:
-                        os.environ.pop(name, None)
-                    else:
-                        os.environ[name] = previous_value
+        """Form the ring in stage order using the shared worker bootstrap."""
+        return cls(init_ring_group(rank, peer_ips))
 
 
 def is_non_last_stage(pp: PipelineGroup | None) -> bool:
