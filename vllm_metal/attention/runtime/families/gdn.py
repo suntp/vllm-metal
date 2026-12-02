@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -27,7 +27,7 @@ from vllm_metal.attention.runtime.hybrid_plan import (
 
 @dataclass(frozen=True, slots=True)
 class GDNHybridConfig:
-    """GDN dims parsed once from the third-party model args boundary."""
+    """GDN dims; local heads are resolved before building state geometry."""
 
     full_attention_interval: int
     num_key_heads: int
@@ -84,6 +84,42 @@ class GDNHybridConfig:
             for i in range(num_layers)
         )
 
+    def with_local_heads(self, layers: Sequence[Any], tp_size: int) -> GDNHybridConfig:
+        """Validate sharded modules against global args, then retain local heads."""
+        roles = self.layer_roles(len(layers))
+        global_dims = (
+            self.num_key_heads,
+            self.num_value_heads,
+            self.key_head_dim,
+            self.value_head_dim,
+            self.conv_kernel_dim,
+            self.state_geometry().conv_dim,
+        )
+        for index, (layer, role) in enumerate(zip(layers, roles, strict=True)):
+            if layer.is_linear != (role == STATE_LAYER):
+                raise ValueError(
+                    f"GDN layer {index} does not match the hybrid topology"
+                )
+            if role != STATE_LAYER:
+                continue
+            attn = layer.linear_attn
+            if (
+                attn.num_k_heads * tp_size,
+                attn.num_v_heads * tp_size,
+                attn.head_k_dim,
+                attn.head_v_dim,
+                attn.conv_kernel_size,
+                attn.conv_dim * tp_size,
+            ) != global_dims:
+                raise ValueError(
+                    f"GDN layer {index} local geometry does not match global args "
+                    f"at TP={tp_size}"
+                )
+        first = layers[roles.index(STATE_LAYER)].linear_attn
+        return replace(
+            self, num_key_heads=first.num_k_heads, num_value_heads=first.num_v_heads
+        )
+
     def state_geometry(self) -> RecurrentStateGeometry:
         return RecurrentStateGeometry(
             conv_kernel_dim=self.conv_kernel_dim,
@@ -124,9 +160,18 @@ def build_gdn_hybrid_plan(
     model_args: Mapping[str, Any],
     num_layers: int,
     state_dtypes: tuple[torch.dtype, ...],
+    *,
+    tp_size: int = 1,
+    local_layers: Sequence[Any] | None = None,
 ) -> HybridRuntimePlan:
-    """Resolve GDN layer topology and recurrent geometry from model args."""
+    """Resolve topology and local state geometry without modifying global args."""
     gdn_config = GDNHybridConfig.from_model_args(model_args)
+    if tp_size < 1 or (tp_size > 1 and local_layers is None):
+        raise ValueError("GDN TP planning requires a positive size and local layers")
+    if local_layers is not None:
+        if len(local_layers) != num_layers:
+            raise ValueError("GDN local layer count does not match num_layers")
+        gdn_config = gdn_config.with_local_heads(local_layers, tp_size)
     return HybridRuntimePlan(
         layers=HybridLayerPlan(layer_roles=gdn_config.layer_roles(num_layers)),
         family=GDN_FAMILY,
