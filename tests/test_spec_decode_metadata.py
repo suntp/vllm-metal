@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from math import log
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -13,6 +14,7 @@ from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
 from tests.stub_runner import qwen_mtp_spec_config
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
@@ -524,15 +526,29 @@ class TestVerifySampledQwen:
             mx.log(mx.array([[0.62, 0.26, 0.12, 100], [0.18, 0.24, 0.58, 100]])),
             (count, 1),
         )
-        keys = iter([mx.random.key(17), mx.random.key(81)])
-        tokens = controller.verify(
-            logits[None],
-            requests,
-            segments,
-            sampler=None,
-            vocab_size=3,
-            next_native_rng_key=lambda: next(keys),
-        )
+
+        def verify():
+            keys = iter([mx.random.key(17), mx.random.key(81)])
+            return controller.verify(
+                logits[None],
+                requests,
+                segments,
+                sampler=Sampler(),
+                vocab_size=3,
+                next_native_rng_key=lambda: next(keys),
+            )
+
+        tokens, scores = verify()
+        assert not scores
+        state.sampling_params = SamplingParams(temperature=1.0, logprobs=0)
+        scored_tokens, scores = verify()
+        assert scored_tokens == tokens
+        probabilities = ((0.62, 0.26, 0.12), (0.18, 0.24, 0.58))
+        for i, ids in enumerate(tokens):
+            assert scores[i].logprob_token_ids[:, 0].tolist() == ids
+            assert scores[i].logprobs[:, 0].tolist() == pytest.approx(
+                [log(probabilities[j][token]) for j, token in enumerate(ids)]
+            )
         assert all(row in ([1], [2], [0, 0], [0, 1], [0, 2]) for row in tokens)
         accepted = sum(len(row) == 2 for row in tokens)
         assert accepted / count == pytest.approx(0.62, abs=0.08)
@@ -546,8 +562,10 @@ class TestVerifySampledQwen:
             ({}, True),
             ({"seed": 73, "top_k": 7, "top_p": 0.9, "min_p": 0.02}, True),
             ({"temperature": 0.00001, "top_k": 1}, True),
-            ({"logprobs": 0}, False),
-            ({"logprobs": 5}, False),
+            ({"logprobs": 0}, True),
+            ({"logprobs": 5}, True),
+            ({"logprobs": -1}, False),
+            ({"logprobs": 5, "logprob_token_ids": [3]}, False),
             ({"logprob_token_ids": [3]}, False),
             ({"presence_penalty": 0.5}, False),
             ({"allowed_token_ids": [1, 2]}, False),
@@ -576,7 +594,6 @@ class TestVerifyGreedySpecDecode:
             ({"logprobs": 5}, True),
             ({"logprobs": -1}, False),
             ({"logprobs": 2, "logprob_token_ids": [2, 3]}, False),
-            ({"logprobs": 2, "temperature": 0.8}, False),
             ({"logprobs": 0, "repetition_penalty": 1.1}, False),
             (
                 {

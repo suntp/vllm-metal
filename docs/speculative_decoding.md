@@ -24,12 +24,12 @@ scheduler-owned prefix reuse and verifies greedy proposals on the target.
 These methods currently have these Metal-specific constraints:
 
 - All methods draft plain greedy requests (`temperature=0`). Qwen MTP also
-  drafts greedy requests with output top-k logprobs and random requests with
-  temperature, top-k, top-p, min-p and optional seed. Its draft tokens are
-  greedy. For a random request the target samples each position, accepting
-  matching drafts until it emits a correction or a bonus token. Random requests
-  asking for output logprobs, and requests with penalties, token constraints or
-  pending `min_tokens`, use ordinary decoding.
+  drafts random requests with temperature, top-k, top-p, min-p and an
+  optional seed. Both greedy and sampled Qwen requests can ask for output
+  top-k logprobs. Qwen proposes greedy tokens. For a random request the
+  target samples each position and accepts matching drafts until it emits a
+  correction or a bonus token. Requests with penalties, token constraints or
+  pending `min_tokens` use ordinary decoding.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.
@@ -94,11 +94,12 @@ For a tag that exists only in the split repository, pass its pinned local
 snapshot path in `qwen_mtp_drafter` and omit the speculative revision.
 
 Set `logprobs=0` for the emitted token's score, or a positive `logprobs` up
-to the server limit for the top alternatives as well. Greedy Qwen MTP scores
-the target rows for accepted drafts and the correction or bonus token, in the
-configured `--logprobs-mode`. Prompt scores follow the regular prefill path.
-Specific output token-ID scoring and structured output with scores retain
-their existing eligibility rules.
+to the server limit for the top alternatives as well. Qwen MTP returns target
+scores for each accepted draft and the correction or bonus in the configured
+`--logprobs-mode`. Sampled verification returns scores from the same target
+draw. Processed scores include temperature and candidate filtering. Prompt
+scores follow the regular prefill path. Specific output token-ID scoring and
+structured output with scores retain their existing eligibility rules.
 
 Each active Qwen drafter keeps request-local KV in the same byte budget as
 the target pool. This applies to automatic sizing and to an explicit

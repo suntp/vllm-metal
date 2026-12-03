@@ -1403,35 +1403,43 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert runner._paged_request_seq_lens["r0"] == 3
 
     @pytest.mark.parametrize("native", [True, False], ids=["mlx", "torch"])
-    def test_sampled_qwen_matches_seeded_target_through_rejection_and_bonus(
-        self, native
+    @pytest.mark.parametrize(
+        "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
+    )
+    def test_sampled_qwen_scores_match_seeded_target_through_rejection_and_bonus(
+        self, native, mode
     ) -> None:
         runner = self._make_runner()
         runner._native_sampling_enabled = native
         runner.model_config.seed = 91
-        runner._sampler = Sampler(logprobs_mode="raw_logprobs")
+        runner._sampler = Sampler(logprobs_mode=mode)
         spec = qwen_mtp_spec_config()
         runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
         requests, segments, rows, expected, rng_states = [], [], [], [], []
+        expected_scores = []
         # Interleave sampled, plain, and scored greedy rows. Each sampled
         # window stops at a different depth. Reference draws are single-token
         # decode calls on the exact same target logits, history and seed.
-        for i, (kind, depth) in enumerate(
+        for i, (kind, depth, k) in enumerate(
             [
-                ("sampled", 0),
-                ("greedy", 2),
-                ("plain", 0),
-                ("sampled", 1),
-                ("sampled", 2),
+                ("sampled", 0, 5),
+                ("greedy", 2, 0),
+                ("plain", 0, 2),
+                ("sampled", 1, 5),
+                ("sampled", 2, 0),
+                ("sampled", 2, None),
             ]
         ):
             rid = f"r{i}"
             greedy = kind == "greedy"
-            seed = 105 + i
+            # For the first row both draw backends select outside the top five.
+            seed = 2 + i
             params = (
                 SamplingParams(temperature=0, logprobs=0)
                 if greedy
-                else SamplingParams(temperature=0.8, top_k=5, top_p=0.9, seed=seed)
+                else SamplingParams(
+                    temperature=0.8, top_k=13, top_p=0.91, seed=seed, logprobs=k
+                )
             )
             state = self._make_state([1, 6, 4])
             state.sampling_params = params
@@ -1439,10 +1447,11 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             reference_rng = mr.create_request_generator(params)
             width = 0 if kind == "plain" else 2
             span = [
-                np.roll(np.linspace(-1, 1, 16, dtype=np.float32), i + j)
+                np.roll(np.linspace(-0.25, 0.25, 16, dtype=np.float32), i + j)
                 for j in range(width + 1)
             ]
             emitted = []
+            scores = []
             for row in span[: depth + 1]:
                 reference_batch = mr.SamplingBatch(
                     [params],
@@ -1461,6 +1470,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 )
                 token = result.token_ids[0]
                 emitted.append(token)
+                scores.append(result.logprobs)
             drafts = tuple(
                 emitted[j] if j < depth else (emitted[-1] + 1) % 16
                 for j in range(width)
@@ -1473,6 +1483,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             )
             rows.extend(span)
             expected.append(emitted)
+            expected_scores.append(scores)
             rng_states.append(
                 reference_rng.get_state() if reference_rng is not None else None
             )
@@ -1486,17 +1497,35 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         output = runner.sample_tokens(grammar_output=None)
         assert output is not None and output.sampled_token_ids == expected
         assert output.logprobs is not None
-        assert (
-            output.logprobs.slice_request(1, 3).logprob_token_ids[:, 0].tolist()
-            == expected[1]
-        )
-        for (rid, state), emitted, rng in zip(
-            requests, expected, rng_states, strict=True
+        outside_top5 = False
+        for i, ((rid, state), emitted, scores, rng) in enumerate(
+            zip(requests, expected, expected_scores, rng_states, strict=True)
         ):
+            actual = output.logprobs.slice_request(i, len(emitted))
+            k = state.sampling_params.logprobs
+            if k is None:
+                assert np.isneginf(actual.logprobs).all()
+            else:
+                for j, reference in enumerate(scores):
+                    assert reference is not None
+                    np.testing.assert_array_equal(
+                        actual.logprob_token_ids[j, : k + 1],
+                        reference.logprob_token_ids[0],
+                    )
+                    np.testing.assert_allclose(
+                        actual.logprobs[j, : k + 1], reference.logprobs[0], atol=1e-6
+                    )
+                    assert (
+                        actual.sampled_token_ranks[j]
+                        == reference.sampled_token_ranks[0]
+                    )
+                    assert np.isneginf(actual.logprobs[j, k + 1 :]).all()
+                    outside_top5 |= k == 5 and actual.sampled_token_ranks[j] > 5
             assert state.token_ids == [1, 6, 4, *emitted]
             assert runner._paged_request_seq_lens[rid] == 2 + len(emitted)
             if rng is not None:
                 assert torch.equal(state.generator.get_state(), rng)
+        assert outside_top5
         assert runner._native_sampling_step == 0
 
     def test_mixed_batch_keeps_plain_decode_request(self) -> None:

@@ -109,10 +109,11 @@ class HybridVerifyProbe:
             return result
 
         def verify_tokens(*args, **kwargs):
-            ids, ms = _measure(verify, *args, **kwargs)
+            result, ms = _measure(verify, *args, **kwargs)
+            ids, _ = result
             steps[-1]["verify_tokens_ms"] = ms
             steps[-1]["accepted"] = [len(row) - 1 for row in ids]
-            return ids
+            return result
 
         def correct_state(*args, **kwargs):
             rescanned, ms = _measure(rollback, *args, **kwargs)
