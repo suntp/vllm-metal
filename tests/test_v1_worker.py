@@ -837,14 +837,27 @@ class TestShutdownClosesConnectorStep:
         cleanup.assert_called_once()
 
     def test_mps_runner_failure_releases_the_group_bound_during_init(self, monkeypatch):
+        import vllm.distributed.parallel_state as parallel_state
+
         from vllm_metal.pytorch_backend import worker as mps_worker
+        from vllm_metal.pytorch_backend.distributed import MPSDeviceCommunicator
 
         worker = mps_worker.MPSWorker.__new__(mps_worker.MPSWorker)
-        worker.vllm_config = SimpleNamespace()
+        worker.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=2)
+        )
         worker.model_config = SimpleNamespace(seed=0)
         worker.rank = worker.local_rank = 0
         worker.distributed_init_method = "unused"
+
         group = object()
+        comm = MagicMock(spec=MPSDeviceCommunicator)
+        monkeypatch.setattr(mps_worker, "_load_mps_module", lambda: None)
+        monkeypatch.setattr(
+            parallel_state,
+            "get_tp_group",
+            lambda: SimpleNamespace(device_communicator=comm),
+        )
         cleanup = MagicMock()
         error = RuntimeError("runner setup failed")
 
@@ -854,6 +867,7 @@ class TestShutdownClosesConnectorStep:
 
         def make_runner(config):
             assert worker.tp is group
+            comm.bind.assert_called_once_with(group)
             raise error
 
         worker.model_runner_cls = make_runner
@@ -869,6 +883,30 @@ class TestShutdownClosesConnectorStep:
         assert raised.value is error
         assert worker.tp is None
         cleanup.assert_called_once()
+
+    def test_mps_sync_error_still_releases_worker_and_tp_groups(self, monkeypatch):
+        from vllm_metal.pytorch_backend.worker import MPSWorker
+
+        worker = MPSWorker.__new__(MPSWorker)
+        context = {"layer": object()}
+        worker.vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=context)
+        )
+        worker._metal_profiler = None
+        worker.model_runner = SimpleNamespace()
+        worker.tp = object()
+        released = MagicMock()
+        worker._tp_cleanup.callback(released)
+        error = RuntimeError("MPS synchronization failed")
+        monkeypatch.setattr(torch.mps, "synchronize", MagicMock(side_effect=error))
+        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: False)
+
+        with pytest.raises(RuntimeError) as raised:
+            worker.shutdown()
+        assert raised.value is error
+        released.assert_called_once()
+        assert worker.tp is None and worker.model_runner is None
+        assert not context
 
     def test_step_closes_before_kv_transfer_shutdown(self, monkeypatch) -> None:
         order: list[str] = []

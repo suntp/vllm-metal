@@ -968,6 +968,17 @@ class TestMetalPlatform:
         with pytest.raises(NotImplementedError, match="tensor parallelism"):
             MetalPlatform.check_and_update_config(vllm_config)
 
+    def test_device_communicator_selection_preserves_mlx(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        assert MetalPlatform.get_device_communicator_cls() == (
+            "vllm_metal.pytorch_backend.distributed.MPSDeviceCommunicator"
+        )
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        assert MetalPlatform.get_device_communicator_cls() == (
+            "vllm.distributed.device_communicators.base_device_communicator."
+            "DeviceCommunicatorBase"
+        )
+
     def _dp_parallel_config(
         self, overrides: dict[str, object] | None = None
     ) -> ParallelConfig:
@@ -2370,6 +2381,7 @@ class TestMetalPlatform:
         )
         monkeypatch.setattr(worker_module, "set_random_seed", lambda _: None)
         worker = worker_module.MPSWorker.__new__(worker_module.MPSWorker)
+        worker.tp = None
         worker.vllm_config = config
         worker.cache_config = config.cache_config
         worker.model_config = config.model_config
