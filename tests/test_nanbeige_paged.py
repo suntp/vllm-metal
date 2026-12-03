@@ -237,6 +237,7 @@ def test_lifecycle_sizes_one_kv_layer_per_loop() -> None:
         is_mla=False,
         is_hybrid=False,
         pp=None,
+        tp=None,
     )
     ModelLifecycle(runner, DefaultModelAdapter()).resolve_model_dims()
     assert runner.num_layers == 6
