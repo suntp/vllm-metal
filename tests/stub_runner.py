@@ -197,7 +197,9 @@ def make_stub_runner(
             lora_config=None,
             load_config=SimpleNamespace(download_dir=None, ignore_patterns=[]),
             # The value MetalPlatform resolves for the in-process executor.
-            parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+            parallel_config=SimpleNamespace(
+                distributed_executor_backend="uni", tensor_parallel_size=1
+            ),
         ),
         "cache_config": make_cache_config(
             mamba_block_size=2048,
@@ -240,6 +242,7 @@ def make_stub_runner(
         "_diffusion": None,
         "_selective_logits_supported": False,
         "pp": None,
+        "tp": None,
         "_pp_model": None,
         "_model_adapter": DefaultModelAdapter(),
         "_spec_decode_controller": SpeculativeDecodeController(),

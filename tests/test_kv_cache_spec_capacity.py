@@ -3,20 +3,40 @@
 
 from __future__ import annotations
 
+import copy
+from math import prod
 from types import SimpleNamespace
 
 import mlx.core as mx
+import pytest
 import torch
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import get_uniform_page_size
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+    get_uniform_page_size,
+)
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
 
 from tests.stub_runner import (
+    _grouping_config,
     make_bailing_hybrid_plan,
     make_gdn_hybrid_plan,
     make_nemotron_hybrid_plan,
     make_stub_runner,
 )
+from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
+from vllm_metal.attention.caches.state_cache import PagedStateCache
+from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.attention.runtime.families.gdn import build_gdn_hybrid_plan
+from vllm_metal.config import MetalConfig
+from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
+from vllm_metal.v1.cache_policy import (
+    TurboQuantAttentionSpec,
+    turboquant_page_size_bytes,
+)
+from vllm_metal.v1.model_lifecycle import ModelLifecycle
 
 BLOCK_SIZE = 16
 DTYPE = torch.bfloat16
@@ -203,3 +223,276 @@ def test_bailing_hybrid_emits_mla_and_kda_specs() -> None:
 
     assert isinstance(specs["layers.0.linear_attn"], MambaSpec)
     assert isinstance(specs["layers.1.self_attn"], MLAAttentionSpec)
+
+
+def _qwen35_cache_runner(tp_size, **overrides):
+    """Target-sized metadata only; no weights, model loading or forward."""
+    args = {
+        "model_type": "qwen3_5",
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "hidden_size": 5120,
+        "vocab_size": 248320,
+        "tie_word_embeddings": False,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+    } | overrides
+    layers = []
+    for index in range(args["num_hidden_layers"]):
+        linear = (index + 1) % args["full_attention_interval"] != 0
+        if linear:
+            module = SimpleNamespace(
+                num_k_heads=args["linear_num_key_heads"] // tp_size,
+                num_v_heads=args["linear_num_value_heads"] // tp_size,
+                head_k_dim=args["linear_key_head_dim"],
+                head_v_dim=args["linear_value_head_dim"],
+                conv_kernel_size=args["linear_conv_kernel_dim"],
+                conv_dim=(
+                    2 * args["linear_num_key_heads"] * args["linear_key_head_dim"]
+                    + args["linear_num_value_heads"] * args["linear_value_head_dim"]
+                )
+                // tp_size,
+            )
+        else:
+            module = SimpleNamespace(
+                num_attention_heads=args["num_attention_heads"] // tp_size,
+                num_key_value_heads=args["num_key_value_heads"] // tp_size,
+                head_dim=args["head_dim"],
+            )
+        layers.append(
+            SimpleNamespace(
+                is_linear=linear, **{"linear_attn" if linear else "self_attn": module}
+            )
+        )
+    model_cls = SimpleNamespace(
+        get_mamba_state_dtype_from_config=lambda _: (torch.float16, torch.float32)
+    )
+    runner = make_stub_runner(
+        model_args=copy.deepcopy(args),
+        model=SimpleNamespace(
+            layers=layers, language_model=SimpleNamespace(args=SimpleNamespace(**args))
+        ),
+        tp=TensorParallelGroup(None, 0, tp_size, tuple(range(tp_size))),
+        kv_cache_dtype=mx.float16,
+        model_config=SimpleNamespace(
+            is_hybrid=True,
+            dtype=torch.float16,
+            hf_text_config=SimpleNamespace(**copy.deepcopy(args)),
+            architecture="Qwen3_5ForCausalLM",
+            registry=SimpleNamespace(
+                resolve_model_cls=lambda *_, **__: (model_cls, "")
+            ),
+        ),
+    )
+    runner.vllm_config.parallel_config.tensor_parallel_size = tp_size
+    if tp_size > 1:
+        # This fixture describes already-sharded modules without loading weights.
+        from vllm_metal.distributed.models import _Qwen35TensorParallelModelAdapter
+
+        runner._model_adapter._tp_model = _Qwen35TensorParallelModelAdapter(
+            runner.model, runner.tp
+        )
+    return runner
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize(
+    "overrides,mode,conv_width,value_heads,state_bytes,block_size,page_bytes",
+    [
+        pytest.param({}, "align", 10240, 48, 3207168, 784, 3211264, id="27b"),
+        pytest.param(
+            {
+                "num_hidden_layers": 24,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "hidden_size": 1024,
+                "linear_num_value_heads": 16,
+                "tie_word_embeddings": True,
+            },
+            "none",
+            6144,
+            16,
+            1085440,
+            544,
+            1114112,
+            id="0.8b",
+        ),
+    ],
+)
+def test_tp_hybrid_specs_match_local_allocated_views(
+    monkeypatch,
+    tp_size,
+    overrides,
+    mode,
+    conv_width,
+    value_heads,
+    state_bytes,
+    block_size,
+    page_bytes,
+):
+    runner = _qwen35_cache_runner(tp_size, **overrides)
+    original_args = copy.deepcopy(runner.model_args)
+    original_hf = copy.deepcopy(vars(runner.model_config.hf_text_config))
+    ModelLifecycle(runner, runner._model_adapter).resolve_model_dims()
+
+    # Use upstream's TP-aware state sizing to reproduce its page alignment.
+    args = runner.model_args
+    upstream_shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        tp_size,
+        args["linear_num_key_heads"],
+        args["linear_num_value_heads"],
+        args["linear_key_head_dim"],
+        args["linear_value_head_dim"],
+        args["linear_conv_kernel_dim"],
+    )
+    upstream_bytes = sum(
+        prod(shape) * dtype.itemsize
+        for shape, dtype in zip(
+            upstream_shapes, (torch.float16, torch.float32), strict=True
+        )
+    )
+    per_token = 2 * (args["num_key_value_heads"] // tp_size) * 256 * 2
+    assert 16 * cdiv(upstream_bytes, 16 * per_token) == block_size
+    cache_config = runner.cache_config
+    cache_config.block_size = block_size
+    cache_config.mamba_cache_mode = mode
+    cache_config.mamba_block_size = block_size if mode == "align" else 2048
+    cache_config.mamba_page_size_padded = block_size * per_token
+    specs = runner.get_kv_cache_spec()
+    attention = specs["layers.3.self_attn"]
+    state = specs["layers.0.linear_attn"]
+    assert isinstance(attention, FullAttentionSpec)
+    assert isinstance(state, MambaSpec)
+    assert len(specs) == args["num_hidden_layers"]
+    assert (
+        sum(isinstance(spec, FullAttentionSpec) for spec in specs.values())
+        == len(specs) // 4
+    )
+    assert runner.num_attention_heads == args["num_attention_heads"] // tp_size
+    assert attention.num_kv_heads == args["num_key_value_heads"] // tp_size
+    assert attention.head_size == 256
+    assert state.shapes == (
+        (3, conv_width // tp_size),
+        (value_heads // tp_size, 128, 128),
+    )
+    assert state.real_page_size_bytes == state_bytes // tp_size == upstream_bytes
+    assert state.page_size_bytes == attention.page_size_bytes == page_bytes // tp_size
+    assert state.block_size == (block_size if mode == "align" else 2048)
+    assert runner.scheduler_memory_reporting_mode() == "paged_attention_layout_budget"
+    assert runner.model_args == original_args
+    assert vars(runner.model_config.hf_text_config) == original_hf
+    assert vars(runner.model.language_model.args) == original_args
+
+    # Bind one representative layer per type through real upstream planning and
+    # allocation. Use copied CPU imports and MLX's CPU as_strided; native
+    # Metal aliasing and kernel writes have separate integration coverage.
+    # This keeps the largest backing allocation below 7 MiB.
+    selected = {"layers.3.self_attn": attention, "layers.0.linear_attn": state}
+    config = _grouping_config(block_size, 2)
+    groups = get_kv_cache_groups(config, selected)
+    layout = get_kv_cache_config_from_groups(
+        config, groups, 2 * attention.page_size_bytes
+    )
+    layout.kv_cache_layout = "LBNHC"
+    monkeypatch.setattr(
+        "vllm_metal.metal.get_ops",
+        lambda: SimpleNamespace(
+            as_strided=mx.as_strided,
+            KVCacheResidency=lambda _: SimpleNamespace(
+                allocation_count=0, creation_error="CPU test"
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm_metal.attention.caches.storage.torch_to_mlx",
+        lambda tensor: mx.from_dlpack(tensor, copy=True),
+    )
+    with mx.stream(mx.cpu):
+        storage = KVCacheStorage(layout)
+        kv = MetalPagedKVCache.from_upstream(storage, ["layers.3.self_attn"])
+        states = PagedStateCache(storage.state_views(["layers.0.linear_attn"]))
+        for view in (kv.key_caches[0], kv.value_caches[0]):
+            assert view.shape == (2, block_size, attention.num_kv_heads, 256)
+            assert view.nbytes == attention.real_page_size_bytes
+        for view, shape, dtype in zip(
+            (states.conv_states[0], states.recurrent_states[0]),
+            state.shapes,
+            state.dtypes,
+            strict=True,
+        ):
+            assert view.shape == (2, *shape)
+            assert view.nbytes == 2 * prod(shape) * dtype.itemsize
+        assert storage.nbytes == 2 * attention.page_size_bytes
+        assert all(offset % 16 == 0 for offset in storage.region_offsets)
+        assert all(
+            tensor.block_stride == attention.page_size_bytes
+            for tensor in layout.kv_cache_tensors
+        )
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_tp_turboquant_page_bytes_use_local_kv_heads(tp_size):
+    """Packed TQ pages must follow local KV heads, not the global HF count."""
+    from unittest.mock import patch
+
+    runner = _qwen35_cache_runner(tp_size)
+    ModelLifecycle(runner, runner._model_adapter).resolve_model_dims()
+    local_kv = 4 // tp_size
+    block_size = 16
+    runner.cache_config.block_size = block_size
+    runner.cache_config.mamba_cache_mode = "none"
+    runner.cache_config.mamba_block_size = 2048
+    tq = MetalConfig(mlx_device="cpu", turboquant=True, k_quant="q8_0", v_quant="q3_0")
+    expected = turboquant_page_size_bytes(
+        block_size=block_size,
+        num_kv_heads=local_kv,
+        head_dim=256,
+        k_quant="q8_0",
+        v_quant="q3_0",
+    )
+    global_page = turboquant_page_size_bytes(
+        block_size=block_size,
+        num_kv_heads=4,
+        head_dim=256,
+        k_quant="q8_0",
+        v_quant="q3_0",
+    )
+    with patch("vllm_metal.v1.cache_policy.get_config", return_value=tq):
+        specs = runner.get_kv_cache_spec()
+        per_block = runner._cache_policy.get_cache_block_size_bytes()
+    attention = specs["layers.3.self_attn"]
+    assert isinstance(attention, TurboQuantAttentionSpec)
+    assert runner.num_kv_heads == local_kv
+    assert attention.num_kv_heads == local_kv
+    assert attention.page_size_bytes == expected
+    assert attention.page_size_bytes * tp_size == global_page
+    sdpa_layers = sum(
+        isinstance(spec, TurboQuantAttentionSpec) for spec in specs.values()
+    )
+    assert sdpa_layers == runner.model_args["num_hidden_layers"] // 4
+    assert per_block == sdpa_layers * expected
+
+
+@pytest.mark.parametrize("kind", ["attention", "state"])
+def test_tp_cache_rejects_modules_with_global_heads(kind):
+    runner = _qwen35_cache_runner(2)
+    if kind == "attention":
+        runner.model.layers[3].self_attn.num_key_value_heads = 4
+    else:
+        runner.model.layers[0].linear_attn.num_v_heads = 48
+    with pytest.raises(ValueError, match="SDPA layout|local geometry"):
+        ModelLifecycle(runner, runner._model_adapter).resolve_model_dims()
+
+
+def test_tp_cache_requires_local_modules():
+    runner = _qwen35_cache_runner(2)
+    with pytest.raises(ValueError, match="local layers"):
+        build_gdn_hybrid_plan(
+            runner.model_args, 64, (torch.float16, torch.float32), tp_size=2
+        )
