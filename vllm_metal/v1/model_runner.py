@@ -118,6 +118,7 @@ from vllm_metal.v1.pooling.contract import (
 from vllm_metal.v1.pooling.validation import validate_pooling_request
 from vllm_metal.v1.prompt_logprobs import (
     PromptLogprobsTracker,
+    prompt_logprobs_window,
 )
 from vllm_metal.v1.proposer import (
     Gemma4MTPProposer,
@@ -128,6 +129,9 @@ from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
+    _SamplingResult,
+    announce_sample_failure,
+    broadcast_sampled_tokens,
     create_request_generator,
     native_sampling_key,
     sample_decode_tokens,
@@ -903,7 +907,12 @@ class MetalModelRunner:
         runtime = self._paged_attention_runtime
         if runtime is not None:
             runtime.extend_forward_eval_outputs(eval_outputs)
-        mx.async_eval(*eval_outputs)
+        if self.tp is not None and self.tp.size > 1:
+            # Drain native collectives and local cache writes on both ranks
+            # before either can rendezvous in the CPU sampling broadcast.
+            mx.eval(*eval_outputs)
+        else:
+            mx.async_eval(*eval_outputs)
 
     def _extract_logits(self, model_output: Any) -> mx.array:
         """Extract logits from model output.
@@ -1105,10 +1114,19 @@ class MetalModelRunner:
             return None
         return self._close_kv_connector_step()
 
-    def _attach_kv_connector_output(
-        self, output: ModelRunnerOutput
-    ) -> ModelRunnerOutput:
+    @property
+    def _is_tp_output_rank(self) -> bool:
+        # RayExecutorV2 inherits world_size - TP * PCP from MultiprocExecutor.
+        # Admission fixes PP=DP=PCP=1, so this is the first TP rank.
+        return self.tp is None or self.tp.rank == 0
+
+    def _finalize_model_runner_output(
+        self, batch: _ExecutionBatch
+    ) -> ModelRunnerOutput | None:
         kv_connector_output = self.finish_kv_connector_step()
+        if not self._is_tp_output_rank:
+            return None
+        output = batch.to_model_runner_output()
         if kv_connector_output is not None:
             output.kv_connector_output = kv_connector_output
         return output
@@ -1924,111 +1942,23 @@ class MetalModelRunner:
         self._native_sampling_step += 1
         return key
 
-    def _sample_paged_batch(
+    def _draw_paged_samples(
         self,
-        grammar_output: GrammarOutput | None = None,
-    ) -> tuple[_ExecutionBatch, SchedulerOutput]:
-        """Eval logits, sample tokens, and postprocess paged batch.
-
-        Consumes state stashed by ``_start_paged_forward``.
-        Returns ``(batch, scheduler_output)`` for the caller to finalize.
-        """
-        paged_state = self._execute_model_state
-        assert paged_state is not None
-        self._execute_model_state = None
-        batch = paged_state.batch
-        prefill_reqs = paged_state.prefill_reqs
-        decode_reqs = paged_state.decode_reqs
-        scheduler_output = paged_state.scheduler_output
-        logits = paged_state.logits
-        target_hidden_states = paged_state.target_hidden_states
-        pooling_hidden_states = paged_state.pooling_hidden_states
-        cu_seqlens = paged_state.cu_seqlens
-        # Everything indexing `logits` uses these; `cu_seqlens` stays the packed
-        # hidden-state layout the pooler and MTP proposer index.
-        logits_cu_seqlens = paged_state.logits_cu_seqlens
-        decode_segments = paged_state.decode_segments
+        state: _PagedForwardState,
+        logits: mx.array,
+        grammar_output: GrammarOutput | None,
+    ) -> tuple[list[list[int]], dict[int, LogprobsLists], _SamplingResult]:
+        """Draw for the output rank, preserving the singleton verifier path."""
+        decode_reqs = state.decode_reqs
+        decode_segments = state.decode_segments
+        num_decode_tokens = state.num_decode_tokens
         num_decode_segments = len(decode_segments)
-        num_decode_tokens = paged_state.num_decode_tokens
-        mm_prefill_deltas = paged_state.mm_prefill_deltas
+        prefill_reqs = state.prefill_reqs
+        logits_cu_seqlens = state.logits_cu_seqlens
+        scheduler_output = state.scheduler_output
         has_scheduled_drafts = any(
             segment.draft_token_ids for segment in decode_segments
         )
-        self._draft_token_ids = None
-
-        if pooling_hidden_states is not None:
-            assert self._pooling_backend is not None
-            decoder_pooling_backend = cast(
-                DecoderPoolingBackend,
-                self._pooling_backend,
-            )
-            mx.eval(pooling_hidden_states)
-            pooling_batch = batch.decoder_pooling_batch(
-                cu_seqlens,
-                num_decode_segments,
-            )
-            pooler_outputs = decoder_pooling_backend.pool_packed(
-                pooling_hidden_states,
-                pooling_batch,
-            )
-            for entry, pooler_output in zip(
-                batch.paged_prefill_entries,
-                pooler_outputs,
-                strict=True,
-            ):
-                batch.set_output(entry.output_idx, [], None, pooler_output)
-            return batch, scheduler_output
-
-        if paged_state.intermediate_only:
-            # Intermediate-only prefill step: nothing to sample — outputs were
-            # pre-filled empty, and skipping the sample applies even when the
-            # full forward ran (unsupported adapter), so seeded RNG never
-            # advances on a discarded token.
-            if decode_reqs or any(
-                entry.result_mode != "intermediate"
-                for entry in batch.paged_prefill_entries
-            ):
-                raise RuntimeError(
-                    "Intermediate-only step has rows that must sample — "
-                    "routing desynced."
-                )
-            self._gather_prefill_prompt_logprobs(
-                batch,
-                prefill_reqs,
-                logits,
-                logits_cu_seqlens,
-                num_decode_segments,
-            )
-            for pr in prefill_reqs:
-                self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(
-                    pr.token_ids
-                )
-            return batch, scheduler_output
-
-        # ---- wait for MLX forward to complete ----
-        # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states) or the
-        # structured-output bitmask. Otherwise the sampler's own eval pulls the
-        # forward through, so a separate wait here is a redundant per-step sync.
-        if target_hidden_states is not None:
-            mx.eval(logits, target_hidden_states)
-        elif grammar_output is not None:
-            mx.eval(logits)
-
-        # ---- apply structured output bitmask if present ----
-        if grammar_output is not None:
-            logits = self._structured_output_applier.apply_paged(
-                scheduler_output,
-                grammar_output,
-                decode_reqs,
-                prefill_reqs,
-                logits_cu_seqlens,
-                num_decode_segments,
-                logits,
-                decode_segments=decode_segments,
-            )
-
-        # ---- sample tokens ----
         vocab_size = self._vocab_size
         # Sampled verification follows the same backend choice as ordinary decode.
         next_native_rng_key = (
@@ -2124,6 +2054,146 @@ class MetalModelRunner:
             next_native_rng_key=next_native_rng_key,
         )
 
+        return decode_token_ids, decode_logprobs_rows, prefill_result
+
+    def _sample_paged_batch(
+        self,
+        grammar_output: GrammarOutput | None = None,
+    ) -> tuple[_ExecutionBatch, SchedulerOutput]:
+        """Eval logits, sample tokens, and postprocess paged batch.
+
+        Consumes state stashed by ``_start_paged_forward``.
+        Returns ``(batch, scheduler_output)`` for the caller to finalize.
+        """
+        paged_state = self._execute_model_state
+        assert paged_state is not None
+        self._execute_model_state = None
+        batch = paged_state.batch
+        prefill_reqs = paged_state.prefill_reqs
+        decode_reqs = paged_state.decode_reqs
+        scheduler_output = paged_state.scheduler_output
+        logits = paged_state.logits
+        target_hidden_states = paged_state.target_hidden_states
+        pooling_hidden_states = paged_state.pooling_hidden_states
+        cu_seqlens = paged_state.cu_seqlens
+        # Everything indexing `logits` uses these; `cu_seqlens` stays the packed
+        # hidden-state layout the pooler and MTP proposer index.
+        logits_cu_seqlens = paged_state.logits_cu_seqlens
+        decode_segments = paged_state.decode_segments
+        num_decode_segments = len(decode_segments)
+        mm_prefill_deltas = paged_state.mm_prefill_deltas
+        self._draft_token_ids = None
+
+        if pooling_hidden_states is not None:
+            assert self._pooling_backend is not None
+            decoder_pooling_backend = cast(
+                DecoderPoolingBackend,
+                self._pooling_backend,
+            )
+            mx.eval(pooling_hidden_states)
+            pooling_batch = batch.decoder_pooling_batch(
+                cu_seqlens,
+                num_decode_segments,
+            )
+            pooler_outputs = decoder_pooling_backend.pool_packed(
+                pooling_hidden_states,
+                pooling_batch,
+            )
+            for entry, pooler_output in zip(
+                batch.paged_prefill_entries,
+                pooler_outputs,
+                strict=True,
+            ):
+                batch.set_output(entry.output_idx, [], None, pooler_output)
+            return batch, scheduler_output
+
+        if paged_state.intermediate_only:
+            # Intermediate-only prefill step: nothing to sample — outputs were
+            # pre-filled empty, and skipping the sample applies even when the
+            # full forward ran (unsupported adapter), so seeded RNG never
+            # advances on a discarded token.
+            if decode_reqs or any(
+                entry.result_mode != "intermediate"
+                for entry in batch.paged_prefill_entries
+            ):
+                raise RuntimeError(
+                    "Intermediate-only step has rows that must sample — "
+                    "routing desynced."
+                )
+            self._gather_prefill_prompt_logprobs(
+                batch,
+                prefill_reqs,
+                logits,
+                logits_cu_seqlens,
+                num_decode_segments,
+            )
+            for pr in prefill_reqs:
+                self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(
+                    pr.token_ids
+                )
+            return batch, scheduler_output
+
+        tp_active = self.tp is not None and self.tp.size > 1
+        num_rows = len(decode_reqs) + len(prefill_reqs)
+        offered_rows: list[list[int]] = []
+        if self._is_tp_output_rank:
+            try:
+                assert logits is not None
+                if target_hidden_states is not None:
+                    mx.eval(logits, target_hidden_states)
+                elif grammar_output is not None:
+                    mx.eval(logits)
+                if grammar_output is not None:
+                    logits = self._structured_output_applier.apply_paged(
+                        scheduler_output,
+                        grammar_output,
+                        decode_reqs,
+                        prefill_reqs,
+                        logits_cu_seqlens,
+                        num_decode_segments,
+                        logits,
+                        decode_segments=decode_segments,
+                    )
+                decode_token_ids, decode_logprobs_rows, prefill_result = (
+                    self._draw_paged_samples(paged_state, logits, grammar_output)
+                )
+                self._gather_prefill_prompt_logprobs(
+                    batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
+                )
+                if tp_active:
+                    if len(decode_token_ids) != len(decode_reqs):
+                        raise ValueError(
+                            "TP sampler returned the wrong decode row count"
+                        )
+                    offered_rows = decode_token_ids + [
+                        [token] if pr.prompt_len is not None else []
+                        for token, pr in zip(
+                            prefill_result.token_ids, prefill_reqs, strict=True
+                        )
+                    ]
+            except Exception:
+                if tp_active:
+                    announce_sample_failure(num_rows)
+                raise
+        else:
+            decode_logprobs_rows = {}
+            prefill_result = _SamplingResult([])
+            offered_rows = [[]] * num_rows
+
+        if tp_active:
+            # Packing errors already report failure. A transport error must not
+            # trigger a second collective on the same group.
+            token_rows = broadcast_sampled_tokens(offered_rows)
+            decode_token_ids = token_rows[: len(decode_reqs)]
+            prefill_result = _SamplingResult(
+                [row[0] if row else 0 for row in token_rows[len(decode_reqs) :]],
+                prefill_result.logprobs,
+            )
+            if not self._is_tp_output_rank:
+                self._gather_prefill_prompt_logprobs(
+                    batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
+                )
+
         # ---- update decode state ----
         for i, (req_id, state) in enumerate(decode_reqs):
             sampled_ids = decode_token_ids[i]
@@ -2152,15 +2222,6 @@ class MetalModelRunner:
                 apply_spec_decode_acceptance(
                     state_cache, GDNLazyKernels.shared(), committed_rows
                 )
-
-        # ---- prompt logprobs for requests that asked for them ----
-        self._gather_prefill_prompt_logprobs(
-            batch,
-            prefill_reqs,
-            logits,
-            logits_cu_seqlens,
-            num_decode_segments,
-        )
 
         # ---- postprocess: write results back into batch ----
         for i, entry in enumerate(batch.paged_prefill_entries):
@@ -2268,6 +2329,17 @@ class MetalModelRunner:
         """
         for i, prefill in enumerate(prefill_reqs):
             if not self._prompt_logprobs_tracker.wants(prefill.req_id):
+                continue
+            if not self._is_tp_output_rank:
+                # Keep the full-head projection decision identical on both ranks
+                # without copying or scoring the vocabulary on the follower.
+                window = prompt_logprobs_window(
+                    prefill.start_pos,
+                    len(prefill.token_ids),
+                    self._request_states[prefill.req_id].prompt_len,
+                )
+                if window.completes:
+                    self._prompt_logprobs_tracker.discard([prefill.req_id])
                 continue
             if logits is None:
                 raise RuntimeError(
@@ -3130,9 +3202,8 @@ class MetalModelRunner:
     ) -> ModelRunnerOutput | None:
         """Execute model forward pass and submit to GPU.
 
-        For the paged attention path, the forward pass is submitted
-        asynchronously — sampling and postprocessing are deferred to
-        ``sample_tokens`` so the scheduler can run while the GPU computes.
+        Paged sampling is deferred to ``sample_tokens``. A TP worker completes
+        its distributed forward and cache writes here before host-side sampling.
         """
         if self._sample_failure is not None:
             raise RuntimeError(
@@ -3238,7 +3309,7 @@ class MetalModelRunner:
                 if runtime is not None:
                     runtime.materialize_pending_state()
                 self._validate_scheduled_outputs(batch, scheduler_output)
-                return self._attach_kv_connector_output(batch.to_model_runner_output())
+                return self._finalize_model_runner_output(batch)
             return None
 
         # Defensive invariant: the vLLM scheduler sets has_structured_output_requests
@@ -3260,7 +3331,7 @@ class MetalModelRunner:
         if runtime is not None:
             runtime.materialize_pending_state()
         self._validate_scheduled_outputs(batch, scheduler_output)
-        return self._attach_kv_connector_output(batch.to_model_runner_output())
+        return self._finalize_model_runner_output(batch)
 
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
@@ -3314,7 +3385,7 @@ class MetalModelRunner:
             if runtime is not None:
                 runtime.materialize_pending_state()
             self._validate_scheduled_outputs(batch, scheduler_output)
-            return self._attach_kv_connector_output(batch.to_model_runner_output())
+            return self._finalize_model_runner_output(batch)
 
         # Async scheduling: execute_model may have failed; return None so
         # vLLM can surface the original exception. It may have failed after

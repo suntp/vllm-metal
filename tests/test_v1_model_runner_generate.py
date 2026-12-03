@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import ref
@@ -12,6 +13,7 @@ import pytest
 import torch
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -39,6 +41,7 @@ from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
+from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
 from vllm_metal.v1.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.proposer import Gemma4MTPProposer
@@ -798,7 +801,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         req_state = self._make_state([1, 6])
         req_state.block_ids = [[0, 1]]
         scheduler_output = self._make_scheduler_output({"r0": 1}, {})
-        scheduler_output.kv_cache_block_copies = [(2, 6)]
+        scheduler_output.kv_cache_block_copies = [KVCacheBlockCopy(2, 6)]
 
         runner._start_paged_forward(
             mr._ExecutionBatch(),
@@ -1081,7 +1084,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         output = runner.sample_tokens(grammar_output=None)
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[7, 8, 9]]
         assert req_state.token_ids == [1, 6, 7, 8, 9]
         assert req_state.generated_tokens == 4
@@ -1148,7 +1151,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         output = runner.sample_tokens(grammar_output=None)
         draft_token_ids = runner.take_draft_token_ids()
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[7, 9]]
         assert captured["input_ids"] == [[9]]
         assert captured["hidden_states"] == [
@@ -1220,7 +1223,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         output = runner.sample_tokens(grammar_output=None)
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[9]]
         assert req_state.token_ids == [1, 6, 9]
         assert runner.take_draft_token_ids() is None
@@ -1289,7 +1292,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         output = runner.sample_tokens(grammar_output=None)
         draft_token_ids = runner.take_draft_token_ids()
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[7]]
         assert captured["input_ids"] == [[7]]
         seeds = captured["seeds"]
@@ -1393,7 +1396,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         output = runner.sample_tokens(grammar_output=None)
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[7, 5]]
         assert req_state.token_ids == [1, 6, 7, 5]
         assert req_state.generated_tokens == 3
@@ -1535,7 +1538,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         output = runner.sample_tokens(grammar_output=None)
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.req_ids == ["draft", "plain"]
         assert output.sampled_token_ids == [[7, 9], [4]]
         assert draft_state.token_ids == [1, 6, 7, 9]
@@ -1601,7 +1604,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         output = runner.sample_tokens(grammar_output=None)
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[7, 9], [4]]
         sample.assert_called_once()
         assert runner._sampler.forward.call_count == int(not native_sampling)
@@ -1701,6 +1704,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduler_output.num_scheduled_tokens["p0"] = 1
             scheduler_output.total_num_scheduled_tokens += 1
             paged_state = runner._execute_model_state
+            assert paged_state is not None
             output_idx = paged_state.batch.add_output("p0", [])
             paged_state.batch.paged_prefill_entries = [
                 mr._PendingPrefillEntry(output_idx, prefill, "final")
@@ -1780,7 +1784,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             grammar_output=self._make_grammar_output(["structured"], 5),
         )
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.req_ids == ["structured", "draft"]
         assert output.sampled_token_ids == [[5], [7, 9]]
         assert structured_state.token_ids == [1, 6, 5]
@@ -1827,7 +1831,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             grammar_output=self._make_grammar_output(["structured"], 5),
         )
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.req_ids == ["draft", "structured"]
         assert output.sampled_token_ids == [[7, 9], [5]]
         assert draft_state.token_ids == [1, 6, 7, 9]
@@ -1864,7 +1868,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             grammar_output=self._make_grammar_rows(["r0"], [7, 9]),
         )
 
-        assert output is not None
+        assert isinstance(output, ModelRunnerOutput)
         assert output.sampled_token_ids == [[7, 9]]
         assert req_state.token_ids == [1, 6, 7, 9]
 
@@ -3014,6 +3018,7 @@ class TestVerifyLayoutLog:
         ):
             self._warm_up(monkeypatch, runner)
         runner._dummy_forward_outputs.assert_not_called()
+        assert isinstance(runner._paged_attention_runtime, Mock)
         runner._paged_attention_runtime.warm_up.assert_not_called()
 
     @pytest.mark.parametrize("window_env", ["0", "1"])
@@ -3050,6 +3055,7 @@ class TestVerifyLayoutLog:
         ):
             self._warm_up(monkeypatch, runner)
         runner._dummy_forward_outputs.assert_not_called()
+        assert isinstance(runner._paged_attention_runtime, Mock)
         runner._paged_attention_runtime.warm_up.assert_not_called()
         with pytest.raises(NotImplementedError, match="requires the GDN window layout"):
             _ = runner.merge_verify_windows
@@ -3065,6 +3071,7 @@ class TestVerifyLayoutLog:
 
         assert not any("spec-decode verify" in line for line in lines)
         runner._dummy_forward_outputs.assert_called_once()
+        assert isinstance(runner._paged_attention_runtime, Mock)
         runner._paged_attention_runtime.warm_up.assert_called_once()
 
 
@@ -3922,6 +3929,7 @@ class TestDeferredDecodeSampleThreading:
         expected_steps += 1
         assert runner._native_sampling_step == expected_steps
         runner._sampler.forward.assert_not_called()
+        assert isinstance(result, ModelRunnerOutput)
         assert result.req_ids == ["r0"]
         assert result.sampled_token_ids == [[2]]
         state = runner._request_states["r0"]
@@ -4031,11 +4039,11 @@ class TestDeferredDecodeSampleThreading:
 
         # Act — through the public seam the engine calls.
         output = runner.sample_tokens(grammar_output=None)
+        assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
         result = output.get_output()
 
         # Assert — the counter advanced exactly once, the async backfill
         # resolved the placeholder, and top_k=1 pins the sampled value.
-        assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
         assert runner._native_sampling_step == 1
         assert state.token_ids[-1] == 1
         assert result.sampled_token_ids == [[1]]
@@ -4119,6 +4127,7 @@ class TestDeferredDecodeSampleThreading:
         )
 
         output = runner.sample_tokens(grammar_output=None)
+        assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
         result = output.get_output()
 
         assert result.sampled_token_ids == [[1]]
@@ -5540,6 +5549,443 @@ class TestRequestAdmission:
 
         assert state.token_ids == [1, 2, 3, 4, 5, 6, 7]
         assert forward.call_args.args[2] == [("r", state)]
+
+
+class _TPRuntimeRecorder(ForwardOutputRuntimeStub):
+    """Record each runner's local writes/releases without invoking cache kernels."""
+
+    def __init__(self):
+        super().__init__([mx.zeros((1,))])
+        self.writes = []
+        self.releases = []
+        self.materializations = 0
+
+    def release_requests(self, req_ids):
+        self.releases.append(sorted(req_ids))
+
+    def materialize_pending_state(self):
+        mx.eval(*self._arrays)
+        self.materializations += 1
+
+    def warm_up(self):
+        pass
+
+
+class _TPModelRecorder:
+    """Small callable model retaining the runner's real split/full-head routing."""
+
+    def __init__(self, group, runtime):
+        self.sharding_group = group
+        self.runtime = runtime
+        self.model = self.body
+        self.lm_head = self.head
+        self.args = SimpleNamespace(tie_word_embeddings=False)
+
+    def body(self, input_ids, cache=None):
+        if cache is not None:
+            self.runtime.writes.append(input_ids.tolist())
+            self.runtime._arrays[0] = self.runtime._arrays[0] + mx.sum(input_ids)
+        return mx.distributed.all_sum(input_ids[..., None], group=self.sharding_group)
+
+    def head(self, hidden_states):
+        # Token zero is never selected; missing broadcasts cannot accidentally
+        # pass because a follower's placeholder happens to be the greedy token.
+        return mx.broadcast_to(
+            mx.array([-100.0, 0.1, 0.3, 0.6]), (*hidden_states.shape[:2], 4)
+        )
+
+    def compute_logits(self, hidden_states):
+        # Mirror TensorParallelModelAdapter.compute_logits: a sharded
+        # vocabulary head must gather across ranks before sampling sees
+        # global token ids. The split selective-logits path calls this
+        # contract instead of the full-model ``__call__``.
+        from mlx_lm.models.base import gather_last_axis
+
+        return gather_last_axis(self.head(hidden_states), self.sharding_group)
+
+    def __call__(self, input_ids, cache=None):
+        # The full-model forward reaches the same gathered head as the split
+        # selective path, so both routes share one gather implementation.
+        return self.compute_logits(self.body(input_ids, cache))
+
+
+@pytest.mark.parametrize(
+    "temperature, native",
+    [(0.0, True), (0.8, True), (0.8, False)],
+    ids=["greedy", "seeded-native", "seeded-torch"],
+)
+def test_tp_sampling_lifecycle_and_collective_order(
+    monkeypatch: pytest.MonkeyPatch,
+    temperature: float,
+    native: bool,
+) -> None:
+    """Run actual execute/sample paths on simulated peers, including no-work steps."""
+    active_rank = 0
+    events: list[list[tuple[str, tuple[int, ...]]]] = [[], []]
+    completed_forwards = [0, 0]
+    messages: list[torch.Tensor] = []
+    native_draw_ranks: list[int] = []
+    received = 0
+    cpu_group = object()
+
+    # The native Gumbel op explicitly selects a GPU stream even when the MLX
+    # default device is CPU. This test exercises sampling ownership and state.
+    # The real draw and its distribution have their own kernel tests.
+    from vllm_metal import metal
+
+    def record_draw(logits, seeds, positions, temperatures, token_ids):
+        native_draw_ranks.append(active_rank)
+        assert (
+            seeds.shape == positions.shape == temperatures.shape == (logits.shape[0],)
+        )
+        assert token_ids is not None  # top-k/top-p sort candidates before the draw
+        best = mx.argmax(logits, axis=-1, keepdims=True)
+        return mx.take_along_axis(token_ids, best, axis=-1).reshape(-1).astype(mx.int64)
+
+    monkeypatch.setattr(
+        metal, "get_ops", lambda: SimpleNamespace(gumbel_sample=record_draw)
+    )
+
+    def all_sum(value, *, group, **kwargs):
+        events[active_rank].append(("all_sum", value.shape))
+        return value
+
+    def all_gather(value, *, group, **kwargs):
+        events[active_rank].append(("all_gather", value.shape))
+        return mx.concatenate([value, value], axis=0)
+
+    def broadcast(value, *, src, group):
+        nonlocal received
+        assert src == 0 and group is cpu_group
+        assert value.device.type == "cpu" and value.dtype == torch.int64
+        events[active_rank].append(("token_broadcast", tuple(value.shape)))
+        if active_rank == 0:
+            messages.append(value.clone())
+        else:
+            value.copy_(messages[received])
+            received += 1
+
+    monkeypatch.setattr(mx.distributed, "all_sum", all_sum)
+    monkeypatch.setattr(mx.distributed, "all_gather", all_gather)
+    monkeypatch.setattr(sampling_module.dist, "broadcast", broadcast)
+    monkeypatch.setattr(
+        sampling_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            rank_in_group=active_rank, ranks=[0, 1], cpu_group=cpu_group
+        ),
+    )
+    monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **kw: None)
+    # CPU-only MLX has no Metal DLPack export. Keep real Torch sampling, with
+    # an explicit host copy only at the device bridge.
+    monkeypatch.setattr(
+        sampling_module, "mlx_to_torch", lambda x, **kw: torch.tensor(np.array(x))
+    )
+    real_sample = sampling_module.sample_from_logits
+
+    def authority_sample(*args, **kwargs):
+        assert active_rank == 0, "a follower consumed RNG or sampled independently"
+        return real_sample(*args, **kwargs)
+
+    monkeypatch.setattr(sampling_module, "sample_from_logits", authority_sample)
+    runners: list[mr.MetalModelRunner] = []
+    runtimes: list[_TPRuntimeRecorder] = []
+    for rank in range(2):
+        runtime = _TPRuntimeRecorder()
+        group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2)
+        model = _TPModelRecorder(group, runtime)
+        runner = make_stub_runner(
+            model=model,
+            model_args={"vocab_size": 8},
+            num_layers=0,
+            tp=TensorParallelGroup(group, rank, 2, (0, 1)),
+            _paged_attention_runtime=runtime,
+            _paged_block_size=4,
+            _selective_logits_supported=True,
+            _sampler=Sampler(),
+            _native_sampling_enabled=native,
+            use_async_scheduling=False,
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2),
+            _expert_store=None,
+        )
+        runner.vllm_config.parallel_config.distributed_executor_backend = "ray"
+        runner.vllm_config.parallel_config.tensor_parallel_size = 2
+        runners.append(runner)
+        runtimes.append(runtime)
+
+    # Profile and warmup exercise real runner routing on every rank. P2's
+    # native Qwen tests separately assert that capability detection has no probe.
+    for rank, runner in enumerate(runners):
+        active_rank = rank
+        runner.profile_run()
+        runner.warm_up()
+    assert events[0] == events[1]
+    assert not messages
+
+    real_eval = mx.eval
+
+    def record_eval(*outputs):
+        real_eval(*outputs)
+        if len(outputs) > 1 and any(
+            x is runtimes[active_rank]._arrays[0] for x in outputs
+        ):
+            completed_forwards[active_rank] += 1
+
+    monkeypatch.setattr(mx, "eval", record_eval)
+    monkeypatch.setattr(
+        mx, "async_eval", lambda *_: pytest.fail("async distributed forward")
+    )
+
+    factory = TestV1MetalModelRunnerExecuteModel()
+
+    def new_request(req_id, tokens, seed):
+        req = factory._make_new_request(req_id)
+        req.prompt_token_ids = tokens
+        req.prefill_token_ids = list(tokens)
+        req.sampling_params = SamplingParams(
+            temperature=temperature,
+            seed=seed,
+            top_k=2 if temperature else -1,
+            top_p=0.9 if temperature else 1.0,
+            logprobs=2 if temperature else None,
+            repetition_penalty=1.05 if temperature else 1.0,
+            allowed_token_ids=[6, 7] if native and temperature else None,
+        )
+        return req
+
+    def step(
+        counts,
+        *,
+        new=(),
+        cached=(),
+        computed=(),
+        finished=(),
+        preempted=(),
+    ):
+        output = factory._make_scheduler_output(
+            list(cached), scheduled_new_reqs=list(new), finished_req_ids=set(finished)
+        )
+        output.num_scheduled_tokens = counts
+        output.total_num_scheduled_tokens = sum(counts.values())
+        output.preempted_req_ids = set(preempted)
+        data = output.scheduled_cached_reqs
+        data.num_computed_tokens = list(computed)
+        return output
+
+    def run(output: SchedulerOutput) -> ModelRunnerOutput:
+        nonlocal active_rank
+        result = None
+        for rank, runner in enumerate(runners):
+            active_rank = rank
+            before = completed_forwards[rank]
+            value = runner.execute_model(deepcopy(output))
+            if runner._execute_model_state is not None:
+                assert value is None
+                assert completed_forwards[rank] == before + 1
+                value = runner.sample_tokens(None)
+            if rank == 0:
+                assert isinstance(value, ModelRunnerOutput)
+                result = value
+            else:
+                assert value is None
+            assert not runner._decode_pipeline.step_eligible
+        assert events[0] == events[1]
+        assert received == len(messages)
+        left, right = runners
+        assert {
+            r: (s.token_ids, s.generated_tokens, s.block_ids)
+            for r, s in left._request_states.items()
+        } == {
+            r: (s.token_ids, s.generated_tokens, s.block_ids)
+            for r, s in right._request_states.items()
+        }
+        assert left._paged_request_seq_lens == right._paged_request_seq_lens
+        assert left._awaiting_readmission == right._awaiting_readmission
+        left_runtime, right_runtime = runtimes
+        assert left_runtime.writes == right_runtime.writes
+        assert left_runtime.releases == right_runtime.releases
+        assert left_runtime.materializations == right_runtime.materializations
+        assert left_runtime._arrays[0].item() == right_runtime._arrays[0].item()
+        assert result is not None
+        return result
+
+    # Pure intermediate prefill consumes no RNG and sends no token payload.
+    run(step({"a": 2}, new=[new_request("a", [1, 2, 3, 4], 17)]))
+    before = runners[0]._request_states["a"].generator
+    rng_before = before.get_state().clone() if before is not None else None
+    assert not messages
+    # Mixed final/intermediate rows must carry valid lengths [1, 0].
+    out = run(
+        step(
+            {"a": 1, "b": 2},
+            new=[new_request("b", [5, 6], 23)],
+            cached=["a"],
+            computed=[2],
+        )
+    )
+    assert sorted(row for row in messages[-1][:, 1].tolist()) == [0, 1]
+    assert out.sampled_token_ids[out.req_ids.index("a")] == []
+    if before is not None:
+        assert torch.equal(before.get_state(), rng_before)
+    run(step({"a": 1, "b": 1}, cached=["b", "a"], computed=[2, 3]))
+    out = run(step({"a": 1, "b": 1}, cached=["a", "b"], computed=[4, 3]))
+    if temperature:
+        assert out.logprobs is not None
+        assert out.logprobs.logprob_token_ids[:, 0].tolist() == [
+            row[0] for row in out.sampled_token_ids
+        ]
+    if native and temperature:
+        # Both allowed IDs live on the second vocabulary shard.
+        assert all(len(row) == 1 and row[0] in (6, 7) for row in out.sampled_token_ids)
+
+    # Preemption preserves the authority RNG. V2 schedulers resume a preempted
+    # request through scheduled_new_reqs: NewRequestData.prefill_token_ids is
+    # the scheduler's authoritative history, which excludes an output the
+    # scheduler discarded while the runner's retained state still holds it.
+    # The V1 cached-resume DTO (resumed_req_ids/all_token_ids) is never emitted
+    # for these V2-only backends, so readmission through NewRequestData is the
+    # only supported resume form.
+    history = list(runners[0]._request_states["a"].token_ids[:-1])
+    generator = runners[0]._request_states["a"].generator
+    run(step({}, finished=["b"], preempted=["a"]))
+    assert runners[0]._awaiting_readmission == {"a"}
+    collected_chunks = {0: [], 1: []}
+    real_collect_chunk = mr.MetalModelRunner._collect_prefill_chunk
+
+    def record_chunk(self, batch, req_id, state, computed, scheduled):
+        # Both ranks replay independently; attribute each chunk to the side
+        # that collected it.
+        collected_chunks[active_rank].append((req_id, computed, scheduled))
+        return real_collect_chunk(self, batch, req_id, state, computed, scheduled)
+
+    monkeypatch.setattr(mr.MetalModelRunner, "_collect_prefill_chunk", record_chunk)
+    req = new_request("a", [1, 2, 3, 4], 17)
+    req.prefill_token_ids = history
+    req.num_computed_tokens = len(history) - 1
+    req.block_ids = ([7, 8],)
+    run(step({"a": 1}, new=[req]))
+    state = runners[0]._request_states["a"]
+    assert state.token_ids[:-1] == history
+    assert state.generator is generator
+    # Readmission installs the scheduler's block table in place of the
+    # retained preemption blocks instead of extending them.
+    assert state.block_ids == [[7, 8]]
+    # Each rank replays the trailing token exactly once as prefill work, with
+    # the discarded output dropped from the replay window.
+    assert collected_chunks == {
+        0: [("a", len(history) - 1, 1)],
+        1: [("a", len(history) - 1, 1)],
+    }
+    run(step({"a": 1}, cached=["a"], computed=[len(history)]))
+    # Full computed KV with a sampled output: both ranks classify the row as
+    # decode, so no new prefill chunk is collected.
+    assert collected_chunks == {
+        0: [("a", len(history) - 1, 1)],
+        1: [("a", len(history) - 1, 1)],
+    }
+    run(step({}, finished=["a"]))
+    assert not runners[0]._request_states
+    assert not runners[0]._awaiting_readmission
+    if native and temperature:
+        assert native_draw_ranks and set(native_draw_ranks) == {0}
+    else:
+        assert not native_draw_ranks
+    assert runtimes[0].releases == [["a", "b"], ["a"]]
+
+    # One greedy step covers the failure path shared by all sampling modes.
+    if temperature:
+        return
+
+    def failing_sample(*args, **kwargs):
+        raise RuntimeError("output rank draw failed")
+
+    run(step({"c": 2}, new=[new_request("c", [5, 6], 31)]))
+    decoded = list(runners[0]._request_states["c"].token_ids)
+    monkeypatch.setattr(sampling_module, "sample_from_logits", failing_sample)
+    failing_step = step(
+        {"c": 1, "b": 2},
+        new=[new_request("b", [5, 6], 37)],
+        cached=["c"],
+        computed=[2],
+    )
+    for rank, match in ((0, "output rank draw failed"), (1, "failed to sample")):
+        active_rank = rank
+        with pytest.raises(RuntimeError, match=match):
+            runners[rank].execute_model(deepcopy(failing_step))
+            runners[rank].sample_tokens(None)
+        states = runners[rank]._request_states
+        assert states["c"].token_ids == decoded and states["b"].token_ids == [5, 6]
+    assert messages[-1].shape == (2, 2) and messages[-1][-1, 1].item() == -1
+    assert events[0] == events[1] and received == len(messages)
+
+
+@pytest.mark.parametrize("failure", ["decode row count", "grammar"])
+def test_tp_sampling_reports_owner_preparation_errors(monkeypatch, failure):
+    runner = make_stub_runner(tp=TensorParallelGroup(None, 0, 2, (0, 1)))
+    state = SimpleNamespace(token_ids=[1], prompt_len=1, generated_tokens=0)
+    runner._execute_model_state = mr._PagedForwardState(
+        batch=mr._ExecutionBatch(),
+        prefill_reqs=[],
+        decode_reqs=[("r", state)],
+        scheduler_output=SimpleNamespace(
+            has_structured_output_requests=failure == "grammar"
+        ),
+        logits=mx.zeros((1, 1, 4)),
+        target_hidden_states=None,
+        cu_seqlens=[0, 1],
+        decode_segments=(SimpleNamespace(draft_token_ids=()),),
+        num_decode_tokens=1,
+        logits_cu_seqlens=[0, 1],
+        mm_prefill_deltas={},
+    )
+    report = Mock()
+    monkeypatch.setattr(mr, "announce_sample_failure", report)
+    monkeypatch.setattr(
+        mr, "broadcast_sampled_tokens", lambda _: pytest.fail("sent a success packet")
+    )
+    if failure == "grammar":
+        monkeypatch.setattr(
+            runner._structured_output_applier,
+            "apply_paged",
+            Mock(side_effect=ValueError("grammar")),
+        )
+    else:
+        monkeypatch.setattr(
+            mr,
+            "sample_decode_tokens",
+            lambda *_, **__: sampling_module._SamplingResult([]),
+        )
+    with pytest.raises(ValueError, match=failure):
+        runner.sample_tokens(object() if failure == "grammar" else None)
+    report.assert_called_once_with(1)
+    assert state.token_ids == [1]
+
+
+def test_tp_follower_tracks_prompt_score_completion_without_scoring(monkeypatch):
+    runner = make_stub_runner(tp=TensorParallelGroup(None, 1, 2, (0, 1)))
+    runner._request_states["r"] = SimpleNamespace(prompt_len=2)
+    tracker = runner._prompt_logprobs_tracker
+    tracker.register("r", 1)
+    monkeypatch.setattr(
+        tracker, "observe_chunk", lambda **_: pytest.fail("scored on follower")
+    )
+    prefill = SimpleNamespace(req_id="r", start_pos=0, token_ids=[1])
+    batch = mr._ExecutionBatch()
+    for position in (0, 1):
+        prefill.start_pos = position
+        runner._gather_prefill_prompt_logprobs(batch, [prefill], None, [0, 1], 0)
+        assert tracker.wants("r") == (position == 0)
+    assert not batch.prompt_logprobs_dict
+
+
+def test_tp_follower_finishes_local_step_without_building_output(monkeypatch):
+    runner = make_stub_runner(tp=TensorParallelGroup(None, 1, 2, (0, 1)))
+    finish = Mock()
+    monkeypatch.setattr(runner, "finish_kv_connector_step", finish)
+    batch = Mock()
+    assert runner._finalize_model_runner_output(batch) is None
+    finish.assert_called_once_with()
+    batch.to_model_runner_output.assert_not_called()
 
 
 def test_tp_token_broadcast_does_not_retry_transport_errors(monkeypatch) -> None:
