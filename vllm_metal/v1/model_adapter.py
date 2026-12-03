@@ -13,10 +13,14 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.distributed.models import tensor_parallel_model_adapter
+
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
     from vllm_metal.distributed import PipelineGroup
+    from vllm_metal.distributed.models import TensorParallelModelAdapter
+    from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
     from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
     from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
 
@@ -265,6 +269,14 @@ class MultimodalRuntimeAdapter(Protocol):
 class ModelAdapter(Protocol):
     """Model-specific hooks used by runner and cache orchestration."""
 
+    def configure_tensor_parallel(
+        self, model: Any, tp: TensorParallelGroup | None, *, provider: str
+    ) -> None:
+        """Shard and bind a loaded model, or clear the previous TP binding."""
+
+    def tensor_parallel_model(self, model: Any) -> TensorParallelModelAdapter | None:
+        """Return the bound native model contract; reject stale model bindings."""
+
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
@@ -462,6 +474,29 @@ _NATIVE_MM_RULES: dict[
 
 class DefaultModelAdapter(ModelAdapter):
     """Default adapter implementation for known model quirks."""
+
+    def __init__(self) -> None:
+        self._tp_model: TensorParallelModelAdapter | None = None
+
+    def configure_tensor_parallel(
+        self, model: Any, tp: TensorParallelGroup | None, *, provider: str
+    ) -> None:
+        if tp is None or tp.size == 1:
+            if self._tp_model is not None and self._tp_model.model is model:
+                raise ValueError("Sharded weights cannot be used as an unsharded model")
+            self._tp_model = None
+            return
+        contract = tensor_parallel_model_adapter(model, tp, provider=provider)
+        contract.shard()
+        # Validate the resulting native layout before any runtime wrappers.
+        contract.local_attention_dims()
+        self._tp_model = contract
+
+    def tensor_parallel_model(self, model: Any) -> TensorParallelModelAdapter | None:
+        contract = self._tp_model
+        if contract is not None and model is not contract.model:
+            raise ValueError("TP model adapter is bound to a different loaded model")
+        return contract
 
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
@@ -905,6 +940,10 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         for the two forwards; their bare backbone may require cache metadata
         even for the first token.
         """
+        # Bound TP models declare their head contract. A rank-local probe and
+        # exception fallback could change the collective sequence on one peer.
+        if self.tensor_parallel_model(model) is not None:
+            return True
         probe_ids = mx.zeros((1, 1), dtype=mx.int32)
         try:
             make_cache = getattr(self.text_model(model), "make_cache", None)
@@ -975,6 +1014,9 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         return backbone(input_ids, cache=cache)
 
     def _compute_target_logits(self, model: Any, hidden_states: mx.array) -> mx.array:
+        tp_model = self.tensor_parallel_model(model)
+        if tp_model is not None:
+            return tp_model.compute_logits(hidden_states)
         text_model = self.text_model(model)
         if hasattr(text_model, "compute_logits"):
             return text_model.compute_logits(hidden_states)
