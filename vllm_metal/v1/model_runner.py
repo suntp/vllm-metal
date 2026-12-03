@@ -145,7 +145,6 @@ from vllm_metal.v1.sampling_policy import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
-    gather_verified_logprobs,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -1979,7 +1978,7 @@ class MetalModelRunner:
                 if segment.draft_token_ids
             ]
             if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify(
+                spec_token_ids, spec_scores = self._spec_decode_controller.verify(
                     logits,
                     [req for _, req, _ in spec_items],
                     [segment for _, _, segment in spec_items],
@@ -1987,19 +1986,12 @@ class MetalModelRunner:
                     vocab_size=vocab_size,
                     next_native_rng_key=next_native_rng_key,
                 )
-                scored_spans: dict[int, tuple[int, list[int], int]] = {}
-                for (decode_index, (_, req_state), segment), sampled_ids in zip(
-                    spec_items,
-                    spec_token_ids,
-                    strict=True,
+                for spec_index, ((decode_index, _, _), sampled_ids) in enumerate(
+                    zip(spec_items, spec_token_ids, strict=True)
                 ):
                     decode_token_ids[decode_index] = sampled_ids
-                    if (k := req_state.sampling_params.logprobs) is not None:
-                        scored_spans[decode_index] = (segment.start_row, sampled_ids, k)
-                if scored_spans:
-                    decode_logprobs_rows = gather_verified_logprobs(
-                        logits, scored_spans, self._sampler.logprobs_mode
-                    )
+                    if spec_index in spec_scores:
+                        decode_logprobs_rows[decode_index] = spec_scores[spec_index]
 
             plain_items = [
                 (i, req, segment)

@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import mlx.core as mx
+import numpy as np
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import LogprobsLists
 
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
@@ -24,7 +26,6 @@ from vllm_metal.v1.sampling_policy import (
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
-    from vllm.v1.outputs import LogprobsLists
 
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.sampling import Sampler
@@ -304,14 +305,11 @@ class SpeculativeDecodeController:
         sampler: Sampler,
         vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
-    ) -> list[list[int]]:
-        """Verify deterministic proposals against draws from the target sampler."""
-        if not self._qwen_mtp or all(
-            is_greedy_temperature(state.sampling_params) for _, state in decode_reqs
-        ):
-            return self.verify_greedy(logits, decode_reqs, decode_segments)
+    ) -> tuple[list[list[int]], dict[int, LogprobsLists]]:
+        """Return committed tokens and requested scores keyed by verify request index."""
+        if not self._qwen_mtp:
+            return self.verify_greedy(logits, decode_reqs, decode_segments), {}
 
-        self._validate_sampling(decode_reqs)
         greedy = []
         active = []
         for i, ((req_id, state), segment) in enumerate(
@@ -326,6 +324,8 @@ class SpeculativeDecodeController:
             else:
                 active.append(i)
 
+        self._validate_sampling([decode_reqs[i] for i in active])
+        scores: dict[int, LogprobsLists] = {}
         emitted: list[list[int]] = [[] for _ in decode_reqs]
         if greedy:
             greedy_ids = self.verify_greedy(
@@ -333,13 +333,23 @@ class SpeculativeDecodeController:
                 [decode_reqs[i] for i in greedy],
                 [decode_segments[i] for i in greedy],
             )
+            greedy_spans = {}
             for i, ids in zip(greedy, greedy_ids, strict=True):
                 emitted[i] = ids
+                k = decode_reqs[i][1].sampling_params.logprobs
+                if k is not None:
+                    greedy_spans[i] = (decode_segments[i].start_row, ids, k)
+            if greedy_spans:
+                scores = gather_verified_logprobs(
+                    logits, greedy_spans, sampler.logprobs_mode
+                )
 
         # Only a matching draft makes the next row a valid target conditional.
         # Draw each depth together so a rejection never spends the request's
         # stateful torch RNG on discarded rows. MLX sees the same output positions
         # as ordinary single-token decode for its stateless seeded draws.
+        # Active batch indices and its score width can change after each rejection.
+        score_rows: dict[int, list[tuple[LogprobsLists, int]]] = {}
         depth = 0
         while active:
             rows = [decode_segments[i].start_row + depth for i in active]
@@ -348,21 +358,35 @@ class SpeculativeDecodeController:
                 vocab_size=vocab_size,
                 accepted_prefixes=[emitted[i] for i in active],
             )
-            tokens = sample_from_logits(
+            draw = sample_from_logits(
                 logits[0, mx.array(rows)],
                 batch,
                 sampler,
                 next_native_rng_key=next_native_rng_key,
-            ).token_ids
+            )
             matched = []
-            for i, token in zip(active, tokens, strict=True):
+            for row, (i, token) in enumerate(zip(active, draw.token_ids, strict=True)):
                 emitted[i].append(token)
+                if decode_reqs[i][1].sampling_params.logprobs is not None:
+                    assert draw.logprobs is not None
+                    score_rows.setdefault(i, []).append((draw.logprobs, row))
                 drafts = decode_segments[i].draft_token_ids
                 if depth < len(drafts) and token == drafts[depth]:
                     matched.append(i)
             active = matched
             depth += 1
-        return emitted
+        for i, positions in score_rows.items():
+            k = decode_reqs[i][1].sampling_params.logprobs
+            assert k is not None
+            width = k + 1  # Selected token followed by this request's alternatives.
+            scores[i] = LogprobsLists(
+                np.stack(
+                    [step.logprob_token_ids[row, :width] for step, row in positions]
+                ),
+                np.stack([step.logprobs[row, :width] for step, row in positions]),
+                np.asarray([step.sampled_token_ranks[row] for step, row in positions]),
+            )
+        return emitted, scores
 
     def verify_greedy(
         self,
@@ -545,18 +569,23 @@ class SpeculativeDecodeController:
     ) -> bool:
         params = state.sampling_params
         lengths = [state.generated_tokens]
+        allow_logprobs = (
+            self._qwen_mtp
+            and params.logprob_token_ids is None
+            and not has_structured_outputs(params)
+        )
         if not is_greedy_temperature(params):
             return (
                 self._qwen_mtp
                 and not greedy_only
-                and params_allow_native_random([params], lengths, allow_seed=True)
+                and params_allow_native_random(
+                    [params], lengths, allow_seed=True, allow_logprobs=allow_logprobs
+                )
             )
         return params_allow_native_greedy(
             [params],
             lengths,
-            allow_logprobs=self._qwen_mtp
-            and params.logprob_token_ids is None
-            and not has_structured_outputs(params),
+            allow_logprobs=allow_logprobs,
         )
 
     def _validate_sampling(
@@ -570,7 +599,7 @@ class SpeculativeDecodeController:
                 raise NotImplementedError(
                     f"Unsupported speculative sampling parameters for {req_id!r}. "
                     "Metal supports plain greedy sampling. Qwen MTP also supports "
-                    "greedy output top-k logprobs and plain random sampling."
+                    "plain random sampling and output top-k logprobs."
                 )
 
 

@@ -190,7 +190,7 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
         ),
         logits=mx.array([[[0, 0, 9, 0, 0, 0], [0, 9, 0, 0, 0, 0], [9, 0, 0, 0, 0, 0]]]),
     )
-    verify = Mock(return_value=[[2, 1]])
+    verify = Mock(return_value=([[2, 1]], {}))
     runner = SimpleNamespace(
         use_async_scheduling=False,
         _drafter=Mock(spec=QwenMTPProposer),
@@ -200,7 +200,7 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     )
 
     def sample():
-        (ids,) = runner._spec_decode_controller.verify(
+        (ids,), _ = runner._spec_decode_controller.verify(
             None, state.decode_reqs, state.decode_segments
         )
         req.token_ids.extend(ids)
