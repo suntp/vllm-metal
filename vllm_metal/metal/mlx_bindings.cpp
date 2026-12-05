@@ -308,6 +308,7 @@ NB_MODULE(_paged_ops, m) {
     caps["gqa_mixed_decode_plan"] = true;
     caps["nax_split_hint"] = true;
     caps["nax_prefill_split_hint"] = true;
+    caps["nax_kv_split"] = true;
     return caps;
   }, "Capabilities of the public paged attention interface. Private test "
      "kernels do not imply an enabled production route.");
@@ -509,7 +510,8 @@ NB_MODULE(_paged_ops, m) {
            int num_decode_tokens,
            int max_decode_context_len, bool gqa_disabled,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-           int nax_split_hint, int nax_prefill_split_hint) {
+           int nax_split_hint, int nax_prefill_split_hint,
+           int nax_min_prefill_prefix) {
           return paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -520,7 +522,7 @@ NB_MODULE(_paged_ops, m) {
               window_seqlen_q, sinks, mm_prefix_ranges, num_decode_requests,
               num_decode_tokens, max_decode_context_len, gqa_disabled,
               /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
-              nax_prefill_split_hint);
+              nax_prefill_split_hint, nax_min_prefill_prefix);
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -546,6 +548,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("gqa_length_plan") = nb::none(),
         nb::arg("nax_split_hint") = -1,
         nb::arg("nax_prefill_split_hint") = -1,
+        nb::arg("nax_min_prefill_prefix") = 0,
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy paged attention array (read-only). Cache writes are handled "
@@ -576,6 +579,9 @@ NB_MODULE(_paged_ops, m) {
         "overrides it only when native dispatch separates the ordinary "
         "decode prefix from NAX prefill; -1 retains nax_split_hint. The "
         "override describes only the remaining prefill sequences. "
+        "nax_min_prefill_prefix is a routing hint for the shortest KV prefix "
+        "among those prefill sequences. Omit it when the prefix lengths "
+        "are unknown. "
         "Outputs are identical either way. For head_size 512, an effective "
         "hint of 1 selects two 256-column output slices; 0 or -1 keeps the "
         "original loop.");

@@ -730,11 +730,14 @@ instantiate_paged_attention_nax_d512(bfloat16_t);
 // Fixed-layout ablation: only the full-tile bounds checks differ between
 // these two function-constant specializations. Tail tiles remain guarded.
 constant bool nax_gqa_skip_bounds [[function_constant(42)]];
+constant bool nax_gqa_partitioned [[function_constant(43)]];
 
 template <typename T, int BLOCK_SIZE, int GROUP_SIZE,
           int HEADS_PER_TG = GROUP_SIZE>
 [[kernel, max_total_threads_per_threadgroup(32 * HEADS_PER_TG)]]
 void paged_attention_nax_grouped_full(
+    device float *partition_sums [[buffer(0), function_constant(nax_gqa_partitioned)]],
+    device float *partition_maxes [[buffer(1), function_constant(nax_gqa_partitioned)]],
     device T *out [[buffer(2)]],
     device const T *q [[buffer(3)]],
     device const T *k_cache [[buffer(4)]],
@@ -753,6 +756,8 @@ void paged_attention_nax_grouped_full(
     device const int *cu_seqlens_q [[buffer(19)]],
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],
+    const constant int &tiles_per_partition [[buffer(22), function_constant(nax_gqa_partitioned)]],
+    const constant int &q_block_offset [[buffer(30), function_constant(nax_gqa_partitioned)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint3 tgpg [[threadgroups_per_grid]],
     uint sg_idx [[simdgroup_index_in_threadgroup]])
@@ -776,7 +781,8 @@ void paged_attention_nax_grouped_full(
   // changing the per-head attention calculation or the buffer ABI.
   const int kv_head_idx = int(tgp.x) / (GROUP_SIZE / HEADS_PER_TG);
   const int head_idx = int(tgp.x) * HEADS_PER_TG + int(sg_idx);
-  const int q_block_global_idx = int(tgp.y);
+  const int q_block_global_idx = int(tgp.y) +
+      (nax_gqa_partitioned ? q_block_offset : 0);
   const long kv_token_stride = long(num_kv_heads) * kv_head_stride;
 
   // Varlen: map global q-block -> (sequence, block-within-sequence).
@@ -849,8 +855,15 @@ void paged_attention_nax_grouped_full(
   }
   const int num_kv_tiles = (seq_len + TILE_KV - 1) / TILE_KV;
 
-  const int kb_end = min(num_kv_tiles,
+  int kb_end = min(num_kv_tiles,
       (context_len + q_pos_start + valid_q - 1) / TILE_KV + 1);
+  if (nax_gqa_partitioned) {
+    const int start = int(tgp.z) * tiles_per_partition;
+    kb_start = max(kb_start, start);
+    kb_end = min(kb_end, start + tiles_per_partition);
+    // The reducer only reads partitions intersecting each row's causal span.
+    if (kb_start >= kb_end) return;
+  }
   // Every SIMD-group has the same valid_q and loop bounds.
   const int kb_full_end = valid_q == BQ
       ? max(kb_start, min(kb_end, seq_len / TILE_KV)) : kb_start;
@@ -888,6 +901,16 @@ void paged_attention_nax_grouped_full(
       // Match tiled attention's zero-denominator guard for fully masked rows.
       const float rcp = 1.0f / (sum_score[i] + 1e-6f);
       device T *out_row = out_base + (fm + i * 8) * q_stride + fn;
+      if (nax_gqa_partitioned) {
+        const int row = q_seq_start + q_pos_start + fm + i * 8;
+        const int num_heads = int(tgpg.x) * HEADS_PER_TG;
+        const long index = (long(row) * num_heads + head_idx) * tgpg.z + tgp.z;
+        if (fn == 0) {
+          partition_sums[index] = sum_score[i];
+          partition_maxes[index] = max_score[i];
+        }
+        out_row = out + index * HEAD_SIZE + fn;
+      }
 #pragma clang loop unroll(full)
       for (short d = 0; d < TD; d++) {
         T4 ov;
@@ -907,6 +930,10 @@ void paged_attention_nax_grouped_full(
                        "_gqa" #ratio "_h" #width "_full")]]                  \
   [[kernel]] void paged_attention_nax_grouped_full<                          \
       type, block_size, ratio, width>(                                       \
+      device float *partition_sums                                           \
+      [[buffer(0), function_constant(nax_gqa_partitioned)]],                  \
+      device float *partition_maxes                                          \
+      [[buffer(1), function_constant(nax_gqa_partitioned)]],                  \
       device type *out [[buffer(2)]],                                        \
       device const type *q [[buffer(3)]],                                    \
       device const type *k_cache [[buffer(4)]],                              \
@@ -925,6 +952,10 @@ void paged_attention_nax_grouped_full(
       device const int *cu_seqlens_q [[buffer(19)]],                         \
       const constant int &num_seqs [[buffer(20)]],                           \
       const constant int &sliding_window [[buffer(21)]],                     \
+      const constant int &tiles_per_partition                                \
+      [[buffer(22), function_constant(nax_gqa_partitioned)]],                 \
+      const constant int &q_block_offset                                     \
+      [[buffer(30), function_constant(nax_gqa_partitioned)]],                 \
       uint3 tgp [[threadgroup_position_in_grid]],                            \
       uint3 tgpg [[threadgroups_per_grid]],                                  \
       uint sg_idx [[simdgroup_index_in_threadgroup]]);

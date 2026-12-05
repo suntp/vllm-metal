@@ -7,7 +7,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from tests.gqa_test_utils import _mixed_call, _mixed_inputs, _primitive
+from tests.gqa_test_utils import _assert_close, _mixed_call, _mixed_inputs, _primitive
 from vllm_metal.attention.nax_split import (
     nax_split_hint,
     nax_split_kwargs,
@@ -215,6 +215,82 @@ def test_separated_decode_work_changes_the_prefill_hint():
     )
     assert nax_split_hint(whole, 256) == 0
     assert nax_split_hint(prefill, 256) == 1
+
+
+def test_grouped_kv_hint_uses_the_shortest_prefill_prefix():
+    # The decode row has a shorter context than either cached prefill.
+    whole, prefill = nax_tile_work_views(
+        [0, 1, 17, 81], [2049, 8192, 8256], prefill_start=1
+    )
+    caps = {"nax_split_hint": True, "nax_kv_split": True}
+    assert nax_split_kwargs(caps, whole, 256)["nax_min_prefill_prefix"] == 2048
+    assert (
+        nax_split_kwargs(caps, whole, 256, prefill_work=prefill)[
+            "nax_min_prefill_prefix"
+        ]
+        == 8176
+    )
+    cold = _work([(2048, 0), (16, 8192)])
+    assert "nax_min_prefill_prefix" not in nax_split_kwargs(caps, cold, 256)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+def test_grouped_kv_split_preserves_causal_rows(nax_prefill, mixed):
+    if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
+        pytest.skip("Requires grouped NAX prefill")
+    ops = nax_prefill
+    q0, q1 = (1 if mixed else 17), 33
+    inputs = _mixed_inputs(
+        [8193], prefill_kv=16385, geometry=(8, 2, 256, 32), cache_block=544
+    )
+    inputs.update(
+        query=mx.random.normal((q0 + q1, 8, 256)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array([0, q0, q0 + q1], mx.int32),
+        num_decode_requests=int(mixed),
+        num_decode_tokens=int(mixed),
+        max_decode_context_len=8193 if mixed else 0,
+    )
+    reference = _mixed_call(inputs)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+    )
+    prefix = 16385 - q1 if mixed else 8193 - q0
+    output = _mixed_call(inputs, nax_min_prefill_prefix=prefix)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
+    )
+    span = ops.last_gqa_partition_size()
+    assert span % 32 == 0 and 2 <= (16385 + span - 1) // span <= 8
+    _assert_close(output, reference, mx.bfloat16)
+    if mixed:
+        assert mx.array_equal(output[:1], reference[:1]).item()
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+def test_grouped_kv_split_keeps_the_full_tile_pipeline(nax_prefill, mixed):
+    ops = nax_prefill
+    q0, q1 = (1, 256) if mixed else (128, 128)
+    kv0 = 8192 if mixed else 32768
+    cu, kv = [0, q0, q0 + q1], [kv0, 32768]
+    inputs = _mixed_inputs(
+        [kv0], prefill_kv=32768, geometry=(8, 2, 256, 32), cache_block=544
+    )
+    inputs.update(
+        query=mx.random.normal((cu[-1], 8, 256)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array(cu, mx.int32),
+        num_decode_requests=int(mixed),
+        num_decode_tokens=int(mixed),
+        max_decode_context_len=kv0 if mixed else 0,
+    )
+    whole, suffix = nax_tile_work_views(cu, kv, prefill_start=1 if mixed else None)
+    hints = nax_split_kwargs(
+        ops.paged_attention_capabilities(), whole, 256, prefill_work=suffix
+    )
+    _mixed_call(inputs, **hints)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+    )
+    assert ops.last_nax_split_pipeline() == 1
 
 
 @pytest.mark.parametrize(
