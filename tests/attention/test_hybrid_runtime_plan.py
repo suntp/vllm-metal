@@ -77,7 +77,7 @@ GDN_ARGS = {
 }
 
 
-def test_qwen4_declares_ple_state_alongside_gdn() -> None:
+def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
     args = GDN_ARGS | {
         "model_type": "qwen4_moe",
         # The declared QSA position can differ from full_attention_interval.
@@ -91,6 +91,8 @@ def test_qwen4_declares_ple_state_alongside_gdn() -> None:
         "hc_count": 4,
         "ngram_size": 3,
         "ple_conv_kernel_size": 4,
+        "indexer_head_dim": 16,
+        "indexer_compress_ratio": 4,
     }
     plan = build_hybrid_runtime_plan(args, 3, STATE_DTYPES)
     runner = make_stub_runner(
@@ -108,6 +110,8 @@ def test_qwen4_declares_ple_state_alongside_gdn() -> None:
     assert set(specs) == {
         "layers.0.linear_attn",
         "layers.1.self_attn",
+        "layers.1.self_attn.indexer.raw_key_cache",
+        "layers.1.self_attn.indexer.compressed_key_cache",
         "layers.2.linear_attn",
         "layers.2.ple",
     }
@@ -116,6 +120,15 @@ def test_qwen4_declares_ple_state_alongside_gdn() -> None:
     assert specs["layers.2.ple"].dtypes == (torch.float16,)
     assert (
         specs["layers.2.linear_attn"].mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+    )
+    attention = specs["layers.1.self_attn"]
+    raw = specs["layers.1.self_attn.indexer.raw_key_cache"]
+    compressed = specs["layers.1.self_attn.indexer.compressed_key_cache"]
+    assert not raw.uses_slot_mapping
+    assert raw.num_states == 4
+    assert compressed.num_states == attention.block_size // 4
+    assert (
+        raw.page_size_bytes == compressed.page_size_bytes == attention.page_size_bytes
     )
 
 

@@ -86,6 +86,9 @@ def initialize_hybrid_runtime(
         dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
     )
     specs = {f"layers.{i}.self_attn": attention for i in plan.layers.attention_indices}
+    if plan.qsa_indexer is not None:
+        for name in tuple(specs):
+            specs.update(plan.qsa_indexer.cache_specs(name, attention))
     for component in plan.state_components:
         state = component.state_cache_spec(
             mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,

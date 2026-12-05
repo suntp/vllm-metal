@@ -230,6 +230,7 @@ def prepare_grouped(
     block_sizes: Sequence[int],
     merge_verify_windows: bool = False,
     *,
+    slotless_groups: frozenset[int] = frozenset(),
     tq_prefill_workspace_bytes: int = 0,
     all_rows_consumed: bool = False,
 ) -> None:
@@ -250,6 +251,8 @@ def prepare_grouped(
             prefill.  ``start_pos`` is the position of the first token in this
             chunk (0 for a fresh prefill, >0 for continuation chunks).
         block_sizes: tokens per KV cache block, ordered by scheduler group.
+        slotless_groups: groups such as circular buffers whose consumers use
+            the block table with their own row addressing.
         merge_verify_windows: keep a multi-token decode request as ONE
             cu_seqlens segment (the window-mode layout).  Defaults to
             False — the expanded per-token layout — because window mode
@@ -291,11 +294,12 @@ def prepare_grouped(
         for group_index, block_size in enumerate(block_sizes):
             block_ids = block_ids_by_group[group_index]
             block_table = list(block_ids)
-            for pos in range(seq_len, seq_len + num_tokens):
-                block_idx = block_ids[pos // block_size]
-                group_slot_mappings[group_index].append(
-                    block_idx * block_size + (pos % block_size)
-                )
+            if group_index not in slotless_groups:
+                for pos in range(seq_len, seq_len + num_tokens):
+                    block_idx = block_ids[pos // block_size]
+                    group_slot_mappings[group_index].append(
+                        block_idx * block_size + (pos % block_size)
+                    )
             if num_tokens > 1 and not merge_verify_windows:
                 group_block_tables[group_index].extend(
                     block_table for _ in range(num_tokens)
@@ -321,11 +325,12 @@ def prepare_grouped(
         for group_index, block_size in enumerate(block_sizes):
             block_ids = block_ids_by_group[group_index]
             block_table = list(block_ids)
-            for pos in range(start_pos, start_pos + num_tokens):
-                block_idx = block_ids[pos // block_size]
-                group_slot_mappings[group_index].append(
-                    block_idx * block_size + (pos % block_size)
-                )
+            if group_index not in slotless_groups:
+                for pos in range(start_pos, start_pos + num_tokens):
+                    block_idx = block_ids[pos // block_size]
+                    group_slot_mappings[group_index].append(
+                        block_idx * block_size + (pos % block_size)
+                    )
             group_block_tables[group_index].append(block_table)
 
         cu_seqlens.append(cu_seqlens[-1] + num_tokens)

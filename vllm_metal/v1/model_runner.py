@@ -1610,11 +1610,17 @@ class MetalModelRunner:
         # Prompt logprobs read every prompt row, so no forward path may prune rows.
         needs_prompt_logprob_rows = self._needs_prompt_logprob_rows(prefill_reqs)
 
+        runtime = self._paged_attention_runtime
         prepare_grouped(
             decode_info,
             prefill_info,
             self._paged_group_block_sizes,
             merge_verify_windows=self.merge_verify_windows,
+            slotless_groups=(
+                runtime.slotless_kv_groups
+                if isinstance(runtime, HybridPagedAttentionRuntime)
+                else frozenset()
+            ),
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
             # LoRA routing covers every packed row, so pruning rows (Gemma 4
             # YOCO) would leave the adapter layers with fewer rows than routes.
@@ -1624,7 +1630,6 @@ class MetalModelRunner:
         )
         try:
             ctx = get_context()
-            runtime = self._paged_attention_runtime
             if runtime is not None and scheduler_output.new_block_ids_to_zero:
                 runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
             if runtime is not None and scheduler_output.kv_cache_block_copies:

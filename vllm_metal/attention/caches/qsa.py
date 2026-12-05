@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Scheduler-owned K/V, compressed index keys and raw key tails for QSA."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import mlx.core as mx
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KVCacheSpec,
+    KVQuantMode,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
+
+from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.metal import get_ops
+
+
+def _indexer_names(layer_name: str) -> tuple[str, str]:
+    return (
+        f"{layer_name}.indexer.raw_key_cache",
+        f"{layer_name}.indexer.compressed_key_cache",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class QSAIndexerConfig:
+    head_dim: int
+    compress_ratio: int
+
+    def cache_specs(self, name: str, kv_spec: KVCacheSpec) -> dict[str, KVCacheSpec]:
+        if not isinstance(kv_spec, FullAttentionSpec) or isinstance(
+            kv_spec, MLAAttentionSpec
+        ):
+            raise ValueError("QSA requires a full-attention K/V cache")
+        if (
+            kv_spec.state_content_bytes is not None
+            or kv_spec.kv_quant_mode != KVQuantMode.NONE
+        ):
+            raise NotImplementedError("Paged QSA requires an unquantized K/V cache")
+        ratio = self.compress_ratio
+        if self.head_dim < 1 or ratio < 1 or kv_spec.block_size % ratio:
+            raise ValueError("QSA requires a whole number of index groups per KV page")
+        raw_name, compressed_name = _indexer_names(name)
+        # Keep both side caches at the common hybrid page size. In particular,
+        # the allocator must keep the raw ring's logical capacity at one group.
+        return {
+            raw_name: CircularBufferSpec(
+                block_size=ratio,
+                num_kv_heads=1,
+                head_size=self.head_dim,
+                head_size_v=0,
+                dtype=kv_spec.dtype,
+                page_size_padded=kv_spec.page_size_bytes,
+            ),
+            compressed_name: MLAAttentionSpec(
+                block_size=kv_spec.block_size,
+                num_kv_heads=1,
+                head_size=self.head_dim,
+                dtype=kv_spec.dtype,
+                tokens_per_state=ratio,
+                page_size_padded=kv_spec.page_size_bytes,
+                cache_role=SparseCacheRole.INDEXER,
+            ),
+        }
+
+
+class QSAPageView:
+    """Read and write addressed rows of a single upstream cache view."""
+
+    def __init__(self, storage: KVCacheStorage, name: str, group_index: int):
+        spec = storage.specs[name]
+        tensor = storage.tensors[name].transpose(1, 2)
+        if isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
+            tensor = tensor.squeeze(2)
+        self._views = storage.views([tensor])
+        self._rows_per_page = tensor.shape[1]
+        self.group_index = group_index
+
+    def _slot_ids(self, table: list[int], positions: mx.array) -> mx.array:
+        page_size = self._rows_per_page
+        pages = mx.array(table, dtype=mx.int32)
+        return pages[positions // page_size] * page_size + positions % page_size
+
+    def write(self, table: list[int], start: int, rows: mx.array) -> None:
+        if rows.shape[0] == 0:
+            return
+        positions = mx.arange(start, start + rows.shape[0], dtype=mx.int32)
+        pool = self._views[0]
+        self._views[0] = get_ops().gdn_state_scatter(
+            pool, rows.astype(pool.dtype), self._slot_ids(table, positions), paged=True
+        )
+
+    def read(self, table: list[int], positions: mx.array) -> mx.array:
+        return self._views.gather_rows(0, self._slot_ids(table, positions), paged=True)
+
+    def read_prefix(self, table: list[int], length: int) -> mx.array:
+        # Gather request pages before flattening, so padding in the shared
+        # storage does not materialize a copy of the entire cache allocation.
+        pages_needed = (length + self._rows_per_page - 1) // self._rows_per_page
+        pages = self._views.gather_rows(
+            0, mx.array(table[:pages_needed], dtype=mx.int32)
+        )
+        return pages.reshape(pages.shape[0] * pages.shape[1], *pages.shape[2:])[:length]
+
+
+@dataclass(frozen=True, slots=True)
+class QSAPagedLayerCache:
+    kv: QSAPageView
+    raw_keys: QSAPageView
+    compressed_keys: QSAPageView
+
+
+class QSAPagedCache:
+    def __init__(self, storage: KVCacheStorage, names: list[str]):
+        layer_names = [(name, *_indexer_names(name)) for name in names]
+        owners = {name for layer in layer_names for name in layer}
+        groups = storage.config.kv_cache_groups
+        self.scheduler_groups = tuple(
+            i
+            for i, group in enumerate(groups)
+            if owners.intersection(group.layer_names)
+        )
+        ordinals = {
+            name: ordinal
+            for ordinal, group in enumerate(self.scheduler_groups)
+            for name in groups[group].layer_names
+        }
+        self.slotless_groups = frozenset(
+            ordinals[raw_name] for _, raw_name, _ in layer_names
+        )
+        self.layers = tuple(
+            QSAPagedLayerCache(
+                kv=QSAPageView(storage, kv, ordinals[kv]),
+                raw_keys=QSAPageView(storage, raw, ordinals[raw]),
+                compressed_keys=QSAPageView(storage, compressed, ordinals[compressed]),
+            )
+            for kv, raw, compressed in layer_names
+        )
+        self.num_blocks = storage.config.num_blocks

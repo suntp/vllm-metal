@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import torch
 from mlx_vlm.models.cache import ArraysCache
-from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
+from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpDecoderLayer
 from mlx_vlm.models.qwen4_moe.config import TextConfig
 from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -20,18 +20,26 @@ from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
+    prepare_grouped,
     set_context,
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 
 
-def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> None:
-    mx.random.seed(0)
-    config = TextConfig(
+def _tiny_qwen4_config() -> TextConfig:
+    return TextConfig(
         hidden_size=32,
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        indexer_head_dim=64,
+        indexer_n_heads=2,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [6, 5, 5]},
         linear_num_key_heads=1,
         linear_num_value_heads=1,
         linear_key_head_dim=32,
@@ -50,6 +58,11 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
         split_ngram_parts=1,
         eos_token_id=2,
     )
+
+
+def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> None:
+    mx.random.seed(0)
+    config = _tiny_qwen4_config()
     layer = Qwen4ExpDecoderLayer(config, 0)
     layer.eval()
     plan = build_hybrid_runtime_plan(
@@ -89,7 +102,9 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
     }
     mx.eval(*expected.values())
 
-    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+    runtime = HybridPagedAttentionRuntime(
+        hybrid_plan=replace(plan, qsa_indexer=None), dtype=mx.float32
+    )
     # Two live requests occupy one block each in the attention, GDN and PLE
     # groups. With the null block reserved, C must reuse the blocks A frees.
     cache_config = initialize_hybrid_runtime(runtime, 7, block_size=16, head_dim=32)
@@ -194,3 +209,73 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
             group for group in state_groups if blocks[group] == released[group]
         )
     assert reused_state_groups == set(state_groups)
+
+
+def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
+    mx.random.seed(0)
+    config = _tiny_qwen4_config()
+    layers = [Qwen4ExpDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
+    layer = layers[1]
+    layer.eval()
+    layer.set_dtype(mx.float16)
+    hidden = mx.random.normal((1, 25, config.hidden_size)).astype(mx.float16)
+    expected = layer.self_attn(hidden, mask="causal", cache=QSAKVCache())
+    mx.eval(expected)
+
+    plan = build_hybrid_runtime_plan(
+        asdict(config), config.num_hidden_layers, (torch.float16, torch.float32)
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
+    cache_config = initialize_hybrid_runtime(
+        runtime, 16, block_size=16, head_dim=config.head_dim
+    )
+    manager = KVCacheManager(
+        cache_config,
+        max_model_len=4096,
+        scheduler_block_size=4096,
+        hash_block_size=4096,
+        enable_caching=False,
+    )
+    assert runtime.patch_model(SimpleNamespace(layers=layers)) == 3
+    request = Request("a", list(range(23)), SamplingParams(max_tokens=2), None)
+
+    def step(count: int, *, decode: bool = False) -> mx.array:
+        start = request.num_computed_tokens
+        assert manager.allocate_slots(request, count) is not None
+        block_ids = manager.get_block_ids("a")
+        tables = [block_ids[i] for i in runtime.kv_scheduler_group_indices()]
+        prepare_grouped(
+            [(tables, start)] if decode else [],
+            [] if decode else [(tables, count, start)],
+            runtime.kv_group_block_sizes(),
+            slotless_groups=runtime.slotless_kv_groups,
+        )
+        try:
+            output = layer.self_attn(hidden[:, start : start + count])
+            outputs = [output]
+            runtime.extend_forward_eval_outputs(outputs)
+            mx.eval(*outputs)
+        finally:
+            clear_context()
+        request.num_computed_tokens += count
+        return output
+
+    first = step(5)
+    # Give B its own allocation before A crosses the logical page boundary.
+    other = Request("b", [3, 1], SamplingParams(max_tokens=1), None)
+    assert manager.allocate_slots(other, 2) is not None
+    rest = step(18)
+    attention_group = next(
+        i
+        for i, group in enumerate(cache_config.kv_cache_groups)
+        if "layers.1.self_attn" in group.layer_names
+    )
+    first_block, second_block = manager.get_block_ids("a")[attention_group]
+    assert second_block != first_block + 1
+    outputs = [first, rest]
+    for token in (23, 24):
+        request.append_output_token_ids(token)
+        outputs.append(step(1, decode=True))
+    np.testing.assert_allclose(
+        mx.concatenate(outputs, axis=1), expected, atol=1e-3, rtol=2e-3
+    )

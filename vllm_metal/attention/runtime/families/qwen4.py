@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
+from vllm_metal.attention.caches.qsa import QSAIndexerConfig
 from vllm_metal.attention.impls.ple import PLEPagedWrapper, is_qwen4_ple
 from vllm_metal.attention.runtime.families.gdn import GDN_FAMILY, GDNHybridConfig
 from vllm_metal.attention.runtime.hybrid_plan import (
@@ -92,4 +93,8 @@ def build_qwen4_hybrid_plan(
         state_dtypes=state_dtypes,
         auxiliary_states=auxiliary_states,
         ngram_context_len=ngram_context_len,
+        qsa_indexer=QSAIndexerConfig(
+            head_dim=int(model_args["indexer_head_dim"]),
+            compress_ratio=int(model_args["indexer_compress_ratio"]),
+        ),
     )
