@@ -22,10 +22,13 @@ from vllm_metal.attention.caches.qsa import QSAPagedCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
+from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
+from vllm_metal.attention.impls.ple import apply_ple_acceptance
 from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
@@ -153,6 +156,21 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         """Return scheduler KV groups consumed by attention layers."""
         self._require_initialized("kv_scheduler_group_indices")
         return self._scheduler_group_indices
+
+    def begin_speculative_step(self) -> None:
+        self.state_cache.spec_verify_stash = None
+        for cache in self._state_caches[1:]:
+            cache.ple_verify_rows.clear()
+
+    def commit_speculative_step(self, committed_rows: list[int]) -> None:
+        state_cache = self.state_cache
+        if state_cache.spec_verify_stash is not None:
+            apply_spec_decode_acceptance(
+                state_cache, GDNLazyKernels.shared(), committed_rows
+            )
+        for cache in self._state_caches[1:]:
+            if cache.ple_verify_rows:
+                apply_ple_acceptance(cache, committed_rows)
 
     def kv_group_block_sizes(self) -> tuple[int, ...]:
         """Return attention scheduler group page sizes."""

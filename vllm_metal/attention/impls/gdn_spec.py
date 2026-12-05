@@ -41,6 +41,7 @@ class GDNSpecVerifyStash:
     span_lengths: tuple[int, ...]
     compute_dtype: mx.Dtype | None
     decode_threadgroup_dv: int
+    match_decode_reduction: bool
     q: mx.array
     k: mx.array
     v: mx.array
@@ -74,6 +75,7 @@ def stash_spec_verify_layer(
     g: mx.array,
     beta: mx.array,
     mixed_qkv: mx.array,
+    match_decode_reduction: bool = False,
 ) -> None:
     request_indices = [
         i for i in range(num_decode_requests) if cu_seqlens[i + 1] - cu_seqlens[i] > 1
@@ -109,6 +111,7 @@ def stash_spec_verify_layer(
             span_lengths=lengths,
             compute_dtype=compute_dtype,
             decode_threadgroup_dv=decode_threadgroup_dv,
+            match_decode_reduction=match_decode_reduction,
             q=_stash_rows(q),
             k=_stash_rows(k),
             v=_stash_rows(v),
@@ -237,6 +240,7 @@ def _rescan_layer_to_accepted(
                 cu_seqlens=cu,
                 compute_dtype=layer_stash.compute_dtype,
                 defer_state_scatter=True,
+                match_decode_reduction=layer_stash.match_decode_reduction,
             )
         )
         rescan = lazy.try_recurrent_prefill(request)

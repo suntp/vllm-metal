@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import mlx.core as mx
+from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -31,7 +32,9 @@ class QSAIndexerConfig:
     head_dim: int
     compress_ratio: int
 
-    def cache_specs(self, name: str, kv_spec: KVCacheSpec) -> dict[str, KVCacheSpec]:
+    def cache_specs(
+        self, name: str, kv_spec: KVCacheSpec, *, lookahead: int = 0
+    ) -> dict[str, KVCacheSpec]:
         if not isinstance(kv_spec, FullAttentionSpec) or isinstance(
             kv_spec, MLAAttentionSpec
         ):
@@ -45,11 +48,12 @@ class QSAIndexerConfig:
         if self.head_dim < 1 or ratio < 1 or kv_spec.block_size % ratio:
             raise ValueError("QSA requires a whole number of index groups per KV page")
         raw_name, compressed_name = _indexer_names(name)
-        # Keep both side caches at the common hybrid page size. In particular,
-        # the allocator must keep the raw ring's logical capacity at one group.
+        # Keep the open group (at most ratio - 1 rows), the current token and
+        # all drafts alive until the scheduler supplies the accepted offset.
+        raw_capacity = next_power_of_2(ratio + lookahead)
         return {
             raw_name: CircularBufferSpec(
-                block_size=ratio,
+                block_size=raw_capacity,
                 num_kv_heads=1,
                 head_size=self.head_dim,
                 head_size_v=0,
@@ -73,6 +77,7 @@ class QSAPageView:
 
     def __init__(self, storage: KVCacheStorage, name: str, group_index: int):
         spec = storage.specs[name]
+        self._circular = isinstance(spec, CircularBufferSpec)
         tensor = storage.tensors[name].transpose(1, 2)
         if isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
             tensor = tensor.squeeze(2)
@@ -82,12 +87,19 @@ class QSAPageView:
 
     def _slot_ids(self, table: list[int], positions: mx.array) -> mx.array:
         page_size = self._rows_per_page
+        if self._circular:
+            return table[0] * page_size + positions % page_size
         pages = mx.array(table, dtype=mx.int32)
         return pages[positions // page_size] * page_size + positions % page_size
 
     def write(self, table: list[int], start: int, rows: mx.array) -> None:
         if rows.shape[0] == 0:
             return
+        if self._circular and rows.shape[0] > self._rows_per_page:
+            # A long committed prefill only needs its latest raw keys. Scatter
+            # requires unique slots, even when these rows straddle the wrap.
+            start += rows.shape[0] - self._rows_per_page
+            rows = rows[-self._rows_per_page :]
         positions = mx.arange(start, start + rows.shape[0], dtype=mx.int32)
         pool = self._views[0]
         self._views[0] = get_ops().gdn_state_scatter(

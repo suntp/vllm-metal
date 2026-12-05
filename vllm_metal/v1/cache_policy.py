@@ -542,7 +542,13 @@ class ModelCachePolicy:
                     spec = attention_spec(layer_idx)
                     specs[name] = spec
                     if hybrid_plan.qsa_indexer is not None:
-                        specs.update(hybrid_plan.qsa_indexer.cache_specs(name, spec))
+                        specs.update(
+                            hybrid_plan.qsa_indexer.cache_specs(
+                                name,
+                                spec,
+                                lookahead=self._runner.vllm_config.num_speculative_tokens,
+                            )
+                        )
             for component in hybrid_plan.auxiliary_states:
                 spec = self._state_layer_spec(component)
                 for layer_idx, name in zip(

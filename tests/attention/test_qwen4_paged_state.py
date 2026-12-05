@@ -20,6 +20,7 @@ from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
+    get_context,
     prepare_grouped,
     set_context,
 )
@@ -279,3 +280,142 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
     np.testing.assert_allclose(
         mx.concatenate(outputs, axis=1), expected, atol=1e-3, rtol=2e-3
     )
+
+
+def test_qwen4_partial_accept_keeps_only_committed_state() -> None:
+    mx.random.seed(8)
+    config = _tiny_qwen4_config()
+    layers = [Qwen4ExpDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
+    for layer in layers:
+        layer.eval()
+    plan = build_hybrid_runtime_plan(
+        asdict(config), config.num_hidden_layers, (torch.float32, torch.float32)
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+    cache_config = initialize_hybrid_runtime(
+        runtime, 20, block_size=16, head_dim=config.head_dim, lookahead=3
+    )
+    manager = KVCacheManager(
+        cache_config,
+        max_model_len=4096,
+        scheduler_block_size=4096,
+        hash_block_size=4096,
+        enable_caching=False,
+    )
+    assert runtime.patch_model(SimpleNamespace(layers=layers)) == 3
+    prompt = list(range(17))
+    verified = Request("verified", prompt, SamplingParams(max_tokens=8), None)
+    replay = Request("replay", prompt, SamplingParams(max_tokens=8), None)
+    embeddings = mx.random.normal(
+        (config.vocab_size, config.hc_count * config.hidden_size)
+    )
+
+    def step(
+        request: Request,
+        tokens: list[int],
+        *,
+        decode: bool = False,
+        keep: int | None = None,
+    ) -> mx.array:
+        start = request.num_computed_tokens
+        count = len(tokens)
+        assert manager.allocate_slots(request, count) is not None
+        blocks = manager.get_block_ids(request.request_id)
+        tables = [blocks[i] for i in runtime.kv_scheduler_group_indices()]
+        prepare_grouped(
+            [(tables, start, count)] if decode else [],
+            [] if decode else [(tables, count, start)],
+            runtime.kv_group_block_sizes(),
+            merge_verify_windows=True,
+            slotless_groups=runtime.slotless_kv_groups,
+        )
+        ctx = get_context()
+        assert ctx is not None
+        ctx.ngram_context = [
+            list(
+                request.all_token_ids[max(0, start - runtime.ngram_context_len) : start]
+            )
+        ]
+        runtime.begin_speculative_step()
+        runtime.populate_step_context(
+            req_ids=[request.request_id],
+            ctx=ctx,
+            state_block_ids=[
+                [blocks[i] for i in runtime.state_scheduler_group_indices()]
+            ],
+            step_positions=[(start, count)],
+        )
+        try:
+            ids = mx.array([tokens], dtype=mx.int32)
+            hidden = embeddings[ids]
+            for layer in layers:
+                hidden = layer(hidden, ids, None, None, None)
+            outputs = [hidden]
+            runtime.extend_forward_eval_outputs(outputs)
+            mx.eval(*outputs)
+        finally:
+            clear_context()
+        if decode:
+            runtime.commit_speculative_step([count if keep is None else keep])
+        request.num_computed_tokens += count if keep is None else keep
+        return hidden
+
+    for request in (verified, replay):
+        step(request, prompt[:8])
+        step(request, prompt[8:])
+        request.append_output_token_ids([17, 18, 19])
+
+    # The current input and the first draft commit. Drafts at 19 and 20
+    # are discarded. At length 19 the open QSA group still needs row 16,
+    # which a four-row ring would have overwritten with row 20.
+    proposed = step(verified, [17, 18, 55, 56], decode=True, keep=2)
+    replayed = mx.concatenate(
+        [step(replay, [token], decode=True) for token in (17, 18)], axis=1
+    )
+    np.testing.assert_allclose(proposed[:, :2], replayed, atol=3e-5, rtol=3e-5)
+    # In per-request mode GDN can keep compact updates until the next
+    # forward. Flush them before inspecting the physical scheduler slabs.
+    runtime.state_manager.apply_pending_states()
+    blocks = [
+        manager.get_block_ids(request.request_id) for request in (verified, replay)
+    ]
+    gdn_group, ple_group = runtime.state_scheduler_group_indices()
+    for cache, group, kind in (
+        (runtime.state_cache, gdn_group, "GDN"),
+        (runtime._state_caches[1], ple_group, "PLE"),
+    ):
+        left, right = (ids[group][0] for ids in blocks)
+        for states in (cache.conv_states, cache.recurrent_states):
+            for state in states:
+                np.testing.assert_allclose(
+                    state[left],
+                    state[right],
+                    atol=3e-5,
+                    rtol=3e-5,
+                    err_msg=f"{kind} state",
+                )
+
+    qsa = runtime.kv_cache.layers[0]
+
+    def table(view, ids):
+        return ids[runtime.kv_scheduler_group_indices()[view.group_index]]
+
+    raw = [
+        qsa.raw_keys.read(table(qsa.raw_keys, ids), mx.arange(16, 19)) for ids in blocks
+    ]
+    np.testing.assert_allclose(*raw, atol=3e-5, rtol=3e-5, err_msg="QSA raw tail")
+
+    # The replacement closes the open group. Compare both index and attention
+    # caches as well as outputs after the rejected K/V has been overwritten.
+    np.testing.assert_allclose(
+        step(verified, [19], decode=True),
+        step(replay, [19], decode=True),
+        atol=3e-5,
+        rtol=3e-5,
+        err_msg="output after replacing a rejected draft",
+    )
+    for cache, length in ((qsa.compressed_keys, 5), (qsa.kv, 20)):
+        rows = [cache.read_prefix(table(cache, ids), length) for ids in blocks]
+        np.testing.assert_allclose(
+            *rows, atol=3e-5, rtol=3e-5, err_msg="QSA committed rows"
+        )

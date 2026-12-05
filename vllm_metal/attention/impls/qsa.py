@@ -52,7 +52,13 @@ class QSAPagedAttentionWrapper(nn.Module):
             raise RuntimeError("Paged QSA requires grouped KV block tables")
         return mx.concatenate(
             [
-                self._forward_row(x[:, lo:hi], ctx.kv_groups, row, past)
+                self._forward_span(
+                    x[:, lo:hi],
+                    ctx.kv_groups,
+                    row,
+                    past,
+                    decode=row < ctx.num_decode_requests,
+                )
                 for row, (lo, hi, past) in enumerate(
                     zip(
                         ctx.cu_seqlens[:-1],
@@ -64,6 +70,27 @@ class QSAPagedAttentionWrapper(nn.Module):
             ],
             axis=1,
         )
+
+    def _forward_span(
+        self,
+        x: mx.array,
+        groups: tuple[PagedKVGroupContext, ...],
+        row: int,
+        past: int,
+        *,
+        decode: bool,
+    ) -> mx.array:
+        if decode and x.shape[1] > 1:
+            # Use the same projections, index selection and causal reduction as
+            # ordinary decode, including where the span enters sparse attention.
+            return mx.concatenate(
+                [
+                    self._forward_row(x[:, i : i + 1], groups, row, past + i)
+                    for i in range(x.shape[1])
+                ],
+                axis=1,
+            )
+        return self._forward_row(x, groups, row, past)
 
     def _forward_row(
         self,
@@ -148,23 +175,32 @@ class QSAPagedAttentionWrapper(nn.Module):
             x.shape[1], indexer.n_heads + 1, indexer.head_dim
         )
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
-        first = past // ratio
-        if tail_length := past % ratio:
-            tail = pool.raw_keys.read_prefix(raw_table, tail_length).astype(
-                raw_keys.dtype
-            )
-            raw_keys = mx.concatenate([tail, raw_keys], axis=0)
-
-        complete = raw_keys.shape[0] // ratio
-        stop = complete * ratio
+        first, tail_length = divmod(past, ratio)
+        complete = (tail_length + raw_keys.shape[0]) // ratio
         if complete:
-            grouped = raw_keys[:stop].reshape(complete, ratio, indexer.head_dim)
+            keys_for_compression = raw_keys
+            if tail_length:
+                tail_positions = mx.arange(past - tail_length, past, dtype=mx.int32)
+                tail = pool.raw_keys.read(raw_table, tail_positions).astype(
+                    raw_keys.dtype
+                )
+                keys_for_compression = mx.concatenate([tail, raw_keys], axis=0)
+            stop = complete * ratio
+            grouped = keys_for_compression[:stop].reshape(
+                complete, ratio, indexer.head_dim
+            )
             mean = mx.mean(grouped.astype(mx.float32), axis=1).astype(raw_keys.dtype)
             normalized = indexer.k_layernorm(mean)
             starts = _positions(first, first + complete) * ratio
             rotated = indexer._apply_rope(normalized[None, None], starts)[0, 0]
             pool.compressed_keys.write(compressed_table, first, rotated)
-        pool.raw_keys.write(raw_table, 0, raw_keys[stop:])
+            if tail_length:
+                # A long prefill can overwrite the raw ring while the
+                # compressed-key write still needs its old open group.
+                raw_keys = mx.depends(raw_keys, [rotated])
+        # A partial accept can move the next offset back into a group this
+        # forward just completed. Preserve its raw rows until then.
+        pool.raw_keys.write(raw_table, past, raw_keys)
         return query
 
 
