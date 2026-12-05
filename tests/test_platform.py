@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for Metal platform."""
 
+import builtins
 import importlib
 import json
 import os
 import platform
 import re
+import subprocess
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -14,8 +17,11 @@ import torch
 from vllm.config import (
     AuxOutputConfig,
     CacheConfig,
+    LoadConfig,
+    OffloadConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
     WatermarkConfig,
 )
@@ -111,6 +117,11 @@ class _PluginNgramSpeculatorConfig(NgramSpeculatorConfig):
     """A plugin speculator that builds on vLLM's ngram setup."""
 
     speculator_class = "vllm.v1.worker.gpu.spec_decode.speculator.BaseSpeculator"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fast_synch_default(monkeypatch):
+    monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
 
 
 class TestMetalPlatform:
@@ -633,9 +644,7 @@ class TestMetalPlatform:
             ),
             model_config=None,
         )
-        with pytest.raises(
-            NotImplementedError, match="alone or combined with pipeline"
-        ):
+        with pytest.raises(NotImplementedError, match="PP=DP=PCP=DCP=1"):
             MetalPlatform.check_and_update_config(vllm_config)
 
     def test_check_and_update_config_validates_the_environment_first(
@@ -951,22 +960,331 @@ class TestMetalPlatform:
         ):
             MetalPlatform.check_and_update_config(vllm_config)
 
-    def test_check_and_update_config_rejects_tensor_parallel(self) -> None:
-        """Tensor parallelism is unsupported on Metal yet; reject it at config time."""
+    @pytest.mark.parametrize(
+        "executor, message",
+        [
+            ("uni", "single process"),
+            ("mp", "multi-node mp serving has not been verified"),
+            (None, "requires 'mp' or 'ray'"),
+        ],
+    )
+    def test_check_and_update_config_rejects_unverified_tp_executor(
+        self, executor, message
+    ) -> None:
+        """Serving TP requires an explicitly selected, qualified executor path."""
         vllm_config = self._platform_config(
             speculative_config=None,
             cache_config=SimpleNamespace(kv_cache_dtype_skip_layers=[]),
             parallel_config=SimpleNamespace(
                 worker_cls="auto",
-                distributed_executor_backend="uni",
+                distributed_executor_backend=executor,
                 pipeline_parallel_size=1,
                 tensor_parallel_size=2,
+                world_size=2,
                 disable_custom_all_reduce=False,
             ),
             model_config=None,
         )
-        with pytest.raises(NotImplementedError, match="tensor parallelism"):
+        with pytest.raises(NotImplementedError, match=message):
             MetalPlatform.check_and_update_config(vllm_config)
+
+    def _tp_config(self):
+        config = self._dp_vllm_config(
+            parallel={
+                "tensor_parallel_size": 2,
+                "data_parallel_size": 1,
+                "world_size": 2,
+                "distributed_executor_backend": "ray",
+            },
+            model={
+                "hf_config": SimpleNamespace(model_type="qwen3_5"),
+                "runner_type": "generate",
+                "quantization": None,
+            },
+        )
+        config.load_config = LoadConfig()
+        config.offload_config = OffloadConfig()
+        return config
+
+    def _stub_tp_ray(self, monkeypatch):
+        # Do not initialize a Ray job in platform admission tests.
+        runtime_env = ModuleType("ray.runtime_env")
+        runtime_env.RuntimeEnv = dict
+        monkeypatch.setitem(sys.modules, "ray.runtime_env", runtime_env)
+        monkeypatch.delenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", raising=False)
+
+    def test_ray_tp_config_selects_worker_cleanup_and_process_grace(self, monkeypatch):
+        pytest.importorskip("ray")
+        from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+        from vllm.v1.executor.abstract import Executor
+
+        from vllm_metal.distributed.ray_executor import MetalTPRayExecutor
+
+        self._patch_stt_resolution(monkeypatch, False)
+        self._stub_tp_ray(monkeypatch)
+        config = self._tp_config()
+
+        MetalPlatform.check_and_update_config(config)
+        MetalPlatform.check_and_update_config(config)
+
+        assert config.parallel_config.worker_cls == "vllm_metal.v1.worker.MetalWorker"
+        assert Executor.get_class(config) is MetalTPRayExecutor
+        assert get_engine_process_shutdown_timeout(0, 0) == 20
+
+    @pytest.mark.parametrize(
+        "tp_size, driver_value, actor_value, expected",
+        [
+            (2, None, None, "1"),
+            (2, "0", None, "0"),
+            (2, None, "0", "0"),
+            (1, None, None, None),
+        ],
+    )
+    def test_fast_synch_reaches_ray_before_actor_imports(
+        self, monkeypatch, caplog, tp_size, driver_value, actor_value, expected
+    ):
+        pytest.importorskip("ray")
+        self._patch_stt_resolution(monkeypatch, False)
+        self._stub_tp_ray(monkeypatch)
+        imported: list[str] = []
+        real_import = builtins.__import__
+
+        def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            imported.append(name)
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr("builtins.__import__", tracking_import)
+        if driver_value is not None:
+            monkeypatch.setenv("MLX_METAL_FAST_SYNCH", driver_value)
+        config = self._tp_config()
+        config.parallel_config.tensor_parallel_size = tp_size
+        config.parallel_config.world_size = tp_size
+        user_env = {"EXISTING_SETTING": "keep"}
+        if actor_value is not None:
+            user_env["MLX_METAL_FAST_SYNCH"] = actor_value
+        original_env = user_env.copy()
+        config.parallel_config.ray_runtime_env = {
+            "env_vars": user_env,
+            "working_dir": "/worker-code",
+        }
+
+        MetalPlatform.check_and_update_config(config)
+
+        runtime_env = config.parallel_config.ray_runtime_env
+        assert runtime_env["env_vars"].get("MLX_METAL_FAST_SYNCH") == expected
+        assert runtime_env["env_vars"]["EXISTING_SETTING"] == "keep"
+        assert runtime_env["working_dir"] == "/worker-code"
+        assert (
+            runtime_env["worker_process_setup_hook"]
+            == MetalPlatform._RAY_WORKER_SETUP_HOOK
+        )
+        assert user_env == original_env
+        assert os.environ.get("MLX_METAL_FAST_SYNCH") == (
+            driver_value or "1" if tp_size > 1 else None
+        )
+        assert "mlx.core" not in imported
+        if "mlx.core" not in sys.modules:
+            assert "already imported" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "family, affine, async_scheduling",
+        [
+            ("qwen3", False, False),
+            ("qwen3_5", False, False),
+            ("qwen3_5", True, None),
+            ("qwen3_5_moe", False, False),
+        ],
+    )
+    def test_admits_qwen_tp_text_serving(
+        self, monkeypatch, family, affine, async_scheduling
+    ):
+        pytest.importorskip("ray")
+        self._patch_stt_resolution(monkeypatch, False)
+        self._stub_tp_ray(monkeypatch)
+        config = self._tp_config()
+        config.scheduler_config.async_scheduling = async_scheduling
+        config.model_config.hf_config.model_type = family
+        if affine:
+            config.model_config.hf_config.quantization = {
+                "bits": 4,
+                "group_size": 64,
+                "mode": "affine",
+            }
+            # HF Qwen multimodal configs are allowed only after normalization
+            # removes the encoder path, as --language-model-only requests.
+            config.model_config.multimodal_config = MultiModalConfig(
+                language_model_only=True
+            )
+        MetalPlatform.check_and_update_config(config)
+        assert config.scheduler_config.async_scheduling is False
+        assert config.model_config.multimodal_config is None
+        assert config.parallel_config.worker_cls == "vllm_metal.v1.worker.MetalWorker"
+        assert config.parallel_config.ray_runtime_env["worker_process_setup_hook"]
+
+    def test_tp_admission_does_not_import_mlx_core_in_fresh_process(self) -> None:
+        """Config-only mixed-quant checks must not load mlx.core before FAST_SYNCH."""
+        repo = Path(__file__).resolve().parents[1]
+        script = r"""
+import os
+import sys
+from types import SimpleNamespace as S
+
+os.environ.pop("MLX_METAL_FAST_SYNCH", None)
+from vllm_metal.platform import MetalPlatform
+assert "mlx.core" not in sys.modules
+config = S(
+    parallel_config=S(tensor_parallel_size=2, pipeline_parallel_size=1,
+        data_parallel_size=1, prefill_context_parallel_size=1,
+        decode_context_parallel_size=1, world_size=2,
+        distributed_executor_backend="ray", enable_batch_sharded_sampling=False,
+        enable_expert_parallel=False),
+    additional_config={}, scheduler_config=S(async_scheduling=False),
+    model_config=S(hf_config=S(model_type="qwen3_5", quantization={
+        "mode": "affine", "lm_head": {"mode": "mxfp4"}}),
+        runner_type="generate", enable_sleep_mode=False, quantization=None),
+    speculative_config=None, lora_config=None, kv_transfer_config=None,
+    cache_config=S(kv_offloading_size=None),
+    offload_config=S(uva=S(cpu_offload_gb=0), prefetch=S(offload_group_size=0)),
+    load_config=S(load_format="auto"),
+)
+try:
+    MetalPlatform._check_tensor_parallel_config(config, "mlx")
+except NotImplementedError as exc:
+    assert "lm_head" in str(exc)
+else:
+    raise SystemExit("expected nested mxfp4 lm_head rejection")
+assert "mlx.core" not in sys.modules
+assert os.environ.get("MLX_METAL_FAST_SYNCH") is None
+print("admission_without_mlx_core")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(repo) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+                "HF_HUB_OFFLINE": "1",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "admission_without_mlx_core" in result.stdout
+        assert "mlx.core" not in result.stdout
+
+    @pytest.mark.parametrize(
+        "field, value, message",
+        [
+            ("parallel_config.tensor_parallel_size", 4, "supports TP=2"),
+            ("parallel_config.pipeline_parallel_size", 2, "PP=DP=PCP=DCP=1"),
+            ("parallel_config.data_parallel_size", 2, "PP=DP=PCP=DCP=1"),
+            ("parallel_config.decode_context_parallel_size", 2, "PP=DP=PCP=DCP=1"),
+            ("parallel_config.enable_batch_sharded_sampling", True, "batch-sharded"),
+            ("parallel_config.enable_expert_parallel", True, "expert parallelism"),
+            ("scheduler_config.async_scheduling", True, "synchronous scheduling"),
+            (
+                "speculative_config",
+                SpeculativeConfig(method="ngram", num_speculative_tokens=1),
+                "speculative decoding",
+            ),
+            ("model_config.enable_sleep_mode", True, "sleep mode"),
+            ("lora_config", object(), "LoRA"),
+            ("model_config.quantization", "gguf", "GGUF, AWQ"),
+            ("model_config.quantization", "auto_awq", "GGUF, AWQ"),
+            ("load_config.load_format", "gguf", "safetensors"),
+            ("model_config.hf_config.quantization", {"mode": "mxfp4"}, "affine"),
+            (
+                "model_config.hf_config.quantization",
+                {
+                    "mode": "affine",
+                    "bits": 4,
+                    "group_size": 64,
+                    "lm_head": {"mode": "mxfp4", "bits": 4, "group_size": 32},
+                },
+                "lm_head",
+            ),
+            ("kv_transfer_config", object(), "KV connectors"),
+            ("cache_config.kv_offloading_size", 1, "KV offload"),
+            ("offload_config.uva.cpu_offload_gb", 1, "weight offload"),
+            ("model_config.runner_type", "pooling", "text generation only"),
+            ("model_config.multimodal_config", MultiModalConfig(), "multimodal inputs"),
+            ("model_config.hf_config.model_type", "llama", "Qwen3 and Qwen3.5"),
+        ],
+    )
+    def test_rejects_unverified_tp_combinations(
+        self, monkeypatch, field, value, message
+    ):
+        self._stub_tp_ray(monkeypatch)
+        config = self._tp_config()
+        # Preserve an actual multimodal path for that rejection case.
+        monkeypatch.setattr(
+            DefaultModelAdapter, "normalize_model_config", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            DefaultModelAdapter, "multimodal_backbone_mode", lambda *a, **k: "native"
+        )
+        parent = config
+        *parts, attr = field.split(".")
+        for part in parts:
+            parent = getattr(parent, part)
+        setattr(parent, attr, value)
+        with pytest.raises(NotImplementedError, match=message):
+            MetalPlatform.check_and_update_config(config)
+
+    def test_rejects_qwen35_tp_on_mps_before_worker_setup(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        with pytest.raises(NotImplementedError, match="Qwen3 BF16"):
+            MetalPlatform.check_and_update_config(self._tp_config())
+
+    def _mps_tp_config(self):
+        config = self._tp_config()
+        config.model_config.hf_config.model_type = "qwen3"
+        config.model_config.dtype = torch.bfloat16
+        config.additional_config = {
+            "tensor_parallel": {
+                "backend": "jaccl",
+                "jaccl_devices": {
+                    "10.0.0.1": {"10.0.0.2": "rdma_en6"},
+                    "10.0.0.2": {"10.0.0.1": "rdma_en6"},
+                },
+            }
+        }
+        return config
+
+    def test_mps_tp_admission_keeps_the_mlx_contract_separate(self):
+        config = self._mps_tp_config()
+        MetalPlatform._check_tensor_parallel_config(config, "mps")
+        config.model_config.dtype = torch.float16
+        with pytest.raises(NotImplementedError, match="Qwen3 BF16"):
+            MetalPlatform._check_tensor_parallel_config(config, "mps")
+        MetalPlatform._check_tensor_parallel_config(config, "mlx")
+
+    def test_mps_tp_admission_rejects_explicitly_requested_batch_sharded_sampling(
+        self,
+    ):
+        config = self._mps_tp_config()
+        config.parallel_config.enable_batch_sharded_sampling = True
+        with pytest.raises(NotImplementedError, match="batch-sharded"):
+            MetalPlatform._check_tensor_parallel_config(config, "mps")
+        # The default and an explicit opt-out stay admitted before loading.
+        config.parallel_config.enable_batch_sharded_sampling = None
+        MetalPlatform._check_tensor_parallel_config(config, "mps")
+        config.parallel_config.enable_batch_sharded_sampling = False
+        MetalPlatform._check_tensor_parallel_config(config, "mps")
+
+    def test_mps_defaults_fast_synch_before_worker_configuration(self, monkeypatch):
+        pytest.importorskip("ray")
+        self._stub_tp_ray(monkeypatch)
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+        worker = ModuleType("vllm_metal.pytorch_backend.worker")
+
+        def configure_mps(config, *, omni=False):
+            assert os.environ.get("MLX_METAL_FAST_SYNCH") == "1"
+
+        worker.configure_mps = configure_mps
+        monkeypatch.setitem(sys.modules, worker.__name__, worker)
+        MetalPlatform.check_and_update_config(self._mps_tp_config())
 
     def test_device_communicator_selection_preserves_mlx(self, monkeypatch):
         monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
@@ -1030,10 +1348,11 @@ class TestMetalPlatform:
             "disable_cascade_attn": False,
             "tokenizer": None,
             "max_model_len": 32768,
-            "hf_config": SimpleNamespace(model_type="qwen3"),
+            "hf_config": SimpleNamespace(model_type="qwen3", architectures=[]),
             "is_hybrid": False,
             "dtype": torch.float16,
             "enable_sleep_mode": False,
+            "quantization": None,
         }
         model_fields.update(model or {})
         return self._platform_config(
@@ -1599,28 +1918,33 @@ class TestMetalPlatform:
 
         assert before == after
 
-    def test_is_available_propagates_unexpected_mlx_errors(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Unexpected MLX errors should surface instead of looking unavailable."""
+    def test_is_available_rejects_cpu_only_mlx(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr("vllm_metal.platform.py_platform.machine", lambda: "arm64")
         monkeypatch.setattr("vllm_metal.platform.py_platform.system", lambda: "Darwin")
+        mx = pytest.importorskip("mlx.core")
+        monkeypatch.setattr(mx.metal, "is_available", lambda: False)
 
-        mlx_module = ModuleType("mlx")
-        mlx_core = ModuleType("mlx.core")
+        assert MetalPlatform.is_available() is False
 
-        class _BrokenMetal:
-            @staticmethod
-            def is_available() -> bool:
-                raise ValueError("unexpected mlx regression")
+    def test_is_available_false_when_parent_mlx_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A missing MLX package leaves the plugin unavailable."""
+        monkeypatch.setattr("vllm_metal.platform.py_platform.machine", lambda: "arm64")
+        monkeypatch.setattr("vllm_metal.platform.py_platform.system", lambda: "Darwin")
+        monkeypatch.delitem(sys.modules, "mlx", raising=False)
+        monkeypatch.delitem(sys.modules, "mlx.core", raising=False)
+        real_import = builtins.__import__
 
-        mlx_core.metal = _BrokenMetal()
-        mlx_module.core = mlx_core
-        monkeypatch.setitem(sys.modules, "mlx", mlx_module)
-        monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
+        def blocked(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "mlx" or name.startswith("mlx."):
+                raise ModuleNotFoundError(f"No module named {name!r}")
+            return real_import(name, globals, locals, fromlist, level)
 
-        with pytest.raises(ValueError, match="unexpected mlx regression"):
-            MetalPlatform.is_available()
+        monkeypatch.setattr("builtins.__import__", blocked)
+
+        assert MetalPlatform.is_available() is False
+        assert "mlx.core" not in sys.modules
 
     def test_torch_device(self) -> None:
         """Test PyTorch device retrieval."""

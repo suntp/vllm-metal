@@ -4,7 +4,7 @@
 import logging
 import os
 import platform as py_platform
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import psutil
 import torch
@@ -16,6 +16,7 @@ from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_Q4,
     QWEN_MTP_DRAFTER_KEY,
     get_config,
+    non_affine_quantization_paths,
 )
 
 if TYPE_CHECKING:
@@ -661,6 +662,15 @@ class MetalPlatform(Platform):
                 "method such as ngram or draft_model."
             )
 
+        use_tp = parallel_config.tensor_parallel_size > 1
+        fast_synch = None
+        if use_tp:
+            cls._check_tensor_parallel_config(vllm_config, backend)
+            # The frontend's Metal availability probe does not create fences.
+            # Ray applies the mode to fresh workers before they import MLX.
+            fast_synch = envs.configure_mlx_fast_synch(
+                parallel_config.tensor_parallel_size, warn_if_imported=False
+            )
         if model_config is not None and model_config.enable_sleep_mode:
             cls._check_sleep_mode_config(vllm_config, backend)
         if config.moe_expert_cache_bytes:
@@ -706,7 +716,7 @@ class MetalPlatform(Platform):
                 "place per-stage workers. Re-run with "
                 "--distributed-executor-backend mp (single node) or ray."
             )
-        elif parallel_config.distributed_executor_backend == "ray":
+        elif parallel_config.distributed_executor_backend == "ray" or use_tp:
             # Apple GPUs are not a Ray accelerator family, so the Ray worker
             # actor's get_node_and_physical_gpu_ids would KeyError on
             # get_accelerator_ids()[ray_device_key].  Install our override (see
@@ -716,9 +726,20 @@ class MetalPlatform(Platform):
             # loud rather than warn-and-continue: the user asked for Ray.
             from ray.runtime_env import RuntimeEnv
 
-            parallel_config.ray_runtime_env = RuntimeEnv(
-                **cls._ray_runtime_env_with_metal_hook(parallel_config.ray_runtime_env)
+            runtime_env = cls._ray_runtime_env_with_metal_hook(
+                parallel_config.ray_runtime_env
             )
+            if fast_synch is not None:
+                # Ray V2 copies driver envs in initialize_worker, after actor
+                # imports. runtime_env applies before imports/device creation.
+                # Worker imports allocate MLX arrays (e.g. TurboQuant tables),
+                # which can create the Metal allocator before __init__.
+                # Copy the nested dict and preserve explicit actor overrides.
+                runtime_env["env_vars"] = dict(
+                    cast(dict[str, str], runtime_env.get("env_vars", {}))
+                )
+                runtime_env["env_vars"].setdefault("MLX_METAL_FAST_SYNCH", fast_synch)
+            parallel_config.ray_runtime_env = RuntimeEnv(**runtime_env)
 
         # Disable features not supported on Metal
         parallel_config.disable_custom_all_reduce = True
@@ -880,25 +901,9 @@ class MetalPlatform(Platform):
                     f"{max_port}"
                 )
 
-        # Tensor parallelism is not supported on Metal/MLX yet: a single Apple
-        # GPU per node cannot shard a TP>1 model, and there is no cross-device
-        # collective wired in (mx.distributed). Only TP=1 is validated. Reject
-        # at config time rather than hang on Ray placement-group creation (one
-        # "mlx" resource per node) or silently misbehave. This is executor-
-        # agnostic: uni/mp are equally unable to run TP>1 on one device. This
-        # guard also rejects PP+TP — which must STAY rejected when TP support
-        # lands: PipelineGroup relies on global_rank == pipeline stage index,
-        # which only holds while world_size = PP * TP has TP == 1.
-        if parallel_config.tensor_parallel_size > 1:
-            raise NotImplementedError(
-                "Metal/MLX does not support tensor parallelism yet "
-                "(tensor_parallel_size > 1), alone or combined with pipeline "
-                "parallelism; only TP=1 is validated."
-            )
-
         # Data parallelism (dense models, one full replica per Mac via the Ray DP
         # backend). DP replicas are independent engines, not part of a single
-        # engine's world_size, so the tensor-parallel guard above does not cover
+        # engine's world_size, so the tensor-parallel checks above do not cover
         # them. Dense DP needs NO cross-device collective: upstream runs each
         # replica as an independent
         # EngineCoreActor (data_parallel_size reset to 1, no dp_group — see
@@ -1094,6 +1099,15 @@ class MetalPlatform(Platform):
                 if mode == "text_sidecar":
                     _apply_vision_sidecar_scheduler_policy(vllm_config, model_config)
 
+            if (
+                parallel_config.tensor_parallel_size > 1
+                and model_config.multimodal_config is not None
+            ):
+                raise NotImplementedError(
+                    "Metal TP does not support multimodal inputs; use "
+                    "--language-model-only to serve the Qwen3.5 text backbone."
+                )
+
             # DP + multimodal: the multimodal tensor-IPC queue only supports DP=1
             # (vllm/v1/engine/utils.py). Checked AFTER normalize_model_config so a
             # model served on the text-only backbone (multimodal_config cleared by
@@ -1161,6 +1175,15 @@ class MetalPlatform(Platform):
         if parallel_config.data_parallel_size > 1:
             cls._register_dp_ray_worker_setup_hook(parallel_config.ray_runtime_env)
 
+        if use_tp:
+            from vllm_metal.distributed.ray_executor import (
+                MetalTPRayExecutor,
+                configure_tp_ray_shutdown_grace,
+            )
+
+            configure_tp_ray_shutdown_grace()
+            parallel_config.distributed_executor_backend = MetalTPRayExecutor
+
         # Last, after every fail-fast: default the MLX command-buffer memory
         # limit where the memory trade is safe (policy on the class constants
         # above; spawned engine workers inherit the environment).
@@ -1173,6 +1196,97 @@ class MetalPlatform(Platform):
             f"Metal memory: {total_mem / 1e9:.1f}GB total, "
             f"{available_mem / 1e9:.1f}GB available"
         )
+
+    @classmethod
+    def _check_tensor_parallel_config(
+        cls, vllm_config: "VllmConfig", backend: str
+    ) -> None:
+        """Admit qualified synchronous models before either backend starts workers."""
+        from vllm_metal.distributed.tensor_parallel import (
+            tensor_parallel_options,
+            validate_tensor_parallel_config,
+        )
+
+        parallel = vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 2:
+            raise NotImplementedError("Metal TP serving currently supports TP=2")
+        validate_tensor_parallel_config(parallel)
+        if backend not in ("mlx", "mps"):
+            raise NotImplementedError("Metal TP requires the MLX or MPS backend")
+        executor = parallel.distributed_executor_backend
+        if executor == "mp":
+            raise NotImplementedError(
+                "Metal TP serving requires --distributed-executor-backend ray; "
+                "multi-node mp serving has not been verified."
+            )
+        if isinstance(executor, type):
+            from vllm_metal.distributed.ray_executor import MetalTPRayExecutor
+
+            if executor is not MetalTPRayExecutor:
+                raise NotImplementedError("Metal TP requires the Metal TP Ray executor")
+        tensor_parallel_options(vllm_config.additional_config)
+        if parallel.enable_expert_parallel:
+            raise NotImplementedError("Metal TP does not support expert parallelism")
+        if vllm_config.scheduler_config.async_scheduling:
+            raise NotImplementedError(
+                "Metal TP requires synchronous scheduling; use --no-async-scheduling."
+            )
+        vllm_config.scheduler_config.async_scheduling = False
+        model = vllm_config.model_config
+        if backend == "mlx":
+            from vllm_metal.distributed.models import (
+                validate_tensor_parallel_model_type,
+            )
+
+            if parallel.enable_batch_sharded_sampling:
+                raise NotImplementedError(
+                    "MLX TP does not support batch-sharded sampling"
+                )
+            validate_tensor_parallel_model_type(
+                getattr(getattr(model, "hf_config", None), "model_type", None)
+            )
+        else:
+            from vllm_metal.pytorch_backend.distributed import (
+                validate_mps_tensor_parallel_config,
+            )
+
+            validate_mps_tensor_parallel_config(vllm_config)
+        if model.runner_type != "generate":
+            raise NotImplementedError("Metal TP supports text generation only")
+        unsupported = []
+        if vllm_config.speculative_config is not None:
+            unsupported.append("speculative decoding")
+        if model.enable_sleep_mode:
+            unsupported.append("sleep mode")
+        if vllm_config.lora_config is not None:
+            unsupported.append("LoRA")
+        if vllm_config.kv_transfer_config is not None:
+            unsupported.append("KV connectors")
+        if vllm_config.cache_config.kv_offloading_size is not None:
+            unsupported.append("KV offload")
+        offload = vllm_config.offload_config
+        if (
+            get_config().moe_expert_cache_bytes
+            or offload.uva.cpu_offload_gb
+            or offload.prefetch.offload_group_size
+        ):
+            unsupported.append("weight offload")
+        if unsupported:
+            raise NotImplementedError(
+                "Metal TP does not support " + ", ".join(unsupported)
+            )
+        load_format = vllm_config.load_config.load_format
+        quant = getattr(model.hf_config, "quantization", None) or {}
+        if model.quantization is not None or load_format not in ("auto", "safetensors"):
+            raise NotImplementedError(
+                "Metal TP requires MLX safetensors (dense or affine quantized); "
+                "GGUF, AWQ and other quantization/load formats are unsupported."
+            )
+        if isinstance(quant, dict) and (paths := non_affine_quantization_paths(quant)):
+            raise NotImplementedError(
+                "Metal TP requires affine quantized MLX safetensors; "
+                "unsupported modes at " + ", ".join(paths)
+            )
 
     @classmethod
     def _check_moe_expert_offload_config(
