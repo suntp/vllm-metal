@@ -3,9 +3,9 @@
 MLX enables grouped NAX prefill by default. Set `VLLM_METAL_NAX_GQA_PREFILL=0`
 and restart workers to disable it.
 
-Grouped kernels support a single causal BF16 sequence with query/key and value
-head dimensions of 256. The width counts query heads sharing one KV head per
-threadgroup.
+Unpartitioned grouped prefill supports a single causal BF16 sequence with
+query/key and value head dimensions of 256. The width counts query heads
+sharing one KV head per threadgroup.
 
 | Query heads per KV head | Kernel page size | Grouped widths |
 | --- | --- | --- |
@@ -19,9 +19,21 @@ grouped KV scan against this margin. If it qualifies, h2 wins when it reaches
 the scan-time floor. Otherwise the selector compares the throughput costs of
 half and full width, keeping half width on a tie.
 
-Larger physical pages must be multiples of the kernel page size. Mixed batches,
-nonzero query-block offsets, sliding windows, softcap, sinks, and unsupported
-geometries follow their existing paths. An unknown GPU core count or an
-insufficient pipeline thread limit selects ordinary NAX. A loose KV length
-bound in a direct native call can change the width estimate. The shader uses
-the actual sequence length.
+Larger physical pages must be multiples of the kernel page size. Sliding
+windows, softcap, sinks, and unsupported geometries use the existing fallback.
+An unknown GPU core count or an insufficient pipeline thread limit selects
+ordinary NAX.
+
+## KV partitioning for short continuations
+
+Eligible GQA4 continuations can distribute a long KV scan across threadgroups.
+The policy requires at least 4,096 cached tokens per prefill sequence, at most
+256 new prefill rows in the batch, and a context bound of at most 131,072. A
+mixed batch can use it after the existing dispatcher separates ordinary decode
+rows and when the longest context belongs to a prefill sequence.
+
+The selector compares the incumbent with up to eight tile-aligned partitions.
+It takes the smallest count within 85% of the best predicted throughput and
+admits at most 16 MiB of partition scratch per attention call. The one-partition
+choice runs the incumbent. The producer writes partial outputs and softmax
+statistics for the reducer. Cold prefill stays on the existing prefill route.

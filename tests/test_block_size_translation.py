@@ -310,6 +310,15 @@ def nax_policy_binary(tmp_path_factory):
 #include <iostream>
 int main(int argc, char** argv) {
   using namespace vllm_metal::kernels;
+  if (argc > 1 && std::string(argv[1]) == "kv-splits") {
+    int q, total, sequences, heads, width, ordinary, cores, tiles, cap;
+    std::string architecture;
+    while (std::cin >> q >> total >> sequences >> heads >> width
+                    >> ordinary >> cores >> architecture >> tiles >> cap)
+      std::cout << nax_kv_splits(q, total, sequences, heads, width,
+                                 ordinary, cores, architecture, tiles, cap) << '\n';
+    return 0;
+  }
   if (argc > 1 && std::string(argv[1]) == "work") {
     int q, prefix, heads, bq, split;
     std::cout << std::setprecision(17);
@@ -359,6 +368,35 @@ def _nax_work_loop(q, prefix, heads, bq, split):
         guarded += tiles if valid < bq or not split else int(tiles * 32 > prefix + q)
     lanes = heads * (bq // 16)
     return lanes * visits, lanes * guarded, blocks
+
+
+def test_nax_kv_splits_respect_cap_and_keep_the_smallest_efficient_count(
+    nax_policy_binary,
+):
+    short = (16, 16, 1, 8, 2, 0, 40, "applegpu_g17s", 1021)
+    cases = [(*short, cap) for cap in (1, 2, 3, 4, 8)]
+    cases += [(32768, 32768, 1, 8, 4, 0, 40, "applegpu_g17s", 1024, 8)]
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input="".join(" ".join(map(str, case)) + "\n" for case in cases),
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert list(map(int, result.stdout.split())) == [1, 2, 3, 4, 7, 1]
+
+
+@pytest.mark.parametrize(("tier", "expected"), [("g", 5), ("p", 5), ("s", 7), ("d", 7)])
+def test_nax_kv_splits_use_mlx_architecture_target(nax_policy_binary, tier, expected):
+    # Hold the core count fixed to isolate the producer budget from reduction cost.
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input=f"128 128 1 8 2 0 40 applegpu_g17{tier} 1024 8\n",
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert int(result.stdout) == expected
 
 
 def test_nax_work_counts_match_independent_causal_loop(nax_policy_binary):
