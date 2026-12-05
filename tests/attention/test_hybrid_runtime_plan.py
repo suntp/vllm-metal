@@ -33,6 +33,7 @@ from tests.stub_runner import (
     make_bailing_hybrid_plan,
     make_gdn_hybrid_plan,
     make_nemotron_hybrid_plan,
+    make_stub_runner,
 )
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.impls.kda import KDAPagedAttentionWrapper
@@ -74,6 +75,48 @@ GDN_ARGS = {
     "linear_value_head_dim": 16,
     "linear_conv_kernel_dim": 3,
 }
+
+
+def test_qwen4_declares_ple_state_alongside_gdn() -> None:
+    args = GDN_ARGS | {
+        "model_type": "qwen4_moe",
+        # The declared QSA position can differ from full_attention_interval.
+        "layer_types": [
+            "linear_attention",
+            "qwen_sparse_attention",
+            "linear_attention",
+        ],
+        "ple_layer_ids": [3],
+        "hidden_size": 32,
+        "hc_count": 4,
+        "ngram_size": 3,
+        "ple_conv_kernel_size": 4,
+    }
+    plan = build_hybrid_runtime_plan(args, 3, STATE_DTYPES)
+    runner = make_stub_runner(
+        is_hybrid=True,
+        hybrid_runtime_plan=plan,
+        model_args=args,
+        num_layers=3,
+        head_dim=32,
+        num_kv_heads=1,
+        kv_cache_dtype=mx.float16,
+    )
+
+    specs = runner.get_kv_cache_spec()
+
+    assert set(specs) == {
+        "layers.0.linear_attn",
+        "layers.1.self_attn",
+        "layers.2.linear_attn",
+        "layers.2.ple",
+    }
+    assert specs["layers.2.ple"].mamba_type == MambaAttentionBackendEnum.SHORT_CONV
+    assert specs["layers.2.ple"].shapes == ((9, 128),)
+    assert specs["layers.2.ple"].dtypes == (torch.float16,)
+    assert (
+        specs["layers.2.linear_attn"].mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+    )
 
 
 class _FakeSDPA(nn.Module):

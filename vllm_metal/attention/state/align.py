@@ -29,6 +29,7 @@ machinery drained.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -48,8 +49,9 @@ class AlignStateManager:
         block_size: int,
         *,
         mamba_cache_mode: str = "align",
+        auxiliary_caches: tuple[PagedStateCache, ...] = (),
     ) -> None:
-        self._state_cache = state_cache
+        self._state_caches = (state_cache, *auxiliary_caches)
         self._block_size = block_size
         self._mamba_cache_mode = mamba_cache_mode
         self._needs_materialize = False
@@ -95,7 +97,7 @@ class AlignStateManager:
         # Align mode materializes prefix checkpoints. None mode keeps compact
         # decode updates until a slot is copied, reset, or the request is released.
         if self._mamba_cache_mode == "align":
-            self._state_cache.apply_pending_states()
+            self.apply_pending_states()
 
         group_mappings: list[list[int]] = []
         for group in range(num_groups):
@@ -129,9 +131,10 @@ class AlignStateManager:
                     copy_src.append(src)
                     copy_dst.append(dst)
 
-            layer_indices = self._state_cache.layers_for_group_ordinal(group)
-            self._state_cache.zero_slots(zero_ids, layer_indices)
-            self._state_cache.copy_slots(copy_src, copy_dst, layer_indices)
+            for cache in self._state_caches:
+                layer_indices = cache.layers_for_group_ordinal(group)
+                cache.zero_slots(zero_ids, layer_indices)
+                cache.copy_slots(copy_src, copy_dst, layer_indices)
             group_mappings.append(dst_ids)
 
         ctx.state_group_slot_mappings = tuple(group_mappings)
@@ -139,7 +142,12 @@ class AlignStateManager:
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         """Append authoritative state arrays that the forward mutates."""
-        outputs.extend(self._state_cache.updated_state_arrays())
+        for cache in self._state_caches:
+            outputs.extend(cache.updated_state_arrays())
+
+    def apply_pending_states(self, slot_ids: Sequence[int] | None = None) -> None:
+        for cache in self._state_caches:
+            cache.apply_pending_states(slot_ids)
 
     def release_requests(self, req_ids: set[str]) -> None:
         """Materialize deferred updates at a request lifecycle boundary."""
@@ -147,13 +155,16 @@ class AlignStateManager:
 
     def discard_pending_state(self) -> None:
         """Drop deferred updates whose state is being discarded."""
-        self._state_cache.discard_pending_states()
+        for cache in self._state_caches:
+            cache.discard_pending_states()
         self._needs_materialize = False
 
     def materialize_pending_state(self) -> None:
         """Force stable state arrays out of the lazy graph between steps."""
         if not self._needs_materialize:
             return
-        self._state_cache.apply_pending_states()
-        mx.eval(*self._state_cache.updated_state_arrays())
+        self.apply_pending_states()
+        outputs: list[mx.array] = []
+        self.extend_forward_eval_outputs(outputs)
+        mx.eval(*outputs)
         self._needs_materialize = False

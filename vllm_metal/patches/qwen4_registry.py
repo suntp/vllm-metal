@@ -11,13 +11,11 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
 
 if TYPE_CHECKING:
+    import torch
     from vllm.config import ModelConfig, VllmConfig
 
 QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
-_PAGED_INFERENCE_REQUIRED = (
-    "Qwen4 MoE serving on Metal requires scheduler-backed GDN and PLE state "
-    "and paged QSA."
-)
+_PAGED_INFERENCE_REQUIRED = "Qwen4 MoE serving on Metal requires paged QSA."
 
 
 def is_qwen4_moe(config: object) -> bool:
@@ -39,6 +37,21 @@ class Qwen4MoeForConditionalGeneration(VllmModelForTextGeneration, nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         raise NotImplementedError(_PAGED_INFERENCE_REQUIRED)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[torch.dtype, ...]:
+        from vllm.model_executor.layers.mamba.mamba_utils import (
+            MambaStateDtypeCalculator,
+        )
+
+        cache_config = vllm_config.cache_config
+        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            vllm_config.model_config.dtype,
+            cache_config.mamba_cache_dtype,
+            cache_config.mamba_ssm_cache_dtype,
+        )
 
 
 class Qwen4MoeModelConfig(VerifyAndUpdateConfig):

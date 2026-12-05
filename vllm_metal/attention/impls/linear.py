@@ -250,8 +250,12 @@ class GDNPagedAttentionWrapper(nn.Module):
             mixed_qkv = inner.in_proj_qkv(x)  # [1, total_tokens, conv_dim]
             z = inner.in_proj_z(x)  # [1, total_tokens, Hv * Dv]
             z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
-            b = inner.in_proj_b(x)  # [1, total_tokens, Hv]
-            a = inner.in_proj_a(x)  # [1, total_tokens, Hk]
+            project_gates = getattr(inner, "_project_gates", None)
+            b, a = (
+                project_gates(x)
+                if project_gates is not None
+                else (inner.in_proj_b(x), inner.in_proj_a(x))
+            )
 
         return mixed_qkv, z, a, b
 
@@ -330,10 +334,14 @@ class GDNPagedAttentionWrapper(nn.Module):
                 strict=True,
             )
         ]
-        inv_scale = k.shape[-1] ** -0.5
-        rms_eps = 1e-6 * inv_scale**2
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, rms_eps)
-        k = inv_scale * mx.fast.rms_norm(k, None, rms_eps)
+        normalize_qk = getattr(inner, "_normalize_qk", None)
+        if normalize_qk is not None:
+            q, k = normalize_qk(q, k)
+        else:
+            inv_scale = k.shape[-1] ** -0.5
+            rms_eps = 1e-6 * inv_scale**2
+            q = (inv_scale**2) * mx.fast.rms_norm(q, None, rms_eps)
+            k = inv_scale * mx.fast.rms_norm(k, None, rms_eps)
         return q, k, v
 
     def _compute_gates(
