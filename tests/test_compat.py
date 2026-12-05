@@ -359,11 +359,11 @@ class TestModelMetadataCompat:
         }
         assert registered == _VLLM_LFM3
 
-    async def test_qwen4_uses_native_text_chat_and_requires_paged_runtime(
+    async def test_qwen4_uses_native_text_chat_and_per_request_state(
         self, registry, monkeypatch, tmp_path
     ) -> None:
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-        from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+        from vllm.config import CacheConfig, ModelConfig, ParallelConfig
         from vllm.model_executor.models import config as model_config_module
         from vllm.renderers.params import ChatParams
         from vllm.renderers.registry import RENDERER_REGISTRY
@@ -421,8 +421,11 @@ class TestModelMetadataCompat:
         _, async_prompt = await renderer.render_messages_async(messages, params)
         assert prompt == async_prompt == {"prompt_token_ids": [10, 20, 30]}
 
-        with pytest.raises(NotImplementedError, match="paged QSA"):
-            VllmConfig(model_config=config)
+        cache_config = CacheConfig(enable_prefix_caching=True)
+        model_config_module.MODELS_CONFIG_MAP[architecture].verify_and_update_config(
+            SimpleNamespace(cache_config=cache_config, speculative_config=None)
+        )
+        assert not cache_config.enable_prefix_caching
 
 
 def _write_nanbeige_config(path) -> None:

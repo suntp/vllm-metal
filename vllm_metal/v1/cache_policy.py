@@ -538,7 +538,11 @@ class ModelCachePolicy:
                         state_spec
                     )
                 elif hybrid_plan.layers.is_attention_layer(layer_idx):
-                    specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+                    name = f"layers.{layer_idx}.self_attn"
+                    spec = attention_spec(layer_idx)
+                    specs[name] = spec
+                    if hybrid_plan.qsa_indexer is not None:
+                        specs.update(hybrid_plan.qsa_indexer.cache_specs(name, spec))
             for component in hybrid_plan.auxiliary_states:
                 spec = self._state_layer_spec(component)
                 for layer_idx, name in zip(

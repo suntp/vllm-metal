@@ -7,15 +7,17 @@ from typing import TYPE_CHECKING
 
 from torch import nn
 from transformers import Qwen4ExpConfig
+from vllm.logger import init_logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
 
 if TYPE_CHECKING:
     import torch
     from vllm.config import ModelConfig, VllmConfig
+    from vllm.v1.kv_cache_interface import MambaSpec
 
 QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
-_PAGED_INFERENCE_REQUIRED = "Qwen4 MoE serving on Metal requires paged QSA."
+logger = init_logger(__name__)
 
 
 def is_qwen4_moe(config: object) -> bool:
@@ -36,7 +38,7 @@ class Qwen4MoeForConditionalGeneration(VllmModelForTextGeneration, nn.Module):
     has_inner_state = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        raise NotImplementedError(_PAGED_INFERENCE_REQUIRED)
+        raise NotImplementedError("The Metal Qwen4 MoE model is loaded by mlx-vlm.")
 
     @classmethod
     def get_mamba_state_dtype_from_config(
@@ -53,6 +55,27 @@ class Qwen4MoeForConditionalGeneration(VllmModelForTextGeneration, nn.Module):
             cache_config.mamba_ssm_cache_dtype,
         )
 
+    @classmethod
+    def get_mamba_specs_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[MambaSpec, ...]:
+        from vllm_metal.attention.runtime.families.qwen4 import build_qwen4_hybrid_plan
+
+        config = vllm_config.model_config.hf_text_config
+        plan = build_qwen4_hybrid_plan(
+            config.to_dict(),
+            config.num_hidden_layers,
+            cls.get_mamba_state_dtype_from_config(vllm_config),
+        )
+        return tuple(
+            component.state_cache_spec(
+                mamba_block_size=-1,
+                page_size_padded=None,
+                mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,
+            )
+            for component in plan.state_components
+        )
+
 
 class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -62,7 +85,13 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        raise NotImplementedError(_PAGED_INFERENCE_REQUIRED)
+        if vllm_config.speculative_config is not None:
+            raise NotImplementedError(
+                "Qwen4 MoE on Metal supports committed tokens only in its PLE and QSA caches."
+            )
+        if vllm_config.cache_config.enable_prefix_caching:
+            logger.info("Disabling prefix caching for Qwen4 MoE on Metal.")
+            vllm_config.cache_config.enable_prefix_caching = False
 
 
 def register_qwen4_moe() -> None:

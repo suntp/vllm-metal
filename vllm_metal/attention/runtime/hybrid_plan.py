@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
 
 import mlx.nn as nn
 import torch
@@ -18,6 +18,9 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
+
+if TYPE_CHECKING:
+    from vllm_metal.attention.caches.qsa import QSAIndexerConfig
 
 LayerRole: TypeAlias = Literal["attention", "state", "stateless"]
 
@@ -194,6 +197,7 @@ class HybridRuntimePlan(StateCachePlan):
     layers: HybridLayerPlan
     auxiliary_states: tuple[StateComponentPlan, ...] = ()
     ngram_context_len: int = 0
+    qsa_indexer: QSAIndexerConfig | None = None
 
     @property
     def state_components(self) -> tuple[StateComponentPlan, ...]:

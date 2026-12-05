@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen sparse attention over the scheduler's K/V and indexer pages."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAIndexer
+from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
+
+from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
+from vllm_metal.attention.context import PagedKVGroupContext, get_context
+
+
+def _positions(start: int, end: int) -> mx.array:
+    # Text uses the same positions for each MRoPE axis.
+    return mx.broadcast_to(
+        mx.arange(start, end, dtype=mx.int32)[None, None], (3, 1, end - start)
+    )
+
+
+class QSAPagedAttentionWrapper(nn.Module):
+    """Reuse the model projections with request-relative QSA page lookups."""
+
+    def __init__(
+        self, inner: Qwen4ExpAttention, layer_cache: QSAPagedLayerCache
+    ) -> None:
+        super().__init__()
+        if inner.rotary_emb.dim > inner.indexer.head_dim:
+            raise ValueError("QSA rotary dimensions must fit inside the indexer head")
+        object.__setattr__(self, "_inner", inner)
+        self.rebind_cache(layer_cache)
+
+    def rebind_cache(self, layer_cache: QSAPagedLayerCache) -> None:
+        object.__setattr__(self, "_layer_cache", layer_cache)
+
+    def __call__(
+        self,
+        x: mx.array,
+        mask: mx.array | str | None = None,
+        cache=None,
+        position_ids: mx.array | None = None,
+        position_embeddings: tuple[mx.array, mx.array] | None = None,
+    ) -> mx.array:
+        ctx = get_context()
+        if ctx is None:
+            return self._inner(x, mask, cache, position_ids, position_embeddings)
+        if ctx.kv_groups is None or ctx.cu_seqlens is None:
+            raise RuntimeError("Paged QSA requires grouped KV block tables")
+        return mx.concatenate(
+            [
+                self._forward_row(x[:, lo:hi], ctx.kv_groups, row, past)
+                for row, (lo, hi, past) in enumerate(
+                    zip(
+                        ctx.cu_seqlens[:-1],
+                        ctx.cu_seqlens[1:],
+                        ctx.offsets,
+                        strict=True,
+                    )
+                )
+            ],
+            axis=1,
+        )
+
+    def _forward_row(
+        self,
+        x: mx.array,
+        groups: tuple[PagedKVGroupContext, ...],
+        row: int,
+        past: int,
+    ) -> mx.array:
+        inner: Qwen4ExpAttention = self._inner
+        pool: QSAPagedLayerCache = self._layer_cache
+        kv_table = groups[pool.kv.group_index].block_tables[row]
+        raw_table = groups[pool.raw_keys.group_index].block_tables[row]
+        compressed_table = groups[pool.compressed_keys.group_index].block_tables[row]
+        length = x.shape[1]
+        end = past + length
+        positions = _positions(past, end)
+        index_query = self._update_indexer(x, past, raw_table, compressed_table)
+
+        q, k, v, gate, _ = inner._prepare_projected_qkv(
+            inner.q_proj(x),
+            inner.k_proj(x),
+            inner.v_proj(x),
+            None,
+            positions,
+            None,
+            None,
+        )
+        pool.kv.write(
+            kv_table, past, mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2)
+        )
+
+        indexer = inner.indexer
+        ratio = indexer.compress_ratio
+        complete = end // ratio
+        selection = None
+        if complete > indexer.block_topk:
+            keys = pool.compressed_keys.read_prefix(compressed_table, complete)
+            query_ends = mx.arange(past + 1, end + 1, dtype=mx.int32)[None]
+            selection = _select_blocks(
+                indexer, index_query, keys, positions, query_ends, key_len=end
+            )
+
+        if selection is not None and length == 1:
+            # Every block picked for the single query is valid. Read just those
+            # K/V rows and the causal tail of the unfinished compression group.
+            block_tokens = selection.selected_blocks.reshape(-1, 1) * ratio
+            picked = (block_tokens + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
+            tail = mx.arange(complete * ratio, end, dtype=mx.int32)
+            packed = pool.kv.read(kv_table, mx.concatenate([picked, tail]))
+        else:
+            packed = pool.kv.read_prefix(kv_table, end)
+
+        k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
+        if selection is None or length == 1:
+            output = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=inner.scale, mask="causal" if length > 1 else None
+            )
+        else:
+            output = dispatch_qsa_attention(
+                q,
+                k,
+                v,
+                selection.selected_blocks,
+                selection.query_ends,
+                cache=None,
+                scale=inner.scale,
+                block_size=ratio,
+                causal=True,
+                mask=None,
+                mask_factory=lambda: indexer.build_mask(selection),
+            )
+        output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
+        return inner.o_proj(output * mx.sigmoid(gate))
+
+    def _update_indexer(
+        self, x: mx.array, past: int, raw_table: list[int], compressed_table: list[int]
+    ) -> mx.array:
+        pool: QSAPagedLayerCache = self._layer_cache
+        indexer: Qwen4ExpQSAIndexer = self._inner.indexer
+        ratio = indexer.compress_ratio
+        projected = indexer.index_qk_proj(x).reshape(
+            x.shape[1], indexer.n_heads + 1, indexer.head_dim
+        )
+        query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
+        first = past // ratio
+        if tail_length := past % ratio:
+            tail = pool.raw_keys.read_prefix(raw_table, tail_length).astype(
+                raw_keys.dtype
+            )
+            raw_keys = mx.concatenate([tail, raw_keys], axis=0)
+
+        complete = raw_keys.shape[0] // ratio
+        stop = complete * ratio
+        if complete:
+            grouped = raw_keys[:stop].reshape(complete, ratio, indexer.head_dim)
+            mean = mx.mean(grouped.astype(mx.float32), axis=1).astype(raw_keys.dtype)
+            normalized = indexer.k_layernorm(mean)
+            starts = _positions(first, first + complete) * ratio
+            rotated = indexer._apply_rope(normalized[None, None], starts)[0, 0]
+            pool.compressed_keys.write(compressed_table, first, rotated)
+        pool.raw_keys.write(raw_table, 0, raw_keys[stop:])
+        return query
+
+
+def _select_blocks(
+    indexer: Qwen4ExpQSAIndexer,
+    query: mx.array,
+    keys: mx.array,
+    positions: mx.array,
+    query_ends: mx.array,
+    *,
+    key_len: int,
+) -> SimpleNamespace:
+    query = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
+    query = indexer._apply_rope(query, positions)
+    scores = query.astype(mx.float32) @ keys.astype(mx.float32).T
+    scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer.head_dim)
+    complete_counts = query_ends // indexer.compress_ratio
+    valid = mx.arange(keys.shape[0], dtype=mx.int32) < complete_counts[..., None]
+    scores = mx.where(valid, scores, -mx.inf)
+    topk = indexer.block_topk
+    selected = mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32)
+    return SimpleNamespace(
+        selected_blocks=mx.where(selected < complete_counts[..., None], selected, -1),
+        query_ends=query_ends,
+        complete_counts=complete_counts,
+        left_padding=mx.zeros((1,), dtype=mx.int32),
+        key_len=key_len,
+    )

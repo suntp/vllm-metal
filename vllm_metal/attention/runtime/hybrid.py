@@ -12,11 +12,13 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
+from vllm_metal.attention.caches.qsa import QSAPagedCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
@@ -24,6 +26,7 @@ from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
+from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
@@ -73,25 +76,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         attention_names = [
             f"layers.{i}.self_attn" for i in layer_plan.attention_indices
         ]
-        attention_specs = [self.storage.specs[name] for name in attention_names]
-        mla_layers = [isinstance(spec, MLAAttentionSpec) for spec in attention_specs]
-        if all(mla_layers):
-            self._cache = MLAPagedLatentCache.from_upstream(
-                self.storage, attention_names
-            )
-        elif any(mla_layers):
-            raise NotImplementedError(
-                "hybrid models mixing MLA and standard attention are not supported"
-            )
+        if self._hybrid_plan.qsa_indexer is not None:
+            self._cache = QSAPagedCache(self.storage, attention_names)
+            self._scheduler_group_indices = self._cache.scheduler_groups
         else:
-            self._cache = MetalPagedKVCache.from_upstream(
-                self.storage, attention_names, dtype=self._dtype
+            self._bind_attention_cache(attention_names)
+            self._scheduler_group_indices = tuple(
+                i
+                for i, group in enumerate(config.kv_cache_groups)
+                if any(name in attention_names for name in group.layer_names)
             )
-        self._scheduler_group_indices = tuple(
-            i
-            for i, group in enumerate(config.kv_cache_groups)
-            if any(name in attention_names for name in group.layer_names)
-        )
         self._group_block_sizes = tuple(
             config.kv_cache_groups[i].kv_cache_spec.block_size
             for i in self._scheduler_group_indices
@@ -103,6 +97,21 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             config.num_blocks,
             self.storage.nbytes / (1 << 30),
         )
+
+    def _bind_attention_cache(self, names: list[str]) -> None:
+        mla_layers = [
+            isinstance(self.storage.specs[name], MLAAttentionSpec) for name in names
+        ]
+        if all(mla_layers):
+            self._cache = MLAPagedLatentCache.from_upstream(self.storage, names)
+        elif any(mla_layers):
+            raise NotImplementedError(
+                "hybrid models mixing MLA and standard attention are not supported"
+            )
+        else:
+            self._cache = MetalPagedKVCache.from_upstream(
+                self.storage, names, dtype=self._dtype
+            )
 
     def _bind_state_caches(self, config: KVCacheConfig) -> None:
         component_names = [
@@ -211,6 +220,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
         def wrap_layer(layer_idx: int, attn: Any) -> Any:
             cache_idx = layer_plan.attention_cache_index(layer_idx)
+            if isinstance(attention_cache, QSAPagedCache):
+                layer_cache = attention_cache.layers[cache_idx]
+                if isinstance(attn, QSAPagedAttentionWrapper):
+                    attn.rebind_cache(layer_cache)
+                    return attn
+                if isinstance(attn, Qwen4ExpAttention):
+                    return QSAPagedAttentionWrapper(attn, layer_cache)
+                raise RuntimeError(
+                    f"Hybrid patch_model: layer {layer_idx} needs Qwen4 QSA attention"
+                )
             if isinstance(attention_cache, MLAPagedLatentCache):
                 if isinstance(attn, MLAPagedAttentionWrapper):
                     attn.rebind_cache(attention_cache, cache_idx=cache_idx)
@@ -251,8 +270,15 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
 
     @property
-    def kv_cache(self) -> MetalPagedKVCache | MLAPagedLatentCache:
+    def kv_cache(self) -> MetalPagedKVCache | MLAPagedLatentCache | QSAPagedCache:
         return self._require_initialized("kv_cache")
+
+    @property
+    def slotless_kv_groups(self) -> frozenset[int]:
+        cache = self.kv_cache
+        return (
+            cache.slotless_groups if isinstance(cache, QSAPagedCache) else frozenset()
+        )
 
     @property
     def state_cache(self) -> PagedStateCache:
