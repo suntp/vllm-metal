@@ -56,6 +56,27 @@ def _grouped_inputs(q, prefix, geometry, cache_page):
             for page, physical in ((16, 528), (32, 544))
             for q, cores, width in ((16, 40, 2), (128, 10, 4))
         ),
+        *(
+            pytest.param(
+                (
+                    q,
+                    0,
+                    (heads, 8, 128, page),
+                    page * 17,
+                    8192,
+                    cores,
+                    width,
+                    f"_gqa{heads // 8}_h{width}_full",
+                ),
+                id=f"d128-gqa{heads // 8}-page{page}-h{width}",
+            )
+            for page in (16, 32)
+            for heads, q, cores, width in (
+                (16, 16, 40, 2),
+                (32, 16, 40, 2),
+                (32, 63, 10, 4),
+            )
+        ),
         pytest.param(
             (144, 0, (24, 4, 256, 16), 784, 31360, 20, 3, "_gqa6_h3_full"),
             id="gqa6-h3",
@@ -413,7 +434,11 @@ def test_nax_trace_reports_executed_layout(grouped_prefill_inputs):
         assert event["q_block_offset"] == 0
         assert event["key_page_tokens"] == inputs["key_cache"].shape[1]
         assert event["key_block_stride"] == inputs["block_size"] * event["key_stride1"]
-        assert event["key_head_stride"] == event["key_stride2"] == 512
+        assert (
+            event["key_head_stride"]
+            == event["key_stride2"]
+            == 2 * inputs["query"].shape[-1]
+        )
     finally:
         ops._take_nax_prefill_dispatch_trace()
 

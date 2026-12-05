@@ -77,12 +77,15 @@ inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
 inline NaxConfig select_nax_config(
     const NaxGeometry& geometry, NaxSequence sequence, bool upstream_split, int cores) {
   if (cores <= 0 || sequence.query_tokens <= 1 || sequence.kv_tokens < sequence.query_tokens ||
-      geometry.qk_dim != 256 || geometry.value_dim != 256 || geometry.heads <= 0 ||
+      geometry.qk_dim != geometry.value_dim || geometry.heads <= 0 ||
       geometry.kv_heads <= 0 || geometry.heads % geometry.kv_heads != 0) return kNaxBaseline;
   const int ratio = geometry.heads / geometry.kv_heads;
-  if (!((ratio == 4 && (geometry.kernel_page == 16 || geometry.kernel_page == 32)) ||
-        (ratio == 6 && geometry.kernel_page == 16) ||
-        (ratio == 8 && geometry.kernel_page == 32))) return kNaxBaseline;
+  const int page = geometry.kernel_page;
+  if (page != 16 && page != 32) return kNaxBaseline;
+  const bool d128 = geometry.qk_dim == 128 && (ratio == 2 || ratio == 4);
+  const bool d256 = geometry.qk_dim == 256 &&
+      (ratio == 4 || (ratio == 6 && page == 16) || (ratio == 8 && page == 32));
+  if (!d128 && !d256) return kNaxBaseline;
   if (geometry.physical_page < geometry.kernel_page || geometry.physical_page % geometry.kernel_page ||
       (geometry.key_head_stride != geometry.qk_dim && geometry.key_head_stride != 2 * geometry.qk_dim) ||
       geometry.key_token_stride != geometry.kv_heads * geometry.key_head_stride) return kNaxBaseline;
