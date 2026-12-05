@@ -141,12 +141,24 @@ def cpu_transport(monkeypatch):
     monkeypatch.setattr(communicator, "_prepare", lambda tensor: tensor.contiguous())
     copies = []
     exports = []
+    evaluated_with_input = []
+    input_id = None
+    evaluate = mx.eval
 
     def bridge_input(tensor, *, copy):
+        nonlocal input_id
         copies.append(copy)
-        return mx.array(tensor.numpy())
+        value = mx.array(tensor.numpy())
+        input_id = id(value)
+        return value
 
     monkeypatch.setattr(tensor_bridge, "torch_to_mlx", bridge_input)
+
+    def eval_with_input(*roots):
+        evaluated_with_input.append(len(roots) == 2 and id(roots[-1]) == input_id)
+        return evaluate(*roots)
+
+    monkeypatch.setattr(mx, "eval", eval_with_input)
 
     def export(value, *, device):
         exports.append(device)
@@ -166,7 +178,12 @@ def cpu_transport(monkeypatch):
 
     monkeypatch.setattr(mx.distributed, "all_gather", gather)
     monkeypatch.setattr(mx.distributed, "all_sum", reduce)
-    yield SimpleNamespace(communicator=communicator, copies=copies, exports=exports)
+    yield SimpleNamespace(
+        communicator=communicator,
+        copies=copies,
+        exports=exports,
+        evaluated_with_input=evaluated_with_input,
+    )
     mx.set_default_device(previous)
 
 
@@ -178,7 +195,8 @@ def test_gather_preserves_rank_and_requested_axis(cpu_transport, dim):
     assert torch.equal(communicator.all_gather(tensor, dim=dim), expected)
     assert torch.equal(communicator.gather(tensor, dst=0, dim=dim), expected)
     assert communicator.gather(tensor, dst=1, dim=dim) is None
-    assert cpu_transport.copies == [True, True, True]
+    assert cpu_transport.copies == [False, False, False]
+    assert cpu_transport.evaluated_with_input == [True, True, True]
     assert cpu_transport.exports == [tensor.device, tensor.device]
 
 
@@ -188,3 +206,4 @@ def test_all_reduce_returns_a_result_without_overwriting_the_input(cpu_transport
     result = cpu_transport.communicator.all_reduce(tensor)
     assert torch.equal(result, tensor * 2 + 10)
     assert torch.equal(tensor, original)
+    assert cpu_transport.evaluated_with_input == [True]
