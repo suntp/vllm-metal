@@ -266,6 +266,33 @@ def test_grouped_kv_split_preserves_causal_rows(nax_prefill, mixed):
         assert mx.array_equal(output[:1], reference[:1]).item()
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+def test_grouped_kv_split_keeps_the_full_tile_pipeline(nax_prefill, mixed):
+    ops = nax_prefill
+    q0, q1 = (1, 256) if mixed else (128, 128)
+    kv0 = 8192 if mixed else 32768
+    cu, kv = [0, q0, q0 + q1], [kv0, 32768]
+    inputs = _mixed_inputs(
+        [kv0], prefill_kv=32768, geometry=(8, 2, 256, 32), cache_block=544
+    )
+    inputs.update(
+        query=mx.random.normal((cu[-1], 8, 256)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array(cu, mx.int32),
+        num_decode_requests=int(mixed),
+        num_decode_tokens=int(mixed),
+        max_decode_context_len=kv0 if mixed else 0,
+    )
+    whole, suffix = nax_tile_work_views(cu, kv, prefill_start=1 if mixed else None)
+    hints = nax_split_kwargs(
+        ops.paged_attention_capabilities(), whole, 256, prefill_work=suffix
+    )
+    _mixed_call(inputs, **hints)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+    )
+    assert ops.last_nax_split_pipeline() == 1
+
+
 @pytest.mark.parametrize(
     "caps,expected",
     [

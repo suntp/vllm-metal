@@ -27,13 +27,15 @@ ordinary NAX.
 ## KV partitioning for short continuations
 
 Eligible GQA4 continuations can distribute a long KV scan across threadgroups.
-The policy requires at least 4,096 cached tokens per prefill sequence, at most
+The policy requires at least 4,096 computed KV tokens per prefill sequence, at most
 256 new prefill rows in the batch, and a context bound of at most 131,072. A
 mixed batch can use it after the existing dispatcher separates ordinary decode
 rows and when the longest context belongs to a prefill sequence.
 
 The selector compares the incumbent with up to eight tile-aligned partitions.
-It takes the smallest count within 85% of the best predicted throughput and
+It takes the smallest count reaching at least 85% of the best predicted throughput and
 admits at most 16 MiB of partition scratch per attention call. The one-partition
 choice runs the incumbent. The producer writes partial outputs and softmax
-statistics for the reducer. Cold prefill stays on the existing prefill route.
+statistics for the reducer. The full-tile NAX pipeline retains precedence.
+A cold request starts on the existing prefill route. A later chunk can qualify
+once its KV prefix has been computed.

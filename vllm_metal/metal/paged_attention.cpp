@@ -1232,7 +1232,7 @@ static void dispatch_mixed_decode_prefix(
 
 static bool dispatch_grouped_nax_split_kv(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& m,
-    bool split_full, bool mixed, std::optional<NaxAttentionPipeline>& incumbent) {
+    bool mixed, std::optional<NaxAttentionPipeline>& incumbent) {
   constexpr int kMinPrefix = 4096;
   constexpr int kMaxContext = 131072;
   constexpr int kMaxPrefillRows = 256;
@@ -1260,14 +1260,14 @@ static bool dispatch_grouped_nax_split_kv(
     return requested_nax_config(
         arrays.query, arrays.key_cache, arrays.value_cache, m.num_kv_heads,
         m.query_sequences, m.block_size, m.max_seq_len, row_offset, m.sliding_window,
-        m.softcap, m.use_sinks, split_full, cores, force_h2);
+        m.softcap, m.use_sinks, /*split_full=*/false, cores, force_h2);
   };
   auto& d = metal::device(arrays.s.device);
   auto cfg = request_config(false);
   if (cfg.HEADS_PER_TG > 1) {
     incumbent = load_nax_attention_pipeline(
         d, m.query_dtype, m.query_tokens, m.head_size, m.query_sequences,
-        m.block_size, 0, false, split_full, cfg);
+        m.block_size, 0, false, false, cfg);
     cfg = incumbent->config;
   }
   const bool ordinary_baseline = cfg.HEADS_PER_TG == 1;
@@ -1287,7 +1287,7 @@ static bool dispatch_grouped_nax_split_kv(
   const int q_block_offset = mixed ? row_offset / cfg.BQ + m.num_decode_requests : 0;
   const auto producer = load_nax_attention_pipeline(
       d, m.query_dtype, m.query_tokens, m.head_size, m.query_sequences,
-      m.block_size, q_block_offset, false, split_full, cfg, true);
+      m.block_size, q_block_offset, false, false, cfg, true);
   if (!producer.kernel) return false;
   const auto dt = dtype_to_metal(m.query_dtype);
   auto* reducer = paged_attention_v2_reduce_kernel(
@@ -1433,15 +1433,10 @@ static void dispatch_paged_attention_v2_online(
   }
 
   std::optional<NaxAttentionPipeline> incumbent;
-  const bool mixed_nax = plan.route == PagedAttentionRoute::MixedNaxSplit ||
-                         plan.route == PagedAttentionRoute::MixedNaxUnsplit;
-  if (mixed_nax || plan.route == PagedAttentionRoute::NaxSplit ||
-      plan.route == PagedAttentionRoute::NaxUnsplit) {
-    const bool split_full = plan.route == PagedAttentionRoute::NaxSplit ||
-                            plan.route == PagedAttentionRoute::MixedNaxSplit;
-    if (dispatch_grouped_nax_split_kv(arrays, metadata, split_full, mixed_nax, incumbent))
-      return;
-  }
+  const bool mixed_nax = plan.route == PagedAttentionRoute::MixedNaxUnsplit;
+  // Full query tiles already have the fast full-tile NAX pipeline.
+  if ((mixed_nax || plan.route == PagedAttentionRoute::NaxUnsplit) &&
+      dispatch_grouped_nax_split_kv(arrays, metadata, mixed_nax, incumbent)) return;
   switch (plan.route) {
     case PagedAttentionRoute::MixedNaxSplit:
     case PagedAttentionRoute::MixedNaxUnsplit:
