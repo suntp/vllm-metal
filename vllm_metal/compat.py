@@ -29,7 +29,7 @@ _EXAONE4_LAYER_TYPE = {"L": "sliding_attention", "G": "full_attention"}
 
 
 def register_model_compat() -> None:
-    """Register Metal's LFM3 overrides and missing HF config metadata.
+    """Register Metal's model overrides and missing HF config metadata.
 
     MLX executes the model, while vLLM still queries registered model classes
     and HF configs for hybrid capabilities, state-cache metadata and multimodal
@@ -52,6 +52,9 @@ def register_model_compat() -> None:
 
     from vllm_metal.patches.nanbeige_config import NanbeigeConfig
     from vllm_metal.patches.prism_hadamard_config import PrismHadamardQwen35Config
+    from vllm_metal.patches.qwen4_registry import register_qwen4_moe
+
+    register_qwen4_moe()
 
     # SCAFFOLDING: remove once the pinned Transformers registers nanbeige.
     # Without it, Nanbeige 4.2 checkpoints load only with --trust-remote-code.

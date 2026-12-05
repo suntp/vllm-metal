@@ -14,6 +14,7 @@ import mlx.core as mx
 from vllm.logger import init_logger
 
 from vllm_metal.distributed.models import tensor_parallel_model_adapter
+from vllm_metal.patches.qwen4_registry import is_qwen4_moe
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -501,7 +502,11 @@ class DefaultModelAdapter(ModelAdapter):
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
     ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if is_multimodal or getattr(hf_config, "model_type", None) == "lfm3":
+        if (
+            is_multimodal
+            or getattr(hf_config, "model_type", None) == "lfm3"
+            or is_qwen4_moe(hf_config)
+        ):
             return "mlx-vlm"
         return "mlx-lm"
 
