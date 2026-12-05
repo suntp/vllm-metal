@@ -359,6 +359,71 @@ class TestModelMetadataCompat:
         }
         assert registered == _VLLM_LFM3
 
+    async def test_qwen4_uses_native_text_chat_and_requires_paged_runtime(
+        self, registry, monkeypatch, tmp_path
+    ) -> None:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+        from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+        from vllm.model_executor.models import config as model_config_module
+        from vllm.renderers.params import ChatParams
+        from vllm.renderers.registry import RENDERER_REGISTRY
+        from vllm.tokenizers.registry import TokenizerRegistry
+
+        architecture = "Qwen4MoeForConditionalGeneration"
+        registry.models.pop(architecture, None)
+        for owner, attribute, key in (
+            (CONFIG_MAPPING, "_extra_content", "qwen4_moe"),
+            (model_config_module, "MODELS_CONFIG_MAP", architecture),
+            (TokenizerRegistry, "tokenizers", "qwen4"),
+            (RENDERER_REGISTRY, "renderers", "qwen4"),
+        ):
+            entries = dict(getattr(owner, attribute))
+            entries.pop(key, None)
+            monkeypatch.setattr(owner, attribute, entries)
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen4_moe",
+                    "architectures": [architecture],
+                    "text_config": {"model_type": "qwen4_moe_text"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        compat.register_model_compat()
+        config = ModelConfig(
+            model=str(tmp_path), max_model_len=32, skip_tokenizer_init=True
+        )
+        assert config.architecture == architecture
+        assert config.hf_config.model_type == "qwen4_moe"
+        assert config.is_hybrid
+        assert not config.is_multimodal_model
+
+        class NativeTokenizer:
+            def apply_chat_template(
+                self, conversation, *, enable_thinking, tokenize=False
+            ):
+                assert conversation == [
+                    {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
+                ]
+                assert not enable_thinking
+                assert tokenize
+                return [10, 20, 30]
+
+        renderer = RENDERER_REGISTRY.load_renderer(
+            config.tokenizer_mode,
+            SimpleNamespace(model_config=config, parallel_config=ParallelConfig()),
+            NativeTokenizer(),
+        )
+        messages = [{"role": "user", "content": "Hello"}]
+        params = ChatParams(chat_template_kwargs={"thinking": False})
+        _, prompt = renderer.render_messages(messages, params)
+        _, async_prompt = await renderer.render_messages_async(messages, params)
+        assert prompt == async_prompt == {"prompt_token_ids": [10, 20, 30]}
+
+        with pytest.raises(NotImplementedError, match="paged QSA"):
+            VllmConfig(model_config=config)
+
 
 def _write_nanbeige_config(path) -> None:
     (path / "config.json").write_text(

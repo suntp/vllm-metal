@@ -805,6 +805,33 @@ class TestModelLifecycle:
         assert runner.model is text_model
         assert runner._is_vlm is False
 
+    def test_qwen4_text_backbone_loads_with_mlx_vlm(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        vlm_model = SimpleNamespace(config=SimpleNamespace(text_config=_text_config()))
+        load_model = Mock(return_value=vlm_model)
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", load_model)
+        monkeypatch.setattr(
+            model_lifecycle,
+            "mlx_lm_load_model",
+            Mock(side_effect=AssertionError("Qwen4 reached the mlx-lm loader")),
+        )
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(tmp_path),
+                hf_config=SimpleNamespace(
+                    model_type="qwen4_moe",
+                    architectures=["Qwen4MoeForConditionalGeneration"],
+                ),
+            )
+        )
+
+        lifecycle.load()
+
+        load_model.assert_called_once_with(tmp_path, lazy=False)
+        assert runner.model is vlm_model
+        assert runner._is_vlm is False
+
     def test_load_vlm_pipeline_parallel_uses_mlx_vlm_lazy_loading(
         self,
         monkeypatch: pytest.MonkeyPatch,
