@@ -1659,6 +1659,12 @@ class MetalModelRunner:
                     step_positions.extend(
                         (pr.start_pos, len(pr.token_ids)) for pr in prefill_reqs
                     )
+                    if isinstance(runtime, HybridPagedAttentionRuntime):
+                        context_len = runtime.ngram_context_len
+                        if context_len:
+                            ctx.ngram_context = self._prepare_ngram_context(
+                                step_req_ids, step_positions, context_len
+                            )
                 runtime.populate_step_context(
                     req_ids=step_req_ids,
                     ctx=ctx,
@@ -1845,6 +1851,18 @@ class MetalModelRunner:
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
         )
+
+    def _prepare_ngram_context(
+        self,
+        req_ids: list[str],
+        step_positions: list[tuple[int, int]],
+        context_len: int,
+    ) -> list[list[int]]:
+        """Read the committed token tail before each packed query."""
+        return [
+            self._request_states[req_id].token_ids[max(0, start - context_len) : start]
+            for req_id, (start, _) in zip(req_ids, step_positions, strict=True)
+        ]
 
     def _evaluate_pipeline_gate(
         self, scheduler_output: SchedulerOutput

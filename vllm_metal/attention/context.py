@@ -68,15 +68,12 @@ class PagedAttentionContext:
     # Cumulative sequence length array: [0, len0, len0+len1, ...]
     # (length = num_requests + 1).
     cu_seqlens: list[int] | None = None
-    # State slot mappings — exactly one of the two is set for hybrid
-    # models (both None for non-hybrid).  In mamba_cache_mode "none" the
-    # state manager sets ``state_slot_mapping`` (request batch position →
-    # private stable slot, shared by every state layer); under align-mode
-    # prefix caching it sets ``state_group_slot_mappings`` instead (one list
-    # per mamba cache group, request batch position → that group's scheduler
-    # block id / state slab).
+    # State slots are scheduler block IDs, one row per state cache group.
+    # The ungrouped form is also accepted by the state wrappers.
     state_slot_mapping: list[int] | None = None
     state_group_slot_mappings: tuple[list[int], ...] | None = None
+    # Committed token IDs before each packed request slice, in row order.
+    ngram_context: list[list[int]] | None = None
     # Number of decode requests packed at the front of the batch.
     # This lets attention wrappers distinguish pure prefill from mixed prefill+decode
     # without reverse-engineering one-token segments from ``cu_seqlens``.

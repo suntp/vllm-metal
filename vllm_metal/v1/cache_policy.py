@@ -36,7 +36,7 @@ from vllm_metal.attention.impls.turboquant_prefill import (
     workspace_upper_bound,
 )
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
+from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateCachePlan
 from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
@@ -539,6 +539,13 @@ class ModelCachePolicy:
                     )
                 elif hybrid_plan.layers.is_attention_layer(layer_idx):
                     specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+            for component in hybrid_plan.auxiliary_states:
+                spec = self._state_layer_spec(component)
+                for layer_idx, name in zip(
+                    component.layer_indices, component.cache_names, strict=True
+                ):
+                    if layer_idx < num_spec_layers:
+                        specs[name] = spec
         else:
             for layer_idx in range(num_spec_layers):
                 specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
@@ -550,13 +557,13 @@ class ModelCachePolicy:
             specs.update(self._runner._drafter.kv_specs(block_size))
         return specs
 
-    def _state_layer_spec(self, hybrid_plan: HybridRuntimePlan) -> MambaSpec:
-        """Build the scheduler-visible spec shared by every state layer."""
+    def _state_layer_spec(self, plan: StateCachePlan) -> MambaSpec:
+        """Build the scheduler-visible spec shared by a state component."""
         cache_config = self._runner.cache_config
         mamba_block_size = cache_config.mamba_block_size
         # Upstream resolves this during config setup and asserts it here.
         assert mamba_block_size is not None
-        return hybrid_plan.state_cache_spec(
+        return plan.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
             mamba_cache_mode=cache_config.mamba_cache_mode,

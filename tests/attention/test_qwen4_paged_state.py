@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen4 layer parity across scheduler cache allocation and reuse."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import torch
+from mlx_vlm.models.cache import ArraysCache
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
+from mlx_vlm.models.qwen4_moe.config import TextConfig
+from vllm import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.request import Request
+
+from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
+from vllm_metal.attention.context import (
+    PagedAttentionContext,
+    clear_context,
+    set_context,
+)
+from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
+from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+
+
+def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> None:
+    mx.random.seed(0)
+    config = TextConfig(
+        hidden_size=32,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=1,
+        linear_num_value_heads=1,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        vocab_size=64,
+        hc_count=4,
+        hc_lowrank=8,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        ple_layer_ids=[1],
+        ple_embed_dim=32,
+        heads_per_ngram=1,
+        ngram_vocab_size_base=19,
+        split_ngram_parts=1,
+        eos_token_id=2,
+    )
+    layer = Qwen4ExpDecoderLayer(config, 0)
+    layer.eval()
+    plan = build_hybrid_runtime_plan(
+        asdict(config), config.num_hidden_layers, (torch.float32, torch.float32)
+    )
+    generated_token = 23
+    inputs = {
+        "a": [5, 3, 4, 2, 8, 9, 14, 16, 18, 19, 21, 22, generated_token],
+        "b": [7, 5, 10, 14, 20, 11],
+        "c": [13, 5, 7, 11, 17],
+        "d": [6, 8, 10, 12, 20],
+    }
+    prompts = {**inputs, "a": inputs["a"][:-1]}
+    params = SamplingParams(max_tokens=1)
+    requests = {
+        name: Request(name, tokens, params, None) for name, tokens in prompts.items()
+    }
+    runner = make_stub_runner(
+        _request_states={
+            name: SimpleNamespace(token_ids=tokens.copy())
+            for name, tokens in prompts.items()
+        }
+    )
+    hidden = {
+        name: mx.random.normal((1, len(tokens), config.hc_count * config.hidden_size))
+        for name, tokens in inputs.items()
+    }
+    expected = {
+        name: layer(
+            hidden[name],
+            mx.array([tokens], dtype=mx.int32),
+            None,
+            ArraysCache(4),
+            None,
+        )
+        for name, tokens in inputs.items()
+    }
+    mx.eval(*expected.values())
+
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
+    # Two live requests occupy one block each in the attention, GDN and PLE
+    # groups. With the null block reserved, C must reuse the blocks A frees.
+    cache_config = initialize_hybrid_runtime(runtime, 7, block_size=16, head_dim=32)
+    # With prefix caching disabled, vLLM uses the LCM of the group sizes
+    # (16 for attention and 4096 for the state groups) for both granularities.
+    max_model_len = 4096
+    scheduler_cache = KVCacheManager(
+        cache_config,
+        max_model_len=max_model_len,
+        scheduler_block_size=max_model_len,
+        hash_block_size=max_model_len,
+        enable_caching=False,
+    )
+    assert runtime.patch_state_layers(SimpleNamespace(layers=[layer])) == 2
+    state_groups = runtime.state_scheduler_group_indices()
+    assert len(state_groups) == 2
+
+    def step(*chunks: tuple[str, int], decode: bool = False) -> list[mx.array]:
+        req_ids = []
+        tables = []
+        positions = []
+        boundaries = [0]
+        token_ids = []
+        hidden_rows = []
+        for name, count in chunks:
+            request = requests[name]
+            start = request.num_computed_tokens
+            end = start + count
+            assert scheduler_cache.allocate_slots(request, count) is not None
+            blocks = scheduler_cache.get_block_ids(name)
+            tables.append([blocks[i] for i in state_groups])
+            req_ids.append(name)
+            positions.append((start, count))
+            boundaries.append(boundaries[-1] + count)
+            token_ids.extend(inputs[name][start:end])
+            hidden_rows.append(hidden[name][:, start:end])
+            request.num_computed_tokens = end
+
+        ctx = PagedAttentionContext(
+            slot_mapping=[],
+            cu_seqlens=boundaries,
+            num_decode_requests=len(req_ids) if decode else 0,
+            num_decode_tokens=len(token_ids) if decode else 0,
+            ngram_context=runner._prepare_ngram_context(
+                req_ids, positions, runtime.ngram_context_len
+            ),
+        )
+        set_context(ctx)
+        try:
+            runtime.populate_step_context(
+                req_ids=req_ids,
+                ctx=ctx,
+                state_block_ids=tables,
+                step_positions=positions,
+            )
+            output = layer(
+                mx.concatenate(hidden_rows, axis=1),
+                mx.array([token_ids], dtype=mx.int32),
+                None,
+                None,
+                None,
+            )
+            outputs_to_eval = [output]
+            runtime.extend_forward_eval_outputs(outputs_to_eval)
+            mx.eval(*outputs_to_eval)
+        finally:
+            clear_context()
+        return mx.split(output, boundaries[1:-1], axis=1)
+
+    (a_first,) = step(("a", 5))
+    (b_first,) = step(("b", 3))
+    b_last, a_last = step(("b", 3), ("a", 7))
+    requests["a"].append_output_token_ids(generated_token)
+    runner._request_states["a"].token_ids.append(generated_token)
+    (a_decode,) = step(("a", 1), decode=True)
+    np.testing.assert_allclose(
+        mx.concatenate([a_first, a_last, a_decode], axis=1),
+        expected["a"],
+        atol=2e-5,
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(
+        mx.concatenate([b_first, b_last], axis=1), expected["b"], atol=2e-5, rtol=1e-5
+    )
+
+    def finish(name: str) -> tuple[list[int], ...]:
+        blocks = scheduler_cache.get_block_ids(name)
+        scheduler_cache.free(requests[name])
+        runtime.release_requests({name})
+        runtime.materialize_pending_state()
+        return blocks
+
+    released = finish("a")
+    # Freed blocks can move between groups. With B still live, the two
+    # admissions exercise reuse of both of A's original state slots.
+    reused_state_groups = set()
+    for name in ("c", "d"):
+        (output,) = step((name, len(inputs[name])))
+        np.testing.assert_allclose(output, expected[name], atol=2e-5, rtol=1e-5)
+        blocks = finish(name)
+        reused_state_groups.update(
+            group for group in state_groups if blocks[group] == released[group]
+        )
+    assert reused_state_groups == set(state_groups)

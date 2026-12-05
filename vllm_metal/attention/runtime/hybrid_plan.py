@@ -143,10 +143,9 @@ class StateFamilySpec:
 
 
 @dataclass(frozen=True, slots=True)
-class HybridRuntimePlan:
-    """Everything the hybrid runtime and cache sizing need for one model."""
+class StateCachePlan:
+    """Geometry and policy shared by one kind of state module."""
 
-    layers: HybridLayerPlan
     family: StateFamilySpec
     geometry: StateGeometry
     state_dtypes: tuple[torch.dtype, ...]
@@ -175,3 +174,30 @@ class HybridRuntimePlan:
             mamba_type=self.family.mamba_type,
             mamba_cache_mode=mamba_cache_mode,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class StateComponentPlan(StateCachePlan):
+    """A named state module within each of the selected decoder layers."""
+
+    layer_indices: tuple[int, ...]
+
+    @property
+    def cache_names(self) -> tuple[str, ...]:
+        return tuple(f"layers.{i}.{self.family.layer_name}" for i in self.layer_indices)
+
+
+@dataclass(frozen=True, slots=True)
+class HybridRuntimePlan(StateCachePlan):
+    """Primary hybrid topology and any secondary state modules."""
+
+    layers: HybridLayerPlan
+    auxiliary_states: tuple[StateComponentPlan, ...] = ()
+    ngram_context_len: int = 0
+
+    @property
+    def state_components(self) -> tuple[StateComponentPlan, ...]:
+        primary = StateComponentPlan(
+            self.family, self.geometry, self.state_dtypes, self.layers.state_indices
+        )
+        return (primary, *self.auxiliary_states)

@@ -85,24 +85,17 @@ def initialize_hybrid_runtime(
         head_size=head_dim,
         dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
     )
-    state = plan.state_cache_spec(
-        mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,
-        page_size_padded=None,
-        mamba_cache_mode=mamba_cache_mode,
-    )
-    page = max(attention.page_size_bytes, state.page_size_bytes)
-    page = (page + 15) // 16 * 16
-    attention, state = (
-        replace(attention, page_size_padded=page),
-        replace(state, page_size_padded=page),
-    )
     specs = {f"layers.{i}.self_attn": attention for i in plan.layers.attention_indices}
-    specs.update(
-        {
-            f"layers.{i}.{plan.family.layer_name}": state
-            for i in plan.layers.state_indices
-        }
-    )
+    for component in plan.state_components:
+        state = component.state_cache_spec(
+            mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,
+            page_size_padded=None,
+            mamba_cache_mode=mamba_cache_mode,
+        )
+        specs.update(dict.fromkeys(component.cache_names, state))
+    page = max(spec.page_size_bytes for spec in specs.values())
+    page = (page + 15) // 16 * 16
+    specs = {name: replace(spec, page_size_padded=page) for name, spec in specs.items()}
     config = _grouping_config(block_size, num_blocks)
     groups = get_kv_cache_groups(config, specs)
     cache = get_kv_cache_config_from_groups(
