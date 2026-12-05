@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import wraps
 from typing import TYPE_CHECKING
 
 from torch import nn
@@ -13,10 +14,11 @@ from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneratio
 
 if TYPE_CHECKING:
     import torch
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
     from vllm.v1.kv_cache_interface import MambaSpec
 
 QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
+QWEN4_MTP_MODEL_TYPE = "qwen4_exp_mtp"
 logger = init_logger(__name__)
 
 
@@ -25,6 +27,20 @@ def is_qwen4_moe(config: object) -> bool:
         "qwen4_moe",
         "qwen4_moe_text",
     } or QWEN4_MOE_ARCHITECTURE in (getattr(config, "architectures", None) or ())
+
+
+def is_qwen4_mtp(spec: SpeculativeConfig | None) -> bool:
+    return (
+        spec is not None
+        and spec.method == "mtp"
+        and is_qwen4_moe(
+            getattr(getattr(spec, "target_model_config", None), "hf_config", None)
+        )
+        and getattr(
+            getattr(spec.draft_model_config, "hf_config", None), "model_type", None
+        )
+        == QWEN4_MTP_MODEL_TYPE
+    )
 
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
@@ -85,13 +101,41 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "Qwen4 MoE on Metal supports committed tokens only in its PLE and QSA caches."
-            )
+        spec = vllm_config.speculative_config
+        if spec is not None:
+            target = vllm_config.model_config
+            if (
+                not is_qwen4_mtp(spec)
+                or spec.model not in (target.model, target.model_weights)
+                or spec.revision not in (None, target.revision)
+            ):
+                raise NotImplementedError(
+                    "Qwen4 MoE on Metal requires its checkpoint's embedded MTP head."
+                )
+            if vllm_config.cache_config.mamba_ssm_cache_dtype == "auto":
+                vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("Disabling prefix caching for Qwen4 MoE on Metal.")
             vllm_config.cache_config.enable_prefix_caching = False
+
+
+def _register_mtp_alias() -> None:
+    # vLLM 0.34 recognizes the pre-release Qwen4 architecture when rewriting
+    # the *draft* config. Reuse its MTP metadata for the released MoE alias.
+    from vllm.config import SpeculativeConfig
+
+    original = SpeculativeConfig.hf_config_override
+    if getattr(original, "_metal_qwen4_mtp_alias", False):
+        return
+
+    @wraps(original)
+    def override(hf_config, transformers_mtp_overrides=None):
+        if transformers_mtp_overrides is None and is_qwen4_moe(hf_config):
+            hf_config.model_type = QWEN4_MTP_MODEL_TYPE
+        return original(hf_config, transformers_mtp_overrides)
+
+    override._metal_qwen4_mtp_alias = True
+    SpeculativeConfig.hf_config_override = staticmethod(override)
 
 
 def register_qwen4_moe() -> None:
@@ -110,6 +154,7 @@ def register_qwen4_moe() -> None:
             f"{__name__}:{QWEN4_MOE_ARCHITECTURE}",
         )
     MODELS_CONFIG_MAP.setdefault(QWEN4_MOE_ARCHITECTURE, Qwen4MoeModelConfig)
+    _register_mtp_alias()
 
     if "qwen4" not in TokenizerRegistry.tokenizers:
         TokenizerRegistry.register("qwen4", "vllm.tokenizers.hf", "CachedHfTokenizer")

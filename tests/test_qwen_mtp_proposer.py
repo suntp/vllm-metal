@@ -619,6 +619,7 @@ def test_wrong_split_drafter_fails_before_binding(
         model_config=SimpleNamespace(),
         additional_config={QWEN_MTP_DRAFTER_KEY: str(tmp_path)},
         speculative_config=SimpleNamespace(
+            method="mtp",
             revision=None,
             draft_model_config=SimpleNamespace(model="target", revision=None),
         ),

@@ -207,7 +207,7 @@ class SpeculativeDecodeController:
             if method != "ngram" and not is_qwen_mtp(speculative_config):
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    "Metal supports the ngram method and Qwen3.5 MTP only "
+                    "Metal supports the ngram method and native Qwen MTP only "
                     "(draft-model, other MTP, and block drafts are not "
                     "validated on hybrid GDN targets yet)."
                 )

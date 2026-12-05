@@ -7,7 +7,7 @@ for method behavior and configuration details.
 | | MTP | Draft model | N-gram |
 |---|---|---|---|
 | `--speculative-config` method | `mtp` | `draft_model` | `ngram` |
-| Target models | Gemma4 and Qwen3.5-family GDN models | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
+| Target models | Gemma4, Qwen3.5-family GDN models, and Qwen4 MoE | Non-hybrid paged-attention models | Non-hybrid paged-attention models and supported hybrid GDN targets |
 | Draft source | Matching Gemma4 assistant or Qwen MTP layer | Separate smaller model | Prompt and output token history |
 | `num_speculative_tokens` | Configurable (2–3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
 | Additional model weights | Assistant or MTP layer | Draft model | None |
@@ -42,8 +42,8 @@ These methods currently have these Metal-specific constraints:
 
 ## Hybrid GDN targets
 
-Hybrid GDN targets (Qwen3.5/Qwen3.8-style linear-attention hybrids) support
-text-only n-gram speculation and the Qwen family's native MTP layer.
+Qwen3.5-family GDN targets support text-only n-gram speculation and native MTP.
+Qwen4 MoE supports its embedded native MTP head for text generation.
 
 - The verification forward runs the draft span through the same paged kernels
   as plain decode — full-attention layers take the extra query rows, and the
@@ -120,6 +120,28 @@ of drafting and can start a new draft cache from a later target row.
 With zero draft allowance, eligible requests use target decoding throughout.
 Completion, cancellation and preemption release the request’s draft backing. Model weights,
 activations and temporary MLX buffers are separate from the KV budget.
+
+## Qwen4 MoE MTP
+
+Serve an MLX checkpoint containing the embedded MTP weights, such as
+Qwen4-35B-A3B-oQ4e-mtp:
+
+```bash
+vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp --trust-remote-code \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+
+Qwen4 MTP shares the target embedding and output head. Its request-local
+draft cache includes the QSA indexer and counts against the service KV budget.
+With automatic recurrent-state dtype selection, Metal uses FP32 GDN state
+for MTP. Prefix caching stays disabled for Qwen4 MoE. Use the same
+`--mamba-ssm-cache-dtype float32` on both sides of a greedy parity comparison.
+
+On partial acceptance, GDN replays the accepted prefix and PLE selects the
+matching convolution window. QSA retains the raw keys needed to reconstruct
+the open compression group at the accepted offset.
+Plain decode and speculative verification use the same row-wise target
+reductions for generation, including across the dense-to-sparse QSA boundary.
 
 ## Gemma4 MTP
 

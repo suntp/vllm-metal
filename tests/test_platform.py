@@ -1781,7 +1781,7 @@ class TestMetalPlatform:
             vllm_config.cache_config.mamba_block_size = 16
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method and Qwen3.5 MTP on GDN-family targets only",
+                match="ngram method and native Qwen MTP on GDN-family targets only",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
@@ -1816,7 +1816,7 @@ class TestMetalPlatform:
             )
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method and Qwen3.5 MTP on GDN-family targets only",
+                match="ngram method and native Qwen MTP on GDN-family targets only",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
