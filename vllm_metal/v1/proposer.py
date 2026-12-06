@@ -101,6 +101,7 @@ class MetalProposer(Protocol):
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         has_final_prefill: bool,
+        num_speculative_tokens: int,
     ) -> bool:
         """Whether the runner must collect target hidden states for this drafter."""
         ...
@@ -191,6 +192,7 @@ class Gemma4MTPProposer(NoOwnKVProposer):
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         has_final_prefill: bool,
+        num_speculative_tokens: int,
     ) -> bool:
         # The assistant consumes the previous target step's hidden states for
         # decode and final-prefill rows; intermediate prefill chunks never

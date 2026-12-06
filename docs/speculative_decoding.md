@@ -128,8 +128,21 @@ Qwen4-35B-A3B-oQ4e-mtp:
 
 ```bash
 vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp --trust-remote-code \
-    --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+    --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
 ```
+
+Start with two draft tokens per step. By default, Qwen4 uses ordinary decode
+when four or more requests are running or waiting for prefill and resumes
+drafting as the cohort shrinks. Set `num_speculative_tokens_per_batch_size`
+in the speculative config to override this schedule. With a custom scheduler,
+the default schedule uses the number of requests selected for the step.
+At depth two, a lone greedy request also pauses drafting for 64 output
+tokens if it averages fewer than one accepted draft token per round
+over eight verification rounds.
+On compatible 6-bit Qwen4 output heads, singleton depth-two drafting can score
+a vocabulary prefix when nearly all recent text token IDs fall within it.
+The drafter uses the full vocabulary when the recent context falls outside
+that range. Target verification always scores the full vocabulary.
 
 Qwen4 MTP shares the target embedding and output head. Its request-local
 draft cache includes the QSA indexer and counts against the service KV budget.

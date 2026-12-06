@@ -7,16 +7,26 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
+import pytest
 import torch
 from mlx_vlm.models.cache import ArraysCache
-from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpDecoderLayer
+from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+from mlx_vlm.models.qwen4_exp.language import (
+    QSAKVCache,
+    Qwen4ExpDecoderLayer,
+    Qwen4ExpGatedDeltaNet,
+)
 from mlx_vlm.models.qwen4_moe.config import TextConfig
+from mlx_vlm.models.switch_layers import SwitchGLU
+from mlx_vlm.speculative.ops.linear import _target_verify_linear
 from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.request import Request
 
 from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
+from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
@@ -24,6 +34,10 @@ from vllm_metal.attention.context import (
     prepare_grouped,
     set_context,
 )
+from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
+from vllm_metal.attention.impls.affine_q6 import affine_q6_verify
+from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForwardState
+from vllm_metal.attention.impls.qsa import _positions, _select_blocks
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 
@@ -59,6 +73,93 @@ def _tiny_qwen4_config() -> TextConfig:
         split_ngram_parts=1,
         eos_token_id=2,
     )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal affine kernels")
+def test_q6_verify_head_matches_one_row_projections() -> None:
+    mx.random.seed(13)
+    linear = nn.Linear(2048, 128, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    head = linear.to_quantized(group_size=64, bits=6)
+    rows = mx.random.normal((1, 3, 2048)).astype(mx.bfloat16)
+
+    expected = mx.concatenate([head(rows[:, i : i + 1]) for i in range(3)], axis=1)
+    actual = affine_q6_verify(head, rows)
+    assert actual is not None
+    np.testing.assert_array_equal(
+        actual.astype(mx.float32), expected.astype(mx.float32)
+    )
+    np.testing.assert_array_equal(
+        actual.astype(mx.float32), _target_verify_linear(head, rows).astype(mx.float32)
+    )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal affine kernels")
+def test_q4_routed_verify_matches_unsorted_gather() -> None:
+    mx.random.seed(15)
+    switch = SwitchGLU(512, 512, 4)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=64, bits=4)
+    x = mx.random.normal((1, 3, 512)).astype(mx.bfloat16)
+    indices = mx.array([[[2, 0], [3, 2], [0, 2]]], dtype=mx.uint32)
+
+    actual = affine_q4_switch_glu(switch, x, indices)
+    assert actual is not None
+    expected = Qwen3_5BatchInvariantForward()._switch_glu(switch, x, indices)
+    np.testing.assert_array_equal(
+        actual.astype(mx.float32), expected.astype(mx.float32)
+    )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal affine kernels")
+@pytest.mark.parametrize(
+    "cu_seqlens", [(0, 3), (0, 4, 8, 12, 15)], ids=["short", "ragged"]
+)
+def test_qwen4_verify_projections_preserve_row_order(
+    cu_seqlens: tuple[int, ...],
+) -> None:
+    mx.random.seed(12)
+    config = replace(
+        _tiny_qwen4_config(),
+        hidden_size=512,
+        linear_num_value_heads=4,
+        linear_value_head_dim=128,
+    )
+    inner = Qwen4ExpGatedDeltaNet(config)
+    inner.set_dtype(mx.bfloat16)
+    for name in ("in_proj_qkv", "in_proj_z", "out_proj"):
+        setattr(inner, name, getattr(inner, name).to_quantized(group_size=64, bits=8))
+    cache = PagedStateCache(([mx.zeros((4, 3, inner.conv_dim))],))
+    wrapper = GDNPagedAttentionWrapper(inner, 0, 0, cache)
+    rows = cu_seqlens[-1]
+    requests = len(cu_seqlens) - 1
+    x = mx.random.normal((1, rows, config.hidden_size)).astype(mx.bfloat16)
+    state = _GDNForwardState(
+        x=x,
+        cu_seqlens=list(cu_seqlens),
+        num_requests=requests,
+        total_tokens=rows,
+        slot_ids=list(range(requests)),
+        num_decode_requests=requests,
+        is_spec_verify=True,
+    )
+    assert (
+        wrapper._project_verify(state, x, inner.in_proj_qkv, inner.in_proj_z)
+        is not None
+    )
+    qkv, z, _, _ = wrapper._project_inputs(state)
+    expected_qkv = _target_verify_linear(inner.in_proj_qkv, x)
+    expected_z = _target_verify_linear(inner.in_proj_z, x).reshape(z.shape)
+    y = mx.random.normal((rows, inner.num_v_heads, inner.head_v_dim)).astype(
+        mx.bfloat16
+    )
+    out = wrapper._project_output(y, z, state)
+    normed = inner.norm(y[None], expected_z).reshape(1, rows, -1)
+    expected_out = _target_verify_linear(inner.out_proj, normed)
+    for actual, expected in ((qkv, expected_qkv), (z, expected_z), (out, expected_out)):
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), expected.astype(mx.float32)
+        )
 
 
 def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> None:
@@ -282,9 +383,47 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
     )
 
 
+def test_qsa_batched_scoring_preserves_decode_block_order() -> None:
+    mx.random.seed(34)
+    config = replace(
+        _tiny_qwen4_config(),
+        indexer_head_dim=128,
+        indexer_n_heads=4,
+        indexer_budget=2048,
+    )
+    indexer = Qwen4ExpDecoderLayer(config, 1).self_attn.indexer
+    past = 2176
+    queries = mx.random.normal((3, 4, 128)).astype(mx.bfloat16)
+    keys = mx.random.normal((past // indexer.compress_ratio, 128)).astype(mx.bfloat16)
+    positions = _positions(past, past + queries.shape[0])
+    batched = _select_blocks(
+        indexer,
+        queries,
+        keys,
+        positions,
+        positions[0] + 1,
+        key_len=past + queries.shape[0],
+        batch_single_queries=True,
+    ).selected_blocks
+    serial = []
+    for i in range(queries.shape[0]):
+        row = positions[..., i : i + 1]
+        serial.append(
+            _select_blocks(
+                indexer, queries[i : i + 1], keys, row, row[0] + 1, key_len=past + i + 1
+            ).selected_blocks
+        )
+    np.testing.assert_array_equal(batched, mx.concatenate(serial, axis=1))
+
+
 def test_qwen4_partial_accept_keeps_only_committed_state() -> None:
     mx.random.seed(8)
-    config = _tiny_qwen4_config()
+    # Verify the accepted prefix in two scheduler-backed GDN layers.
+    config = replace(
+        _tiny_qwen4_config(),
+        num_hidden_layers=3,
+        layer_types=["linear_attention", "linear_attention", "full_attention"],
+    )
     layers = [Qwen4ExpDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
     for layer in layers:
         layer.eval()
@@ -302,7 +441,7 @@ def test_qwen4_partial_accept_keeps_only_committed_state() -> None:
         hash_block_size=4096,
         enable_caching=False,
     )
-    assert runtime.patch_model(SimpleNamespace(layers=layers)) == 3
+    assert runtime.patch_model(SimpleNamespace(layers=layers)) == 4
     prompt = list(range(17))
     verified = Request("verified", prompt, SamplingParams(max_tokens=8), None)
     replay = Request("replay", prompt, SamplingParams(max_tokens=8), None)
@@ -379,14 +518,15 @@ def test_qwen4_partial_accept_keeps_only_committed_state() -> None:
     blocks = [
         manager.get_block_ids(request.request_id) for request in (verified, replay)
     ]
-    gdn_group, ple_group = runtime.state_scheduler_group_indices()
-    for cache, group, kind in (
-        (runtime.state_cache, gdn_group, "GDN"),
-        (runtime._state_caches[1], ple_group, "PLE"),
+    groups = runtime.state_scheduler_group_indices()
+    for cache, kind in (
+        (runtime.state_cache, "GDN"),
+        (runtime._state_caches[1], "PLE"),
     ):
-        left, right = (ids[group][0] for ids in blocks)
         for states in (cache.conv_states, cache.recurrent_states):
-            for state in states:
+            for layer, state in enumerate(states):
+                group = groups[cache.layer_group_ordinal(layer)]
+                left, right = (ids[group][0] for ids in blocks)
                 np.testing.assert_allclose(
                     state[left],
                     state[right],

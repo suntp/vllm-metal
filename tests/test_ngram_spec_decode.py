@@ -145,8 +145,12 @@ class TestNgramMatcher:
 class TestNgramProposerProtocol:
     def test_never_needs_target_hidden_states(self) -> None:
         proposer = _proposer()
-        assert proposer.needs_target_hidden_states([], has_final_prefill=False) is False
-        assert proposer.needs_target_hidden_states([], has_final_prefill=True) is False
+        assert not proposer.needs_target_hidden_states(
+            [], has_final_prefill=False, num_speculative_tokens=1
+        )
+        assert not proposer.needs_target_hidden_states(
+            [], has_final_prefill=True, num_speculative_tokens=1
+        )
 
 
 class TestNgramProposePropose:

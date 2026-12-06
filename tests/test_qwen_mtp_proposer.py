@@ -16,12 +16,14 @@ from mlx_vlm.speculative.drafters.qwen3_5_mtp.qwen3_5_mtp import (
     Qwen3_5MTPDraftModel,
 )
 from vllm import SamplingParams
+from vllm.v1.outputs import DraftTokenIds
 
 from tests.stub_runner import make_stub_runner, qwen_mtp_spec_config
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.v1.proposer import ProposeContext
 from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
 from vllm_metal.v1.qwen_mtp_proposer import (
+    Qwen4MTPProposer,
     QwenMTPProposer,
     drafter_source,
     is_qwen_mtp,
@@ -498,10 +500,100 @@ def test_zero_draft_allowance_uses_target_only(drafter):
     proposer = _proposer(drafter, budget=0)
     ctx = _prefill_ctx("r", [1, 2], 0, mx.ones((2, HIDDEN)), 3)
     assert not proposer.needs_target_hidden_states(
-        decode_segments=[], has_final_prefill=True
+        decode_segments=[], has_final_prefill=True, num_speculative_tokens=K
     )
     assert proposer.propose(ctx) is None
     assert not proposer._states and proposer.cache_budget.used_bytes == 0
+
+
+def test_qwen4_zero_depth_releases_draft_cache_for_scheduled_requests(monkeypatch):
+    proposer = Qwen4MTPProposer(
+        drafter=None, controller=SpeculativeDecodeController(qwen_mtp_spec_config())
+    )
+    budget = proposer.cache_budget
+    budget.limit_bytes = 64
+
+    def allocate():
+        budget.charge(16)
+        return [SimpleNamespace(charged_bytes=16)]
+
+    monkeypatch.setattr(proposer, "_make_cache", allocate)
+    for req_id in ("r", "queued"):
+        proposer._state_at(req_id, 4, prefill=False)
+    step = _verify_ctx("r", 7, (), [8], 4, None)
+    assert proposer.needs_target_hidden_states(
+        step.decode_segments, has_final_prefill=False, num_speculative_tokens=1
+    )
+    assert not proposer.needs_target_hidden_states(
+        step.decode_segments, has_final_prefill=False, num_speculative_tokens=0
+    )
+    assert proposer.propose(replace(step, num_speculative_tokens=0)) is None
+    assert set(proposer._states) == {"queued"}
+    assert budget.used_bytes == 16
+
+
+def test_qwen4_pauses_and_retries_drafting_after_low_acceptance(monkeypatch):
+    proposer = Qwen4MTPProposer(
+        drafter=None, controller=SpeculativeDecodeController(qwen_mtp_spec_config())
+    )
+    budget = proposer.cache_budget
+    budget.limit_bytes = 32
+    budget.charge(16)
+    monkeypatch.setattr(
+        proposer, "_make_cache", lambda: [SimpleNamespace(charged_bytes=16)]
+    )
+    proposer._state_at("r", 4, prefill=False)
+    drafts = DraftTokenIds(["r"], [[4, 5]])
+    monkeypatch.setattr(QwenMTPProposer, "_propose", lambda self, ctx: drafts)
+
+    def propose(generated, pending):
+        ctx = _verify_ctx(
+            "r",
+            7,
+            pending,
+            [8],
+            4 + generated,
+            None,
+            request_state=_request_state(generated_tokens=generated),
+        )
+        return proposer.propose(replace(ctx, num_speculative_tokens=2))
+
+    for generated in range(1, 8):
+        assert propose(generated, (4, 5)) is drafts
+    assert propose(8, (4, 5)) is None
+    assert budget.used_bytes == 0 and not proposer._states
+    assert propose(71, ()) is None
+    assert propose(72, ()) is drafts
+
+
+def test_qwen4_draft_head_scores_full_vocab_when_recent_ids_leave_prefix(
+    monkeypatch,
+):
+    from vllm_metal.v1 import qwen_mtp_proposer as mtp
+
+    monkeypatch.setattr(mtp, "_QWEN4_VOCAB_SIZE", 128)
+    monkeypatch.setattr(mtp, "_QWEN4_BASE_VOCAB_SIZE", 112)
+    monkeypatch.setattr(mtp, "_QWEN4_DRAFT_VOCAB_PREFIX", 64)
+    head = nn.Linear(512, 128, bias=False)
+    head.weight = mx.zeros((128, 512), dtype=mx.bfloat16)
+    head.weight[4, 0] = 1
+    head.weight[90, 0] = 2
+    head = head.to_quantized(group_size=64, bits=6)
+    proposer = Qwen4MTPProposer(
+        drafter=SimpleNamespace(_lm_head_fn=head),
+        controller=SpeculativeDecodeController(qwen_mtp_spec_config()),
+    )
+    hidden = mx.ones((1, 512), dtype=mx.bfloat16)
+    request = _request_state(generated_tokens=4)
+    request.token_ids = [4] * 256
+    ctx = replace(
+        _verify_ctx("r", 4, (4, 5), [4], 256, None, request_state=request),
+        num_speculative_tokens=2,
+    )
+
+    assert proposer._select_draft_tokens(ctx, ("r",))(hidden).tolist() == [4]
+    request.token_ids.extend([90, 91, 92, 93])
+    assert proposer._select_draft_tokens(ctx, ("r",))(hidden).tolist() == [90]
 
 
 def test_partial_multilayer_allocation_releases_its_charge():

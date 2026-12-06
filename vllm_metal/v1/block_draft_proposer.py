@@ -137,7 +137,11 @@ class BlockDraftProposer(ABC):
         self._valid_ends.clear()
 
     def needs_target_hidden_states(
-        self, decode_segments: Sequence[PagedDecodeSegment], *, has_final_prefill: bool
+        self,
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        has_final_prefill: bool,
+        num_speculative_tokens: int,
     ) -> bool:
         return False
 

@@ -801,6 +801,43 @@ class MetalPlatform(Platform):
                 "scheduling; disabled async_scheduling."
             )
 
+        if (
+            backend == "mlx"
+            and speculative_config is not None
+            and speculative_config.method == "mtp"
+        ):
+            from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+
+            if is_qwen4_mtp(speculative_config):
+                from vllm_metal.v1.qwen4_mtp_scheduler import (
+                    QWEN4_MTP_FALLBACK_REQUESTS,
+                )
+
+                scheduler_config = vllm_config.scheduler_config
+                fallback_requests = QWEN4_MTP_FALLBACK_REQUESTS
+                max_seqs = scheduler_config.max_num_seqs
+                if (
+                    speculative_config.num_speculative_tokens_per_batch_size is None
+                    and max_seqs >= fallback_requests
+                ):
+                    # Four scheduled requests mark the measured crossover.
+                    # Explicit schedules can tune the depth for other loads.
+                    speculative_config.num_speculative_tokens_per_batch_size = [
+                        (
+                            1,
+                            fallback_requests - 1,
+                            speculative_config.num_speculative_tokens,
+                        ),
+                        (fallback_requests, max_seqs, 0),
+                    ]
+                    if scheduler_config.scheduler_cls is None:
+                        scheduler_config.scheduler_cls = (
+                            "vllm_metal.v1.qwen4_mtp_scheduler.Qwen4MTPScheduler"
+                        )
+                    logger.info(
+                        "Qwen4 MTP uses ordinary decode at four or more scheduled requests"
+                    )
+
         cls._serves_diffusion = model_config is not None and getattr(
             model_config, "is_diffusion", False
         )

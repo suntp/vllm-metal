@@ -1743,6 +1743,85 @@ class TestMetalPlatform:
         assert vllm_config.scheduler_config.async_scheduling is False
 
     @pytest.mark.parametrize(
+        "schedule", [None, [(1, 4, 2)]], ids=["default", "explicit"]
+    )
+    def test_qwen4_mtp_uses_scheduler_depth_zero_at_four_requests(
+        self, monkeypatch: pytest.MonkeyPatch, schedule
+    ) -> None:
+        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        reset_config()
+        try:
+            hf_config = SimpleNamespace(model_type="qwen4_moe")
+            spec = SimpleNamespace(
+                method="mtp",
+                custom_method=None,
+                num_speculative_tokens=2,
+                num_speculative_tokens_per_batch_size=schedule,
+                target_model_config=SimpleNamespace(hf_config=hf_config),
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="qwen4_exp_mtp")
+                ),
+            )
+            config = self._hybrid_vllm_config(
+                SimpleNamespace(
+                    block_size=16,
+                    kv_cache_dtype_skip_layers=[],
+                    enable_prefix_caching=False,
+                    mamba_cache_mode="none",
+                    mamba_ssm_cache_dtype="float32",
+                ),
+                speculative_config=spec,
+                model_type="qwen4_moe",
+                text_model_type="qwen4_moe_text",
+            )
+            config.scheduler_config.max_num_seqs = 4
+
+            MetalPlatform.check_and_update_config(config)
+
+            lookup = build_dynamic_sd_schedule_lookup(
+                spec.num_speculative_tokens_per_batch_size,
+                4,
+                spec.num_speculative_tokens,
+            )
+            assert lookup[1:4] == [2, 2, 2]
+            assert lookup[4] == (0 if schedule is None else 2)
+            expected = (
+                "vllm_metal.v1.qwen4_mtp_scheduler.Qwen4MTPScheduler"
+                if schedule is None
+                else None
+            )
+            assert config.scheduler_config.scheduler_cls == expected
+        finally:
+            reset_config()
+
+    def test_qwen4_mtp_pauses_during_a_full_cohorts_chunked_prefill(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        from vllm_metal.v1.qwen4_mtp_scheduler import Qwen4MTPScheduler
+
+        scheduler = Qwen4MTPScheduler.__new__(Qwen4MTPScheduler)
+        output = SimpleNamespace(
+            num_scheduled_tokens={"first": 1024}, num_spec_tokens_to_schedule=2
+        )
+        throttle_calls: list[bool] = []
+
+        def schedule(_scheduler, throttle_prefills: bool = False):
+            throttle_calls.append(throttle_prefills)
+            return output
+
+        monkeypatch.setattr(Scheduler, "schedule", schedule)
+        monkeypatch.setattr(scheduler, "get_num_unfinished_requests", lambda: 4)
+        assert scheduler.schedule(True).num_spec_tokens_to_schedule == 0
+        output.num_spec_tokens_to_schedule = 2
+        monkeypatch.setattr(scheduler, "get_num_unfinished_requests", lambda: 3)
+        assert scheduler.schedule().num_spec_tokens_to_schedule == 2
+        assert throttle_calls == [True, False]
+
+    @pytest.mark.parametrize(
         ("method", "draft_model_type"),
         [("draft_model", None), ("mtp", "gemma4_assistant")],
     )

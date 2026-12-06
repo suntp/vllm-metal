@@ -10,8 +10,12 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAIndexer
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
+from mlx_vlm.speculative.ops.linear import (
+    _target_verify_linear,
+    _target_verify_linears,
+)
 
-from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
+from vllm_metal.attention.caches.qsa import QSAPagedLayerCache, QSAPageView
 from vllm_metal.attention.context import PagedKVGroupContext, get_context
 
 
@@ -20,6 +24,24 @@ def _positions(start: int, end: int) -> mx.array:
     return mx.broadcast_to(
         mx.arange(start, end, dtype=mx.int32)[None, None], (3, 1, end - start)
     )
+
+
+def _read_selected_kv(
+    view: QSAPageView,
+    table: list[int],
+    blocks: mx.array,
+    ratio: int,
+    end: int,
+) -> mx.array:
+    block_tokens = blocks.reshape(-1, 1) * ratio
+    picked = (block_tokens + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
+    tail = mx.arange((end // ratio) * ratio, end, dtype=mx.int32)
+    return view.read(table, mx.concatenate([picked, tail]))
+
+
+def _attention_kv(packed: mx.array, dtype: mx.Dtype) -> tuple[mx.array, mx.array]:
+    keys, values = mx.split(packed.astype(dtype).transpose(1, 0, 2)[None], 2, axis=-1)
+    return keys, values
 
 
 class QSAPagedAttentionWrapper(nn.Module):
@@ -81,8 +103,12 @@ class QSAPagedAttentionWrapper(nn.Module):
         decode: bool,
     ) -> mx.array:
         if decode and x.shape[1] > 1:
-            # Use the same projections, index selection and causal reduction as
-            # ordinary decode, including where the span enters sparse attention.
+            indexer = self._inner.indexer
+            sparse_start = (indexer.block_topk + 1) * indexer.compress_ratio
+            if past + 1 >= sparse_start:
+                return self._forward_row(x, groups, row, past, sparse_verify=True)
+            # Preserve sequential reductions in dense spans and at the
+            # dense-to-sparse transition.
             return mx.concatenate(
                 [
                     self._forward_row(x[:, i : i + 1], groups, row, past + i)
@@ -98,6 +124,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         groups: tuple[PagedKVGroupContext, ...],
         row: int,
         past: int,
+        *,
+        sparse_verify: bool = False,
     ) -> mx.array:
         inner: Qwen4ExpAttention = self._inner
         pool: QSAPagedLayerCache = self._layer_cache
@@ -107,12 +135,20 @@ class QSAPagedAttentionWrapper(nn.Module):
         length = x.shape[1]
         end = past + length
         positions = _positions(past, end)
-        index_query = self._update_indexer(x, past, raw_table, compressed_table)
+        indexer = inner.indexer
+        if sparse_verify:
+            index_qk, q_proj, k_proj, v_proj = _target_verify_linears(
+                (indexer.index_qk_proj, inner.q_proj, inner.k_proj, inner.v_proj), x
+            )
+        else:
+            index_qk = indexer.index_qk_proj(x)
+            q_proj, k_proj, v_proj = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
+        index_query = self._update_indexer(index_qk, past, raw_table, compressed_table)
 
         q, k, v, gate, _ = inner._prepare_projected_qkv(
-            inner.q_proj(x),
-            inner.k_proj(x),
-            inner.v_proj(x),
+            q_proj,
+            k_proj,
+            v_proj,
             None,
             positions,
             None,
@@ -122,9 +158,16 @@ class QSAPagedAttentionWrapper(nn.Module):
             kv_table, past, mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2)
         )
 
-        indexer = inner.indexer
         ratio = indexer.compress_ratio
         complete = end // ratio
+        if sparse_verify:
+            keys = pool.compressed_keys.read_prefix(compressed_table, complete)
+            output = self._attend_sparse_span(
+                q, index_query, keys, positions, kv_table, past
+            )
+            output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
+            return _target_verify_linear(inner.o_proj, output * mx.sigmoid(gate))
+
         selection = None
         if complete > indexer.block_topk:
             keys = pool.compressed_keys.read_prefix(compressed_table, complete)
@@ -136,14 +179,13 @@ class QSAPagedAttentionWrapper(nn.Module):
         if selection is not None and length == 1:
             # Every block picked for the single query is valid. Read just those
             # K/V rows and the causal tail of the unfinished compression group.
-            block_tokens = selection.selected_blocks.reshape(-1, 1) * ratio
-            picked = (block_tokens + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
-            tail = mx.arange(complete * ratio, end, dtype=mx.int32)
-            packed = pool.kv.read(kv_table, mx.concatenate([picked, tail]))
+            packed = _read_selected_kv(
+                pool.kv, kv_table, selection.selected_blocks, ratio, end
+            )
         else:
             packed = pool.kv.read_prefix(kv_table, end)
 
-        k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
+        k, v = _attention_kv(packed, q.dtype)
         if selection is None or length == 1:
             output = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=inner.scale, mask="causal" if length > 1 else None
@@ -165,14 +207,62 @@ class QSAPagedAttentionWrapper(nn.Module):
         output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
         return inner.o_proj(output * mx.sigmoid(gate))
 
+    def _attend_sparse_span(
+        self,
+        q: mx.array,
+        index_query: mx.array,
+        keys: mx.array,
+        positions: mx.array,
+        kv_table: list[int],
+        past: int,
+    ) -> mx.array:
+        inner = self._inner
+        indexer = inner.indexer
+        ratio = indexer.compress_ratio
+        outputs = []
+        start = 0
+        while start < q.shape[2]:
+            complete = (past + start + 1) // ratio
+            stop = min(q.shape[2], (complete + 1) * ratio - past - 1)
+            row_positions = positions[..., start:stop]
+            # Rows in this run see the same completed groups. Score them in
+            # one batch of single-query products with the same key dimension.
+            selection = _select_blocks(
+                indexer,
+                index_query[start:stop],
+                keys[:complete],
+                row_positions,
+                row_positions[0] + 1,
+                key_len=past + stop,
+                batch_single_queries=True,
+            )
+            for offset in range(start, stop):
+                end = past + offset + 1
+                blocks = selection.selected_blocks[:, offset - start]
+                packed = _read_selected_kv(
+                    self._layer_cache.kv, kv_table, blocks, ratio, end
+                )
+                k, v = _attention_kv(packed, q.dtype)
+                outputs.append(
+                    mx.fast.scaled_dot_product_attention(
+                        q[:, :, offset : offset + 1], k, v, scale=inner.scale
+                    )
+                )
+            start = stop
+        return mx.concatenate(outputs, axis=2)
+
     def _update_indexer(
-        self, x: mx.array, past: int, raw_table: list[int], compressed_table: list[int]
+        self,
+        projected: mx.array,
+        past: int,
+        raw_table: list[int],
+        compressed_table: list[int],
     ) -> mx.array:
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
         ratio = indexer.compress_ratio
-        projected = indexer.index_qk_proj(x).reshape(
-            x.shape[1], indexer.n_heads + 1, indexer.head_dim
+        projected = projected.reshape(
+            projected.shape[1], indexer.n_heads + 1, indexer.head_dim
         )
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
         first, tail_length = divmod(past, ratio)
@@ -212,11 +302,18 @@ def _select_blocks(
     query_ends: mx.array,
     *,
     key_len: int,
+    batch_single_queries: bool = False,
 ) -> SimpleNamespace:
     query = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
     query = indexer._apply_rope(query, positions)
+    if batch_single_queries:
+        # Move token rows to a batch axis so each product uses the decode
+        # matvec instead of switching to a multi-row matrix multiply.
+        query = query.swapaxes(0, 2)
     scores = query.astype(mx.float32) @ keys.astype(mx.float32).T
     scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer.head_dim)
+    if batch_single_queries:
+        scores = scores.swapaxes(0, 1)
     complete_counts = query_ends // indexer.compress_ratio
     valid = mx.arange(keys.shape[0], dtype=mx.int32) < complete_counts[..., None]
     scores = mx.where(valid, scores, -mx.inf)

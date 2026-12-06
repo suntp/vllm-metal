@@ -1529,6 +1529,7 @@ class MetalModelRunner:
             and self._drafter.needs_target_hidden_states(
                 decode_segments,
                 has_final_prefill=any(pr.prompt_len is not None for pr in prefill_reqs),
+                num_speculative_tokens=scheduler_output.num_spec_tokens_to_schedule,
             )
         )
 

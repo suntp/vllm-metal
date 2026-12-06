@@ -163,8 +163,16 @@ def apply_spec_decode_acceptance(
             for i, length in zip(first.request_indices, first.span_lengths, strict=True)
         ):
             return False
+        updates: list[mx.array] = []
         for layer_stash in stash.layers:
-            _rescan_layer_to_accepted(state_cache, lazy, layer_stash, committed_rows)
+            updates.extend(
+                _rescan_layer_to_accepted(
+                    state_cache, lazy, layer_stash, committed_rows
+                )
+            )
+        # State rows for distinct layers are independent. Evaluate together
+        # instead of stopping the GPU after each layer's accepted-prefix scan.
+        mx.eval(*updates)
         return True
     finally:
         state_cache.spec_verify_stash = None
@@ -188,7 +196,7 @@ def _rescan_layer_to_accepted(
     lazy: GDNLazyKernels,
     layer_stash: GDNSpecVerifyStash,
     committed_rows: list[int],
-) -> None:
+) -> tuple[mx.array, mx.array]:
     partial = [
         i
         for i, (req_idx, length) in enumerate(
@@ -297,7 +305,6 @@ def _rescan_layer_to_accepted(
         updated_conv = _merge_state_rows(conv, conv_slots, updated_conv, slot_ids)
         slot_ids = conv_slots
     state_cache.set_pending_conv_state(layer_stash.cache_idx, slot_ids, updated_conv)
-    mx.eval(
-        state_cache.pending_recurrent_states[layer_stash.cache_idx],
-        state_cache.pending_conv_states[layer_stash.cache_idx],
-    )
+    updated_recurrent = state_cache.pending_recurrent_states[layer_stash.cache_idx]
+    assert updated_recurrent is not None
+    return updated_recurrent, updated_conv

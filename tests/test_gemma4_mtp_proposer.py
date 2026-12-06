@@ -28,12 +28,16 @@ def _decode_segment() -> PagedDecodeSegment:
 class TestGemma4MTPProposerNeedsTargetHiddenStates:
     def test_not_needed_without_decode_segments_or_final_prefill(self) -> None:
         # Also the intermediate-prefill-only case: those chunks never sample.
-        assert not _proposer().needs_target_hidden_states([], has_final_prefill=False)
+        assert not _proposer().needs_target_hidden_states(
+            [], has_final_prefill=False, num_speculative_tokens=1
+        )
 
     def test_needed_with_decode_segments(self) -> None:
         assert _proposer().needs_target_hidden_states(
-            [_decode_segment()], has_final_prefill=False
+            [_decode_segment()], has_final_prefill=False, num_speculative_tokens=1
         )
 
     def test_needed_with_final_prefill_only(self) -> None:
-        assert _proposer().needs_target_hidden_states([], has_final_prefill=True)
+        assert _proposer().needs_target_hidden_states(
+            [], has_final_prefill=True, num_speculative_tokens=1
+        )

@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
+import mlx.nn as nn
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
@@ -39,9 +40,10 @@ from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.patches.qwen4_registry import is_qwen4_moe, is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.proposer import NoOwnKVProposer
+from vllm_metal.v1.sampling_policy import is_greedy_temperature
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from vllm.config import SpeculativeConfig, VllmConfig
 
@@ -55,6 +57,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 QWEN_MTP_DRAFT_MODEL_TYPE = "qwen3_5_mtp"
+_QWEN4_VOCAB_SIZE = 248_320
+_QWEN4_BASE_VOCAB_SIZE = 248_044
+_QWEN4_DRAFT_VOCAB_PREFIX = 100_352
+_QWEN4_DRAFT_HISTORY = 256
+_QWEN4_DRAFT_MAX_OUTSIDE = 3
 
 
 def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
@@ -225,6 +232,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         has_final_prefill: bool,
+        num_speculative_tokens: int,
     ) -> bool:
         # Intermediate prompt chunks feed the drafter cache too.
         return self.cache_budget.limit_bytes > 0
@@ -446,7 +454,8 @@ class QwenMTPProposer(NoOwnKVProposer):
         # every request still drafting.
         tokens: dict[str, list[mx.array]] = {req_id: [] for req_id, _, _ in rows}
         active = list(range(len(rows)))
-        step_tokens = self._greedy(
+        select = self._select_draft_tokens(ctx, tuple(tokens))
+        step_tokens = select(
             mx.concatenate([seed.logits_hidden for seed in hidden], axis=0)
         )
         for step in range(max(k for _, _, k in rows)):
@@ -464,7 +473,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             if not next_active:
                 break
             active = next_active
-            step_tokens = self._greedy(
+            step_tokens = select(
                 mx.concatenate([hidden[i].logits_hidden for i in active], axis=0)
             )
         return {
@@ -487,8 +496,151 @@ class QwenMTPProposer(NoOwnKVProposer):
     def _greedy(self, hidden: mx.array) -> mx.array:
         return mx.argmax(self._drafter._lm_head_fn(hidden), axis=-1).astype(mx.int32)
 
+    def _select_draft_tokens(
+        self, ctx: ProposeContext, req_ids: Sequence[str]
+    ) -> Callable[[mx.array], mx.array]:
+        return self._greedy
+
+
+@dataclass(slots=True)
+class _Qwen4DraftTrial:
+    req_id: str
+    rounds: int = 0
+    accepted: int = 0
+    resume_at: int = 0
+
+    def should_pause(self, draft_count: int, accepted: int, generated: int) -> bool:
+        if generated < self.resume_at:
+            return True
+        if draft_count != 2:
+            return False
+        self.rounds += 1
+        self.accepted += accepted
+        if self.rounds < 8:
+            return False
+        # At K=2, fewer than two emitted tokens per verify round makes
+        # drafting a clear loss on the calibrated singleton serving path.
+        if self.accepted < self.rounds:
+            self.resume_at = generated + 64
+        self.rounds = self.accepted = 0
+        return generated < self.resume_at
+
 
 class Qwen4MTPProposer(QwenMTPProposer):
+    def __init__(
+        self, *, drafter: Any, controller: SpeculativeDecodeController
+    ) -> None:
+        super().__init__(drafter=drafter, controller=controller)
+        self._draft_trial: _Qwen4DraftTrial | None = None
+
+    def _select_draft_tokens(
+        self, ctx: ProposeContext, req_ids: Sequence[str]
+    ) -> Callable[[mx.array], mx.array]:
+        head = self._drafter._lm_head_fn
+        if (
+            len(req_ids) != 1
+            or len(ctx.decode_reqs) != 1
+            or ctx.prefill_reqs
+            or ctx.num_speculative_tokens != 2
+            or type(head) is not nn.QuantizedLinear
+            or head.mode != "affine"
+            or head.bits != 6
+            or head.group_size != 64
+            or head.biases is None
+            or "bias" in head
+            or head.weight.shape[0] != _QWEN4_VOCAB_SIZE
+        ):
+            return self._greedy
+
+        request = ctx.request_states[req_ids[0]]
+        if (
+            request.generated_tokens < 2
+            or not is_greedy_temperature(request.sampling_params)
+            or len(request.token_ids) < _QWEN4_DRAFT_HISTORY
+        ):
+            return self._greedy
+        prefix = _QWEN4_DRAFT_VOCAB_PREFIX
+        recent = request.token_ids[-_QWEN4_DRAFT_HISTORY:]
+        outside = sum(prefix <= token < _QWEN4_BASE_VOCAB_SIZE for token in recent)
+        if outside > _QWEN4_DRAFT_MAX_OUTSIDE:
+            return self._greedy
+
+        # A proposal may miss an ID outside this slice. Verification still
+        # computes all target logits and emits the target's greedy correction.
+        weight = head.weight[:prefix]
+        scales = head.scales[:prefix]
+        biases = head.biases[:prefix]
+
+        def select(hidden: mx.array) -> mx.array:
+            logits = mx.quantized_matmul(
+                hidden,
+                weight,
+                scales,
+                biases,
+                transpose=True,
+                group_size=head.group_size,
+                bits=head.bits,
+                mode=head.mode,
+            )
+            return mx.argmax(logits, axis=-1).astype(mx.int32)
+
+        return select
+
+    def needs_target_hidden_states(
+        self,
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        has_final_prefill: bool,
+        num_speculative_tokens: int,
+    ) -> bool:
+        return num_speculative_tokens > 0 and self.cache_budget.limit_bytes > 0
+
+    def _propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+        if ctx.num_speculative_tokens > 0:
+            if self._pause_single_request(ctx):
+                return None
+            return super()._propose(ctx)
+        # The target committed this step already. Draft cache entries cannot
+        # span unobserved target rows, so resume from a fresh draft cache.
+        req_ids = {req_id for req_id, _ in ctx.decode_reqs}
+        req_ids.update(prefill.req_id for prefill in ctx.prefill_reqs)
+        self.release_requests(req_ids)
+        return None
+
+    def _pause_single_request(self, ctx: ProposeContext) -> bool:
+        if (
+            ctx.num_speculative_tokens != 2
+            or len(ctx.decode_reqs) != 1
+            or ctx.prefill_reqs
+        ):
+            self._draft_trial = None
+            return False
+        ((req_id, request),) = ctx.decode_reqs
+        if not is_greedy_temperature(request.sampling_params):
+            self._draft_trial = None
+            return False
+        if self._draft_trial is None or self._draft_trial.req_id != req_id:
+            self._draft_trial = _Qwen4DraftTrial(req_id)
+        (segment,) = ctx.decode_segments
+        (tokens,) = ctx.decode_token_ids
+        if not tokens or not self._draft_trial.should_pause(
+            len(segment.draft_token_ids), len(tokens) - 1, request.generated_tokens
+        ):
+            return False
+        # Expect a gap in the draft KV when ordinary decode is active.
+        # Keep the acceptance trial while freeing the request's backing.
+        super().release_requests({req_id})
+        return True
+
+    def release_requests(self, req_ids: set[str]) -> None:
+        super().release_requests(req_ids)
+        if self._draft_trial is not None and self._draft_trial.req_id in req_ids:
+            self._draft_trial = None
+
+    def clear_cache(self) -> None:
+        super().clear_cache()
+        self._draft_trial = None
+
     @classmethod
     def from_checkpoint(
         cls, runner: MetalModelRunner, checkpoint_dir: Path | None

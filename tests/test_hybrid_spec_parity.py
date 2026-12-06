@@ -204,13 +204,13 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
             None, state.decode_reqs, state.decode_segments
         )
         req.token_ids.extend(ids)
-        probe.model_runner.apply_spec_decode_acceptance(None, None, [len(ids)])
+        probe.hybrid.apply_spec_decode_acceptance(None, None, [len(ids)])
         runner._drafter.propose(None)
         return "sampled"
 
     runner._sample_paged_batch = sample
     monkeypatch.setattr(
-        probe.model_runner, "apply_spec_decode_acceptance", Mock(return_value=True)
+        probe.hybrid, "apply_spec_decode_acceptance", Mock(return_value=True)
     )
     monkeypatch.setattr(probe, "_measure", lambda fn, *a, **kw: (fn(*a, **kw), 2.0))
     worker = probe.HybridVerifyProbe()

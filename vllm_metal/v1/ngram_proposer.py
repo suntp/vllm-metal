@@ -144,6 +144,7 @@ class NgramProposer(NoOwnKVProposer):
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         has_final_prefill: bool,
+        num_speculative_tokens: int,
     ) -> bool:
         # N-gram matches token ids only; it never reads the target's hidden states.
         return False

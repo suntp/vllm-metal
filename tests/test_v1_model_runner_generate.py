@@ -4691,9 +4691,7 @@ class TestIntermediateBodyOnlyForward:
             scheduled["d0"] = 1
         else:
             runner._drafter = SimpleNamespace(
-                needs_target_hidden_states=lambda decode_segments, has_final_prefill: (
-                    False
-                )
+                needs_target_hidden_states=lambda *args, **kwargs: False
             )
 
         def fake_target_forward(
@@ -4806,7 +4804,7 @@ class TestIntermediateBodyOnlyForward:
         runner.num_layers = 0
         runner._paged_block_size = 4
         runner._drafter = SimpleNamespace(
-            needs_target_hidden_states=lambda decode_segments, has_final_prefill: True
+            needs_target_hidden_states=lambda *args, **kwargs: True
         )
 
         def fake_target_forward(

@@ -15,8 +15,8 @@ import numpy as np
 from tools.continuation_audit import score_token
 from tools.speculative_parity import emitted_target_rows
 from vllm_metal import envs
+from vllm_metal.attention.runtime import hybrid
 from vllm_metal.metal import get_ops
-from vllm_metal.v1 import model_runner
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
 
 
@@ -64,7 +64,7 @@ class HybridVerifyProbe:
         start_forward = runner._start_paged_forward
         sample = runner._sample_paged_batch
         verify = runner._spec_decode_controller.verify
-        rollback = model_runner.apply_spec_decode_acceptance
+        rollback = hybrid.apply_spec_decode_acceptance
 
         def forward(*args, **kwargs):
             nonlocal forward_start
@@ -125,7 +125,7 @@ class HybridVerifyProbe:
                 (runner, "_start_paged_forward", forward),
                 (runner, "_sample_paged_batch", sample_and_record),
                 (runner._spec_decode_controller, "verify", verify_tokens),
-                (model_runner, "apply_spec_decode_acceptance", correct_state),
+                (hybrid, "apply_spec_decode_acceptance", correct_state),
             ):
                 stack.enter_context(patch.object(obj, name, hook))
             if isinstance(runner._drafter, QwenMTPProposer):

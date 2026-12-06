@@ -28,7 +28,10 @@ from vllm_metal.attention.impls.gdn_spec import (
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
-from vllm_metal.attention.impls.qwen4_decode import qwen4_decode_linear
+from vllm_metal.attention.impls.qwen4_decode import (
+    project_affine_verify,
+    qwen4_decode_linear,
+)
 from vllm_metal.metal import get_ops
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
@@ -251,8 +254,14 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
         else:
             # Qwen3.5 style: separate projections
-            mixed_qkv = self._project(inner.in_proj_qkv, x)
-            z = self._project(inner.in_proj_z, x)
+            projected = self._project_verify(
+                state, x, inner.in_proj_qkv, inner.in_proj_z
+            )
+            if projected is None:
+                mixed_qkv = self._project(inner.in_proj_qkv, x)
+                z = self._project(inner.in_proj_z, x)
+            else:
+                mixed_qkv, z = projected
             z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
             project_gates = getattr(inner, "_project_gates", None)
             b, a = (
@@ -262,6 +271,17 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
 
         return mixed_qkv, z, a, b
+
+    def _project_verify(
+        self, state: _GDNForwardState, x: mx.array, *linears: nn.Module
+    ) -> tuple[mx.array, ...] | None:
+        if (
+            not self._qwen4
+            or not state.is_spec_verify
+            or state.num_decode_requests != state.num_requests
+        ):
+            return None
+        return project_affine_verify(linears, x)
 
     def _project(self, linear: nn.Module, x: mx.array) -> mx.array:
         return qwen4_decode_linear(linear, x) if self._qwen4 else linear(x)
@@ -537,8 +557,9 @@ class GDNPagedAttentionWrapper(nn.Module):
         # === Step 6: Output norm + projection ===
         inner = self._inner
         out = y_flat.reshape(1, state.total_tokens, inner.num_v_heads, inner.head_v_dim)
-        out = inner.norm(out, z)
-        out = self._project(inner.out_proj, out.reshape(1, state.total_tokens, -1))
+        out = inner.norm(out, z).reshape(1, state.total_tokens, -1)
+        projected = self._project_verify(state, out, inner.out_proj)
+        out = self._project(inner.out_proj, out) if projected is None else projected[0]
         # mlx-lm shards out_proj in place; its __call__ owns the reduction
         # that the paged path bypasses (unlike SDPA's ShardedToAllLinear).
         group = getattr(inner, "sharding_group", None)

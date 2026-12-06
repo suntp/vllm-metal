@@ -354,6 +354,7 @@ class DraftModelProposer(NoOwnKVProposer):
         decode_segments: Any,
         *,
         has_final_prefill: bool,
+        num_speculative_tokens: int,
     ) -> bool:
         # A standalone draft model consumes only token ids; it never reads the
         # target's hidden states (mirrors upstream pass_hidden_states_to_model=False).
