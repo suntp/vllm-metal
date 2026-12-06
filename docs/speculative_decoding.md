@@ -137,6 +137,39 @@ With zero draft allowance, eligible requests use target decoding throughout.
 Completion, cancellation and preemption release the request’s draft backing. Model weights,
 activations and temporary MLX buffers are separate from the KV budget.
 
+### Dynamic widths and drafting statistics
+
+Qwen MTP uses the scheduler's `num_speculative_tokens_per_batch_size` schedule.
+For example, `[[1, 1, 3], [2, 2, 2], [3, 3, 1], [4, 4, 0]]` sets the width
+for batches of one through four scheduled requests. K=0 pauses new proposals
+while Qwen MTP continues ingesting committed target rows into its draft KV
+cache. A later positive width can resume drafting for the same request.
+
+Read a snapshot per worker through the collective RPC API:
+
+```python
+stats_per_worker = llm.collective_rpc("get_qwen_mtp_stats")
+```
+
+| Counter | What it counts |
+|---|---|
+| `num_drafted_request_steps`, `num_drafted_tokens` | Nonempty proposals and their token counts before the scheduler uses them. |
+| `num_sampling_fallback_request_steps` | Continuing requests with sampling parameters outside MTP eligibility. |
+| `num_zero_width_request_steps` | Eligible requests paused by a scheduled K of zero. |
+| `num_boundary_clipped_request_steps` | Positive widths reduced by the output budget or an aligned state-block boundary. |
+| `num_boundary_fallback_request_steps` | The subset of boundary clips that leave zero draft tokens. |
+| `num_draft_kv_fallback_request_steps` | Requests with positive effective width that could not draft because the draft KV allowance was zero or an allocation was denied. |
+
+The fallback counters count at most one reason per request per step that
+produced target output. Sampling eligibility is checked before the scheduled
+width and boundary caps. A partial clip can still lead to a proposal or a
+draft KV fallback. Terminal token steps and intermediate prefill chunks do
+not contribute to these counters. The snapshot also includes
+`draft_kv_limit_bytes` and `draft_kv_used_bytes`. Counters survive request
+cleanup and snapshot reads, and reset when the proposer is recreated. Workers
+without Qwen MTP return `None`. vLLM continues to report verification and
+acceptance through its scheduler metrics.
+
 ## Gemma4 MTP
 
 Follow the upstream [MTP guide](https://docs.vllm.ai/en/latest/features/speculative_decoding/mtp/)

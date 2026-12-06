@@ -1439,6 +1439,12 @@ class MetalModelRunner:
         get_stats = getattr(self._drafter, "get_stats", None)
         return get_stats() if callable(get_stats) else None
 
+    def get_qwen_mtp_stats(self) -> dict[str, int] | None:
+        """Return this worker's Qwen MTP drafting statistics."""
+        if isinstance(self._drafter, QwenMTPProposer):
+            return self._drafter.stats_snapshot()
+        return None
+
     def warm_up(self) -> None:
         """Warm up the model with a dummy forward pass, then load the kernels.
 

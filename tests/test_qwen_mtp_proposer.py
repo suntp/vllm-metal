@@ -300,6 +300,7 @@ def test_decode_restarts_after_missing_verify_rows(drafter):
 @pytest.mark.parametrize(
     ("draft_caps", "max_tokens", "generated", "expected"),
     [
+        (None, None, 0, K),
         ({"r": 1}, None, 0, 1),
         (None, 10, 8, 1),
         ({"r": 2}, 10, 0, 2),
@@ -322,6 +323,13 @@ def test_draft_length_respects_caps(
         )
     )
     assert len(_drafts(out).get("r", [])) == expected
+    stats = proposer.stats_snapshot()
+    assert stats["num_drafted_request_steps"] == int(expected > 0)
+    assert stats["num_drafted_tokens"] == expected
+    assert stats["num_boundary_clipped_request_steps"] == int(expected < K)
+    assert stats["num_boundary_fallback_request_steps"] == int(expected == 0)
+    assert stats["num_zero_width_request_steps"] == 0
+    assert stats["num_draft_kv_fallback_request_steps"] == 0
 
 
 def test_batched_drafts_match_single_request_drafts(drafter) -> None:
@@ -380,18 +388,56 @@ def test_batched_drafts_match_single_request_drafts(drafter) -> None:
 
 def test_ineligible_request_keeps_no_drafter_cache(drafter) -> None:
     proposer = _proposer(drafter)
-    out = proposer.propose(
-        _prefill_ctx(
-            "r",
-            [1, 2, 3],
-            0,
-            mx.zeros((3, HIDDEN)),
-            4,
-            request_state=_request_state(temperature=1, min_tokens=5),
-        )
+    ctx = _prefill_ctx(
+        "r",
+        [1, 2, 3],
+        0,
+        mx.zeros((3, HIDDEN)),
+        4,
+        request_state=_request_state(temperature=1, min_tokens=5),
     )
-    assert out is None
+    assert proposer.propose(replace(ctx, prefill_result_modes=["intermediate"])) is None
+    assert proposer.stats_snapshot()["num_sampling_fallback_request_steps"] == 0
+    assert proposer.propose(ctx) is None
     assert "r" not in proposer._states
+    stats = proposer.stats_snapshot()
+    assert stats["num_sampling_fallback_request_steps"] == 1
+    assert stats["num_drafted_tokens"] == 0
+
+
+def test_terminal_step_is_not_sampling_fallback(drafter) -> None:
+    proposer = _proposer(drafter)
+    request = _request_state(max_tokens=1, generated_tokens=1, temperature=0.7)
+    request.sampling_params.presence_penalty = 0.5
+    ctx = _prefill_ctx("r", [1, 2], 0, mx.zeros((2, HIDDEN)), 3, request_state=request)
+    assert proposer.propose(ctx) is None
+    assert proposer.stats_snapshot()["num_sampling_fallback_request_steps"] == 0
+    assert proposer.stats_snapshot()["num_drafted_request_steps"] == 0
+
+
+def test_zero_width_counts_pause_and_ingests_before_resuming(drafter) -> None:
+    proposer = _proposer(drafter)
+    initial = _prefill_ctx("r", [1, 2], 0, mx.ones((2, HIDDEN)), 3)
+    previous_drafts = _drafts(proposer.propose(initial))["r"]
+    state = proposer._states["r"]
+
+    paused = _verify_ctx("r", 3, previous_drafts, [4], 2, mx.ones((K + 1, HIDDEN)))
+    assert proposer.propose(replace(paused, num_speculative_tokens=0)) is None
+    assert proposer._states["r"] is state
+    assert state.next_position == 3 and state.round_appended == 0
+    assert proposer.stats_snapshot()["num_zero_width_request_steps"] == 1
+
+    resumed = _verify_ctx("r", 4, [], [5], 3, mx.ones((1, HIDDEN)))
+    assert (
+        len(_drafts(proposer.propose(replace(resumed, num_speculative_tokens=2)))["r"])
+        == 2
+    )
+    assert proposer._states["r"] is state
+    stats = proposer.stats_snapshot()
+    assert stats["num_drafted_request_steps"] == 2
+    assert stats["num_drafted_tokens"] == K + 2
+    assert stats["num_zero_width_request_steps"] == 1
+    assert stats["num_boundary_clipped_request_steps"] == 0
 
 
 def test_finished_request_id_starts_fresh(drafter) -> None:
@@ -469,6 +515,11 @@ def test_budget_pressure_skips_only_the_affected_request(drafter):
     budget = proposer.cache_budget
     assert budget.denied_growths == 1
     assert budget.used_bytes == chunk_bytes and budget.peak_bytes == 2 * chunk_bytes
+    stats = proposer.stats_snapshot()
+    assert stats["num_draft_kv_fallback_request_steps"] == 1
+    assert stats["num_drafted_request_steps"] == 2
+    assert stats["num_drafted_tokens"] == 2 * K
+    assert stats["draft_kv_used_bytes"] == chunk_bytes
     for actual, wanted in zip(
         proposer._states["kept"].cache[0].state,
         expected._states["kept"].cache[0].state,
@@ -481,6 +532,7 @@ def test_budget_pressure_skips_only_the_affected_request(drafter):
     runner = make_stub_runner(_drafter=proposer)
     runner._reconcile_request_lifecycle(set(), preempted_req_ids={"kept"})
     assert budget.used_bytes == 0
+    assert proposer.stats_snapshot()["num_draft_kv_fallback_request_steps"] == 1
     resumed = _prefill_ctx("wide", [7, 8], 10000, mx.ones((2, HIDDEN)), 9)
     assert _drafts(proposer.propose(resumed)) == _drafts(
         _proposer(drafter).propose(resumed)
@@ -496,12 +548,17 @@ def test_budget_pressure_skips_only_the_affected_request(drafter):
 
 def test_zero_draft_allowance_uses_target_only(drafter):
     proposer = _proposer(drafter, budget=0)
-    ctx = _prefill_ctx("r", [1, 2], 0, mx.ones((2, HIDDEN)), 3)
+    ctx = _prefill_ctx("r", [1, 2], 0, None, 3)
     assert not proposer.needs_target_hidden_states(
         decode_segments=[], has_final_prefill=True
     )
     assert proposer.propose(ctx) is None
     assert not proposer._states and proposer.cache_budget.used_bytes == 0
+    assert proposer.propose(replace(ctx, num_speculative_tokens=0)) is None
+    stats = proposer.stats_snapshot()
+    assert stats["num_draft_kv_fallback_request_steps"] == 1
+    assert stats["num_zero_width_request_steps"] == 1
+    assert stats["num_drafted_tokens"] == 0
 
 
 def test_partial_multilayer_allocation_releases_its_charge():
@@ -511,6 +568,7 @@ def test_partial_multilayer_allocation_releases_its_charge():
     assert proposer.cache_budget.denied_growths == 1
     assert proposer.cache_budget.peak_bytes == proposer.cache_budget.limit_bytes
     assert proposer.cache_budget.used_bytes == 0 and not proposer._states
+    assert proposer.stats_snapshot()["num_draft_kv_fallback_request_steps"] == 1
 
 
 def test_is_qwen_mtp_matches_draft_model_type() -> None:
