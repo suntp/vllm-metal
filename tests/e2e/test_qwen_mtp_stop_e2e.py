@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-27B sampled MTP through the HTTP output and cancellation paths.
+"""Qwen3.8-27B MTP through HTTP request admission, output, and cancellation.
 
 Run the slow tests with QWEN_MTP_TARGET and QWEN_MTP_DRAFTER set to matching
 local checkpoint directories. The worker probe records tokens, scores and
@@ -40,7 +40,7 @@ class Service:
         (result,) = response.json()["results"]
         return result
 
-    def completion(self, prompt, width, *, stream=True, max_tokens=64, **stop):
+    def completion(self, prompt, width, *, stream=True, max_tokens=64, **sampling):
         return {
             "model": "qwen-mtp",
             "prompt": prompt,
@@ -55,7 +55,7 @@ class Service:
             "ignore_eos": True,
             "max_tokens": max_tokens,
             "stream": stream,
-            **stop,
+            **sampling,
         }
 
 
@@ -150,9 +150,9 @@ def _events(response):
 
 def _choice_scores(choice):
     ids = choice.get("token_ids") or []
-    if not ids:
+    score = choice.get("logprobs")
+    if not ids or score is None:
         return ids, []
-    score = choice["logprobs"]
     names = [f"token_id:{token}" for token in ids]
     assert score["tokens"] == names
     for key in ("token_logprobs", "top_logprobs", "text_offset"):
@@ -186,14 +186,14 @@ def _complete(server, body):
     return Completion(request_id, ids, scores, *finish, "".join(text))
 
 
-def _worker_frames(server, public_id):
+def _worker_frames(server, public_id, *, expect_drafts=True):
     snapshot = server.rpc("stop_probe_snapshot")
     (request_id,) = [
         rid for rid in snapshot["frames"] if rid.startswith(public_id + "-0")
     ]
     frames = snapshot["frames"][request_id]
-    assert any(frame["draft_ids"] for frame in frames), (
-        "request never verified MTP drafts"
+    assert any(frame["draft_ids"] for frame in frames) == expect_drafts, (
+        f"{request_id} did not follow the expected MTP route"
     )
     return request_id, frames, snapshot
 
@@ -420,4 +420,143 @@ def test_stream_disconnect_releases_and_reuses_state_slot(service, width, tmp_pa
             return
     pytest.fail(
         "the cancelled request's physical recurrent-state block was never reused"
+    )
+
+
+@pytest.fixture(scope="module")
+def admission_prompt(service):
+    return _doc_prompt(service, "configuration.md")
+
+
+@pytest.mark.parametrize(
+    ("min_p", "sampling"),
+    [
+        pytest.param(1e-5, {}, id="sampled-tolerance"),
+        pytest.param(0.02, {"temperature": 0, "top_k": -1, "top_p": 1.0}, id="greedy"),
+    ],
+)
+def test_sampling_admission_at_vllm_neutral_values(
+    service, admission_prompt, min_p, sampling, tmp_path
+):
+    result = _complete(
+        service,
+        service.completion(
+            admission_prompt,
+            0,
+            stream=False,
+            max_tokens=16,
+            min_p=min_p,
+            logit_bias={},
+            **sampling,
+        ),
+    )
+    request, frames, _ = _worker_frames(service, result.id)
+    assert result.finish == "length" and len(result.ids) == 16
+    _verify_scores(result.ids, result.scores, frames)
+    _evidence(
+        tmp_path, request=request, min_p=min_p, finish=result.finish, frames=frames
+    )
+
+
+@pytest.mark.parametrize(
+    ("parameter", "value"),
+    [
+        pytest.param("min_p", 0.02, id="min-p"),
+        pytest.param("logit_bias", {"16": 1.0}, id="logit-bias"),
+    ],
+)
+def test_sampling_admission_rejects_unsupported_options(
+    service, admission_prompt, parameter, value, tmp_path
+):
+    before = set(service.rpc("stop_probe_snapshot")["frames"])
+    body = service.completion(
+        admission_prompt, None, stream=False, max_tokens=12, **{parameter: value}
+    )
+    response = service.client.post("/v1/completions", json=body)
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert parameter in error["message"]
+    assert "not yet supported with speculative decoding" in error["message"]
+    assert set(service.rpc("stop_probe_snapshot")["frames"]) == before
+    _evidence(tmp_path, parameter=parameter, status=response.status_code, error=error)
+
+
+@pytest.mark.parametrize(
+    ("parameter", "value"),
+    [
+        pytest.param("frequency_penalty", 0.5, id="frequency"),
+        pytest.param("presence_penalty", 0.5, id="presence"),
+        pytest.param("repetition_penalty", 1.2, id="repetition"),
+        pytest.param("allowed_token_ids", [16, 17], id="allowed-tokens"),
+        pytest.param("bad_words", ["the"], id="bad-words"),
+    ],
+)
+def test_sampling_admission_falls_back_for_history_processors(
+    service, admission_prompt, parameter, value, tmp_path
+):
+    result = _complete(
+        service,
+        service.completion(
+            admission_prompt, None, stream=False, max_tokens=12, **{parameter: value}
+        ),
+    )
+    request, frames, _ = _worker_frames(service, result.id, expect_drafts=False)
+    assert result.finish == "length" and len(result.ids) == 12
+    assert [frame["tokens"] for frame in frames] == [[token] for token in result.ids]
+    if parameter == "allowed_token_ids":
+        assert set(result.ids) <= set(value)
+    _evidence(tmp_path, request=request, parameter=parameter, frames=frames)
+
+
+def test_sampling_admission_resumes_drafting_after_min_tokens(
+    service, admission_prompt, tmp_path
+):
+    minimum = 6
+    result = _complete(
+        service,
+        service.completion(
+            admission_prompt, None, stream=False, max_tokens=20, min_tokens=minimum
+        ),
+    )
+    request, frames, _ = _worker_frames(service, result.id)
+    assert result.finish == "length" and len(result.ids) == 20
+    assert [frame["tokens"] for frame in frames[:minimum]] == [
+        [token] for token in result.ids[:minimum]
+    ]
+    assert not any(frame["draft_ids"] for frame in frames[:minimum])
+    assert any(frame["draft_ids"] for frame in frames[minimum:])
+    _evidence(tmp_path, request=request, minimum=minimum, frames=frames)
+
+
+@pytest.mark.parametrize("greedy", [False, True], ids=["sampled", "greedy"])
+def test_sampling_admission_structured_choice(
+    service, admission_prompt, greedy, tmp_path
+):
+    choice = "ZX-17 means the blue lantern belongs under marker Q-941."
+    sampling = {"temperature": 0, "top_k": -1, "top_p": 1.0} if greedy else {}
+    result = _complete(
+        service,
+        service.completion(
+            admission_prompt,
+            None,
+            stream=False,
+            max_tokens=64,
+            ignore_eos=False,
+            stop=[choice],
+            include_stop_str_in_output=True,
+            structured_outputs={"choice": [choice]},
+            **sampling,
+        ),
+    )
+    assert result.text == choice
+    assert result.finish == "stop" and result.stop == choice
+    request, frames, _ = _worker_frames(service, result.id, expect_drafts=greedy)
+    _evidence(
+        tmp_path,
+        request=request,
+        greedy=greedy,
+        finish=result.finish,
+        tokens=result.ids,
+        text=result.text,
+        frames=frames,
     )

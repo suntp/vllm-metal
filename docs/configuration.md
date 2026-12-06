@@ -29,6 +29,9 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_TP_INIT_TIMEOUT` | `300` | Seconds to wait for native MLX tensor-parallel init (JACCL/ring `mx.distributed.init` plus `mx.eval` of the membership all-gather). Only native init holds the GIL and cannot be interrupted from Python; `mx.eval` releases it while the collective runs. The worker logs the backend, rank, peer IPs and coordinator when the watchdog is armed; on expiry a C watchdog dumps all thread stacks to stderr and `_exit(1)` so Ray fails fast instead of hanging on "Waiting for core engine". `_exit(1)` skips Python `finally` handlers and can leave `mlx_group_*.json` behind; cleanup is guaranteed for normal completion and exceptions only. `0` disables the watchdog. See [Distributed](distributed.md#troubleshooting). |
 | `MLX_METAL_FAST_SYNCH` | `1` for TP > 1; otherwise unchanged | Faster Metal CPU/GPU synchronization. Set `0` on the driver to opt out (warns about slow TP collectives). Platform discovery does not import `mlx.core`, so the driver can default this before MLX caches the first Metal fence. Passed to Ray actors before MLX imports; explicit actor runtime env values take precedence. Restart to change a cached setting. Experimental: see [timing and reliability limits](distributed.md#fast-cpugpu-synchronization). |
 
+See [sampling and request admission](speculative_decoding.md#sampling-and-request-admission)
+for the API limits that apply when speculative decoding is configured.
+
 ## MLX Command-Buffer Defaults
 
 On macOS the plugin defaults `MLX_MAX_OPS_PER_BUFFER` to `2000` via

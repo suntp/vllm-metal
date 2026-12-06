@@ -10,6 +10,31 @@ from tools.benchmark.hybrid_verify_probe import HybridVerifyProbe
 from tools.speculative_parity import emitted_target_rows
 
 
+def _verify_raw_scores(token_rows, scores, width):
+    if width is None:
+        assert scores is None
+        return []
+
+    assert width in (0, 5) and scores is not None
+    probabilities = []
+    for i, (token, logits) in enumerate(token_rows):
+        ids = scores.logprob_token_ids[i, : width + 1]
+        values = scores.logprobs[i, : width + 1]
+        assert len(ids) == width + 1 and ids[0] == token
+        raw = np.asarray(logits.astype(mx.float32)).astype(np.float64)
+        raw -= raw.max()
+        expected = raw - np.log(np.exp(raw).sum())
+        np.testing.assert_allclose(values, expected[ids], rtol=0, atol=2e-5)
+        if width:
+            assert len(set(ids[1:])) == width
+            np.testing.assert_array_equal(
+                np.sort(expected[ids[1:]]),
+                np.sort(np.partition(expected, -width)[-width:]),
+            )
+        probabilities.append({f"token_id:{i}": float(expected[i]) for i in ids})
+    return probabilities
+
+
 class QwenMTPStopProbe(HybridVerifyProbe):
     def start_stop_probe(self):
         runner = self.model_runner
@@ -35,25 +60,6 @@ class QwenMTPStopProbe(HybridVerifyProbe):
                 assert tokens == batch.sampled_tokens[index]
                 scores = batch.sample_logprobs[index]
                 width = runner._request_states[rid].sampling_params.logprobs
-                assert width in (0, 5) and scores is not None
-                probabilities = []
-                for i, (token, logits) in enumerate(token_rows):
-                    ids = scores.logprob_token_ids[i, : width + 1]
-                    values = scores.logprobs[i, : width + 1]
-                    assert len(ids) == width + 1 and ids[0] == token
-                    raw = np.asarray(logits.astype(mx.float32)).astype(np.float64)
-                    raw -= raw.max()
-                    expected = raw - np.log(np.exp(raw).sum())
-                    np.testing.assert_allclose(values, expected[ids], rtol=0, atol=2e-5)
-                    if width:
-                        assert len(set(ids[1:])) == width
-                        np.testing.assert_array_equal(
-                            np.sort(expected[ids[1:]]),
-                            np.sort(np.partition(expected, -width)[-width:]),
-                        )
-                    probabilities.append(
-                        {f"token_id:{i}": float(expected[i]) for i in ids}
-                    )
                 # In none mode, the first block of each group backs the live
                 # recurrent state. Lookahead blocks do not prove slot reuse.
                 state_slots = [
@@ -63,7 +69,7 @@ class QwenMTPStopProbe(HybridVerifyProbe):
                 self._stop_frames[rid].append(
                     {
                         "tokens": tokens,
-                        "scores": probabilities,
+                        "scores": _verify_raw_scores(token_rows, scores, width),
                         "draft_ids": drafts.get(rid, []),
                         "state_slots": state_slots,
                         "draft_bytes": runner._drafter.cache_budget.used_bytes,
