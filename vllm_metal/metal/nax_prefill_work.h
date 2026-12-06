@@ -2,8 +2,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <numeric>
+#include <string_view>
 
 namespace vllm_metal::kernels {
 
@@ -11,6 +14,45 @@ inline constexpr int kNaxBQ = 64;
 inline constexpr int kNaxGroupedBQ = 16;
 inline constexpr int kNaxKvTile = 32;
 inline constexpr double kNaxGuardOverhead = 0.2;
+inline constexpr int kNaxMaxKvSplits = 8;
+
+inline int nax_partition_tiles(int kv_tiles, int splits) {
+  return (kv_tiles + splits - 1) / splits;
+}
+
+// Compare one long producer scan with parallel shorter scans plus reduction.
+// Like FA3, prefer the smallest candidate reaching a fraction of the best
+// predicted throughput. All inputs are available on the host before launch.
+inline int nax_kv_splits(int prefill_rows, int total_rows, int prefill_seqs,
+                         int heads, int width, bool ordinary_baseline,
+                         int cores, std::string_view architecture, int kv_tiles, int max_splits) {
+  constexpr double reduce_cost = 2.;
+  constexpr double target_efficiency = .85;
+  // MLX Metal sdpa_split uses this producer threadgroup target on NAX GPUs.
+  const char tier = architecture.empty() ? '\0' : architecture.back();
+  const double target_groups = (tier == 'g' || tier == 'p') ? 160. : 320.;
+  const double groups = double(std::max((prefill_rows + kNaxGroupedBQ - 1) / kNaxGroupedBQ,
+                                        prefill_seqs)) * (heads / width);
+  // The ordinary BQ64 threadgroup uses four SIMD groups, twice grouped h2.
+  const double baseline_groups = ordinary_baseline
+      ? 2. * std::max((prefill_rows + kNaxBQ - 1) / kNaxBQ, prefill_seqs) * heads : groups;
+  const double reduction = double(total_rows) * heads / (kNaxGroupedBQ * double(cores));
+  std::array<double, kNaxMaxKvSplits + 1> costs;
+  costs.fill(std::numeric_limits<double>::infinity());
+  double best = costs[1] = kv_tiles * std::max(1., baseline_groups / target_groups);
+  const int cap = std::min({max_splits, kv_tiles, kNaxMaxKvSplits});
+  for (int splits = 2; splits <= cap; ++splits) {
+    const int span = nax_partition_tiles(kv_tiles, splits);
+    if (nax_partition_tiles(kv_tiles, span) != splits) continue;
+    costs[splits] = span * std::max(1., groups * splits / target_groups)
+        + reduce_cost * (1. + reduction * splits);
+    best = std::min(best, costs[splits]);
+  }
+  for (int splits = 1; splits <= cap; ++splits) {
+    if (costs[splits] <= best / target_efficiency + 1e-12) return splits;
+  }
+  return 1;
+}
 
 struct NaxSequence {
   int query_tokens;
