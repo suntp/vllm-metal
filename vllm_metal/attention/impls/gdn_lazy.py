@@ -76,6 +76,7 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     cu_seqlens: list[int]
     compute_dtype: mx.Dtype | None = None
     defer_state_scatter: bool = False
+    match_decode_reduction: bool = False
 
 
 class GDNLazyKernels:
@@ -487,7 +488,8 @@ class GDNLazyKernels:
             num_requests,
         ]
         use_packed_prefill = (
-            d_k == _RECURRENT_PREFILL_PACKED_KEY_HEAD_DIM
+            not request.match_decode_reduction
+            and d_k == _RECURRENT_PREFILL_PACKED_KEY_HEAD_DIM
             and d_v % _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP == 0
         )
         template = [

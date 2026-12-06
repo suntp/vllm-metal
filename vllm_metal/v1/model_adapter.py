@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.qwen4_decode import QWEN4_PAGED_DECODE
 from vllm_metal.distributed.models import tensor_parallel_model_adapter
 from vllm_metal.patches.qwen4_registry import is_qwen4_moe
 
@@ -892,6 +894,22 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         ``__call__``, so callers must gate it on
         :meth:`supports_selective_logits`; this method trusts them.
         """
+        text_model = self.text_model(model)
+        qwen4 = is_qwen4_moe(getattr(text_model, "args", None))
+        ctx = get_context() if qwen4 else None
+        if ctx is not None and ctx.num_decode_tokens:
+            mixed, pre_mixer = QWEN4_PAGED_DECODE.backbone_hidden(
+                text_model.model, input_ids, cache
+            )
+            return TargetModelForwardOutput(
+                logits=QWEN4_PAGED_DECODE.project(text_model, mixed, logits_indices),
+                hidden_states=(
+                    self._flatten_target_hidden_states(pre_mixer)
+                    if collect_hidden_states
+                    else None
+                ),
+            )
+
         if logits_indices is None and not collect_hidden_states:
             output = model(input_ids, cache=cache)
             return TargetModelForwardOutput(
@@ -899,19 +917,26 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 hidden_states=None,
             )
 
+        captured: list[mx.array] = []
+        collect_qwen4 = collect_hidden_states and qwen4
         hidden_states = self._forward_target_hidden_states(
             model,
             input_ids,
             cache=cache,
+            qwen4_hidden_sink=captured if collect_qwen4 else None,
         )
-        flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
+        draft_hidden = captured[0] if collect_qwen4 else hidden_states
         # The hidden states stay row-major over ALL input rows, so the drafter's
         # `target_hidden_row` keeps indexing the packed layout.
         return TargetModelForwardOutput(
             logits=self.project_logits(
                 model, hidden_states, logits_indices=logits_indices
             ),
-            hidden_states=flat_hidden_states if collect_hidden_states else None,
+            hidden_states=(
+                self._flatten_target_hidden_states(draft_hidden)
+                if collect_hidden_states
+                else None
+            ),
         )
 
     def project_logits(
@@ -1003,6 +1028,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         input_ids: mx.array,
         *,
         cache: Any | None,
+        qwen4_hidden_sink: list[mx.array] | None = None,
     ) -> mx.array:
         backbone = self._target_backbone(model)
         if backbone is None:
@@ -1016,6 +1042,13 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             make_cache = getattr(self.text_model(model), "make_cache", None)
             if make_cache is not None:
                 cache = make_cache()
+        if qwen4_hidden_sink is not None:
+            return backbone(
+                input_ids,
+                cache=cache,
+                capture_layer_ids=[],
+                hidden_sink=qwen4_hidden_sink,
+            )
         return backbone(input_ids, cache=cache)
 
     def _compute_target_logits(self, model: Any, hidden_states: mx.array) -> mx.array:

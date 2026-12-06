@@ -618,6 +618,7 @@ class MetalPlatform(Platform):
                 )
 
         if isinstance(add, dict) and QWEN_MTP_DRAFTER_KEY in add:
+            from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
             from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 
             drafter = add[QWEN_MTP_DRAFTER_KEY]
@@ -625,7 +626,8 @@ class MetalPlatform(Platform):
                 raise ValueError(
                     f"{QWEN_MTP_DRAFTER_KEY} must be a repo id or path, got {drafter!r}"
                 )
-            if not is_qwen_mtp(vllm_config.speculative_config):
+            spec = vllm_config.speculative_config
+            if not is_qwen_mtp(spec) or is_qwen4_mtp(spec):
                 raise ValueError(
                     f"{QWEN_MTP_DRAFTER_KEY} requires method='mtp' on a Qwen3.5 "
                     "family target"
@@ -852,7 +854,7 @@ class MetalPlatform(Platform):
                     # forward.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
-                        "implemented for the ngram method and Qwen3.5 MTP on "
+                        "implemented for the ngram method and native Qwen MTP on "
                         "GDN-family targets only; this configuration pairs "
                         f"method {spec_method!r} with the "
                         f"{state_family.label!r} state family."

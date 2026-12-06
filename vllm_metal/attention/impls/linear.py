@@ -14,6 +14,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.gated_delta import compute_g
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedDeltaNet
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
@@ -27,6 +28,7 @@ from vllm_metal.attention.impls.gdn_spec import (
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
+from vllm_metal.attention.impls.qwen4_decode import qwen4_decode_linear
 from vllm_metal.metal import get_ops
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
@@ -130,6 +132,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         object.__setattr__(self, "_gdn_state_cache", state_cache)
         object.__setattr__(self, "_gdn_lazy", GDNLazyKernels.shared())
         object.__setattr__(self, "_gdn_lazy_policy", _GDNLazyPolicy.from_module(inner))
+        object.__setattr__(self, "_qwen4", isinstance(inner, Qwen4ExpGatedDeltaNet))
 
     def rebind_state_cache(
         self, state_cache: PagedStateCache, *, cache_idx: int
@@ -198,6 +201,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             g=g,
             beta=beta,
             mixed_qkv=mixed_qkv,
+            match_decode_reduction=self._qwen4,
         )
 
     def _prepare_gdn_forward_state(
@@ -247,8 +251,8 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
         else:
             # Qwen3.5 style: separate projections
-            mixed_qkv = inner.in_proj_qkv(x)  # [1, total_tokens, conv_dim]
-            z = inner.in_proj_z(x)  # [1, total_tokens, Hv * Dv]
+            mixed_qkv = self._project(inner.in_proj_qkv, x)
+            z = self._project(inner.in_proj_z, x)
             z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
             project_gates = getattr(inner, "_project_gates", None)
             b, a = (
@@ -258,6 +262,9 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
 
         return mixed_qkv, z, a, b
+
+    def _project(self, linear: nn.Module, x: mx.array) -> mx.array:
+        return qwen4_decode_linear(linear, x) if self._qwen4 else linear(x)
 
     def _run_conv(self, mixed_qkv: mx.array, state: _GDNForwardState) -> mx.array:
         # === Step 2: Conv1d (per-request, needs conv_state) ===
@@ -396,6 +403,7 @@ class GDNPagedAttentionWrapper(nn.Module):
                 cu_seqlens=state.cu_seqlens,
                 compute_dtype=self._recurrent_prefill_compute_dtype(),
                 defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
+                match_decode_reduction=self._qwen4 and state.num_decode_requests > 0,
             )
             y_flat = self._gdn_lazy.try_recurrent_prefill(request)
             if y_flat is not None:
@@ -530,7 +538,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         inner = self._inner
         out = y_flat.reshape(1, state.total_tokens, inner.num_v_heads, inner.head_v_dim)
         out = inner.norm(out, z)
-        out = inner.out_proj(out.reshape(1, state.total_tokens, -1))
+        out = self._project(inner.out_proj, out.reshape(1, state.total_tokens, -1))
         # mlx-lm shards out_proj in place; its __call__ owns the reduction
         # that the paged path bypasses (unlike SDPA's ShardedToAllLinear).
         group = getattr(inner, "sharding_group", None)

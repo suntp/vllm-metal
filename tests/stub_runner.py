@@ -65,6 +65,7 @@ def initialize_hybrid_runtime(
     head_dim=4,
     mamba_cache_mode="none",
     mla=False,
+    lookahead=0,
 ):
     """Build the test runtime from vLLM's real grouping and placement functions."""
     from dataclasses import replace
@@ -88,7 +89,9 @@ def initialize_hybrid_runtime(
     specs = {f"layers.{i}.self_attn": attention for i in plan.layers.attention_indices}
     if plan.qsa_indexer is not None:
         for name in tuple(specs):
-            specs.update(plan.qsa_indexer.cache_specs(name, attention))
+            specs.update(
+                plan.qsa_indexer.cache_specs(name, attention, lookahead=lookahead)
+            )
     for component in plan.state_components:
         state = component.state_cache_spec(
             mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,

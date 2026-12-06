@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native MTP drafting for Qwen3.5-family hybrid GDN targets (vLLM ``method="mtp"``).
+"""Native MTP drafting for Qwen hybrid GDN targets (vLLM ``method="mtp"``).
 
 The drafter is the checkpoint's own MTP layer, loaded through mlx-vlm's
-``Qwen3_5MTPDraftModel`` with ``--speculative-config '{"method": "mtp", ...}'``:
-from the target checkpoint when it still carries its ``mtp.*`` tensors, or from
-a split drafter (``model_type`` ``qwen3_5_mtp``, e.g. for MLX conversions that
-dropped them) named by ``--additional-config '{"qwen_mtp_drafter": "<repo>"}'``.
-It shares the target's embedding and LM head.
+native MTP models. Qwen4 takes the embedded weights from the loaded target
+checkpoint. Qwen3.5 can also use a split drafter with
+``--additional-config '{"qwen_mtp_drafter": "<repo>"}'``. Both share the
+target's embedding and LM head.
 
 Each request keeps its own MTP attention cache within the shared service KV
 budget. An entry pairs token
@@ -37,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
+from vllm_metal.patches.qwen4_registry import is_qwen4_moe, is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.proposer import NoOwnKVProposer
 
@@ -58,14 +58,14 @@ QWEN_MTP_DRAFT_MODEL_TYPE = "qwen3_5_mtp"
 
 
 def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
-    """Whether the config asks for the Qwen3.5-family native MTP drafter."""
+    """Whether the config asks for a supported native Qwen MTP drafter."""
     if speculative_config is None or speculative_config.method != "mtp":
         return False
     draft_model_config = speculative_config.draft_model_config
     if draft_model_config is None:
         return False
     model_type = getattr(draft_model_config.hf_config, "model_type", None)
-    return model_type == QWEN_MTP_DRAFT_MODEL_TYPE
+    return model_type == QWEN_MTP_DRAFT_MODEL_TYPE or is_qwen4_mtp(speculative_config)
 
 
 def _embedded_snapshot(source: str, directory: Path, token: str | bool | None) -> str:
@@ -134,6 +134,12 @@ class _RequestDraftState:
     pending_hidden: mx.array | None = None
 
 
+@dataclass(frozen=True)
+class _DraftSeed:
+    logits_hidden: mx.array
+    recurrent_hidden: mx.array
+
+
 class QwenMTPProposer(NoOwnKVProposer):
     """:class:`vllm_metal.v1.proposer.MetalProposer` backed by Qwen's MTP layer."""
 
@@ -158,9 +164,11 @@ class QwenMTPProposer(NoOwnKVProposer):
             validate_drafter_compatibility,
         )
 
-        source = drafter_source(
-            runner.vllm_config, runner._model_lifecycle.checkpoint_dir
-        )
+        config = runner.vllm_config
+        target_dir = runner._model_lifecycle.checkpoint_dir
+        if is_qwen4_mtp(config.speculative_config):
+            return Qwen4MTPProposer.from_checkpoint(runner, target_dir)
+        source = drafter_source(config, target_dir)
         drafter, kind = load_drafter(source, kind="mtp")
         config = drafter.config
         model_type = (
@@ -191,16 +199,20 @@ class QwenMTPProposer(NoOwnKVProposer):
         self._drafter._forward_hidden(embed, mx.zeros_like(embed), caches, ids)
         return sum(array.nbytes for cache in caches for array in cache.state)
 
+    def _make_cache(self) -> list[Any]:
+        return self.cache_budget.make_cache(len(self._drafter.layers))
+
     def reserve_kv_budget(
         self, total_bytes: int, target_block_bytes: int, vllm_config: VllmConfig
     ) -> int:
         spec = vllm_config.speculative_config
         assert spec is not None and spec.num_speculative_tokens is not None
+        self._draft_token_bytes = self._kv_bytes_per_token()
         return self.cache_budget.plan(
             total_bytes,
             target_block_bytes=target_block_bytes,
             block_size=vllm_config.cache_config.block_size,
-            draft_token_bytes=self._kv_bytes_per_token(),
+            draft_token_bytes=self._draft_token_bytes,
             max_model_len=vllm_config.model_config.max_model_len,
             max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
             lookahead=spec.num_speculative_tokens - 1,
@@ -222,7 +234,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             state = self._states.pop(req_id, None)
             if state is not None:
                 self.cache_budget.used_bytes -= sum(
-                    cache.nbytes for cache in state.cache
+                    cache.charged_bytes for cache in state.cache
                 )
 
     def clear_cache(self) -> None:
@@ -246,7 +258,7 @@ class QwenMTPProposer(NoOwnKVProposer):
 
         # (req_id, state, last output row) for each request whose cache now
         # ends at its newest committed token.
-        seeds: list[tuple[str, _RequestDraftState, mx.array]] = []
+        seeds: list[tuple[str, _RequestDraftState, _DraftSeed]] = []
         touched: list[_RequestDraftState] = []
 
         for (req_id, request), segment, sampled in zip(
@@ -324,9 +336,7 @@ class QwenMTPProposer(NoOwnKVProposer):
                 if position == state.next_position - state.round_appended:
                     return state
             self.release_requests({req_id})
-        state = _RequestDraftState(
-            req_id, self.cache_budget.make_cache(len(self._drafter.layers)), position
-        )
+        state = _RequestDraftState(req_id, self._make_cache(), position)
         self._states[req_id] = state
         return state
 
@@ -336,7 +346,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         draft_token_ids: Sequence[int],
         sampled: Sequence[int],
         rows: mx.array,
-    ) -> mx.array | None:
+    ) -> _DraftSeed | None:
         """Commit a verify step from the target's rows.
 
         Entries appended while drafting paired drafts with the drafter's own
@@ -358,7 +368,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         chunk: Sequence[int],
         rows: mx.array,
         sampled_token: int | None,
-    ) -> mx.array | None:
+    ) -> _DraftSeed | None:
         """Pair each prompt token with the previous position's hidden state."""
         tokens: list[int] = []
         parts: list[mx.array] = []
@@ -384,45 +394,50 @@ class QwenMTPProposer(NoOwnKVProposer):
         state: _RequestDraftState,
         tokens: Sequence[int] | mx.array,
         hidden: mx.array,
-    ) -> mx.array | None:
+    ) -> _DraftSeed | None:
         """Run the MTP layer over ``tokens`` paired with ``hidden`` rows.
 
-        Appends to the request's cache and returns the last output row (1, H),
-        post-norm.
+        Returns the final LM-head input and the hidden state for the next draft.
         """
         from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError
 
-        drafter = self._drafter
         ids = mx.array(tokens, dtype=mx.int32).reshape(1, -1)
         n = ids.shape[1]
-        token_embed = drafter._input_embed(ids) * drafter._input_embed_scale
-        positions = mx.arange(
-            state.next_position, state.next_position + n, dtype=mx.int32
-        )
         try:
-            out = drafter._forward_hidden(
-                token_embed, hidden.reshape(1, n, -1), state.cache, positions[None]
+            logits_hidden, recurrent_hidden = self._run_drafter(
+                ids, hidden.reshape(1, n, -1), state
             )
         except DraftKVFullError:
             self._over_budget.add(state.req_id)
             return None
         state.next_position += n
-        return out[0, -1:]
+        return _DraftSeed(logits_hidden[0, -1:], recurrent_hidden[0, -1:])
+
+    def _run_drafter(
+        self, ids: mx.array, hidden: mx.array, state: _RequestDraftState
+    ) -> tuple[mx.array, mx.array]:
+        drafter = self._drafter
+        embed = drafter._input_embed(ids) * drafter._input_embed_scale
+        positions = mx.arange(
+            state.next_position, state.next_position + ids.shape[1], dtype=mx.int32
+        )
+        out = drafter._forward_hidden(embed, hidden, state.cache, positions[None])
+        return out, out
 
     # -- drafting ------------------------------------------------------------
 
     def _draft(
         self,
-        seeds: Sequence[tuple[str, _RequestDraftState, mx.array]],
+        seeds: Sequence[tuple[str, _RequestDraftState, _DraftSeed]],
         ctx: ProposeContext,
     ) -> dict[str, mx.array]:
         rows: list[tuple[str, _RequestDraftState, int]] = []
-        hidden: list[mx.array] = []
-        for req_id, state, seed_hidden in seeds:
+        hidden: list[_DraftSeed] = []
+        for req_id, state, seed in seeds:
             k = self._draft_length(req_id, ctx)
             if k > 0:
                 rows.append((req_id, state, k))
-                hidden.append(seed_hidden)
+                hidden.append(seed)
         if not rows:
             return {}
 
@@ -431,7 +446,9 @@ class QwenMTPProposer(NoOwnKVProposer):
         # every request still drafting.
         tokens: dict[str, list[mx.array]] = {req_id: [] for req_id, _, _ in rows}
         active = list(range(len(rows)))
-        step_tokens = self._greedy(mx.concatenate(hidden, axis=0))
+        step_tokens = self._greedy(
+            mx.concatenate([seed.logits_hidden for seed in hidden], axis=0)
+        )
         for step in range(max(k for _, _, k in rows)):
             next_active = []
             for j, i in enumerate(active):
@@ -439,7 +456,7 @@ class QwenMTPProposer(NoOwnKVProposer):
                 token = step_tokens[j : j + 1]
                 tokens[req_id].append(token)
                 if step + 1 < k:
-                    out = self._forward(state, token, hidden[i])
+                    out = self._forward(state, token, hidden[i].recurrent_hidden)
                     if out is not None:
                         hidden[i] = out
                         state.round_appended += 1
@@ -448,7 +465,7 @@ class QwenMTPProposer(NoOwnKVProposer):
                 break
             active = next_active
             step_tokens = self._greedy(
-                mx.concatenate([hidden[i] for i in active], axis=0)
+                mx.concatenate([hidden[i].logits_hidden for i in active], axis=0)
             )
         return {
             req_id: mx.concatenate(parts)
@@ -469,3 +486,59 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     def _greedy(self, hidden: mx.array) -> mx.array:
         return mx.argmax(self._drafter._lm_head_fn(hidden), axis=-1).astype(mx.int32)
+
+
+class Qwen4MTPProposer(QwenMTPProposer):
+    @classmethod
+    def from_checkpoint(
+        cls, runner: MetalModelRunner, checkpoint_dir: Path | None
+    ) -> Qwen4MTPProposer:
+        from mlx_vlm.speculative.drafters.qwen4_exp_mtp.split import Qwen4ExpMTPSplitter
+
+        if checkpoint_dir is None:
+            raise ValueError(
+                "Qwen4 MTP requires a loaded checkpoint with embedded MTP weights"
+            )
+        target = getattr(runner.model, "language_model", runner.model)
+        target_args = target.args
+        if not is_qwen4_moe(target_args):
+            raise ValueError("Qwen4 MTP requires a Qwen4 MoE target")
+        drafter = Qwen4ExpMTPSplitter().load(checkpoint_dir)
+        # The mlx-vlm family check still recognizes only the Qwen4-Exp alias.
+        for field in ("hc_count", "hidden_size", "vocab_size"):
+            if getattr(target_args, field) != getattr(drafter.args, field):
+                raise ValueError(f"Qwen4 MTP {field} does not match the target")
+        drafter.bind(runner.model)
+        logger.info("Loaded Qwen4's embedded MTP head")
+        return cls(drafter=drafter, controller=runner._spec_decode_controller)
+
+    def _kv_bytes_per_token(self) -> int:
+        drafter = self._drafter
+        ids = mx.zeros((1, 1), dtype=mx.int32)
+        embed = drafter._input_embed(ids)
+        width = drafter.args.hidden_size * drafter.args.hc_count
+        caches = drafter.make_cache()
+        drafter._next_position = 0
+        drafter._forward_hidden(
+            embed, mx.zeros((1, 1, width), dtype=embed.dtype), ids, caches
+        )
+        (cache,) = caches
+        keys, values, raw_keys, positions, _, _ = cache.state
+        # At most one compressed key per row, with the raw key's shape and dtype.
+        return keys.nbytes + values.nbytes + 2 * raw_keys.nbytes + positions.nbytes
+
+    def _make_cache(self) -> list[Any]:
+        from vllm_metal.v1.qwen_mtp_cache import BudgetedQSAKVCache
+
+        return [BudgetedQSAKVCache(self.cache_budget, self._draft_token_bytes)]
+
+    def _run_drafter(
+        self, ids: mx.array, hidden: mx.array, state: _RequestDraftState
+    ) -> tuple[mx.array, mx.array]:
+        (cache,) = state.cache
+        cache.reserve_append(ids.shape[1])
+        drafter = self._drafter
+        drafter._next_position = state.next_position
+        return drafter._forward_hidden(
+            drafter._input_embed(ids), hidden, ids, state.cache
+        )

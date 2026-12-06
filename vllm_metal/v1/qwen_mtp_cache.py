@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 from mlx_vlm.models.cache import KVCache
+from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 
@@ -65,11 +66,33 @@ class QwenMTPKVCacheBudget:
     def make_cache(self, layers: int) -> list[KVCache]:
         return [_BudgetedKVCache(self) for _ in range(layers)]
 
+    def require_growth(self, growth: int) -> None:
+        if growth <= 0 or self.used_bytes + growth <= self.limit_bytes:
+            return
+        if not self.denied_growths:
+            logger.info(
+                "Qwen MTP draft KV full: %d of %d bytes in use, append "
+                "needs %d more. Skipping drafting for the affected request.",
+                self.used_bytes,
+                self.limit_bytes,
+                growth,
+            )
+        self.denied_growths += 1
+        raise DraftKVFullError
+
+    def charge(self, growth: int) -> None:
+        self.used_bytes += growth
+        self.peak_bytes = max(self.peak_bytes, self.used_bytes)
+
 
 class _BudgetedKVCache(KVCache):
     def __init__(self, budget: QwenMTPKVCacheBudget) -> None:
         super().__init__()
         self._budget = budget
+
+    @property
+    def charged_bytes(self) -> int:
+        return self.nbytes
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
@@ -88,22 +111,32 @@ class _BudgetedKVCache(KVCache):
         previous = self.nbytes
         growth = capacity * token_bytes - previous
         budget = self._budget
-        if budget.used_bytes + growth > budget.limit_bytes:
-            if not budget.denied_growths:
-                logger.info(
-                    "Qwen MTP draft KV full: %d of %d bytes in use, append "
-                    "needs %d more. Skipping drafting for the affected request.",
-                    budget.used_bytes,
-                    budget.limit_bytes,
-                    growth,
-                )
-            budget.denied_growths += 1
-            raise DraftKVFullError
+        budget.require_growth(growth)
 
         # On the first append update_and_fetch itself allocates this capacity.
         try:
             self.prefix_cache_reserve(end)
             return super().update_and_fetch(keys, values)
         finally:
-            budget.used_bytes += self.nbytes - previous
-            budget.peak_bytes = max(budget.peak_bytes, budget.used_bytes)
+            budget.charge(self.nbytes - previous)
+
+
+class BudgetedQSAKVCache(QSAKVCache):
+    def __init__(self, budget: QwenMTPKVCacheBudget, token_bytes: int) -> None:
+        super().__init__()
+        self._budget = budget
+        self._token_bytes = token_bytes
+        self.charged_bytes = 0
+
+    def reserve_append(self, length: int) -> None:
+        # Reserve for every stream before the native indexer can mutate its
+        # cache. Trimming releases logical rows while their views can retain
+        # backing from the largest step, so keep the charge until eviction.
+        end = self.offset + length
+        capacity = cdiv(end, self.step) * self.step
+        growth = capacity * self._token_bytes - self.charged_bytes
+        if growth > 0:
+            self._budget.require_growth(growth)
+            self.prefix_cache_reserve(end)
+            self._budget.charge(growth)
+            self.charged_bytes += growth
