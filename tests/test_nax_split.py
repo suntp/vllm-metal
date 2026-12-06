@@ -7,7 +7,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from tests.gqa_test_utils import _mixed_call, _mixed_inputs, _primitive
+from tests.gqa_test_utils import _assert_close, _mixed_call, _mixed_inputs, _primitive
 from vllm_metal.attention.nax_split import (
     nax_split_hint,
     nax_split_kwargs,
@@ -215,6 +215,122 @@ def test_separated_decode_work_changes_the_prefill_hint():
     )
     assert nax_split_hint(whole, 256) == 0
     assert nax_split_hint(prefill, 256) == 1
+
+
+def test_grouped_kv_hint_uses_the_shortest_prefill_prefix():
+    # The decode row has a shorter context than either cached prefill.
+    whole, prefill = nax_tile_work_views(
+        [0, 1, 17, 81], [2049, 8192, 8256], prefill_start=1
+    )
+    caps = {"nax_split_hint": True, "nax_kv_split": True}
+    assert nax_split_kwargs(caps, whole, 256)["nax_min_prefill_prefix"] == 2048
+    assert (
+        nax_split_kwargs(caps, whole, 256, prefill_work=prefill)[
+            "nax_min_prefill_prefix"
+        ]
+        == 8176
+    )
+    cold = _work([(2048, 0), (16, 8192)])
+    assert "nax_min_prefill_prefix" not in nax_split_kwargs(caps, cold, 256)
+
+
+@pytest.fixture(
+    params=[((24, 4, 256, 16), 784), ((16, 2, 256, 32), 1056)], ids=["gqa6", "gqa8"]
+)
+def grouped_kv_geometry(request):
+    if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
+        pytest.skip("Requires grouped NAX prefill")
+    if mx.device_info()["architecture"] != "applegpu_g17s":
+        pytest.skip("The grouped KV policy targets M5 Pro and M5 Max")
+    return request.param
+
+
+def _cached_batch_inputs(qs, lengths, geometry, cache_page, mixed):
+    q0, q1 = qs
+    kv0, kv1 = lengths
+    inputs = _mixed_inputs(
+        [kv0], prefill_kv=kv1, geometry=geometry, cache_block=cache_page
+    )
+    inputs.update(
+        query=mx.random.normal((q0 + q1, geometry[0], 256)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array([0, q0, q0 + q1], mx.int32),
+        num_decode_requests=int(mixed),
+        num_decode_tokens=int(mixed),
+        max_decode_context_len=kv0 if mixed else 0,
+    )
+    return inputs
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+def test_grouped_kv_split_preserves_causal_rows(
+    nax_prefill, grouped_kv_geometry, mixed
+):
+    ops = nax_prefill
+    q0, q1 = (1 if mixed else 17), 33
+    inputs = _cached_batch_inputs((q0, q1), (8193, 16385), *grouped_kv_geometry, mixed)
+    reference = _mixed_call(inputs)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+    )
+    prefix = 16385 - q1 if mixed else 8193 - q0
+    output = _mixed_call(inputs, nax_min_prefill_prefix=prefix)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
+    )
+    assert ops.last_nax_heads_per_threadgroup() == 2
+    span = ops.last_gqa_partition_size()
+    assert span % 32 == 0 and 2 <= (16385 + span - 1) // span <= 8
+    _assert_close(output, reference, mx.bfloat16)
+    if mixed:
+        assert mx.array_equal(output[:1], reference[:1]).item()
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+def test_grouped_kv_split_keeps_the_full_tile_pipeline(
+    nax_prefill, grouped_kv_geometry, mixed
+):
+    ops = nax_prefill
+    q0, q1 = (1, 256) if mixed else (128, 128)
+    kv0 = 8192 if mixed else 32768
+    cu, kv = [0, q0, q0 + q1], [kv0, 32768]
+    inputs = _cached_batch_inputs((q0, q1), kv, *grouped_kv_geometry, mixed)
+    whole, suffix = nax_tile_work_views(cu, kv, prefill_start=1 if mixed else None)
+    hints = nax_split_kwargs(
+        ops.paged_attention_capabilities(), whole, 256, prefill_work=suffix
+    )
+    _mixed_call(inputs, **hints)
+    assert ops.last_paged_dispatch() == (
+        "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+    )
+    assert ops.last_nax_split_pipeline() == 1
+
+
+@pytest.mark.parametrize(
+    ("q", "geometry", "page", "family", "width"),
+    [
+        (16, (16, 4, 256, 32), 544, "nax_gqa4_prefill", 2),
+        (144, (24, 4, 256, 16), 784, "nax_gqa6_prefill", 3),
+    ],
+    ids=["gqa4", "gqa6-h3"],
+)
+def test_grouped_kv_split_preserves_other_incumbents(
+    nax_prefill, q, geometry, page, family, width
+):
+    if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
+        pytest.skip("Requires grouped NAX prefill")
+    ops = nax_prefill
+    ops._override_detected_gpu_core_count_for_test(20)
+    try:
+        prefix = 31360
+        _mixed_call(
+            _grouped_inputs(q, prefix, geometry, page),
+            nax_split_hint=0,
+            nax_min_prefill_prefix=prefix,
+        )
+        assert ops.last_paged_dispatch() == family
+        assert ops.last_nax_heads_per_threadgroup() == width
+    finally:
+        ops._override_detected_gpu_core_count_for_test(-1)
 
 
 @pytest.mark.parametrize(

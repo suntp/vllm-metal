@@ -654,6 +654,10 @@ constant bool use_compact_scratch [[function_constant(130)]];
 // Reduce only: set by the windowed GQA launcher, which also binds the window.
 // Other launchers leave it unset and keep partitions over the whole context.
 constant bool use_visible_window_fc [[function_constant(150)]];
+constant bool use_reduce_q_offset [[function_constant(151)]];
+constant bool use_grouped_reduce_span_fc [[function_constant(152)]];
+constant bool use_grouped_reduce_span = is_function_constant_defined(use_grouped_reduce_span_fc)
+    ? use_grouped_reduce_span_fc : false;
 constant bool use_visible_window = is_function_constant_defined(use_visible_window_fc)
     ? use_visible_window_fc : false;
 // Window mode: 0 = per-token (grid.y is a query token; today's decode path).
@@ -1870,6 +1874,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     // Partitions tile only the last visible_window tokens (windowed GQA).
     const constant int &visible_window
     [[buffer(10), function_constant(use_visible_window)]],
+    const constant int &q_row_offset
+    [[buffer(11), function_constant(use_reduce_q_offset)]],
+    const constant int &grouped_span
+    [[buffer(12), function_constant(use_grouped_reduce_span)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -1880,7 +1888,8 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int num_heads = threadgroups_per_grid.x;
   const int head_idx = threadgroup_position_in_grid.x;
   // Varlen: grid.y is q_token_idx (one per query token), not seq_idx.
-  const int q_token_idx = threadgroup_position_in_grid.y;
+  const int q_token_idx = int(threadgroup_position_in_grid.y) +
+      (use_reduce_q_offset ? q_row_offset : 0);
   const int seq_idx = find_seq_idx(cu_seqlens_q, q_token_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
@@ -1889,7 +1898,8 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int effective_context_len = (int)context_len - q_len + q_pos_in_seq + 1;
   const int partitioned_len = use_visible_window
       ? MIN(effective_context_len, visible_window) : effective_context_len;
-  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, PARTITION_SIZE);
+  const int span = use_grouped_reduce_span ? grouped_span : PARTITION_SIZE;
+  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, span);
   const int64_t out_offset = paged_attention_reduce_offset(
       q_token_idx, head_idx, num_heads, 1, HEAD_SIZE);
   const int64_t stats_offset = use_compact_scratch
@@ -2634,6 +2644,10 @@ template <typename T, typename K_CACHE_T, int HEAD_SIZE, int BLOCK_SIZE,
       [[buffer(9), function_constant(use_compact_scratch)]],                   \
       const constant int &visible_window                                       \
       [[buffer(10), function_constant(use_visible_window)]],                   \
+      const constant int &q_row_offset                                          \
+      [[buffer(11), function_constant(use_reduce_q_offset)]],                    \
+      const constant int &grouped_span                                         \
+      [[buffer(12), function_constant(use_grouped_reduce_span)]],                \
       threadgroup char *shared_mem [[threadgroup(0)]],                         \
       uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],     \
       uint3 threadgroups_per_grid [[threadgroups_per_grid]],                   \

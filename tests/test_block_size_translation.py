@@ -310,6 +310,14 @@ def nax_policy_binary(tmp_path_factory):
 #include <iostream>
 int main(int argc, char** argv) {
   using namespace vllm_metal::kernels;
+  if (argc > 1 && std::string(argv[1]) == "kv-splits") {
+    int q, total, sequences, heads, ordinary, cores, tiles, cap;
+    while (std::cin >> q >> total >> sequences >> heads
+                    >> ordinary >> cores >> tiles >> cap)
+      std::cout << nax_kv_splits(q, total, sequences, heads,
+                                 ordinary, cores, tiles, cap) << '\n';
+    return 0;
+  }
   if (argc > 1 && std::string(argv[1]) == "work") {
     int q, prefix, heads, bq, split;
     std::cout << std::setprecision(17);
@@ -359,6 +367,36 @@ def _nax_work_loop(q, prefix, heads, bq, split):
         guarded += tiles if valid < bq or not split else int(tiles * 32 > prefix + q)
     lanes = heads * (bq // 16)
     return lanes * visits, lanes * guarded, blocks
+
+
+def test_nax_kv_splits_respect_cap_and_keep_the_smallest_efficient_count(
+    nax_policy_binary,
+):
+    short = (16, 16, 1, 24, 0, 20, 1021)
+    cases = [(*short, cap) for cap in (1, 2, 3, 4, 8)]
+    cases += [(256, 256, 1, 24, 0, 40, 1024, 8)]
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input="".join(" ".join(map(str, case)) + "\n" for case in cases),
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert list(map(int, result.stdout.split())) == [1, 2, 3, 4, 7, 1]
+
+
+@pytest.mark.parametrize(("cores", "expected"), [(20, 2), (40, 4)])
+def test_nax_kv_splits_scale_producer_budget_with_cores(
+    nax_policy_binary, cores, expected
+):
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input=f"64 64 1 24 0 {cores} 1024 8\n",
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert int(result.stdout) == expected
 
 
 def test_nax_work_counts_match_independent_causal_loop(nax_policy_binary):

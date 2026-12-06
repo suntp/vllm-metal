@@ -75,7 +75,8 @@ inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
 
 // The caller has already selected ordinary causal NAX for one sequence.
 inline NaxConfig select_nax_config(
-    const NaxGeometry& geometry, NaxSequence sequence, bool upstream_split, int cores) {
+    const NaxGeometry& geometry, NaxSequence sequence, bool upstream_split, int cores,
+    bool force_h2 = false) {
   if (cores <= 0 || sequence.query_tokens <= 1 || sequence.kv_tokens < sequence.query_tokens ||
       geometry.qk_dim != 256 || geometry.value_dim != 256 || geometry.heads <= 0 ||
       geometry.kv_heads <= 0 || geometry.heads % geometry.kv_heads != 0) return kNaxBaseline;
@@ -87,7 +88,8 @@ inline NaxConfig select_nax_config(
       (geometry.key_head_stride != geometry.qk_dim && geometry.key_head_stride != 2 * geometry.qk_dim) ||
       geometry.key_token_stride != geometry.kv_heads * geometry.key_head_stride) return kNaxBaseline;
 
-  const int width = nax_prefill_width(sequence, geometry.heads, ratio, upstream_split, cores);
+  const int width = force_h2 ? 2
+      : nax_prefill_width(sequence, geometry.heads, ratio, upstream_split, cores);
   return width == 1 ? kNaxBaseline : NaxConfig{kNaxGroupedBQ, width, 32 * width, ratio};
 }
 
