@@ -217,7 +217,7 @@ def test_separated_decode_work_changes_the_prefill_hint():
     assert nax_split_hint(prefill, 256) == 1
 
 
-def test_grouped_kv_hint_uses_the_shortest_prefill_prefix():
+def test_legacy_grouped_kv_hint_uses_the_shortest_prefill_prefix():
     # The decode row has a shorter context than either cached prefill.
     whole, prefill = nax_tile_work_views(
         [0, 1, 17, 81], [2049, 8192, 8256], prefill_start=1
@@ -234,14 +234,24 @@ def test_grouped_kv_hint_uses_the_shortest_prefill_prefix():
     assert "nax_min_prefill_prefix" not in nax_split_kwargs(caps, cold, 256)
 
 
+def test_grouped_kv_bound_ignores_larger_decode_context():
+    whole, prefill = nax_tile_work_views(
+        [0, 1, 17, 81], [32768, 2352, 4096], prefill_start=1
+    )
+    caps = {"nax_split_hint": True, "nax_max_prefill_kv": True}
+    assert nax_split_kwargs(caps, whole, 256)["nax_max_prefill_kv"] == 32768
+    assert (
+        nax_split_kwargs(caps, whole, 256, prefill_work=prefill)["nax_max_prefill_kv"]
+        == 4096
+    )
+
+
 @pytest.fixture(
     params=[((24, 4, 256, 16), 784), ((16, 2, 256, 32), 1056)], ids=["gqa6", "gqa8"]
 )
 def grouped_kv_geometry(request):
     if os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") != "1":
         pytest.skip("Requires grouped NAX prefill")
-    if mx.device_info()["architecture"] != "applegpu_g17s":
-        pytest.skip("The grouped KV policy targets M5 Pro and M5 Max")
     return request.param
 
 
@@ -261,25 +271,46 @@ def _cached_batch_inputs(qs, lengths, geometry, cache_page, mixed):
     return inputs
 
 
-@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+@pytest.mark.parametrize(
+    ("mixed", "kv0", "kv1", "bound"),
+    [
+        (False, 8193, 16385, 16385),
+        (True, 8193, 16385, 16385),
+        (True, 8193, 8193, 8193),
+        (True, 16385, 8193, 8193),
+        (True, 16385, 8193, 4097),
+    ],
+    ids=[
+        "packed",
+        "mixed",
+        "mixed-equal",
+        "mixed-decode-longer",
+        "mixed-underestimate",
+    ],
+)
 def test_grouped_kv_split_preserves_causal_rows(
-    nax_prefill, grouped_kv_geometry, mixed
+    nax_prefill, grouped_kv_geometry, mixed, kv0, kv1, bound
 ):
     ops = nax_prefill
     q0, q1 = (1 if mixed else 17), 33
-    inputs = _cached_batch_inputs((q0, q1), (8193, 16385), *grouped_kv_geometry, mixed)
-    reference = _mixed_call(inputs)
-    assert ops.last_paged_dispatch() == (
-        "mixed_nax_prefill_decode" if mixed else "nax_prefill"
-    )
-    prefix = 16385 - q1 if mixed else 8193 - q0
-    output = _mixed_call(inputs, nax_min_prefill_prefix=prefix)
+    inputs = _cached_batch_inputs((q0, q1), (kv0, kv1), *grouped_kv_geometry, mixed)
+    # Fix the selector's inputs so both geometries exercise a split on every
+    # NAX-capable test machine.
+    ops._override_detected_gpu_core_count_for_test(20)
+    try:
+        reference = _mixed_call(inputs)
+        assert ops.last_paged_dispatch() == (
+            "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+        )
+        output = _mixed_call(inputs, nax_max_prefill_kv=bound)
+    finally:
+        ops._override_detected_gpu_core_count_for_test(-1)
     assert ops.last_paged_dispatch() == (
         "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
     )
     assert ops.last_nax_heads_per_threadgroup() == 2
     span = ops.last_gqa_partition_size()
-    assert span % 32 == 0 and 2 <= (16385 + span - 1) // span <= 8
+    assert span % 32 == 0 and 2 <= (bound + span - 1) // span <= 8
     _assert_close(output, reference, mx.bfloat16)
     if mixed:
         assert mx.array_equal(output[:1], reference[:1]).item()
@@ -325,7 +356,7 @@ def test_grouped_kv_split_preserves_other_incumbents(
         _mixed_call(
             _grouped_inputs(q, prefix, geometry, page),
             nax_split_hint=0,
-            nax_min_prefill_prefix=prefix,
+            nax_max_prefill_kv=prefix + q,
         )
         assert ops.last_paged_dispatch() == family
         assert ops.last_nax_heads_per_threadgroup() == width
