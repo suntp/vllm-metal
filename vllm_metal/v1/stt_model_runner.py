@@ -145,6 +145,10 @@ class STTModelRunner:
         """STT has no draft model, so there are no stats to report."""
         return None
 
+    def get_qwen_mtp_stats(self) -> dict[str, int] | None:
+        """STT does not run Qwen MTP."""
+        return None
+
     # ------------------------------------------------------------------
     # Execution (one-shot transcribe)
     # ------------------------------------------------------------------

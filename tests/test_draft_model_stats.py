@@ -12,6 +12,8 @@ from tests.test_draft_model_proposer import (
     _proposer,
     _request_state,
 )
+from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 from vllm_metal.v1.worker import MetalWorker
 
 
@@ -74,3 +76,28 @@ def test_non_generation_runner_has_no_draft_model_stats():
     assert (
         _worker(STTModelRunner.__new__(STTModelRunner)).get_draft_model_stats() is None
     )
+    assert _worker(STTModelRunner.__new__(STTModelRunner)).get_qwen_mtp_stats() is None
+
+
+def test_qwen_mtp_stats_rpc_is_scoped_and_returns_a_detached_snapshot():
+    proposer = QwenMTPProposer(
+        drafter=SimpleNamespace(), controller=SpeculativeDecodeController()
+    )
+    proposer.cache_budget.limit_bytes = 4096
+    worker = _worker(make_stub_runner(_drafter=proposer))
+    snapshot = worker.get_qwen_mtp_stats()
+    assert snapshot == {
+        "num_drafted_request_steps": 0,
+        "num_drafted_tokens": 0,
+        "num_sampling_fallback_request_steps": 0,
+        "num_zero_width_request_steps": 0,
+        "num_boundary_clipped_request_steps": 0,
+        "num_boundary_fallback_request_steps": 0,
+        "num_draft_kv_fallback_request_steps": 0,
+        "draft_kv_limit_bytes": 4096,
+        "draft_kv_used_bytes": 0,
+    }
+    snapshot["num_drafted_tokens"] = -1
+    assert worker.get_qwen_mtp_stats()["num_drafted_tokens"] == 0
+    assert worker.get_draft_model_stats() is None
+    assert _worker(make_stub_runner(_drafter=None)).get_qwen_mtp_stats() is None

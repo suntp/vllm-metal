@@ -15,6 +15,7 @@ drafting policy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Protocol
 
 import mlx.core as mx
@@ -39,6 +40,14 @@ if TYPE_CHECKING:
 # of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
 # ingests on decode and full-prompt catch-up on the tiled prefill kernel.
 _DECODE_INGEST_MAX_TOKENS = 16
+
+
+class DraftEligibility(Enum):
+    """Whether a request can still produce a draft after target sampling."""
+
+    ELIGIBLE = auto()
+    FINISHED = auto()
+    UNSUPPORTED_SAMPLING = auto()
 
 
 def validate_scheduler_blocks(

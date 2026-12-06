@@ -28,7 +28,7 @@ the drafter starts at the first available target row.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,14 +38,14 @@ from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.utils import get_model_download_path
-from vllm_metal.v1.proposer import NoOwnKVProposer
+from vllm_metal.v1.proposer import DraftEligibility, NoOwnKVProposer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm.config import SpeculativeConfig, VllmConfig
 
-    from vllm_metal.v1.model_runner import MetalModelRunner
+    from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
     from vllm_metal.v1.proposer import ProposeContext
     from vllm_metal.v1.spec_decode import (
         PagedDecodeSegment,
@@ -134,6 +134,17 @@ class _RequestDraftState:
     pending_hidden: mx.array | None = None
 
 
+@dataclass(slots=True)
+class _DraftStats:
+    num_drafted_request_steps: int = 0
+    num_drafted_tokens: int = 0
+    num_sampling_fallback_request_steps: int = 0
+    num_zero_width_request_steps: int = 0
+    num_boundary_clipped_request_steps: int = 0
+    num_boundary_fallback_request_steps: int = 0
+    num_draft_kv_fallback_request_steps: int = 0
+
+
 class QwenMTPProposer(NoOwnKVProposer):
     """:class:`vllm_metal.v1.proposer.MetalProposer` backed by Qwen's MTP layer."""
 
@@ -150,6 +161,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         self._drafter = drafter
         self._controller = controller
         self._states: dict[str, _RequestDraftState] = {}
+        self._stats = _DraftStats()
 
     @classmethod
     def build(cls, runner: MetalModelRunner) -> QwenMTPProposer:
@@ -228,6 +240,14 @@ class QwenMTPProposer(NoOwnKVProposer):
     def clear_cache(self) -> None:
         self.release_requests(set(self._states))
 
+    def stats_snapshot(self) -> dict[str, int]:
+        """Return cumulative drafting counters and the current draft KV usage."""
+        return {
+            **asdict(self._stats),
+            "draft_kv_limit_bytes": self.cache_budget.limit_bytes,
+            "draft_kv_used_bytes": self.cache_budget.used_bytes,
+        }
+
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         self.release_requests(ctx.finished_req_ids)
         try:
@@ -240,28 +260,39 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         hidden = ctx.target_hidden_states
-        if hidden is None or not self.cache_budget.limit_bytes:
-            return None
-        hidden = hidden.reshape(-1, hidden.shape[-1])
+        if self.cache_budget.limit_bytes:
+            if hidden is None:
+                return None
+            hidden = hidden.reshape(-1, hidden.shape[-1])
 
-        # (req_id, state, last output row) for each request whose cache now
-        # ends at its newest committed token.
-        seeds: list[tuple[str, _RequestDraftState, mx.array]] = []
+        # Keep cache ingestion on paused and boundary-limited steps so later
+        # proposals start from the newest committed token.
+        seeds: list[tuple[_RequestDraftState, mx.array, int]] = []
         touched: list[_RequestDraftState] = []
+        draft_requests: set[str] = set()
 
         for (req_id, request), segment, sampled in zip(
             ctx.decode_reqs, ctx.decode_segments, ctx.decode_token_ids, strict=True
         ):
-            if not sampled or not self._controller.can_draft(request, sampled):
+            if not sampled:
                 continue
+            width = self._next_draft_width(
+                ctx, req_id, request, sampled, has_output=True
+            )
+            if width is None:
+                continue
+            if width > 0:
+                draft_requests.add(req_id)
+            assert hidden is not None
             state = self._state_at(req_id, segment.cache_start_pos, prefill=False)
             rows = hidden[
                 segment.start_row : segment.start_row + segment.num_query_tokens
             ]
             out = self._ingest_verified(state, segment.draft_token_ids, sampled, rows)
             if out is not None:
-                seeds.append((req_id, state, out))
                 touched.append(state)
+                if width > 0:
+                    seeds.append((state, out, width))
 
         num_decode = ctx.num_decode_segments
         for i, (prefill, sampled_token, mode) in enumerate(
@@ -274,10 +305,20 @@ class QwenMTPProposer(NoOwnKVProposer):
         ):
             final = mode != "intermediate"
             request = ctx.request_states.get(prefill.req_id)
-            if request is None or not self._controller.can_draft(
-                request, (sampled_token,) if final else ()
-            ):
+            if request is None:
                 continue
+            width = self._next_draft_width(
+                ctx,
+                prefill.req_id,
+                request,
+                (sampled_token,) if final else (),
+                has_output=final,
+            )
+            if width is None:
+                continue
+            if width > 0:
+                draft_requests.add(prefill.req_id)
+            assert hidden is not None
             state = self._state_at(prefill.req_id, prefill.start_pos, prefill=True)
             rows = hidden[
                 ctx.cu_seqlens[num_decode + i] : ctx.cu_seqlens[num_decode + i + 1]
@@ -288,10 +329,13 @@ class QwenMTPProposer(NoOwnKVProposer):
             if out is None:
                 continue
             touched.append(state)
-            if final:
-                seeds.append((prefill.req_id, state, out))
+            if width > 0:
+                seeds.append((state, out, width))
 
-        drafts = self._draft(seeds, ctx) if ctx.num_speculative_tokens > 0 else {}
+        drafts = self._draft(seeds)
+        self._stats.num_draft_kv_fallback_request_steps += len(
+            draft_requests & self._over_budget
+        )
         if touched or drafts:
             mx.eval(
                 *[
@@ -304,10 +348,43 @@ class QwenMTPProposer(NoOwnKVProposer):
         if not drafts:
             return None
         req_ids = list(drafts)
-        return DraftTokenIds(
-            req_ids=req_ids,
-            draft_token_ids=[drafts[req_id].tolist() for req_id in req_ids],
-        )
+        draft_token_ids = [drafts[req_id].tolist() for req_id in req_ids]
+        self._stats.num_drafted_request_steps += len(req_ids)
+        self._stats.num_drafted_tokens += sum(map(len, draft_token_ids))
+        return DraftTokenIds(req_ids=req_ids, draft_token_ids=draft_token_ids)
+
+    def _next_draft_width(
+        self,
+        ctx: ProposeContext,
+        req_id: str,
+        request: RequestState,
+        sampled: Sequence[int],
+        *,
+        has_output: bool,
+    ) -> int | None:
+        """Resolve the draft width, or skip ingestion when it returns None."""
+        eligibility = self._controller.draft_eligibility(request, sampled)
+        if eligibility is not DraftEligibility.ELIGIBLE:
+            if has_output and eligibility is DraftEligibility.UNSUPPORTED_SAMPLING:
+                self._stats.num_sampling_fallback_request_steps += 1
+            return None
+
+        width = 0
+        if has_output:
+            scheduled_width = ctx.num_speculative_tokens
+            if scheduled_width == 0:
+                self._stats.num_zero_width_request_steps += 1
+            else:
+                width = self._draft_length(req_id, ctx)
+                if width < scheduled_width:
+                    self._stats.num_boundary_clipped_request_steps += 1
+                    if width == 0:
+                        self._stats.num_boundary_fallback_request_steps += 1
+        if self.cache_budget.limit_bytes == 0:
+            if width > 0:
+                self._stats.num_draft_kv_fallback_request_steps += 1
+            return None
+        return width
 
     # -- drafter cache ---------------------------------------------------------
 
@@ -413,31 +490,24 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     def _draft(
         self,
-        seeds: Sequence[tuple[str, _RequestDraftState, mx.array]],
-        ctx: ProposeContext,
+        seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
     ) -> dict[str, mx.array]:
-        rows: list[tuple[str, _RequestDraftState, int]] = []
-        hidden: list[mx.array] = []
-        for req_id, state, seed_hidden in seeds:
-            k = self._draft_length(req_id, ctx)
-            if k > 0:
-                rows.append((req_id, state, k))
-                hidden.append(seed_hidden)
-        if not rows:
+        if not seeds:
             return {}
 
         # The MTP layer runs per request (each has its own KV cache); the LM
         # head, the costliest part of a draft step, runs once per step over
         # every request still drafting.
-        tokens: dict[str, list[mx.array]] = {req_id: [] for req_id, _, _ in rows}
-        active = list(range(len(rows)))
+        hidden = [seed_hidden for _, seed_hidden, _ in seeds]
+        tokens: dict[str, list[mx.array]] = {state.req_id: [] for state, _, _ in seeds}
+        active = list(range(len(seeds)))
         step_tokens = self._greedy(mx.concatenate(hidden, axis=0))
-        for step in range(max(k for _, _, k in rows)):
+        for step in range(max(k for _, _, k in seeds)):
             next_active = []
             for j, i in enumerate(active):
-                req_id, state, k = rows[i]
+                state, _, k = seeds[i]
                 token = step_tokens[j : j + 1]
-                tokens[req_id].append(token)
+                tokens[state.req_id].append(token)
                 if step + 1 < k:
                     out = self._forward(state, token, hidden[i])
                     if out is not None:

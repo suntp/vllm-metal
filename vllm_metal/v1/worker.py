@@ -389,6 +389,10 @@ class MetalWorker(WorkerBase):
         """Read draft-model counters through the engine's collective RPC API."""
         return self.model_runner.get_draft_model_stats()
 
+    def get_qwen_mtp_stats(self) -> dict[str, int] | None:
+        """Read Qwen MTP counters through the engine's collective RPC API."""
+        return self.model_runner.get_qwen_mtp_stats()
+
     def sleep(self, level: int = 1) -> None:
         """Free the KV cache. Weights already live in unified memory, so
         level 1 keeps them in place instead of copying them to the CPU.

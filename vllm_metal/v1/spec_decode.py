@@ -14,6 +14,7 @@ from vllm.v1.outputs import LogprobsLists
 
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
+from vllm_metal.v1.proposer import DraftEligibility
 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 from vllm_metal.v1.sampling_batch import SamplingBatch, sample_from_logits
 from vllm_metal.v1.sampling_policy import (
@@ -502,20 +503,33 @@ class SpeculativeDecodeController:
         sampled_ids: Sequence[int],
     ) -> bool:
         """Whether the proposer can draft the next step for this request."""
+        return (
+            self.draft_eligibility(request_state, sampled_ids)
+            is DraftEligibility.ELIGIBLE
+        )
+
+    def draft_eligibility(
+        self,
+        request_state: _SpecDecodeRequestStateLike,
+        sampled_ids: Sequence[int],
+    ) -> DraftEligibility:
+        """Classify terminal requests separately from sampling restrictions."""
         # Sampling updates the output count before the scheduler retires a request.
         sampling_params = request_state.sampling_params
         max_tokens = sampling_params.max_tokens
         if max_tokens is not None and request_state.generated_tokens >= max_tokens:
-            return False
+            return DraftEligibility.FINISHED
         # Match the scheduler's token-stop rules, including ignore_eos. A stop
         # can occur before the last accepted token in a verification window.
         if sampling_params.eos_token_id in sampled_ids:
-            return False
+            return DraftEligibility.FINISHED
         if any(
             token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
         ):
-            return False
-        return self._allows_sampling(request_state)
+            return DraftEligibility.FINISHED
+        if not self._allows_sampling(request_state):
+            return DraftEligibility.UNSUPPORTED_SAMPLING
+        return DraftEligibility.ELIGIBLE
 
     def draft_eligible_requests(
         self,
