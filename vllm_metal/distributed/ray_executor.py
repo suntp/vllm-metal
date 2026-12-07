@@ -64,7 +64,7 @@ class MetalTPRayExecutor(RayExecutorV2):
         message_queue = namespace["MessageQueue"]
         broadcast_queue = None
 
-        class BroadcastQueueFactory(message_queue):
+        class BroadcastQueueFactory(message_queue):  # type: ignore[valid-type]
             def __new__(cls, n_reader, n_local_reader, **kwargs):
                 nonlocal broadcast_queue
                 if broadcast_queue is None:
