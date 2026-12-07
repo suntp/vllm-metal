@@ -678,6 +678,7 @@ class TestMixedMmAndText:
         def capturing_call_lm(*args, **kwargs):
             ctx = get_context()
             captured_ctx["segment_positions"] = list(ctx.segment_positions)
+            captured_ctx["qsa_groups"] = ctx.qsa_group_positions
             captured_ctx["cu_seqlens"] = list(ctx.cu_seqlens)
             return original_call_lm(*args, **kwargs)
 
@@ -701,6 +702,10 @@ class TestMixedMmAndText:
             full_prompt_token_ids=None,
         )
 
+        runner.hybrid_runtime_plan = SimpleNamespace(
+            qsa_indexer=SimpleNamespace(compress_ratio=2)
+        )
+        admit_prefill_request(runner, mm_prefill)
         runner._start_paged_forward(
             batch=MagicMock(),
             prefill_reqs=[mm_prefill, text_prefill],
@@ -721,6 +726,9 @@ class TestMixedMmAndText:
         assert seg_positions[0].shape == (3, 1, 2)
         # text segment: None so attention falls back to int-offset arange.
         assert seg_positions[1] is None
+        mm_groups, text_groups = captured_ctx["qsa_groups"]
+        assert mm_groups.tolist() == seg_positions[0][..., :1].tolist()
+        assert text_groups is None
 
 
 class TestDeepstackPerChunkSlice:

@@ -91,6 +91,9 @@ class PagedAttentionContext:
     # ``(3, 1, seg_len)`` array.  ``None`` for the whole field skips
     # per-segment handling entirely.
     segment_positions: list[Any] | None = None
+    # Positions of the first tokens of QSA groups completed in each segment.
+    # The first group may have started in a previous prefill chunk.
+    qsa_group_positions: list[Any] | None = None
     # Per-segment half-open absolute prompt ranges [start, end) of image soft
     # tokens, aligned with ``cu_seqlens`` (decode segments and text prefill
     # are ``None``).  ``None`` for the whole field: no segment needs

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Use the checkpoint's native Qwen4 encoder for text chat."""
+"""Use Qwen4's native chat encoder and preserve parsed media for vLLM."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from vllm.utils.func_utils import supports_kw
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
         ConversationMessage,
@@ -29,7 +30,11 @@ class Qwen4Renderer(BaseRenderer[TokenizerLike]):
         self._encode_async = make_async(self._encode, executor=self._executor)
 
     def _encode(
-        self, conversation: list[ConversationMessage], params: ChatParams
+        self,
+        conversation: list[ConversationMessage],
+        params: ChatParams,
+        mm_data: MultiModalDataDict | None,
+        mm_uuids: MultiModalUUIDDict | None,
     ) -> DictPrompt:
         apply_chat_template = self.get_tokenizer().apply_chat_template
         if not supports_kw(
@@ -60,20 +65,35 @@ class Qwen4Renderer(BaseRenderer[TokenizerLike]):
             if supports_kw(apply_chat_template, key, allow_var_kwargs=False)
         }
         kwargs["tokenize"] = True
-        return parse_dec_only_prompt(apply_chat_template(conversation, **kwargs))
+        prompt = parse_dec_only_prompt(apply_chat_template(conversation, **kwargs))
+        if mm_data is not None:
+            prompt["multi_modal_data"] = mm_data
+        if mm_uuids is not None:
+            prompt["multi_modal_uuids"] = mm_uuids
+        return prompt
 
     def render_messages(
         self, messages: list[ChatCompletionMessageParam], params: ChatParams
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = parse_chat_messages(
-            messages, self.model_config, content_format="openai"
+        conversation, mm_data, mm_uuids = parse_chat_messages(
+            messages,
+            self.model_config,
+            content_format="openai",
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
         )
-        return conversation, self._encode(conversation, params)
+        return conversation, self._encode(conversation, params, mm_data, mm_uuids)
 
     async def render_messages_async(
         self, messages: list[ChatCompletionMessageParam], params: ChatParams
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = await parse_chat_messages_async(
-            messages, self.model_config, content_format="openai"
+        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
+            messages,
+            self.model_config,
+            content_format="openai",
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
         )
-        return conversation, await self._encode_async(conversation, params)
+        return conversation, await self._encode_async(
+            conversation, params, mm_data, mm_uuids
+        )

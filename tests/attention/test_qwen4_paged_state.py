@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
+import pytest
 import torch
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpDecoderLayer
@@ -20,11 +21,13 @@ from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
+    get_context,
     prepare_grouped,
     set_context,
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.v1.model_runner import RequestState
 
 
 def _tiny_qwen4_config() -> TextConfig:
@@ -211,7 +214,10 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
     assert reused_state_groups == set(state_groups)
 
 
-def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
+@pytest.mark.parametrize("with_image", [False, True])
+def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
+    with_image: bool,
+) -> None:
     mx.random.seed(0)
     config = _tiny_qwen4_config()
     layers = [Qwen4ExpDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
@@ -219,7 +225,18 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
     layer.eval()
     layer.set_dtype(mx.float16)
     hidden = mx.random.normal((1, 25, config.hidden_size)).astype(mx.float16)
-    expected = layer.self_attn(hidden, mask="causal", cache=QSAKVCache())
+    positions = None
+    if with_image:
+        # A 4 x 5 image starts after two text tokens. Both the chunk at 5
+        # and the prompt end at 23 split a group that starts inside the image.
+        image = np.indices((1, 4, 5)).reshape(3, -1) + 2
+        positions = mx.array(
+            np.column_stack(([0] * 3, [1] * 3, image, [7] * 3, [8] * 3, [9] * 3)),
+            dtype=mx.int32,
+        )[:, None, :]
+    expected = layer.self_attn(
+        hidden, mask="causal", cache=QSAKVCache(), position_ids=positions
+    )
     mx.eval(expected)
 
     plan = build_hybrid_runtime_plan(
@@ -237,7 +254,9 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
         enable_caching=False,
     )
     assert runtime.patch_model(SimpleNamespace(layers=layers)) == 3
-    request = Request("a", list(range(23)), SamplingParams(max_tokens=2), None)
+    params = SamplingParams(max_tokens=2)
+    request = Request("a", list(range(23)), params, None)
+    state = RequestState(list(range(23)), 23, params)
 
     def step(count: int, *, decode: bool = False) -> mx.array:
         start = request.num_computed_tokens
@@ -251,6 +270,20 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages() -> None:
             slotless_groups=runtime.slotless_kv_groups,
         )
         try:
+            if positions is not None:
+                ctx = get_context()
+                assert ctx is not None
+                segment = positions[..., start : start + count]
+                ctx.segment_positions = [segment]
+                ratio = config.indexer_compress_ratio
+                groups = state.qsa_group_positions(start, segment, ratio)
+                ctx.qsa_group_positions = [groups]
+                first = start // ratio * ratio
+                stop = (start + count) // ratio * ratio
+                if first < stop:
+                    np.testing.assert_array_equal(
+                        groups, positions[..., first:stop:ratio]
+                    )
             output = layer.self_attn(hidden[:, start : start + count])
             outputs = [output]
             runtime.extend_forward_eval_outputs(outputs)
