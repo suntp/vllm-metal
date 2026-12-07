@@ -197,6 +197,29 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    # Only a single M-RoPE coordinate survives an incomplete QSA group.
+    qsa_open_group_position: mx.array | None = None
+
+    def qsa_group_positions(
+        self, start: int, positions: mx.array, ratio: int
+    ) -> mx.array | None:
+        """Return the first position of each newly completed compression group."""
+        tail = start % ratio
+        length = positions.shape[-1]
+        if tail and tail + length < ratio:
+            return None
+        starts = positions[..., (-start) % ratio :: ratio]
+        previous = self.qsa_open_group_position
+        if (start + length) % ratio:
+            self.qsa_open_group_position = mx.contiguous(starts[..., -1:])
+            starts = starts[..., :-1]
+        else:
+            self.qsa_open_group_position = None
+        if tail:
+            if previous is None:
+                raise RuntimeError("Missing the M-RoPE position of an open QSA group")
+            starts = mx.concatenate([previous, starts], axis=-1)
+        return starts
 
 
 @dataclass
@@ -2815,6 +2838,19 @@ class MetalModelRunner:
                 if getattr(adapter, "supplies_segment_positions", True)
                 else None
             )
+            plan = self.hybrid_runtime_plan
+            if plan is not None and plan.qsa_indexer is not None:
+                ratio = plan.qsa_indexer.compress_ratio
+                req_ids = [s.req_id for s in decode_segments]
+                req_ids.extend(pr.req_id for pr in prefill_reqs)
+                ctx.qsa_group_positions = [
+                    self._request_states[req_id].qsa_group_positions(start, pos, ratio)
+                    if pos is not None
+                    else None
+                    for req_id, start, pos in zip(
+                        req_ids, ctx.offsets, ctx_segment_positions, strict=True
+                    )
+                ]
             ctx.bidi_layer_kinds = kinds
             ctx.segment_bidi_ranges = (
                 ctx_segment_bidi if kinds and any(ctx_segment_bidi) else None
