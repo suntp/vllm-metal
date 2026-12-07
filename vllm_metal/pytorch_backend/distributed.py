@@ -113,6 +113,41 @@ class MPSDeviceCommunicator(DeviceCommunicatorBase):
         mx.eval(output, shared)
         return mlx_to_torch(output, device=input_.device)
 
+    def broadcast_sample_payload(self, payload: torch.Tensor) -> torch.Tensor:
+        """Send the packed CPU sampling result from TP rank 0 to rank 1.
+
+        The follower supplies an empty tensor of the agreed shape and dtype.
+        Only the output rank's tensor contents are sent.
+        """
+        import mlx.core as mx
+
+        from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx
+
+        tp = self._tp
+        if tp is None or tp.size != 2:
+            raise RuntimeError("MPS sampling broadcast requires a bound TP2 group")
+        if (
+            payload.device.type != "cpu"
+            or payload.dtype != torch.int64
+            or payload.ndim != 1
+            or payload.numel() == 0
+            or not payload.is_contiguous()
+        ):
+            raise ValueError(
+                "MPS sampling broadcast requires a contiguous CPU int64 row"
+            )
+        if tp.rank == 0:
+            shared = torch_to_mlx(payload)
+            sent = mx.distributed.send(shared, 1, group=tp.group, stream=mx.cpu)
+            mx.eval(sent, shared)
+            return payload
+
+        received = mx.distributed.recv(
+            payload.shape, mx.int64, 0, group=tp.group, stream=mx.cpu
+        )
+        mx.eval(received)
+        return mlx_to_torch(received, device="cpu")
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         output = self._gather(input_, dim=dim, dst=None)
         assert output is not None

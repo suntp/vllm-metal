@@ -40,24 +40,22 @@ def _authority_harness(monkeypatch, rank_in_group, sampler=None):
                 num_rejected=torch.zeros_like(counts),
             )
 
-    def broadcast(tensor, *, src, group=None):
-        assert group is active["group"].cpu_group and src == active["group"].ranks[0]
-        assert tensor.device.type == "cpu"
+    def broadcast(tensor):
+        assert tensor.device.type == "cpu" and tensor.dtype == torch.int64
         broadcasts.append((active["group"].rank_in_group, tuple(tensor.shape)))
         if active["group"].rank_in_group == 0:
             mailbox.append(tensor.clone())
-        else:
-            tensor.copy_(mailbox[-1])
+            return tensor
+        return mailbox[-1]
 
     active["group"] = SimpleNamespace(
         world_size=2,
         rank_in_group=rank_in_group,
         rank=7 + rank_in_group,
         ranks=[7, 9],
-        cpu_group=object(),
+        device_communicator=SimpleNamespace(broadcast_sample_payload=broadcast),
     )
     monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: active["group"])
-    monkeypatch.setattr(tp_sampling_module.dist, "broadcast", broadcast)
     sampler = sampler or OrdinarySampler()
     return TPSamplerAuthority(sampler), sampler, draws, broadcasts, active
 
@@ -160,13 +158,15 @@ def test_output_rank_sample_failure_releases_followers_and_keeps_its_error(
 
 def test_sampler_authority_raises_transport_errors_without_a_retry(monkeypatch):
     adapter, _, _, broadcasts, active = _authority_harness(monkeypatch, 0)
-    transport_error = RuntimeError("gloo send failed")
+    transport_error = RuntimeError("JACCL send failed")
 
-    def broadcast(tensor, *, src, group=None):
+    def broadcast(tensor):
         broadcasts.append((active["group"].rank_in_group, tuple(tensor.shape)))
         raise transport_error
 
-    monkeypatch.setattr(tp_sampling_module.dist, "broadcast", broadcast)
+    monkeypatch.setattr(
+        active["group"].device_communicator, "broadcast_sample_payload", broadcast
+    )
     logits = torch.tensor([[1.0, 3.0], [5.0, 2.0]])
     batch = SimpleNamespace(rank=0, num_reqs=2, sampled=[1, 1], scores=None)
     # A healthy broadcast that fails is raised as is, not announced.
