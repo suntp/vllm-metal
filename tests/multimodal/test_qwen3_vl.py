@@ -5,10 +5,13 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import mlx.core as mx
 import pytest
 import torch
+from vllm.config import MultiModalConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 
 from vllm_metal.multimodal import (
@@ -18,6 +21,7 @@ from vllm_metal.multimodal import (
 )
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.multimodal.qwen3_vl.adapter import _VisionTokenIds
+from vllm_metal.patches.qwen4_model import Qwen4MoeProcessingInfo
 from vllm_metal.tensor_bridge import torch_to_mlx
 
 # Qwen3-VL's mm_features-driven helper reads image sequence length and media
@@ -28,6 +32,20 @@ _IMAGE_PLACEHOLDER_TOKEN_ID = 2
 _SPATIAL_MERGE_SIZE = 2
 _IMAGE_GRID_THW_2X2 = (1, 4, 4)
 _IMAGE_TOKEN_COUNT_2X2 = 4
+
+
+def test_qwen4_image_admission_follows_the_configured_limit() -> None:
+    ctx = Mock()
+    ctx.get_mm_config.return_value = MultiModalConfig(
+        limit_per_prompt={"image": 2, "video": 1},
+    )
+    info = Qwen4MoeProcessingInfo(ctx)
+
+    info.validate_num_items("image", 2)
+    with pytest.raises(VLLMValidationError, match=r"At most 2 image"):
+        info.validate_num_items("image", 3)
+    with pytest.raises(VLLMValidationError, match=r"At most 0 video"):
+        info.validate_num_items("video", 1)
 
 
 def _adapter(spatial_merge_size: int = _SPATIAL_MERGE_SIZE) -> Qwen3VLMultimodalAdapter:
