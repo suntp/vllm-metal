@@ -69,7 +69,7 @@ from vllm_metal.attention.nax_split import (  # noqa: E402
     nax_split_kwargs,
     nax_tile_work_views,
 )
-from vllm_metal.metal import get_ops, paged_attention_capabilities  # noqa: E402
+from vllm_metal.metal import get_ops  # noqa: E402
 
 ARMS = ("unsplit", "split_native", "split_emulated", "split_emulated_pertoken")
 DEFAULT_ARMS = ("unsplit", "split_native")
@@ -171,11 +171,10 @@ def _build_inputs(shape: Shape, seed: int) -> Inputs:
 class Arms:
     """Lazy primitive builders for one shape, mirroring ``sdpa_forward``."""
 
-    def __init__(self, shape: Shape, inputs: Inputs, capabilities: dict[str, bool]):
+    def __init__(self, shape: Shape, inputs: Inputs):
         self.shape = shape
         self.x = inputs
         self.ops = get_ops()
-        self.caps = capabilities
         self.scale = shape.head_size**-0.5
         d = shape.num_decode
         cu = _cumsum(shape.query_lens)
@@ -222,9 +221,7 @@ class Arms:
         )
 
     def _nax(self, work, prefill_work=None) -> dict[str, int]:
-        return nax_split_kwargs(
-            self.caps, work, self.shape.head_size, prefill_work=prefill_work
-        )
+        return nax_split_kwargs(work, self.shape.head_size, prefill_work=prefill_work)
 
     def unsplit(self) -> list[mx.array]:
         kwargs = {"num_decode_requests": 0, "num_decode_tokens": 0}
@@ -481,15 +478,6 @@ def _break_even(results: list[Result], arm: str, min_gain: float) -> int | None:
 def main() -> int:
     args = _parse_args()
     ops = get_ops()
-    caps = paged_attention_capabilities(ops)
-    missing = [
-        k
-        for k in ("decode_routing_metadata", "gqa_mixed_decode_plan")
-        if not caps.get(k)
-    ]
-    if missing:
-        print(f"Native extension lacks {missing}; rebuild it from this checkout.")
-        return 1
     if args.disable_nax:
         ops.set_nax_enabled(False)
 
@@ -533,7 +521,7 @@ def main() -> int:
                     )
                     continue
                 inputs = _build_inputs(shape, args.seed)
-                arms = Arms(shape, inputs, caps)
+                arms = Arms(shape, inputs)
                 _check_outputs(arms, args.arms)
                 result = Result(shape)
                 for name in args.arms:

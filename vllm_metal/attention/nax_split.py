@@ -19,7 +19,7 @@ accumulator state; short and partial-dominated launches keep the original loop.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 _BQ = 64  # Q rows per NAX threadgroup
@@ -41,7 +41,6 @@ class NaxTileWork:
     full_blocks: int = 0
     full_tiles: int = 0
     partial_tiles: int = 0
-    min_prefix_tokens: int | None = None  # For extensions with the older KV hint.
     max_kv_tokens: int = 0
 
 
@@ -81,24 +80,18 @@ def nax_tile_work_views(
         return max(0, (q_abs + 1 - sliding_window) // _TILE_KV)
 
     prefix = None
-    min_prefix_tokens = None
     max_kv_tokens = 0
     full_blocks = full_tiles = partial_tiles = 0
     for i, kv in enumerate(kv_lens):
         if i == prefill_start:
-            prefix = NaxTileWork(
-                full_blocks, full_tiles, partial_tiles, min_prefix_tokens, max_kv_tokens
-            )
+            prefix = NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv_tokens)
             full_blocks = full_tiles = partial_tiles = 0
-            min_prefix_tokens = None
             max_kv_tokens = 0
         q = cu_seqlens[i + 1] - cu_seqlens[i]
         if q <= 0:
             continue
         context = kv - q
         max_kv_tokens = max(max_kv_tokens, kv)
-        if min_prefix_tokens is None or context < min_prefix_tokens:
-            min_prefix_tokens = context
         n_full = q // _BQ
         full_blocks += n_full
         for j in range(n_full):
@@ -106,19 +99,13 @@ def nax_tile_work_views(
             full_tiles += _tiles(start + _BQ) - first_tile(start)
         if q % _BQ:
             partial_tiles += _tiles(kv) - first_tile(context + n_full * _BQ)
-    work = NaxTileWork(
-        full_blocks, full_tiles, partial_tiles, min_prefix_tokens, max_kv_tokens
-    )
+    work = NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv_tokens)
     if prefix is None:
         return work, None
     whole = NaxTileWork(
         prefix.full_blocks + full_blocks,
         prefix.full_tiles + full_tiles,
         prefix.partial_tiles + partial_tiles,
-        min(
-            (p for p in (prefix.min_prefix_tokens, min_prefix_tokens) if p is not None),
-            default=None,
-        ),
         max(prefix.max_kv_tokens, max_kv_tokens),
     )
     return whole, work
@@ -133,27 +120,20 @@ def nax_split_hint(work: NaxTileWork, head_size: int) -> int:
 
 
 def nax_split_kwargs(
-    capabilities: Mapping[str, bool],
     work: NaxTileWork | None,
     head_size: int,
     *,
     prefill_work: NaxTileWork | None = None,
 ) -> dict[str, int]:
-    """``nax_split_hint`` keyword for one prefill ``paged_attention_primitive``.
+    """Build NAX hints for the batch and its optional prefill suffix.
 
-    Empty when the native build predates the hint.  Without per-sequence
-    metadata (``work`` is None) the original loop is used. A separate hint
-    for the prefill subset is consumed only when native splits the batch.
+    Missing lengths keep the guarded loop. Native uses the suffix hint only
+    when it separates the leading decode rows.
     """
-    if not capabilities.get("nax_split_hint", False):
-        return {}
     kwargs = {"nax_split_hint": 0 if work is None else nax_split_hint(work, head_size)}
-    if capabilities.get("nax_prefill_split_hint", False) and prefill_work is not None:
+    if prefill_work is not None:
         kwargs["nax_prefill_split_hint"] = nax_split_hint(prefill_work, head_size)
     suffix = prefill_work if prefill_work is not None else work
     if suffix is not None and head_size == 256:
-        if capabilities.get("nax_max_prefill_kv", False):
-            kwargs["nax_max_prefill_kv"] = suffix.max_kv_tokens
-        elif capabilities.get("nax_kv_split", False) and suffix.min_prefix_tokens:
-            kwargs["nax_min_prefill_prefix"] = max(0, suffix.min_prefix_tokens)
+        kwargs["nax_max_prefill_kv"] = suffix.max_kv_tokens
     return kwargs

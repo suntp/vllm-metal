@@ -197,10 +197,9 @@ def test_tile_counts_follow_the_causal_mask():
 
 
 def test_split_kwargs_defaults_to_the_original_loop():
-    caps = {"nax_split_hint": True}
     work = _work([(2048, 6144)])
-    assert nax_split_kwargs(caps, work, 128) == {"nax_split_hint": 1}
-    assert nax_split_kwargs(caps, None, 128) == {"nax_split_hint": 0}
+    assert nax_split_kwargs(work, 128) == {"nax_split_hint": 1}
+    assert nax_split_kwargs(None, 128) == {"nax_split_hint": 0}
 
 
 def test_separated_decode_work_changes_the_prefill_hint():
@@ -213,37 +212,26 @@ def test_separated_decode_work_changes_the_prefill_hint():
         1012,
         0,
     )
-    assert nax_split_hint(whole, 256) == 0
-    assert nax_split_hint(prefill, 256) == 1
-
-
-def test_legacy_grouped_kv_hint_uses_the_shortest_prefill_prefix():
-    # The decode row has a shorter context than either cached prefill.
-    whole, prefill = nax_tile_work_views(
-        [0, 1, 17, 81], [2049, 8192, 8256], prefill_start=1
-    )
-    caps = {"nax_split_hint": True, "nax_kv_split": True}
-    assert nax_split_kwargs(caps, whole, 256)["nax_min_prefill_prefix"] == 2048
-    assert (
-        nax_split_kwargs(caps, whole, 256, prefill_work=prefill)[
-            "nax_min_prefill_prefix"
-        ]
-        == 8176
-    )
-    cold = _work([(2048, 0), (16, 8192)])
-    assert "nax_min_prefill_prefix" not in nax_split_kwargs(caps, cold, 256)
+    assert nax_split_kwargs(whole, 256, prefill_work=prefill) == {
+        "nax_split_hint": 0,
+        "nax_prefill_split_hint": 1,
+        "nax_max_prefill_kv": 8192,
+    }
 
 
 def test_grouped_kv_bound_ignores_larger_decode_context():
     whole, prefill = nax_tile_work_views(
         [0, 1, 17, 81], [32768, 2352, 4096], prefill_start=1
     )
-    caps = {"nax_split_hint": True, "nax_max_prefill_kv": True}
-    assert nax_split_kwargs(caps, whole, 256)["nax_max_prefill_kv"] == 32768
-    assert (
-        nax_split_kwargs(caps, whole, 256, prefill_work=prefill)["nax_max_prefill_kv"]
-        == 4096
-    )
+    assert nax_split_kwargs(whole, 256) == {
+        "nax_split_hint": 0,
+        "nax_max_prefill_kv": 32768,
+    }
+    assert nax_split_kwargs(whole, 256, prefill_work=prefill) == {
+        "nax_split_hint": 0,
+        "nax_prefill_split_hint": 0,
+        "nax_max_prefill_kv": 4096,
+    }
 
 
 @pytest.fixture(
@@ -326,9 +314,7 @@ def test_grouped_kv_split_keeps_the_full_tile_pipeline(
     cu, kv = [0, q0, q0 + q1], [kv0, 32768]
     inputs = _cached_batch_inputs((q0, q1), kv, *grouped_kv_geometry, mixed)
     whole, suffix = nax_tile_work_views(cu, kv, prefill_start=1 if mixed else None)
-    hints = nax_split_kwargs(
-        ops.paged_attention_capabilities(), whole, 256, prefill_work=suffix
-    )
+    hints = nax_split_kwargs(whole, 256, prefill_work=suffix)
     _mixed_call(inputs, **hints)
     assert ops.last_paged_dispatch() == (
         "mixed_nax_prefill_decode" if mixed else "nax_prefill"
@@ -362,25 +348,6 @@ def test_grouped_kv_split_preserves_other_incumbents(
         assert ops.last_nax_heads_per_threadgroup() == width
     finally:
         ops._override_detected_gpu_core_count_for_test(-1)
-
-
-@pytest.mark.parametrize(
-    "caps,expected",
-    [
-        ({}, {}),
-        ({"nax_split_hint": True}, {"nax_split_hint": 0}),
-        (
-            {"nax_split_hint": True, "nax_prefill_split_hint": True},
-            {"nax_split_hint": 0, "nax_prefill_split_hint": 1},
-        ),
-    ],
-    ids=["legacy", "whole-batch-only", "prefill-subset"],
-)
-def test_prefill_hint_keeps_whole_batch_and_old_build_compatibility(caps, expected):
-    whole, prefill = nax_tile_work_views([0, 1, 257], [131072, 8192], prefill_start=1)
-    assert nax_split_kwargs(caps, whole, 256, prefill_work=prefill) == expected
-    if caps.get("nax_split_hint"):
-        assert nax_split_kwargs(caps, whole, 256) == {"nax_split_hint": 0}
 
 
 def test_sliding_window_counts_only_tiles_inside_the_window():
