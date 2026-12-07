@@ -400,7 +400,8 @@ static kernels::NaxConfig requested_nax_config(
 static NaxAttentionPipeline load_nax_attention_pipeline(
     metal::Device& d, Dtype dtype, int total_q_tokens, int head_size,
     int num_seqs, int block_size, int q_block_offset, bool use_sinks,
-    bool split_full, kernels::NaxConfig cfg, bool partitioned = false) {
+    bool split_full, kernels::NaxConfig cfg, bool partitioned = false,
+    bool extend_tail = false) {
   auto make_plan = [&](kernels::NaxConfig config) {
     return make_nax_attention_plan(
         dtype, total_q_tokens, head_size, num_seqs,
@@ -411,12 +412,14 @@ static NaxAttentionPipeline load_nax_attention_pipeline(
   auto load_kernel = [&]() {
     if (cfg.HEADS_PER_TG > 1) {
       constexpr bool skip_bounds = true;
-      const std::string name = plan.hash_name + (partitioned ? "_gb1_kvp" : "_gb1");
+      const std::string name = plan.hash_name + (partitioned ? "_gb1_kvp" : "_gb1")
+          + (extend_tail ? "_extend_tail" : "");
       return d.get_kernel(
           plan.base_kname, lib, name,
           {{&plan.use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)},
            {&skip_bounds, MTL::DataType::DataTypeBool, NS::UInteger(42)},
-           {&partitioned, MTL::DataType::DataTypeBool, NS::UInteger(43)}});
+           {&partitioned, MTL::DataType::DataTypeBool, NS::UInteger(43)},
+           {&extend_tail, MTL::DataType::DataTypeBool, NS::UInteger(44)}});
     }
     return d.get_kernel(
         plan.base_kname, lib, plan.hash_name,
@@ -1283,10 +1286,13 @@ static bool dispatch_grouped_nax_split_kv(
   // The selector admits only spans that realize exactly the chosen count.
   const int tiles_per_partition = kernels::nax_partition_tiles(kv_tiles, partitions);
   const int partition_size = tiles_per_partition * tile;
+  // The batch KV bound covers every sequence. Specialize away the tail check
+  // if the assigned partitions already cover that bound.
+  const bool extend_tail = int64_t(partitions) * partition_size < m.max_seq_len;
   const int q_block_offset = mixed ? row_offset / cfg.BQ + m.num_decode_requests : 0;
   const auto producer = load_nax_attention_pipeline(
       d, m.query_dtype, m.query_tokens, m.head_size, m.query_sequences,
-      m.block_size, q_block_offset, false, false, cfg, true);
+      m.block_size, q_block_offset, false, false, cfg, true, extend_tail);
   if (!producer.kernel) return false;
   const auto dt = dtype_to_metal(m.query_dtype);
   auto* reducer = paged_attention_v2_reduce_kernel(
