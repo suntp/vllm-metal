@@ -398,6 +398,7 @@ class TestModelMetadataCompat:
             max_model_len=32,
             skip_tokenizer_init=True,
             mm_processor_cache_gb=0,
+            limit_mm_per_prompt={"image": 1},
         )
         assert config.architecture == architecture
         assert config.hf_config.model_type == "qwen4_moe"
@@ -460,6 +461,110 @@ class TestModelMetadataCompat:
             SimpleNamespace(cache_config=cache_config, speculative_config=None)
         )
         assert not cache_config.enable_prefix_caching
+
+    @pytest.fixture
+    def qwen4_chat_parser(self, registry):
+        from vllm.parser import ParserManager
+
+        compat.register_model_compat()
+        parser = ParserManager.get_parser(
+            tool_parser_name="qwen4",
+            reasoning_parser_name="qwen4",
+            enable_auto_tools=True,
+        )
+        vocab = {
+            "<think>": 256,
+            "</think>": 257,
+            "<tool_call>": 258,
+            "</tool_call>": 259,
+        }
+        token_text = {token_id: text for text, token_id in vocab.items()}
+        tokenizer = SimpleNamespace(
+            get_vocab=lambda: vocab,
+            decode=lambda ids: "".join(
+                token_text.get(token_id, chr(token_id)) for token_id in ids
+            ),
+        )
+        return parser, tokenizer
+
+    @pytest.mark.parametrize(
+        ("options", "thinking"),
+        [
+            ({}, True),
+            ({"thinking": False, "enable_thinking": True}, False),
+            ({"reasoning_effort": "none"}, False),
+        ],
+    )
+    def test_qwen4_chat_parser_matches_thinking_mode(
+        self, qwen4_chat_parser, options, thinking
+    ) -> None:
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionRequest,
+        )
+
+        parser_cls, tokenizer = qwen4_chat_parser
+        request = ChatCompletionRequest(
+            model="qwen4", messages=[{"role": "user", "content": "Hello"}]
+        )
+        parser = parser_cls(tokenizer, chat_template_kwargs=options)
+        output = "note</think>42" if thinking else "42"
+        reasoning, content, _ = parser.parse(output, request)
+        assert (reasoning, content) == ("note" if thinking else None, "42")
+        params = parser.adjust_request(request).to_sampling_params(
+            max_tokens=8, default_sampling_params={}
+        )
+        assert params.skip_special_tokens is False
+        assert params.spaces_between_special_tokens is False
+
+    def test_qwen4_chat_preserves_literal_tool_markup(self, qwen4_chat_parser) -> None:
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionRequest,
+        )
+
+        parser_cls, tokenizer = qwen4_chat_parser
+        request = ChatCompletionRequest(
+            model="qwen4",
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=[{"type": "function", "function": {"name": "lookup"}}],
+            tool_choice="auto",
+        )
+        parser = parser_cls(
+            tokenizer, request.tools, chat_template_kwargs={"thinking": False}
+        )
+        body = "<function=lookup>\n<parameter=item>tea</parameter>\n</function>\n"
+        _, content, calls = parser.parse(body, request, enable_auto_tools=True)
+        assert content == body and not calls
+
+        wrapper = f"<tool_call>\n{body}</tool_call>"
+        vocab = tokenizer.get_vocab()
+        _, content, calls = parser.parse(wrapper, request, enable_auto_tools=True)
+        assert not content
+        assert calls and calls[0].name == "lookup"
+        assert json.loads(calls[0].arguments) == {"item": "tea"}
+
+        suffix = f"\n{body}"
+        chunks = [
+            (wrapper, list(map(ord, wrapper))),
+            ("<tool_call>", [vocab["<tool_call>"]]),
+            (suffix + "</tool_call>", [*map(ord, suffix), vocab["</tool_call>"]]),
+        ]
+        deltas = [
+            parser.parse_delta(
+                text, ids, request, [vocab["</think>"]], finished=i == len(chunks) - 1
+            )
+            for i, (text, ids) in enumerate(chunks)
+        ]
+        assert "".join(delta.content or "" for delta in deltas if delta) == wrapper
+        functions = [
+            call.function
+            for delta in deltas
+            if delta
+            for call in delta.tool_calls or []
+            if call.function
+        ]
+        assert [fn.name for fn in functions if fn.name] == ["lookup"]
+        args = "".join(fn.arguments or "" for fn in functions)
+        assert json.loads(args) == {"item": "tea"}
 
 
 def _write_nanbeige_config(path) -> None:
