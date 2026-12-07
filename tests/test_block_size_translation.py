@@ -338,7 +338,8 @@ int main(int argc, char** argv) {
     g.value_dim = value_dim ? value_dim : g.qk_dim;
     g.key_token_stride = token_stride
         ? token_stride : int64_t(g.kv_heads) * g.key_head_stride;
-    const auto choice = select_nax_config(g, s, split, cores);
+    const int ratio = grouped_nax_ratio(g, s, cores);
+    const auto choice = select_nax_config(s, g.heads, ratio, split, cores);
     const auto cfg = nax_config_for_pipeline(choice, capacity);
     std::cout << cfg.BQ << ' ' << cfg.HEADS_PER_TG << ' ' << cfg.NUM_THREADS << '\n';
   }

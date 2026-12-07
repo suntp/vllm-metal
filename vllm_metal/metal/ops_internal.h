@@ -210,7 +210,7 @@ struct NaxPrefillDispatchEvent {
   int key_page_tokens, sliding_window;
   float softcap;
   bool use_sinks;
-  int value_slices, grouped_skip_bounds;
+  int value_slices;
   std::string function;
   bool split_full;
   int max_seq_len, q_block_offset;
