@@ -268,6 +268,14 @@ std::string dtype_to_metal(Dtype dt) {
   }
 }
 
+static bool supports_turboquant_head_size(int head_size) {
+  return head_size == 64 || head_size == 128 || head_size == 256 || head_size == 512;
+}
+
+static bool is_byte_kv_dtype(Dtype dtype) {
+  return dtype == int8 || dtype == uint8;
+}
+
 static int get_bits(const std::string& quant_type) {
   static const std::unordered_map<std::string, int> BITS = {
       {"q8_0", 8}, {"int8", 8}, {"uint8", 8},
@@ -948,8 +956,6 @@ struct PagedAttentionKernelPlan {
   std::string kernel_name;
   std::string hash_name;
   bool use_partitioning;
-  bool use_alibi;
-  bool use_fp8;
   bool use_sinks;
   bool use_tq;
   int k_bits;
@@ -974,7 +980,7 @@ static PagedAttentionKernelPlan make_paged_attention_kernel_plan(
       + "_vb" + std::to_string(v_bits)
       + "_wq" + std::to_string(window_q)
       + "_sk" + (use_sinks ? "1" : "0");
-  return {std::move(kname), std::move(hash_name), partition, false, false,
+  return {std::move(kname), std::move(hash_name), partition,
           use_sinks, use_turboquant, k_bits, v_bits, window_q};
 }
 
@@ -1136,8 +1142,6 @@ static void dispatch_paged_attention_per_token(
   auto* kernel = encoding.device->get_kernel(
       kernel_plan.kernel_name, encoding.library, kernel_plan.hash_name,
       {{&kernel_plan.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&kernel_plan.use_alibi,        MTL::DataType::DataTypeBool, NS::UInteger(20)},
-       {&kernel_plan.use_fp8,          MTL::DataType::DataTypeBool, NS::UInteger(30)},
        {&kernel_plan.use_sinks,        MTL::DataType::DataTypeBool, NS::UInteger(40)},
        {&kernel_plan.use_tq,           MTL::DataType::DataTypeBool, NS::UInteger(50)},
        {&kernel_plan.k_bits,           MTL::DataType::DataTypeInt,  NS::UInteger(60)},
@@ -1828,12 +1832,19 @@ array paged_attention_primitive_fn(
           "); an understated value leaves window rows unwritten");
     }
   }
-  if (use_turboquant &&
-      (key_scale_cache == nullptr || value_scale_cache == nullptr ||
-       key_zero_cache == nullptr || v_centroids == nullptr)) {
+  if (use_turboquant) {
+    if (key_scale_cache == nullptr || value_scale_cache == nullptr ||
+        key_zero_cache == nullptr || v_centroids == nullptr) {
+      throw std::invalid_argument(
+          "TurboQuant requires key_scale_cache, value_scale_cache, "
+          "key_zero_cache, and v_centroids");
+    }
+    if (!supports_turboquant_head_size(static_cast<int>(query.shape(2)))) {
+      throw std::invalid_argument("TurboQuant requires head_size 64, 128, 256, or 512");
+    }
+  } else if (is_byte_kv_dtype(key_cache.dtype()) || is_byte_kv_dtype(value_cache.dtype())) {
     throw std::invalid_argument(
-        "TurboQuant requires key_scale_cache, value_scale_cache, "
-        "key_zero_cache, and v_centroids");
+        "Byte KV caches require TurboQuant");
   }
   int k_bits = use_turboquant ? get_bits(quant_type) : 8;
   auto prim = std::make_shared<PagedAttentionPrimitive>(
@@ -2047,7 +2058,7 @@ std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
         "(matches QUANT_PARAMS in turboquant.py).");
   }
   int head_size = static_cast<int>(key.shape(2));
-  if (head_size != 64 && head_size != 128 && head_size != 256 && head_size != 512) {
+  if (!supports_turboquant_head_size(head_size)) {
     throw std::runtime_error(
         "tq_encode: head_size must be 64, 128, 256, or 512 (got " +
         std::to_string(head_size) + ")");
@@ -2086,23 +2097,14 @@ std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
 
 struct ReshapeAndCachePlan {
   std::string kernel_name;
-  std::string hash_name;
-  bool use_fp8;
   int grid_x;
   int threads_x;
 };
 
 static ReshapeAndCachePlan make_reshape_and_cache_plan(
-    Dtype dtype, Dtype cache_dtype,
-    int num_tokens, int num_kv_heads, int head_size) {
-  auto kv_dt = dtype_to_metal(dtype);
-  auto cache_dt = dtype_to_metal(cache_dtype);
-  std::string kname = kernels::reshape_and_cache_name(kv_dt, cache_dt);
-  // rac_use_fp8_scales (fc 100) = false: non-quantized cache, so the
-  // k_scale/v_scale buffers (5,6) are absent from the signature.
-  std::string hash_name = kname + "_fp8_0";
-  return {std::move(kname), std::move(hash_name), false,
-          num_tokens, std::min(num_kv_heads * head_size, 256)};
+    Dtype dtype, int num_tokens, int num_kv_heads, int head_size) {
+  std::string kname = kernels::reshape_and_cache_name(dtype_to_metal(dtype));
+  return {std::move(kname), num_tokens, std::min(num_kv_heads * head_size, 256)};
 }
 
 class ReshapeAndCachePrimitive : public Primitive {
@@ -2136,12 +2138,10 @@ class ReshapeAndCachePrimitive : public Primitive {
     int block_size   = static_cast<int>(inputs[2].shape(1));
 
     auto plan = make_reshape_and_cache_plan(
-        key.dtype(), inputs[2].dtype(), num_tokens, num_kv_heads, head_size);
+        key.dtype(), num_tokens, num_kv_heads, head_size);
 
     auto* lib = d.get_library("paged_attention_v2_kern");
-    auto* kernel = d.get_kernel(
-        plan.kernel_name, lib, plan.hash_name,
-        {{&plan.use_fp8, MTL::DataType::DataTypeBool, NS::UInteger(100)}});
+    auto* kernel = d.get_kernel(plan.kernel_name, lib);
 
     int32_t key_stride_i   = static_cast<int32_t>(num_kv_heads * head_size);
     int32_t value_stride_i = key_stride_i;
@@ -2184,6 +2184,11 @@ std::tuple<array, array> reshape_and_cache_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
     const array& slot_mapping) {
+  const auto dtype = key.dtype();
+  if ((dtype != float16 && dtype != bfloat16 && dtype != float32) ||
+      value.dtype() != dtype || key_cache.dtype() != dtype || value_cache.dtype() != dtype) {
+    throw std::invalid_argument("reshape_and_cache requires matching fp16, bf16, or fp32 dtypes");
+  }
   auto prim = std::make_shared<ReshapeAndCachePrimitive>(
       default_stream(Device::gpu));
   auto outputs = array::make_arrays(
