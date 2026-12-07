@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import os
+import pickle
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from threading import Lock
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -118,6 +121,7 @@ def executor_and_events(monkeypatch):
         shutdown=lambda: events.append(("close broadcast", None))
     )
     executor.response_mqs = []
+    executor.futures_queue = deque()
     return executor, events
 
 
@@ -180,3 +184,101 @@ def test_ray_shutdown_reaps_actors_if_cleanup_rpc_times_out(
 
     assert events == [("kill", 0), ("kill", 1), ("close broadcast", None)]
     assert "Metal TP worker cleanup could not be confirmed" in caplog.text
+
+
+@pytest.mark.parametrize("socket_attr", ["remote_socket", "local_socket"])
+def test_peer_exit_interrupts_a_pending_socket_reply(monkeypatch, socket_attr):
+    pytest.importorskip("ray")
+    pytest.importorskip("vllm")
+    from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+    from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
+
+    from vllm_metal.distributed.ray_executor import MetalTPRayExecutor
+
+    polling = Event()
+    failed = Event()
+    buffered = []
+
+    def poll(*, timeout):
+        polling.set()
+        failed.wait(timeout / 1000)
+        return bool(buffered)
+
+    def recv_multipart(**kwargs):
+        return [buffered.pop()]
+
+    socket = SimpleNamespace(poll=poll, recv_multipart=recv_multipart)
+    queue = SimpleNamespace(remote_socket=None, local_socket=None)
+    setattr(queue, socket_attr, socket)
+    executor = object.__new__(MetalTPRayExecutor)
+    executor.response_mqs = [queue]
+    executor.shutting_down = executor.is_failed = False
+
+    def monitor(self, inline):
+        assert not inline
+
+    monkeypatch.setattr(RayExecutorV2, "start_worker_monitor", monitor)
+    executor.start_worker_monitor()
+
+    response_socket = getattr(queue, socket_attr)
+    buffered.append(pickle.dumps("healthy reply"))
+    assert MessageQueue.recv(response_socket, 0) == "healthy reply"
+    polling.clear()
+
+    with ThreadPoolExecutor(1) as pool:
+        reply = pool.submit(MessageQueue.recv, response_socket, 0.7)
+        assert polling.wait(0.5)
+        # Ray's monitor sets this flag before reaping the actors.
+        executor.is_failed = True
+        buffered.append(pickle.dumps("late reply"))
+        failed.set()
+        with pytest.raises(RuntimeError, match="response wait cancelled"):
+            reply.result(timeout=1.5)
+
+    with pytest.raises(RuntimeError, match="response wait cancelled"):
+        MessageQueue.recv(response_socket, 0)
+    assert len(buffered) == 1
+
+
+@pytest.mark.parametrize("non_block", [False, True])
+def test_rpc_timeout_skips_unreliable_graceful_cleanup(
+    executor_and_events, monkeypatch, non_block
+):
+    from vllm.v1.executor.multiproc_executor import FutureWrapper
+    from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
+
+    executor, events = executor_and_events
+    calls = []
+    late_reply = Mock(return_value="reply for the first RPC")
+
+    def no_response():
+        raise TimeoutError("reply missed its deadline")
+
+    def rpc(self, method, *, non_block=False, **kwargs):
+        calls.append(method)
+        receive = no_response if method == "execute_model" else late_reply
+        future = FutureWrapper(self.futures_queue, receive)
+        return future if non_block else future.result()
+
+    monkeypatch.setattr(RayExecutorV2, "collective_rpc", rpc)
+    if non_block:
+        first = executor.collective_rpc("execute_model", non_block=True)
+        second = executor.collective_rpc("sample_tokens", non_block=True)
+        # Waiting on the second future also drains the first. Its timeout must
+        # invalidate the second future before that future touches the reply queue.
+        with pytest.raises(RuntimeError, match="cancelled after a response timeout"):
+            second.result()
+        with pytest.raises(TimeoutError, match="missed its deadline"):
+            first.result()
+        late_reply.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError, match="missed its deadline"):
+            executor.collective_rpc("execute_model")
+
+    executor.shutdown()
+
+    assert calls == (
+        ["execute_model", "sample_tokens"] if non_block else ["execute_model"]
+    )
+    assert executor.is_failed
+    assert events == [("kill", 0), ("kill", 1), ("close broadcast", None)]
