@@ -27,6 +27,7 @@ def test_structured_capabilities_are_normalized():
         "nax_split_hint": False,
         "nax_prefill_split_hint": False,
         "nax_kv_split": False,
+        "nax_max_prefill_kv": False,
     }
     query.assert_called_once_with()
 
