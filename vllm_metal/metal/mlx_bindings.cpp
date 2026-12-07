@@ -195,7 +195,13 @@ static nb::dict take_nax_prefill_dispatch_trace_python() {
     row["numseq"] = event.numseq;
     row["gridx"] = event.gridx;
     row["gridy"] = event.gridy;
-    row["gridz"] = event.value_slices;
+    row["gridz"] = event.gridz;
+    row["prefill_rows"] = event.prefill_rows;
+    row["decode_rows"] = event.decode_rows;
+    row["kv_partitions"] = event.kv.count;
+    row["kv_partition_size"] = event.kv.size_tokens;
+    row["scratch_bytes"] = event.kv.scratch_bytes;
+    row["extend_tail"] = event.kv.extend_tail;
     // Preserve the trace field for consumers of the former specialization flag.
     row["grouped_skip_bounds"] = event.heads_per_tg > 1 ? 1 : -1;
     row["threads"] = event.threads;
