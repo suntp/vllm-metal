@@ -4,6 +4,47 @@
 
 See the [Tools guide](../docs/tools.md) for live comparison against native `mlx-lm`.
 
+## Two-Mac TP2 qualification
+
+Use the [TP serving setup](../docs/distributed.md#tensor-parallel-serving) with
+the same local checkpoint, 2,048-token prefill budget, prefix caching and
+`--enable-prompt-tokens-details` in both runs. Save one JSON list of input token
+IDs from that checkpoint's tokenizer. For a chunk-boundary case use 2,053 input
+tokens and a 2,048-token cached prefix.
+
+```bash
+python tools/tp_parity_check.py capture --url http://127.0.0.1:8000/v1 \
+  --model qwen3 --input-ids prompt.json --cached-prefix-tokens 2048 --output reference.json
+# Repeat after starting the matched candidate with the same served model name.
+python tools/tp_parity_check.py capture --url http://127.0.0.1:8000/v1 \
+  --model qwen3 --input-ids prompt.json --cached-prefix-tokens 2048 --output candidate.json
+python tools/tp_parity_check.py compare reference.json candidate.json --strict-scores
+```
+
+Each cold request gets a fresh cache salt. Its paired hit reuses the salt and
+must report the expected prefix. Greedy and fixed-seed sampled requests are
+compared separately by cache path. The comparison exits nonzero for a token
+mismatch, even when the divergent candidates are mutual top-five matches.
+Use `--strict-scores` for changes that preserve arithmetic, such as a transport
+change. The receipts also retain the per-request scores and cache counts for
+comparisons across TP layouts or prefill shapes.
+
+For a JACCL run capture `snapshot --output baseline.json` on **each** Mac before
+starting the server. While serving, record `snapshot --worker-pid PID --output
+active.json` with that Mac's TP worker PID. Stop the server normally and record
+`snapshot --worker-pid PID --output stopped.json` with the same PID. Collect the
+receipts in one directory and compare them in the same host order:
+
+```bash
+python tools/tp_parity_check.py verify-release \
+  --baseline pro-before.json max-before.json --active pro-active.json max-active.json \
+  --stopped pro-stopped.json max-stopped.json
+```
+
+This checks that both observed workers exited, the added queue pairs
+disappeared, and both boot sessions stayed the same. Keep the Macs free of
+other RDMA workloads throughout the observation.
+
 ## Prefix Caching Benchmark
 
 Measures TTFT / TPOT / E2EL with shared-prefix workloads using the

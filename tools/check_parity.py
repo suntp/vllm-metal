@@ -336,6 +336,41 @@ def check_parity(
     return passed
 
 
+def completion_response(
+    base_url: str,
+    model: str,
+    prompt: list[int] | list[list[int]],
+    max_tokens: int,
+    top_k: int | None,
+    **request_options,
+) -> dict:
+    """Request token IDs and logprob evidence from the vLLM serving API."""
+    body = {
+        "model": model,
+        "prompt": prompt,
+        "temperature": 0,
+        "top_p": 1.0,
+        "top_k": -1,
+        "min_p": 0.0,
+        "repetition_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "max_tokens": max_tokens,
+        "ignore_eos": True,
+        "logprobs": top_k,
+        "return_token_ids": True,
+        "return_tokens_as_token_ids": True,
+        **request_options,
+    }
+    request = urllib.request.Request(
+        f"{base_url.rstrip('/')}/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return json.load(response)
+
+
 def http_generate(
     base_url: str,
     model: str,
@@ -353,32 +388,14 @@ def http_generate(
     for start in range(0, len(reference), batch_size):
         batch = reference[start : start + batch_size]
         input_ids = [row["input_ids"] for row in batch]
-        request = urllib.request.Request(
-            f"{base_url.rstrip('/')}/completions",
-            data=json.dumps(
-                {
-                    "model": model,
-                    "prompt": input_ids[0] if len(batch) == 1 else input_ids,
-                    "temperature": 0,
-                    "top_p": 1.0,
-                    "top_k": -1,
-                    "min_p": 0.0,
-                    "repetition_penalty": 1.0,
-                    "presence_penalty": 0.0,
-                    "frequency_penalty": 0.0,
-                    "max_tokens": max_tokens,
-                    "ignore_eos": True,
-                    "logprobs": top_k,
-                    "return_token_ids": True,
-                    "return_tokens_as_token_ids": True,
-                }
-            ).encode(),
-            headers={"Content-Type": "application/json"},
+        response = completion_response(
+            base_url,
+            model,
+            input_ids[0] if len(batch) == 1 else input_ids,
+            max_tokens,
+            top_k,
         )
-        with urllib.request.urlopen(request, timeout=120) as response:
-            choices = sorted(
-                json.load(response)["choices"], key=lambda choice: choice["index"]
-            )
+        choices = sorted(response["choices"], key=lambda choice: choice["index"])
         for index, (row, choice) in enumerate(zip(batch, choices, strict=True)):
             if (
                 choice["index"] != index
