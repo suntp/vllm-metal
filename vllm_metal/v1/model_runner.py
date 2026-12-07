@@ -159,6 +159,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Long, per-request prefills can spend seconds in MLX submission.
+_ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS = 4096
+
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
     "stt_nominal",
@@ -3349,6 +3352,8 @@ class MetalModelRunner:
                 prefill_pack
                 and unread_output is not None
                 and any(unread_output.sampled_token_ids)
+                and max(len(prefill.token_ids) for prefill in prefill_pack)
+                >= _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS
             ):
                 # UniProc dispatches the next batch inline before reading the
                 # queued output. Keep prefill work out of that delivery path.

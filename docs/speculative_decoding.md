@@ -276,8 +276,9 @@ structured outputs use ordinary decoding in this mode. Use
 `--no-async-scheduling` for a synchronous baseline or for structured-output drafting.
 The worker defers sampling until the scheduler needs the output or the next
 forward needs the committed history. When an earlier batch has tokens ready
-for delivery, a following prefill waits until the queued output can be read.
-Decode-only steps can still overlap the following GPU forward with delivery.
+for delivery, a following prefill of at least 4,096 new tokens for one request
+waits until the queued output can be read. Both shorter prefills and decode-only
+steps can overlap the following GPU forward with delivery.
 
 ### Example
 

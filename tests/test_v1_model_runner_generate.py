@@ -2026,12 +2026,17 @@ class TestV1MetalModelRunnerExecuteModel:
         assert output.sampled_token_ids == [[7]]
 
     @pytest.mark.parametrize(
-        ("first_has_token", "read_first"),
-        [(True, False), (True, True), (False, False)],
-        ids=["ready-output", "already-read", "intermediate-prefill"],
+        ("first_has_token", "read_first", "following_tokens"),
+        [
+            (True, False, 4096),
+            (True, True, 4096),
+            (False, False, 4096),
+            (True, False, 2048),
+        ],
+        ids=["ready-output", "already-read", "intermediate-prefill", "short-prefill"],
     )
     def test_async_ngram_submits_prefill_after_ready_output(
-        self, monkeypatch, first_has_token, read_first
+        self, monkeypatch, first_has_token, read_first, following_tokens
     ) -> None:
         spec = SimpleNamespace(method="ngram")
         runner = make_stub_runner(
@@ -2061,25 +2066,27 @@ class TestV1MetalModelRunnerExecuteModel:
             Mock(return_value=([], {}, mr._SamplingResult([7]))),
         )
 
-        def execute_prefill(req_id, prompt_tokens):
+        def execute_prefill(req_id, prompt_tokens, scheduled_tokens):
             req = self._make_new_request(req_id)
             req.prompt_token_ids = prompt_tokens
             req.prefill_token_ids = prompt_tokens
+            req.block_ids = (list(range((scheduled_tokens + 3) // 4)),)
             scheduler_output = self._make_scheduler_output(scheduled_new_reqs=[req])
-            scheduler_output.num_scheduled_tokens[req_id] = 1
-            scheduler_output.total_num_scheduled_tokens = 1
+            scheduler_output.num_scheduled_tokens[req_id] = scheduled_tokens
+            scheduler_output.total_num_scheduled_tokens = scheduled_tokens
             assert runner.execute_model(scheduler_output) is None
             output = runner.sample_tokens(None)
             assert isinstance(output, mr.AsyncModelRunnerOutput)
             return output
 
-        first = execute_prefill("first", [1] if first_has_token else [1, 2])
+        first = execute_prefill("first", [1] if first_has_token else [1, 2], 1)
         submit.assert_called_once()
         if read_first:
             first.get_output()
 
-        following = execute_prefill("second", [3])
-        submissions_before_delivery = 1 if first_has_token and not read_first else 2
+        following = execute_prefill("second", [3] * following_tokens, following_tokens)
+        deferred = first_has_token and not read_first and following_tokens == 4096
+        submissions_before_delivery = 1 if deferred else 2
         assert submit.call_count == submissions_before_delivery
         assert first.get_output().sampled_token_ids == (
             [[7]] if first_has_token else [[]]
