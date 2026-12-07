@@ -5,13 +5,19 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 import torch
 from mlx_vlm.models.cache import ArraysCache
-from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpDecoderLayer
+from mlx_vlm.models.qwen4_exp.language import (
+    QSAKVCache,
+    Qwen4ExpDecoderLayer,
+    Qwen4ExpModel,
+)
 from mlx_vlm.models.qwen4_moe.config import TextConfig
 from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -25,6 +31,11 @@ from vllm_metal.attention.context import (
     get_context,
     prepare_grouped,
     set_context,
+)
+from vllm_metal.attention.impls import qsa
+from vllm_metal.attention.impls.qwen4_prefill import (
+    _project_narrow_prefill,
+    install_qwen4_prefill,
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
@@ -61,6 +72,63 @@ def _tiny_qwen4_config() -> TextConfig:
         split_ngram_parts=1,
         eos_token_id=2,
     )
+
+
+def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:
+    # One channel suffices to catch leaked padding and changes to row order.
+    rows = mx.arange(2049).reshape(1, -1, 1)
+    project = Mock(side_effect=lambda x: x + 1)
+    actual = _project_narrow_prefill(project, rows)
+    assert [c.args[0].shape[1] for c in project.call_args_list] == [2048, 1025]
+    np.testing.assert_array_equal(actual, rows + 1)
+
+
+def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
+    model = Qwen4ExpModel(replace(_tiny_qwen4_config(), num_experts=16))
+    layer = model.layers[0]
+    hc = layer.attn_hyper_connection
+    hc.input_mix_weight_down = hc.input_mix_weight_down.to_quantized(group_size=32)
+    mlp = layer.mlp
+    nn.quantize(mlp.switch_mlp, group_size=32)
+    model.eval()
+    # One route short of both the 64-route sort and four routes per expert.
+    x = mx.ones((1, 63, 32))
+    choices = (mx.arange(63) % 16).reshape(1, 63, 1)
+    expected = mlp.switch_mlp(x, choices)
+    install_qwen4_prefill(model)
+    gate = mlp.gate
+    install_qwen4_prefill(model)
+    assert mlp.gate is gate
+    ctx = PagedAttentionContext(slot_mapping=[], offsets=[0])
+    set_context(ctx)
+    try:
+        with (
+            patch.object(mx, "gather_mm", wraps=mx.gather_mm) as mm,
+            patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as qmm,
+        ):
+            mlp.gate(x)
+            hc.input_mix_weight_down(mx.tile(x, (1, 1, 4)))
+            mm.assert_called_once()
+            qmm.assert_called_once()
+            result = mlp.switch_mlp(x, choices)
+            assert qmm.call_args.kwargs["rhs_indices"].size == 64
+            ctx.offsets = [63, 0]
+            ctx.cu_seqlens = [0, 1, 63]
+            ctx.num_decode_requests = ctx.num_decode_tokens = 1
+            mixed = mlp.switch_mlp(x, choices)
+            mlp.gate(x)
+            assert mm.call_args.args[0].shape[1] == 62
+            np.testing.assert_allclose(mixed, expected, atol=1e-4, rtol=1e-4)
+
+            ctx.offsets = [63, 63]
+            ctx.cu_seqlens = [0, 1, 2]
+            ctx.num_decode_requests = ctx.num_decode_tokens = 2
+            mm.reset_mock()
+            mlp.gate(x[:, :2])
+            mm.assert_not_called()
+        np.testing.assert_allclose(result, expected, atol=1e-4, rtol=1e-4)
+    finally:
+        clear_context()
 
 
 def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> None:
@@ -227,7 +295,7 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     hidden = mx.random.normal((1, 25, config.hidden_size)).astype(mx.float16)
     positions = None
     if with_image:
-        # A 4 x 5 image starts after two text tokens. Both the chunk at 5
+        # A 4 x 5 image starts after two text tokens. Both the chunk at 9
         # and the prompt end at 23 split a group that starts inside the image.
         image = np.indices((1, 4, 5)).reshape(3, -1) + 2
         positions = mx.array(
@@ -297,11 +365,19 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
         request.num_computed_tokens += count
         return output
 
-    first = step(5)
+    # The ninth token is a one-row indexed suffix even though its block
+    # isn't complete. The first eight tokens still use dense attention.
+    with patch.object(
+        qsa, "dispatch_qsa_attention", wraps=qsa.dispatch_qsa_attention
+    ) as dispatch:
+        first = step(9)
+        dispatch.assert_called_once()
+        assert dispatch.call_args.args[4].tolist() == [[9]]
+        assert dispatch.call_args.kwargs["allow_sparse_decode"]
     # Give B its own allocation before A crosses the logical page boundary.
     other = Request("b", [3, 1], SamplingParams(max_tokens=1), None)
     assert manager.allocate_slots(other, 2) is not None
-    rest = step(18)
+    rest = step(14)
     attention_group = next(
         i
         for i, group in enumerate(cache_config.kv_cache_groups)

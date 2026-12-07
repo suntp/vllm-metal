@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Keep Qwen4 prefill reductions independent of the packed row count."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_unflatten
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpModel
+from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
+
+from vllm_metal.attention.context import get_context
+
+
+def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
+    """Keep Qwen4-35B's HC down projection on the native long-prefill path."""
+    # In MLX 0.32.5, the 8192 -> 256 HC projection changes K partitions
+    # below 17 or above 32 tiles of 64 rows. Match mlx-vlm's 2048-row
+    # prefill while padding only the last local projection, never the cache.
+    rows = x.shape[1]
+    if 1024 < rows <= 2048:
+        return linear(x)
+    if rows > 2048:
+        return mx.concatenate(
+            [
+                _project_narrow_prefill(linear, x[:, i : i + 2048])
+                for i in range(0, rows, 2048)
+            ],
+            axis=1,
+        )
+    return linear(mx.pad(x, [(0, 0), (0, 1025 - rows), (0, 0)]))[:, :rows]
+
+
+class _PackedProjection(nn.Module):
+    """Keep decode rows on their own projection path in mixed steps."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def __call__(self, x: mx.array, *args: mx.array) -> mx.array:
+        if x.ndim != 3 or x.shape[0] != 1 or x.shape[1] <= 1:
+            return self.inner(x, *args)
+        ctx = get_context()
+        if ctx is None or ctx.num_decode_requests == len(ctx.offsets):
+            return self.inner(x, *args)
+
+        # The runner packs decode first. QSA and PLE can already be operating
+        # on a single segment, so only split a full packed tensor.
+        n = ctx.num_decode_tokens
+        if n and ctx.cu_seqlens and x.shape[1] == ctx.cu_seqlens[-1]:
+            decode = self.inner(x[:, :n], *(a[:, :n] for a in args))
+            project = self.inner if x.shape[1] - n == 1 else self._project_prefill
+            prefill = project(x[:, n:], *(a[:, n:] for a in args))
+            return mx.concatenate([decode, prefill], axis=1)
+        return self._project_prefill(x, *args)
+
+    def _project_prefill(self, x: mx.array, *args: mx.array) -> mx.array:
+        return self.inner(x, *args)
+
+
+class _PrefillLinear(_PackedProjection):
+    """Keep the reduction order stable across differently packed spans."""
+
+    def _project_prefill(self, x: mx.array) -> mx.array:
+        linear = self.inner
+        if linear.weight.shape[0] == 256 and x.shape[-1] == 8192:
+            return _project_narrow_prefill(linear, x)
+
+        # A single RHS index broadcasts the existing weights. Unlike ordinary
+        # matmul, the gathered matrix kernels don't repartition K as M changes.
+        rhs = mx.zeros((1,), dtype=mx.uint32)
+        if isinstance(linear, nn.Linear):
+            return mx.gather_mm(x, linear.weight.T[None], rhs_indices=rhs)
+        return mx.gather_qmm(
+            x,
+            linear.weight[None],
+            scales=linear.scales[None],
+            biases=linear.biases[None],
+            rhs_indices=rhs,
+            transpose=True,
+            group_size=linear.group_size,
+            bits=linear.bits,
+            mode=linear.mode,
+        )
+
+
+class _PrefillExperts(_PackedProjection):
+    """Keep short tails on the same sorted expert matmul as a long prefill."""
+
+    def _project_prefill(self, x: mx.array, indices: mx.array) -> mx.array:
+        # MLX selects sorted gather-QMM at four routes per expert. For Qwen4
+        # the 127/128 token boundary otherwise changes the experts' rounding.
+        min_routes = 4 * self.inner.num_experts
+        if indices.size >= min_routes:
+            return self.inner(x, indices)
+        rows = x.shape[1]
+        routes = indices.shape[-1]
+        extra = (min_routes - indices.size + routes - 1) // routes
+        padding = [(0, 0), (0, extra), (0, 0)]
+        return self.inner(mx.pad(x, padding), mx.pad(indices, padding))[:, :rows]
+
+
+def install_qwen4_prefill(model: nn.Module) -> None:
+    """Patch only ordinary projections on the Qwen4 language backbone."""
+    language = getattr(model, "language_model", model)
+    body = getattr(language, "model", language)
+    if not isinstance(body, Qwen4ExpModel):
+        return
+
+    replacements: list[tuple[str, nn.Module]] = []
+    for name, module in body.named_modules():
+        if (
+            name.endswith(".switch_mlp")
+            and type(module) is SwitchGLU
+            and type(module.gate_proj) is QuantizedSwitchLinear
+            and module.gate_proj.num_experts == module.num_experts
+        ):
+            replacements.append((name, _PrefillExperts(module)))
+        elif (
+            type(module) is nn.Linear
+            and name.endswith(".mlp.gate")
+            and "bias" not in module
+        ):
+            replacements.append((name, _PrefillLinear(module)))
+        elif (
+            type(module) is nn.QuantizedLinear
+            and module.mode == "affine"
+            and "bias" not in module
+        ):
+            if name.endswith(
+                (
+                    ".input_mix_weight_down",
+                    ".out_proj",
+                    ".gate_proj",
+                    ".up_proj",
+                    ".k_proj",
+                    ".v_proj",
+                    ".value_proj",
+                    ".o_proj",
+                    ".index_qk_proj",
+                )
+            ):
+                replacements.append((name, _PrefillLinear(module)))
+            elif name.endswith(
+                (
+                    ".in_proj_qkv",
+                    ".in_proj_z",
+                    ".input_mix_weight_up",
+                    ".shared_expert.down_proj",
+                )
+            ):
+                replacements.append((name, _PackedProjection(module)))
+    if replacements:
+        body.update_modules(tree_unflatten(replacements))
