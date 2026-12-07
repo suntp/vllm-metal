@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lazy Qwen4 metadata and image processor for the vLLM 0.34 registry."""
+"""Lazy Qwen4 metadata and multimodal processor for the vLLM 0.34 registry."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from torch import nn
@@ -27,10 +26,6 @@ if TYPE_CHECKING:
 class Qwen4MoeProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
-
-    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
-        # Qwen3-VL's shared processor also builds a video kwargs schema.
-        return {"image": None, "video": 0}
 
 
 @MULTIMODAL_REGISTRY.register_processor(
