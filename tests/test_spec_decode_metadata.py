@@ -11,6 +11,7 @@ import mlx.core as mx
 import pytest
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.outputs import DraftTokenIds
 
 from tests.stub_runner import qwen_mtp_spec_config
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
@@ -18,6 +19,7 @@ from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+    resolve_async_ngram_drafts,
 )
 
 
@@ -190,7 +192,72 @@ class TestBuildPagedDecodeSegments:
             )
 
 
+class TestAsyncNgramDraftSlots:
+    def test_worker_compacts_slots_and_scheduler_keeps_reserved_width(self) -> None:
+        slots = {"short": [-1, -1, -1], "wide": [-1, -1], "miss": [-1]}
+        scheduler_output = _scheduler_output(scheduled_spec_decode_tokens=slots)
+        scheduler_output.scheduled_cached_reqs.req_ids = list(slots)
+
+        prepared = resolve_async_ngram_drafts(
+            scheduler_output, DraftTokenIds(["wide", "short"], [[8, 9, 10], [6]])
+        )
+
+        assert prepared.scheduled_spec_decode_tokens == {"short": [6], "wide": [8, 9]}
+        assert prepared.num_scheduled_tokens == {"short": 2, "wide": 3, "miss": 1}
+        assert prepared.total_num_scheduled_tokens == 6
+        assert prepared.num_invalid_spec_tokens is None
+        assert scheduler_output.scheduled_spec_decode_tokens == {
+            "short": [-1, -1, -1],
+            "wide": [-1, -1],
+            "miss": [-1],
+        }
+        assert scheduler_output.num_scheduled_tokens == {
+            "short": 4,
+            "wide": 3,
+            "miss": 2,
+        }
+        assert scheduler_output.total_num_scheduled_tokens == 9
+        assert scheduler_output.num_invalid_spec_tokens == {"short": 2, "miss": 1}
+
+    @pytest.mark.parametrize("lifecycle", ["new", "cancelled", "preempted"])
+    def test_does_not_verify_a_draft_from_an_old_request_state(self, lifecycle) -> None:
+        scheduler_output = _scheduler_output(scheduled_spec_decode_tokens={"r0": [-1]})
+        if lifecycle != "new":
+            scheduler_output.scheduled_cached_reqs.req_ids = ["r0"]
+        if lifecycle == "cancelled":
+            scheduler_output.finished_req_ids = {"r0"}
+        elif lifecycle == "preempted":
+            scheduler_output.preempted_req_ids = {"r0"}
+
+        prepared = resolve_async_ngram_drafts(
+            scheduler_output, DraftTokenIds(["r0"], [[8]])
+        )
+
+        assert prepared.scheduled_spec_decode_tokens == {}
+        assert prepared.num_scheduled_tokens == {"r0": 1}
+        assert scheduler_output.num_invalid_spec_tokens == {"r0": 1}
+
+
 class TestSpecDecodePolicy:
+    def test_async_ngram_accepts_only_plain_greedy_drafts(self) -> None:
+        config = SimpleNamespace(method="ngram")
+        controller = SpeculativeDecodeController(config, use_async_scheduling=True)
+        greedy = _request_state()
+        controller.validate_supported(
+            _scheduler_output(scheduled_spec_decode_tokens={"r0": [6, 7]}),
+            [("r0", greedy)],
+            is_hybrid=False,
+            use_async_scheduling=True,
+            speculative_config=config,
+        )
+        assert controller.can_draft(greedy, [5])
+        assert not controller.can_draft(_request_state(temperature=0.7), [5])
+        greedy.sampling_params.structured_outputs = StructuredOutputsParams(
+            choice=["one"]
+        )
+        assert SpeculativeDecodeController(config).can_draft(greedy, [5])
+        assert not controller.can_draft(greedy, [5])
+
     @pytest.mark.parametrize(
         "generated,max_tokens,eligible",
         [(1, 1, False), (4, 4, False), (4, 2, False), (1, 2, True), (32, None, True)],

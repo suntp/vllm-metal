@@ -804,22 +804,6 @@ class MetalPlatform(Platform):
                 "1 + num_speculative_tokens, or leave it unset."
             )
 
-        # Metal proposers hand drafts back
-        # to the scheduler synchronously via take_draft_token_ids(), so async
-        # scheduling cannot serve speculative decoding. vLLM 0.28.0 auto-enables
-        # async scheduling for draft-model SD (vllm#48341); restore the working
-        # default, the same downgrade shape as the STT scheduler policy.
-        if (
-            speculative_config is not None
-            and backend != "mps"
-            and vllm_config.scheduler_config.async_scheduling
-        ):
-            vllm_config.scheduler_config.async_scheduling = False
-            logger.warning(
-                "Speculative decoding on Metal requires synchronous "
-                "scheduling; disabled async_scheduling."
-            )
-
         cls._serves_diffusion = model_config is not None and getattr(
             model_config, "is_diffusion", False
         )
@@ -987,6 +971,19 @@ class MetalPlatform(Platform):
         configure_kv_offloading(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
+        # Dense N-gram can resolve AsyncScheduler's draft slots in the worker.
+        # Other MLX proposers still use the synchronous draft handoff.
+        if (
+            speculative_config is not None
+            and backend == "mlx"
+            and scheduler_config.async_scheduling
+            and not cls._supports_async_ngram(vllm_config)
+        ):
+            scheduler_config.async_scheduling = False
+            logger.warning(
+                "This speculative decoding configuration on Metal requires "
+                "synchronous scheduling; disabled async_scheduling."
+            )
 
         # Pipeline parallelism relays each sampled token to the first stage via the
         # scheduler's CachedRequestData.new_token_ids — the first stage has no
@@ -1195,6 +1192,30 @@ class MetalPlatform(Platform):
         logger.info(
             f"Metal memory: {total_mem / 1e9:.1f}GB total, "
             f"{available_mem / 1e9:.1f}GB available"
+        )
+
+    @staticmethod
+    def _supports_async_ngram(vllm_config: "VllmConfig") -> bool:
+        spec = vllm_config.speculative_config
+        model = vllm_config.model_config
+        return (
+            spec is not None
+            and spec.method == "ngram"
+            and model is not None
+            and not (
+                model.is_hybrid
+                or model.has_inner_state
+                or model.is_attention_free
+                or model.is_encoder_decoder
+                or model.is_multimodal_model
+                or model.is_moe
+                or model.use_mla
+                or model.get_sliding_window() is not None
+            )
+            and model.runner_type == "generate"
+            and vllm_config.parallel_config.distributed_executor_backend == "uni"
+            and vllm_config.scheduler_config.scheduler_cls is None
+            and vllm_config.kv_transfer_config is None
         )
 
     @classmethod

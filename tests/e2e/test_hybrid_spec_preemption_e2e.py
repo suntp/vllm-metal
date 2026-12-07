@@ -37,7 +37,13 @@ def _local_model_path(model_id: str, env_var: str) -> str:
     pytest.skip(f"{model_id} not in local cache (set {env_var})")
 
 
-def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
+def _run_arm(
+    case: str,
+    enable_spec: bool,
+    out_path: str,
+    model: str,
+    async_scheduling: bool = False,
+):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     from vllm import LLM, SamplingParams
 
@@ -73,7 +79,7 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
         block_size=160,
         num_gpu_blocks_override=30,
         enable_prefix_caching=False,
-        async_scheduling=False,
+        async_scheduling=async_scheduling,
         gpu_memory_utilization=0.5,
         seed=0,
         speculative_config=(
@@ -125,6 +131,7 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
             SamplingParams(temperature=0, max_tokens=160, ignore_eos=True),
             use_tqdm=False,
         )
+        core = llm.llm_engine.engine_core.engine_core
         result = {
             "tokens": [list(out.outputs[0].token_ids) for out in outputs],
             "readmitted": readmitted,
@@ -132,6 +139,8 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
             "async_scheduling": (
                 llm.llm_engine.vllm_config.scheduler_config.async_scheduling
             ),
+            "scheduler": type(core.scheduler).__name__,
+            "batch_queue_size": core.batch_queue_size,
         }
         Path(out_path).write_text(json.dumps(result), encoding="utf-8")
     finally:
@@ -169,14 +178,15 @@ def test_ngram_spec_divergent_hybrid_preemption_structure(
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("VLLM_METAL_E2E", "1") != "1", reason="e2e disabled")
 @pytest.mark.parametrize(
-    ("model_id", "model_env"),
+    ("model_id", "model_env", "async_scheduling"),
     [
-        pytest.param("Qwen/Qwen3.5-0.8B", "QWEN35_MODEL_PATH", id="hybrid"),
-        pytest.param("Qwen/Qwen3-0.6B", "QWEN3_MODEL_PATH", id="non-hybrid"),
+        pytest.param("Qwen/Qwen3.5-0.8B", "QWEN35_MODEL_PATH", False, id="hybrid"),
+        pytest.param("Qwen/Qwen3-0.6B", "QWEN3_MODEL_PATH", False, id="non-hybrid"),
+        pytest.param("Qwen/Qwen3-0.6B", "QWEN3_MODEL_PATH", True, id="dense-async"),
     ],
 )
 def test_ngram_spec_repeated_is_lossless_across_preemption(
-    run_in_spawn_process, tmp_path, model_id, model_env
+    run_in_spawn_process, tmp_path, model_id, model_env, async_scheduling
 ):
     model = _local_model_path(model_id, model_env)
     arms = []
@@ -184,10 +194,19 @@ def test_ngram_spec_repeated_is_lossless_across_preemption(
         label = "spec-on" if enable_spec else "spec-off"
         path = tmp_path / f"{label}.json"
         run_in_spawn_process(
-            _run_arm, "repeated", enable_spec, str(path), model, label=label
+            _run_arm,
+            "repeated",
+            enable_spec,
+            str(path),
+            model,
+            async_scheduling,
+            label=label,
         )
         arm = json.loads(path.read_text(encoding="utf-8"))
-        assert arm["async_scheduling"] is False, label
+        assert arm["async_scheduling"] is async_scheduling, label
+        if async_scheduling:
+            assert arm["scheduler"] == "AsyncScheduler", label
+            assert arm["batch_queue_size"] == 2, label
         assert arm["readmitted"], f"{label}: no request was readmitted"
         assert len(arm["tokens"]) == 8, label
         arms.append(arm)

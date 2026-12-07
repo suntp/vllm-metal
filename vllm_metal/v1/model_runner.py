@@ -11,8 +11,9 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
@@ -82,6 +83,7 @@ from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
     DecodePipeline,
+    DeferredSamplingOutput,
     MetalAsyncModelRunnerOutput,
     PendingBackfillEntry,
     PendingSampleStep,
@@ -146,6 +148,7 @@ from vllm_metal.v1.sampling_policy import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+    resolve_async_ngram_drafts,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -156,6 +159,9 @@ if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 
 logger = init_logger(__name__)
+
+# Long, per-request prefills can spend seconds in MLX submission.
+_ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS = 4096
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
@@ -389,6 +395,8 @@ class MetalModelRunner:
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
     _expert_store: "ExpertStore | None" = None
+    _pending_ngram_sample: DeferredSamplingOutput | None = None
+    _pending_ngram_forward: Callable[[], None] | None = None
 
     def __init__(self, vllm_config: VllmConfig):
         """Initialize model runner.
@@ -416,7 +424,8 @@ class MetalModelRunner:
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
         self._spec_decode_controller = SpeculativeDecodeController(
-            vllm_config.speculative_config
+            vllm_config.speculative_config,
+            use_async_scheduling=self.use_async_scheduling,
         )
 
         self.model: Any = None
@@ -3246,6 +3255,17 @@ class MetalModelRunner:
                 "so its requests never received their sampled tokens; no further "
                 "step can run"
             )
+        unread_output = None
+        pending = self._pending_ngram_sample
+        if pending is not None:
+            self._pending_ngram_sample = None
+            # The next packed span needs the previous committed tokens and
+            # their CPU N-gram proposals before it can build its forward.
+            output = pending.resolve()
+            if not pending.output_read:
+                unread_output = output
+        if self._pending_ngram_forward is not None:
+            raise RuntimeError("Async N-gram prefill reached the next step unsampled")
         if self.model is None:
             raise RuntimeError("Model not loaded")
         if self._uses_encoder_pooling_backend():
@@ -3269,6 +3289,10 @@ class MetalModelRunner:
         has_scheduled_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
         spec_decode_error: Exception | None = None
         try:
+            if self._spec_decode_controller.async_ngram:
+                scheduler_output = resolve_async_ngram_drafts(
+                    scheduler_output, self.take_draft_token_ids()
+                )
             self._validate_spec_decode_supported(scheduler_output)
         except (NotImplementedError, ValueError) as exc:
             spec_decode_error = exc
@@ -3332,12 +3356,26 @@ class MetalModelRunner:
             self._lora.prepare_step(
                 self._paged_lora_routing(batch.paged_decode_reqs, prefill_pack)
             )
-            self._start_paged_forward(
+            forward_args = (
                 batch,
                 prefill_pack,
                 batch.paged_decode_reqs,
                 scheduler_output,
             )
+            if (
+                prefill_pack
+                and unread_output is not None
+                and any(unread_output.sampled_token_ids)
+                and max(len(prefill.token_ids) for prefill in prefill_pack)
+                >= _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS
+            ):
+                # UniProc dispatches the next batch inline before reading the
+                # queued output. Keep prefill work out of that delivery path.
+                self._pending_ngram_forward = partial(
+                    self._start_paged_forward, *forward_args
+                )
+                return None
+            self._start_paged_forward(*forward_args)
             if self._is_pooling:
                 batch, scheduler_output = self._sample_paged_batch(None)
                 runtime = self._paged_attention_runtime
@@ -3380,7 +3418,33 @@ class MetalModelRunner:
         On pipeline-eligible steps the sync itself is deferred one step:
         a lazy native sample is submitted and an async output is returned.
         """
+        if (
+            self._spec_decode_controller.async_ngram
+            and envs.VLLM_METAL_DECODE_PIPELINE
+            and (
+                self._execute_model_state is not None
+                or self._pending_ngram_forward is not None
+            )
+        ):
+            if self._pending_ngram_sample is not None:
+                raise RuntimeError("Async N-gram sampling was already submitted")
+            # Let EngineCore deliver the previous batch while this forward is
+            # still running. UniProc would otherwise sample this batch inline.
+            output = DeferredSamplingOutput(
+                partial(self._sample_tokens_with_failure_tracking, grammar_output)
+            )
+            self._pending_ngram_sample = output
+            return output
+        return self._sample_tokens_with_failure_tracking(grammar_output)
+
+    def _sample_tokens_with_failure_tracking(
+        self, grammar_output: GrammarOutput | None
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         try:
+            forward = self._pending_ngram_forward
+            if forward is not None:
+                self._pending_ngram_forward = None
+                forward()
             return self._sample_tokens(grammar_output)
         except Exception as exc:
             # Under async scheduling the engine dispatches the next
