@@ -26,6 +26,55 @@ def _indexer_names(layer_name: str) -> tuple[str, str]:
     )
 
 
+@dataclass(slots=True)
+class QSAMRoPE:
+    """Request-local QSA positions for one scheduler admission."""
+
+    positions: mx.array | None
+    delta: int
+    ratio: int
+    # Only the group spanning prefill and decode can start inside the image.
+    prompt_tail: tuple[int, mx.array] | None = None
+
+    def prefill_chunk(self, start: int, end: int) -> tuple[mx.array, mx.array]:
+        """Select newly completed groups by physical offset, even on replay."""
+        positions = self.positions
+        if positions is None:
+            raise RuntimeError("QSA prefill positions already released")
+        if not 0 <= start < end <= positions.shape[-1]:
+            raise ValueError(
+                f"Invalid QSA prefill range [{start}, {end}) for {positions.shape[-1]} positions"
+            )
+        first = start - start % self.ratio
+        stop = end - end % self.ratio
+        if end == positions.shape[-1]:
+            if stop < end:
+                self.prompt_tail = (
+                    stop,
+                    mx.contiguous(positions[..., stop : stop + 1]),
+                )
+            self.positions = None
+        return positions[..., start:end], positions[..., first : stop : self.ratio]
+
+    def decode_groups(self, start: int, end: int) -> mx.array | None:
+        """Only a group starting before decode needs a saved grid position."""
+        first = start - start % self.ratio
+        stop = end - end % self.ratio
+        if first == stop:
+            return None
+        anchor = None
+        if self.prompt_tail is not None and self.prompt_tail[0] == first:
+            anchor = self.prompt_tail[1]
+            first += self.ratio
+            if first == stop:
+                return anchor
+        starts = mx.arange(first, stop, self.ratio, dtype=mx.int32) + self.delta
+        groups = mx.broadcast_to(starts[None, None], (3, 1, starts.size))
+        if anchor is not None:
+            groups = mx.concatenate([anchor, groups], axis=-1)
+        return groups
+
+
 @dataclass(frozen=True, slots=True)
 class QSAIndexerConfig:
     head_dim: int

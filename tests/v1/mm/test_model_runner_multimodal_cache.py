@@ -240,6 +240,11 @@ def test_execute_model_pre_registers_new_request_before_encoder_dispatch() -> No
     adapter = _RecordingAdapter()
     runner._multimodal_adapter = adapter
     features = [_feature("image-0")]
+    # Reusing an evicted identifier must encode the image again.
+    runner.encoder_cache.encoder_outputs["image-0"] = Qwen3VLVisionEncodeResult(
+        hidden_states=mx.zeros((1, 2)), deepstack_visual_embeds=None
+    )
+    runner.execute_model(_scheduler_output(free_encoder_mm_hashes=["image-0"]))
     expected_hidden = mx.array([[5.0, 6.0]])
     adapter.queue_outputs(
         [
