@@ -78,7 +78,9 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 ## Speculative Decoding
 
 Pass `--speculative-config` with a JSON object to enable speculative decoding.
-Use `--no-async-scheduling` (required for all spec-decode methods on Metal).
+MLX supports async scheduling for text-only N-gram on dense full-attention
+models with the single-process executor and no KV connector. Use
+`--no-async-scheduling` to select synchronous scheduling.
 See [Speculative Decoding](speculative_decoding.md) for supported methods,
 model pairing, and memory considerations.
 

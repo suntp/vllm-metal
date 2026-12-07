@@ -115,7 +115,7 @@ def sd_engine():
         "expected vLLM to resolve method=ngram"
     )
     assert vllm_config.scheduler_config.async_scheduling is False, (
-        "n-gram SD on Metal requires synchronous scheduling"
+        "expected the explicitly configured synchronous N-gram baseline"
     )
 
     runner = llm.llm_engine.model_executor.driver_worker.model_runner
