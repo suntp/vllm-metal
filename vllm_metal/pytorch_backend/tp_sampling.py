@@ -3,16 +3,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
-import torch.distributed as dist
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_metal.distributed.sampling_status import (
     raise_if_sample_failed,
     reporting_sample_failure,
 )
+
+if TYPE_CHECKING:
+    from vllm_metal.pytorch_backend.distributed import MPSDeviceCommunicator
 
 
 class TPSamplerAuthority:
@@ -27,7 +29,7 @@ class TPSamplerAuthority:
 
     The output rank samples with the runner's ordinary sampler and broadcasts
     the committed token ids plus the per-request sample counts (which mark
-    intermediate prefill rows with no token) over the vLLM CPU group. Follower
+    intermediate prefill rows with no token) over the bound JACCL group. Follower
     workers rebuild an equivalent output without drawing, so penalties and
     request state still advance from the same tokens in ``postprocess_sampled``.
     Scores and NaN counts stay output-rank only.
@@ -53,6 +55,7 @@ class TPSamplerAuthority:
         from vllm.distributed import get_tp_group
 
         group = get_tp_group()
+        communicator = cast("MPSDeviceCommunicator", group.device_communicator)
         src = group.ranks[0]
         rows = input_batch.num_reqs
         # The last cell is the last request's num_rejected, never negative in the
@@ -61,7 +64,7 @@ class TPSamplerAuthority:
         size = 3 * rows or 1
         if group.rank_in_group != 0:
             payload = torch.empty(size, dtype=torch.int64, device="cpu")
-            dist.broadcast(payload, src=src, group=group.cpu_group)
+            payload = communicator.broadcast_sample_payload(payload)
             raise_if_sample_failed(payload, src=src)
             payload = payload[: 3 * rows].to(logits.device)
             tokens, counts = payload[:rows], payload[rows:]
@@ -108,7 +111,7 @@ class TPSamplerAuthority:
             # Followers already wait in this broadcast.
             with reporting_sample_failure():
                 payload = torch.full((size,), -1, dtype=torch.int64, device="cpu")
-                dist.broadcast(payload, src=src, group=group.cpu_group)
+                communicator.broadcast_sample_payload(payload)
             raise
-        dist.broadcast(payload, src=src, group=group.cpu_group)
+        communicator.broadcast_sample_payload(payload)
         return output

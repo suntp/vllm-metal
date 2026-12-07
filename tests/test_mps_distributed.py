@@ -207,3 +207,42 @@ def test_all_reduce_returns_a_result_without_overwriting_the_input(cpu_transport
     assert torch.equal(result, tensor * 2 + 10)
     assert torch.equal(tensor, original)
     assert cpu_transport.evaluated_with_input == [True]
+
+
+def test_sampling_broadcast_transfers_int64_results_on_the_bound_cpu_stream(
+    monkeypatch,
+):
+    leader, follower = (_communicator(rank) for rank in (0, 1))
+    leader_group, follower_group = (_ControlGroup(rank) for rank in (0, 1))
+    leader.bind(TensorParallelGroup(leader_group, 0, 2, (2, 5)))
+    follower.bind(TensorParallelGroup(follower_group, 1, 2, (2, 5)))
+    payload = torch.tensor([2**40, 1, -1], dtype=torch.int64)
+    wire = []
+    events = []
+    original_eval = mx.eval
+
+    def send(array, dst, *, group, stream):
+        assert dst == 1 and group is leader_group and stream == mx.cpu
+        assert array.dtype == mx.int64
+        events.append("send")
+        wire.append(array)
+        return array
+
+    def recv(shape, dtype, src, *, group, stream):
+        assert src == 0 and group is follower_group and stream == mx.cpu
+        assert shape == payload.shape and dtype == mx.int64
+        events.append("recv")
+        return wire.pop()
+
+    def evaluate(*arrays):
+        events.append("eval")
+        return original_eval(*arrays)
+
+    monkeypatch.setattr(mx.distributed, "send", send)
+    monkeypatch.setattr(mx.distributed, "recv", recv)
+    monkeypatch.setattr(mx, "eval", evaluate)
+    with mx.stream(mx.cpu):
+        assert leader.broadcast_sample_payload(payload) is payload
+        received = follower.broadcast_sample_payload(torch.zeros_like(payload))
+    assert received.dtype == torch.int64 and torch.equal(received, payload)
+    assert events == ["send", "eval", "recv", "eval"]
