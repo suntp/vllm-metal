@@ -731,6 +731,7 @@ instantiate_paged_attention_nax_d512(bfloat16_t);
 // these two function-constant specializations. Tail tiles remain guarded.
 constant bool nax_gqa_skip_bounds [[function_constant(42)]];
 constant bool nax_gqa_partitioned [[function_constant(43)]];
+constant bool nax_gqa_extend_tail [[function_constant(44)]];
 
 template <typename T, int BLOCK_SIZE, int GROUP_SIZE,
           int HEADS_PER_TG = GROUP_SIZE>
@@ -853,14 +854,17 @@ void paged_attention_nax_grouped_full(
     kb_start = max(0, (context_len + q_pos_start + 1 - sliding_window)
                           / TILE_KV);
   }
-  const int num_kv_tiles = (seq_len + TILE_KV - 1) / TILE_KV;
+  const int num_kv_tiles = 1 + (seq_len - 1) / TILE_KV;
 
   int kb_end = min(num_kv_tiles,
       (context_len + q_pos_start + valid_q - 1) / TILE_KV + 1);
   if (nax_gqa_partitioned) {
     const int start = int(tgp.z) * tiles_per_partition;
     kb_start = max(kb_start, start);
-    kb_end = min(kb_end, start + tiles_per_partition);
+    // An underestimated host KV hint leaves the excess in the last split.
+    if (!nax_gqa_extend_tail || tgp.z + 1 < tgpg.z) {
+      kb_end = min(kb_end, start + tiles_per_partition);
+    }
     // The reducer only reads partitions intersecting each row's causal span.
     if (kb_start >= kb_end) return;
   }

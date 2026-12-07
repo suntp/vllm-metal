@@ -750,6 +750,28 @@ class TestNormalizeModelConfig:
 
         assert model_config.multimodal_config is None
 
+    def test_qwen4_only_enables_images_with_a_vision_tower(self) -> None:
+        from vllm.config import MultiModalConfig
+
+        adapter = DefaultModelAdapter()
+        hf = SimpleNamespace(
+            model_type="qwen4_moe",
+            architectures=["Qwen4MoeForConditionalGeneration"],
+            language_model_only=False,
+        )
+        mm = MultiModalConfig(enable_mm_embeds=True)
+        config = SimpleNamespace(hf_config=hf, multimodal_config=mm, quantization=None)
+        adapter.normalize_model_config(config)
+        assert config.multimodal_config is mm
+        assert mm.get_limit_per_prompt("image") > 0
+        assert mm.get_limit_per_prompt("video") == 0
+        assert mm.get_limit_per_prompt("audio") == 0
+        assert not mm.enable_mm_embeds
+
+        hf.language_model_only = True
+        adapter.normalize_model_config(config)
+        assert config.multimodal_config is None
+
     def test_clears_multimodal_config_for_qwen35_fp8_in_auto_mode(self) -> None:
         model_config = SimpleNamespace(
             quantization=None,
@@ -1063,8 +1085,8 @@ _QWEN3_VL_FRAME_TOKEN_IDS = {
 
 
 class TestBuildMultimodalAdapter:
-    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
-    def test_builds_qwen35_adapter_from_loaded_vlm(self, model_type: str) -> None:
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "qwen4_moe"])
+    def test_builds_qwen3_vl_adapter_from_loaded_vlm(self, model_type: str) -> None:
         vision_tower = object()
         language_model = _Qwen35LanguageModelStub()
         model = SimpleNamespace(

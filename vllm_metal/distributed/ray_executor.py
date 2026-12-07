@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ray executor teardown for Metal tensor-parallel workers."""
+"""Ray executor integration for Metal tensor-parallel workers."""
 
 from __future__ import annotations
 
 import logging
 import os
+from types import FunctionType
 from typing import TYPE_CHECKING
 
 from vllm import envs
 from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
 from vllm.v1.executor.ray_utils import ray
+
+from vllm_metal import envs as metal_envs
 
 if TYPE_CHECKING:
     from vllm.v1.worker.worker_base import WorkerWrapperBase
@@ -45,8 +48,40 @@ class MetalTPRayExecutor(RayExecutorV2):
     _worker_shutdown_started = False
 
     def _init_executor(self) -> None:
-        super()._init_executor()
+        bind_ip = metal_envs.VLLM_METAL_TP_RPC_BIND_IP
+        if bind_ip is None:
+            super()._init_executor()
+        else:
+            self._init_executor_with_rpc_bind_ip(bind_ip)
         self._workers_ready = True
+
+    def _init_executor_with_rpc_bind_ip(self, bind_ip: str) -> None:
+        # RayExecutorV2 constructs its broadcast queue inline. Give this one
+        # initializer a private factory while leaving the module and actor
+        # globals alone. Upstream owns placement, handles and reply queues.
+        initialize = RayExecutorV2._init_executor
+        namespace = initialize.__globals__
+        message_queue = namespace["MessageQueue"]
+        broadcast_queue = None
+
+        class BroadcastQueueFactory(message_queue):  # type: ignore[valid-type]
+            def __new__(cls, n_reader, n_local_reader, **kwargs):
+                nonlocal broadcast_queue
+                if broadcast_queue is None:
+                    kwargs["connect_ip"] = bind_ip
+                    broadcast_queue = message_queue(n_reader, n_local_reader, **kwargs)
+                    return broadcast_queue
+                return message_queue(n_reader, n_local_reader, **kwargs)
+
+        initialize_with_bind_ip = FunctionType(
+            initialize.__code__,
+            {**namespace, "MessageQueue": BroadcastQueueFactory},
+            argdefs=initialize.__defaults__,
+            closure=initialize.__closure__,
+        )
+        initialize_with_bind_ip(self)
+        if broadcast_queue is None or self.rpc_broadcast_mq is not broadcast_queue:
+            raise RuntimeError("Could not configure the Ray RPC broadcast queue")
 
     def shutdown(self) -> None:
         lock = getattr(self, "shutdown_lock", None)

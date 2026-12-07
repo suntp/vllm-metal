@@ -54,6 +54,7 @@ from vllm.v1.worker.gpu.kv_connector import (
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 
 from vllm_metal import envs
+from vllm_metal.attention.caches.qsa import QSAMRoPE
 from vllm_metal.attention.context import (
     OffsetCache,
     clear_context,
@@ -203,6 +204,7 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    qsa_mrope: QSAMRoPE | None = None
 
 
 @dataclass
@@ -2637,26 +2639,10 @@ class MetalModelRunner:
                 "Qwen MTP with merged verification windows."
             )
 
-        # Full-prompt M-RoPE positions per mm prefill request.
-        mm_request_meta: dict[
-            str, tuple[mx.array, int, list[MultiModalFeatureSpec]]
-        ] = {}
-        for pr in prefill_reqs:
-            if not self._is_mm_request(pr.req_id):
-                continue
-            full_prompt = pr.full_prompt_token_ids
-            if full_prompt is None:
-                raise RuntimeError(
-                    f"mm prefill request {pr.req_id!r} reached paged forward "
-                    f"without full_prompt_token_ids; _build_prefill_pack bug."
-                )
-            mm_features = encoder_cache.mm_features.get(pr.req_id, [])
-            sorted_features = sorted(mm_features, key=lambda f: f.mm_position.offset)
-            full_positions, delta = adapter.get_mrope_input_positions(
-                full_prompt, sorted_features
-            )
-            mm_request_meta[pr.req_id] = (full_positions, delta, sorted_features)
-
+        plan = self.hybrid_runtime_plan
+        qsa = plan.qsa_indexer if plan is not None else None
+        qsa_groups: list[mx.array | None] = []
+        mm_prefill_deltas: dict[str, int] = {}
         total_len = int(input_ids.shape[1])
         visual_pos_masks_np = np.zeros(total_len, dtype=bool)
         mm_embeds_parts: list[mx.array] = []
@@ -2672,33 +2658,57 @@ class MetalModelRunner:
             n = segment.num_query_tokens
             state = self._request_states.get(segment.req_id)
             is_mm_decode = state is not None and state.mrope_position_delta is not None
+            start = segment.cache_start_pos
+            offset_arr = np.arange(start, start + n, dtype=np.int32)
             if is_mm_decode:
                 assert state is not None and state.mrope_position_delta is not None
-                offset_arr = np.arange(
-                    segment.cache_start_pos,
-                    segment.cache_start_pos + n,
-                    dtype=np.int32,
-                )
-                offset_arr = offset_arr + state.mrope_position_delta
-            else:
-                offset_arr = np.arange(
-                    segment.cache_start_pos,
-                    segment.cache_start_pos + n,
-                    dtype=np.int32,
-                )
+                offset_arr += state.mrope_position_delta
             seg_positions = mx.broadcast_to(
                 mx.array(offset_arr)[None, None, :], (3, 1, n)
             )
             ctx_segment_positions.append(seg_positions if is_mm_decode else None)
+            if qsa is not None:
+                groups = None
+                if is_mm_decode:
+                    assert state is not None and state.qsa_mrope is not None
+                    groups = state.qsa_mrope.decode_groups(start, start + n)
+                qsa_groups.append(groups)
             ctx_segment_bidi.append(None)
             position_ids_parts.append(seg_positions)
             cursor += n
 
         for pr in prefill_reqs:
             n = len(pr.token_ids)
-            if pr.req_id in mm_request_meta:
-                full_positions, _delta, sorted_features = mm_request_meta[pr.req_id]
-                seg_positions = full_positions[:, :, pr.start_pos : pr.start_pos + n]
+            if self._is_mm_request(pr.req_id):
+                full_prompt = pr.full_prompt_token_ids
+                if full_prompt is None:
+                    raise RuntimeError(
+                        f"mm prefill request {pr.req_id!r} reached paged forward "
+                        f"without full_prompt_token_ids; _build_prefill_pack bug."
+                    )
+                sorted_features = sorted(
+                    encoder_cache.mm_features[pr.req_id],
+                    key=lambda f: f.mm_position.offset,
+                )
+                end = pr.start_pos + n
+                if qsa is None:
+                    positions, delta = adapter.get_mrope_input_positions(
+                        full_prompt, sorted_features
+                    )
+                    seg_positions = positions[..., pr.start_pos : end]
+                else:
+                    state = self._request_states[pr.req_id]
+                    if state.qsa_mrope is None:
+                        positions, delta = adapter.get_mrope_input_positions(
+                            full_prompt, sorted_features
+                        )
+                        state.qsa_mrope = QSAMRoPE(positions, delta, qsa.compress_ratio)
+                    seg_positions, groups = state.qsa_mrope.prefill_chunk(
+                        pr.start_pos, end
+                    )
+                    qsa_groups.append(groups)
+                    delta = state.qsa_mrope.delta
+                mm_prefill_deltas[pr.req_id] = int(delta)
                 ctx_segment_positions.append(seg_positions)
                 ctx_segment_bidi.append(
                     self._bidi_ranges_for_chunk(pr, sorted_features) if kinds else None
@@ -2789,6 +2799,8 @@ class MetalModelRunner:
                 seg_positions = mx.broadcast_to(
                     mx.array(offset_arr)[None, None, :], (3, 1, n)
                 )
+                if qsa is not None:
+                    qsa_groups.append(None)
                 ctx_segment_positions.append(None)
                 ctx_segment_bidi.append(None)
                 position_ids_parts.append(seg_positions)
@@ -2824,14 +2836,11 @@ class MetalModelRunner:
                 if getattr(adapter, "supplies_segment_positions", True)
                 else None
             )
+            ctx.qsa_group_positions = qsa_groups if qsa is not None else None
             ctx.bidi_layer_kinds = kinds
             ctx.segment_bidi_ranges = (
                 ctx_segment_bidi if kinds and any(ctx_segment_bidi) else None
             )
-
-        mm_prefill_deltas = {
-            req_id: int(meta[1]) for req_id, meta in mm_request_meta.items()
-        }
 
         call_lm = (
             cast(Any, adapter).call_lm_hidden_states
@@ -3211,6 +3220,11 @@ class MetalModelRunner:
 
         if preempted_req_ids:
             self._awaiting_readmission.update(preempted_req_ids)
+            # Keep sampling history until readmission, but release the position
+            # grid. The next admission may replay a different token prefix.
+            for req_id in preempted_req_ids:
+                if (state := self._request_states.get(req_id)) is not None:
+                    state.qsa_mrope = None
         self._awaiting_readmission -= evicted_req_ids
 
         invalidated = set(evicted_req_ids)

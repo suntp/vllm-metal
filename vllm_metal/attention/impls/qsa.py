@@ -12,7 +12,7 @@ from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAInde
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
-from vllm_metal.attention.context import PagedKVGroupContext, get_context
+from vllm_metal.attention.context import PagedAttentionContext, get_context
 
 
 def _positions(start: int, end: int) -> mx.array:
@@ -52,7 +52,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             raise RuntimeError("Paged QSA requires grouped KV block tables")
         return mx.concatenate(
             [
-                self._forward_row(x[:, lo:hi], ctx.kv_groups, row, past)
+                self._forward_row(x[:, lo:hi], ctx, row, past)
                 for row, (lo, hi, past) in enumerate(
                     zip(
                         ctx.cu_seqlens[:-1],
@@ -68,19 +68,36 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _forward_row(
         self,
         x: mx.array,
-        groups: tuple[PagedKVGroupContext, ...],
+        ctx: PagedAttentionContext,
         row: int,
         past: int,
     ) -> mx.array:
         inner: Qwen4ExpAttention = self._inner
         pool: QSAPagedLayerCache = self._layer_cache
+        groups = ctx.kv_groups
+        assert groups is not None
         kv_table = groups[pool.kv.group_index].block_tables[row]
         raw_table = groups[pool.raw_keys.group_index].block_tables[row]
         compressed_table = groups[pool.compressed_keys.group_index].block_tables[row]
         length = x.shape[1]
         end = past + length
-        positions = _positions(past, end)
-        index_query = self._update_indexer(x, past, raw_table, compressed_table)
+        # M-RoPE rotates queries and keys. Page addresses and causal bounds
+        # still count physical tokens, including all the image placeholders.
+        positions = (
+            ctx.segment_positions[row] if ctx.segment_positions is not None else None
+        )
+        group_positions = None
+        if positions is None:
+            positions = _positions(past, end)
+        else:
+            if ctx.qsa_group_positions is None:
+                raise RuntimeError(
+                    "Paged QSA requires M-RoPE compression group positions"
+                )
+            group_positions = ctx.qsa_group_positions[row]
+        index_query = self._update_indexer(
+            x, past, raw_table, compressed_table, group_positions
+        )
 
         q, k, v, gate, _ = inner._prepare_projected_qkv(
             inner.q_proj(x),
@@ -139,7 +156,12 @@ class QSAPagedAttentionWrapper(nn.Module):
         return inner.o_proj(output * mx.sigmoid(gate))
 
     def _update_indexer(
-        self, x: mx.array, past: int, raw_table: list[int], compressed_table: list[int]
+        self,
+        x: mx.array,
+        past: int,
+        raw_table: list[int],
+        compressed_table: list[int],
+        group_positions: mx.array | None,
     ) -> mx.array:
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
@@ -161,8 +183,9 @@ class QSAPagedAttentionWrapper(nn.Module):
             grouped = raw_keys[:stop].reshape(complete, ratio, indexer.head_dim)
             mean = mx.mean(grouped.astype(mx.float32), axis=1).astype(raw_keys.dtype)
             normalized = indexer.k_layernorm(mean)
-            starts = _positions(first, first + complete) * ratio
-            rotated = indexer._apply_rope(normalized[None, None], starts)[0, 0]
+            if group_positions is None:
+                group_positions = _positions(first, first + complete) * ratio
+            rotated = indexer._apply_rope(normalized[None, None], group_positions)[0, 0]
             pool.compressed_keys.write(compressed_table, first, rotated)
         pool.raw_keys.write(raw_table, 0, raw_keys[stop:])
         return query

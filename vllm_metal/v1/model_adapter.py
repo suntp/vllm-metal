@@ -14,7 +14,7 @@ import mlx.core as mx
 from vllm.logger import init_logger
 
 from vllm_metal.distributed.models import tensor_parallel_model_adapter
-from vllm_metal.patches.qwen4_registry import is_qwen4_moe
+from vllm_metal.patches.qwen4_registry import QWEN4_MOE_ARCHITECTURE, is_qwen4_moe
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -429,15 +429,16 @@ _MISTRAL3_TEXT_BACKBONE_TEXT_TYPES: frozenset[str] = frozenset(
 _TEXT_BACKBONE_OVERRIDE_MODEL_TYPES: frozenset[str] = _GEMMA4_MODEL_TYPES | {
     "muse_glimmer"
 }
-# mlx-vlm's qwen3_5_moe shares qwen3_5's multimodal adapter contract.
+# Qwen3.5 MoE and Qwen4 MoE share the Qwen3-VL vision tower contract.
 _QWEN3_VL_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen3_5", "qwen3_5_moe", "qwen3_vl"}
+    {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen4_moe"}
 )
 _QWEN3_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
+        QWEN4_MOE_ARCHITECTURE,
     }
 )
 _PADDLEOCR_VL_MODEL_TYPES: frozenset[str] = frozenset({"paddleocr_vl"})
@@ -608,6 +609,11 @@ class DefaultModelAdapter(ModelAdapter):
         if multimodal_config is not None and multimodal_config.language_model_only:
             return "text_only"
         hf_config = getattr(model_config, "hf_config", None)
+        if is_qwen4_moe(hf_config) and (
+            getattr(hf_config, "language_model_only", False)
+            or getattr(hf_config, "model_type", None) == "qwen4_moe_text"
+        ):
+            return "text_only"
         mode_env = self._multimodal_mode()
         if mode_env == "text-only":
             return "text_only"
@@ -709,6 +715,16 @@ class DefaultModelAdapter(ModelAdapter):
                 keep_audio,
                 keep_video,
             )
+            return
+        if is_qwen4_moe(hf_config):
+            self._restrict_modalities(
+                model_config.multimodal_config,
+                keep_image=True,
+                keep_audio=False,
+                keep_video=False,
+            )
+            # The encoder requires pixel_values and image_grid_thw.
+            model_config.multimodal_config.enable_mm_embeds = False
             return
         if self._native_multimodal_family(hf_config) is None:
             self._restrict_modalities(

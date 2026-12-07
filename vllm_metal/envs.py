@@ -23,6 +23,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable
+from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any
 
 MLX_DEVICES = ("gpu", "cpu")
@@ -123,6 +124,22 @@ def _bool(name: str, default: bool) -> Callable[[], bool]:
     return parse
 
 
+def _tp_rpc_bind_ip() -> str | None:
+    name = "VLLM_METAL_TP_RPC_BIND_IP"
+    value = os.getenv(name)
+    if value is None:
+        return None
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        raise ValueError(
+            f"{name} must be a unicast IPv4 address, got {value!r}"
+        ) from None
+    if address.is_unspecified or address.is_multicast or int(address) == 0xFFFFFFFF:
+        raise ValueError(f"{name} must be a unicast IPv4 address, got {value!r}")
+    return str(address)
+
+
 def _auto_or_nonnegative_int(name: str, *, unit: str) -> Callable[[], int | str]:
     """``auto`` (the default) or an integer of at least 0, in ``unit``."""
 
@@ -165,6 +182,7 @@ if TYPE_CHECKING:
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_TP_INIT_TIMEOUT: int = 300
+    VLLM_METAL_TP_RPC_BIND_IP: str | None = None
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -290,6 +308,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         minimum=0,
         note=" (0 disables the native TP init watchdog)",
     ),
+    # Optional driver-side address for the Ray TP RPC broadcast TCP socket.
+    "VLLM_METAL_TP_RPC_BIND_IP": _tp_rpc_bind_ip,
     # Startup commit probe for the lazily allocated KV pool (default on).
     # Requesting Metal residency can back the whole pool at startup.
     # Before allocating it, the planner forces a bounded sample of the

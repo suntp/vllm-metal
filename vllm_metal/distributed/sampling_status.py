@@ -31,8 +31,8 @@ def reporting_sample_failure() -> Iterator[None]:
     """Log, never raise, whatever fails while the output rank reports a failure.
 
     The output rank enters this with its own sampling error pending and
-    re-raises that error afterwards, because it came first. The report is one
-    plain ``dist.broadcast``, so a failed report cannot start another one.
+    re-raises that error afterwards, because it came first. The report uses one
+    transport call and a failed report does not start another exchange.
     """
     try:
         yield

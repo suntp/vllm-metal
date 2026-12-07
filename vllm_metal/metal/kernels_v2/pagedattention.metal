@@ -1899,7 +1899,9 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int partitioned_len = use_visible_window
       ? MIN(effective_context_len, visible_window) : effective_context_len;
   const int span = use_grouped_reduce_span ? grouped_span : PARTITION_SIZE;
-  const int num_partitions = DIVIDE_ROUND_UP(partitioned_len, span);
+  const int num_partitions = use_grouped_reduce_span
+      ? min(max_num_partitions, 1 + (partitioned_len - 1) / span)
+      : DIVIDE_ROUND_UP(partitioned_len, span);
   const int64_t out_offset = paged_attention_reduce_offset(
       q_token_idx, head_idx, num_heads, 1, HEAD_SIZE);
   const int64_t stats_offset = use_compact_scratch

@@ -359,11 +359,13 @@ class TestModelMetadataCompat:
         }
         assert registered == _VLLM_LFM3
 
-    async def test_qwen4_uses_native_text_chat_and_per_request_state(
+    async def test_qwen4_uses_native_chat_and_per_request_state(
         self, registry, monkeypatch, tmp_path
     ) -> None:
+        from PIL import Image
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING
         from vllm.config import CacheConfig, ModelConfig, ParallelConfig
+        from vllm.exceptions import VLLMValidationError
         from vllm.model_executor.models import config as model_config_module
         from vllm.renderers.params import ChatParams
         from vllm.renderers.registry import RENDERER_REGISTRY
@@ -392,34 +394,66 @@ class TestModelMetadataCompat:
         )
         compat.register_model_compat()
         config = ModelConfig(
-            model=str(tmp_path), max_model_len=32, skip_tokenizer_init=True
+            model=str(tmp_path),
+            max_model_len=32,
+            skip_tokenizer_init=True,
+            mm_processor_cache_gb=0,
         )
         assert config.architecture == architecture
         assert config.hf_config.model_type == "qwen4_moe"
         assert config.is_hybrid
-        assert not config.is_multimodal_model
+        assert config.is_multimodal_model
 
         class NativeTokenizer:
             def apply_chat_template(
                 self, conversation, *, enable_thinking, tokenize=False
             ):
-                assert conversation == [
-                    {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
-                ]
                 assert not enable_thinking
                 assert tokenize
+                content = conversation[0]["content"]
+                if content[0]["type"] == "image":
+                    assert content == [
+                        {"type": "image"},
+                        {"type": "text", "text": "Hello"},
+                    ]
+                    return [10, 40, 20, 30]
+                assert content == [{"type": "text", "text": "Hello"}]
                 return [10, 20, 30]
 
+        tokenizer = NativeTokenizer()
+        monkeypatch.setattr(
+            "vllm.multimodal.registry.cached_tokenizer_from_config", lambda _: tokenizer
+        )
         renderer = RENDERER_REGISTRY.load_renderer(
             config.tokenizer_mode,
-            SimpleNamespace(model_config=config, parallel_config=ParallelConfig()),
-            NativeTokenizer(),
+            SimpleNamespace(
+                model_config=config,
+                parallel_config=ParallelConfig(),
+                observability_config=None,
+            ),
+            tokenizer,
         )
         messages = [{"role": "user", "content": "Hello"}]
         params = ChatParams(chat_template_kwargs={"thinking": False})
         _, prompt = renderer.render_messages(messages, params)
         _, async_prompt = await renderer.render_messages_async(messages, params)
         assert prompt == async_prompt == {"prompt_token_ids": [10, 20, 30]}
+
+        image = Image.new("RGB", (1, 1))
+        part = {"type": "image_pil", "image_pil": image, "uuid": "picture"}
+        messages = [
+            {"role": "user", "content": [part, {"type": "text", "text": "Hello"}]}
+        ]
+        _, prompt = renderer.render_messages(messages, params)
+        _, async_prompt = await renderer.render_messages_async(messages, params)
+        for rendered in (prompt, async_prompt):
+            assert rendered["prompt_token_ids"] == [10, 40, 20, 30]
+            assert rendered["multi_modal_data"]["image"] == [image]
+            assert rendered["multi_modal_uuids"] == {"image": ["picture"]}
+        with pytest.raises(VLLMValidationError, match="At most 1 image"):
+            renderer.render_messages(
+                [{"role": "user", "content": [part, part]}], params
+            )
 
         cache_config = CacheConfig(enable_prefix_caching=True)
         model_config_module.MODELS_CONFIG_MAP[architecture].verify_and_update_config(

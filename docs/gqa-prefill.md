@@ -24,22 +24,19 @@ windows, softcap, sinks, and unsupported geometries use the existing fallback.
 An unknown GPU core count or an insufficient pipeline thread limit selects
 ordinary NAX.
 
-## KV partitioning for short continuations
+## KV partitioning
 
-On M5 Pro and M5 Max, eligible BF16 GQA6 and GQA8 continuations can distribute
-a long KV scan across grouped h2 threadgroups by default. An existing wider
-grouped kernel retains precedence.
-The policy requires at least 4,096 computed KV tokens per prefill sequence, at most
-256 new prefill rows in the batch, and a context bound of at most 131,072. A
-mixed batch can use it after the existing dispatcher separates ordinary decode
-rows and when the longest context belongs to a prefill sequence.
+On a NAX-capable device with a detected GPU core count, eligible BF16 GQA6
+and GQA8 prefills can distribute their KV scan across grouped h2
+threadgroups. This applies to single-sequence and packed prefills. A mixed
+batch can qualify after the dispatcher separates ordinary decode rows. The
+partition span uses the longest KV length within the prefill subset.
 
 The selector compares the incumbent with up to eight tile-aligned partitions.
-The producer's target is five threadgroups per GPU core, capped at the
-320-threadgroup budget from MLX Metal SDPA. The selector takes the smallest
-count reaching at least 85% of the best predicted throughput and admits at most
-16 MiB of partition scratch per attention call. The one-partition
-choice runs the incumbent. The producer writes partial outputs and softmax
-statistics for the reducer. The full-tile NAX pipeline retains precedence.
-A cold request starts on the existing prefill route. A later chunk can qualify
-once its KV prefix has been computed.
+It uses five producer threadgroups per GPU core as its target and includes
+the cost of reducing the prefill rows. It takes the smallest count reaching
+85% of the best predicted throughput, with up to 16 MiB of scratch per
+attention call. The incumbent runs when one partition qualifies. Wider
+grouped kernels and the full-tile NAX pipeline retain precedence. The
+selector evaluates each prefill chunk using the KV length available to
+that chunk.
