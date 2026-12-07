@@ -121,6 +121,7 @@ class _MmAdapter:
     ) -> Any:
         self.call_lm_calls.append(
             {
+                "context": get_context(),
                 "input_ids": input_ids,
                 "inputs_embeds": inputs_embeds,
                 "cache": cache,
@@ -659,6 +660,68 @@ class TestMmDecodeSegmentPositions:
 
 
 class TestMixedMmAndText:
+    def test_qsa_groups_follow_scheduler_offsets_across_replay(self) -> None:
+        adapter = _MmAdapter()
+        runner = _runner(adapter)
+        runner.hybrid_runtime_plan = SimpleNamespace(
+            qsa_indexer=SimpleNamespace(compress_ratio=4)
+        )
+        # A starts an image group, B runs, then A is readmitted with a
+        # different chunk boundary. Its old open group is no longer valid.
+        prompt = [1, 99, 99, 99, 99, 99, 99]
+        positions = mx.array(
+            [[0, 1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 2, 2, 2], [0, 1, 2, 3, 1, 2, 3]],
+            dtype=mx.int32,
+        )[:, None, :]
+        other = positions[mx.array([0, 2, 1])]
+        adapter.get_mrope_input_positions = MagicMock(
+            side_effect=[(positions, -3), (other, -3), (positions, -3)]
+        )
+        runner._spec_decode_controller.build_decode_segments.return_value = ()
+
+        def prefill(req_id, start, end, *, admit=False):
+            pr = _mm_prefill(
+                req_id,
+                token_ids=prompt[start:end],
+                start_pos=start,
+                prompt_len=len(prompt),
+                full_prompt=prompt,
+            )
+            if admit:
+                admit_prefill_request(runner, pr)
+                runner.encoder_cache.add_request(
+                    req_id, [_feature(req_id, offset=1, length=6)]
+                )
+                _put_encode(
+                    runner, req_id, hidden_states=mx.ones((6, adapter.hidden_size))
+                )
+            if end < len(prompt):
+                pr = pr._replace(prompt_len=None)
+            runner._start_paged_forward(
+                batch=MagicMock(),
+                prefill_reqs=[pr],
+                decode_reqs=[],
+                scheduler_output=_scheduler_output(),
+            )
+
+            return adapter.call_lm_calls[-1]["context"].qsa_group_positions[0]
+
+        prefill("a", 0, 5, admit=True)
+        prefill("b", 0, 3, admit=True)
+        runner._reconcile_request_lifecycle(set(), preempted_req_ids={"a"})
+        assert runner._request_states["a"].qsa_mrope is None
+        replay = prefill("a", 2, 4, admit=True)
+        assert replay.tolist() == positions[..., :1].tolist()
+        prefill("a", 4, 7)
+        prefill("b", 3, 7)
+        for req_id, expected in (("a", positions), ("b", other)):
+            mrope = runner._request_states[req_id].qsa_mrope
+            assert mrope.positions is None
+            anchor = mrope.decode_groups(7, 8)
+            assert anchor.tolist() == expected[..., 4:5].tolist()
+            assert mrope.decode_groups(11, 12).tolist() == [[[5]], [[5]], [[5]]]
+        assert adapter.get_mrope_input_positions.call_count == 3
+
     def test_text_prefill_alongside_mm_prefill_gets_none_segment_positions(
         self,
     ) -> None:
@@ -670,19 +733,6 @@ class TestMixedMmAndText:
         runner._spec_decode_controller.build_decode_segments = MagicMock(
             return_value=()
         )
-
-        captured_ctx: dict[str, Any] = {}
-
-        original_call_lm = adapter.call_lm
-
-        def capturing_call_lm(*args, **kwargs):
-            ctx = get_context()
-            captured_ctx["segment_positions"] = list(ctx.segment_positions)
-            captured_ctx["qsa_groups"] = ctx.qsa_group_positions
-            captured_ctx["cu_seqlens"] = list(ctx.cu_seqlens)
-            return original_call_lm(*args, **kwargs)
-
-        adapter.call_lm = capturing_call_lm  # type: ignore[method-assign]
 
         mm_prefill = _mm_prefill(
             "req-mm",
@@ -713,8 +763,9 @@ class TestMixedMmAndText:
             scheduler_output=_scheduler_output(),
         )
 
-        seg_positions = captured_ctx["segment_positions"]
-        cu_seqlens = captured_ctx["cu_seqlens"]
+        ctx = adapter.call_lm_calls[0]["context"]
+        seg_positions = ctx.segment_positions
+        cu_seqlens = ctx.cu_seqlens
         # Two prefill segments: mm first, then text.
         assert len(seg_positions) == 2
         # ``apply_packed_rope`` iterates ``range(len(cu_seqlens) - 1)`` and
@@ -726,7 +777,7 @@ class TestMixedMmAndText:
         assert seg_positions[0].shape == (3, 1, 2)
         # text segment: None so attention falls back to int-offset arange.
         assert seg_positions[1] is None
-        mm_groups, text_groups = captured_ctx["qsa_groups"]
+        mm_groups, text_groups = ctx.qsa_group_positions
         assert mm_groups.tolist() == seg_positions[0][..., :1].tolist()
         assert text_groups is None
 

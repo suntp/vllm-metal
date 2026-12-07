@@ -94,9 +94,12 @@ class AlignStateManager:
             )
         num_groups = len(state_block_ids[0]) if state_block_ids else 0
 
-        # Align mode materializes prefix checkpoints. None mode keeps compact
-        # decode updates until a slot is copied, reset, or the request is released.
-        if self._mamba_cache_mode == "align":
+        # Align mode materializes prefix checkpoints. On release a block can
+        # also move between components (e.g. GDN to PLE) in the same step.
+        # Drain the old owner's writes before the new owner zeroes the block.
+        if self._mamba_cache_mode == "align" or (
+            self._needs_materialize and len(self._state_caches) > 1
+        ):
             self.apply_pending_states()
 
         group_mappings: list[list[int]] = []

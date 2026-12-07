@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.request import Request
 
 from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
+from vllm_metal.attention.caches.qsa import QSAMRoPE
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
@@ -27,7 +28,6 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
-from vllm_metal.v1.model_runner import RequestState
 
 
 def _tiny_qwen4_config() -> TextConfig:
@@ -256,7 +256,8 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     assert runtime.patch_model(SimpleNamespace(layers=layers)) == 3
     params = SamplingParams(max_tokens=2)
     request = Request("a", list(range(23)), params, None)
-    state = RequestState(list(range(23)), 23, params)
+    ratio = config.indexer_compress_ratio
+    mrope = QSAMRoPE(positions[..., :23], -15, ratio) if with_image else None
 
     def step(count: int, *, decode: bool = False) -> mx.array:
         start = request.num_computed_tokens
@@ -273,10 +274,13 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
             if positions is not None:
                 ctx = get_context()
                 assert ctx is not None
-                segment = positions[..., start : start + count]
+                assert mrope is not None
+                if decode:
+                    segment = positions[..., start : start + count]
+                    groups = mrope.decode_groups(start, start + count)
+                else:
+                    segment, groups = mrope.prefill_chunk(start, start + count)
                 ctx.segment_positions = [segment]
-                ratio = config.indexer_compress_ratio
-                groups = state.qsa_group_positions(start, segment, ratio)
                 ctx.qsa_group_positions = [groups]
                 first = start // ratio * ratio
                 stop = (start + count) // ratio * ratio

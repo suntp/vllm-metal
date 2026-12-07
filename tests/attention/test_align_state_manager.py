@@ -98,6 +98,21 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
 
+    def test_reassigned_block_is_safe_from_previous_component_writes(self) -> None:
+        primary = _make_cache(num_layers=1)
+        # Two components interpret the same scheduler-owned pages.
+        auxiliary = PagedStateCache([primary.conv_states], group_ordinals=[1])
+        manager = AlignStateManager(
+            primary, BLOCK, mamba_cache_mode="none", auxiliary_caches=(auxiliary,)
+        )
+        primary.set_pending_conv_state(0, [3], mx.full((1, 1, 4), 9, dtype=mx.float32))
+        manager.release_requests({"a"})
+
+        # B gets block 3 for the auxiliary component in the very same step.
+        self._populate(manager, ["b"], [[[2], [3]]], [(0, 1)])
+        manager.materialize_pending_state()
+        np.testing.assert_array_equal(np.array(auxiliary.conv_states[0][3]), 0)
+
     def test_state_motion_flushes_only_intersecting_pending_updates(self) -> None:
         cache = _make_cache()
         for layer, slot, value in [(0, 3, 7), (1, 6, 9)]:
