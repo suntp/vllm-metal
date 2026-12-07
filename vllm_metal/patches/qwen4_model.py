@@ -30,7 +30,7 @@ class Qwen4MoeProcessingInfo(Qwen3VLProcessingInfo):
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         # Qwen3-VL's shared processor also builds a video kwargs schema.
-        return {"image": 1, "video": 0}
+        return {"image": None, "video": 0}
 
 
 @MULTIMODAL_REGISTRY.register_processor(
