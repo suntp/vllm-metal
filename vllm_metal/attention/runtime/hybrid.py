@@ -27,6 +27,7 @@ from vllm_metal.attention.impls.mla import (
     is_mla_attention,
 )
 from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
+from vllm_metal.attention.impls.qwen4_prefill import install_qwen4_prefill
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
@@ -216,6 +217,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     def patch_model(self, model: nn.Module) -> int:
         attention_cache = self._require_initialized("patch_model")
         layer_plan = self._hybrid_plan.layers
+        if isinstance(attention_cache, QSAPagedCache):
+            install_qwen4_prefill(model)
         patched = self.patch_state_layers(model)
 
         def wrap_layer(layer_idx: int, attn: Any) -> Any:

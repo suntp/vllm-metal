@@ -115,15 +115,27 @@ class QSAPagedAttentionWrapper(nn.Module):
         indexer = inner.indexer
         ratio = indexer.compress_ratio
         complete = end // ratio
+        # A chunk that straddles the budget must not switch its entire
+        # dense prefix to the indexed kernel. At the first partial block the
+        # selected complete blocks still cover the whole budget.
+        decode = row < ctx.num_decode_requests and length == 1
+        dense = min(length, max(0, indexer.block_topk * ratio - past))
+        if decode and complete <= indexer.block_topk:
+            dense = length
         selection = None
-        if complete > indexer.block_topk:
+        if dense < length:
             keys = pool.compressed_keys.read_prefix(compressed_table, complete)
-            query_ends = mx.arange(past + 1, end + 1, dtype=mx.int32)[None]
+            query_ends = mx.arange(past + dense + 1, end + 1, dtype=mx.int32)[None]
             selection = _select_blocks(
-                indexer, index_query, keys, positions, query_ends, key_len=end
+                indexer,
+                index_query[dense:],
+                keys,
+                positions[..., dense:],
+                query_ends,
+                key_len=end,
             )
 
-        if selection is not None and length == 1:
+        if selection is not None and decode:
             # Every block picked for the single query is valid. Read just those
             # K/V rows and the causal tail of the unfinished compression group.
             block_tokens = selection.selected_blocks.reshape(-1, 1) * ratio
@@ -134,24 +146,38 @@ class QSAPagedAttentionWrapper(nn.Module):
             packed = pool.kv.read_prefix(kv_table, end)
 
         k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
-        if selection is None or length == 1:
-            output = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=inner.scale, mask="causal" if length > 1 else None
-            )
+        if decode:
+            output = mx.fast.scaled_dot_product_attention(q, k, v, scale=inner.scale)
         else:
-            output = dispatch_qsa_attention(
-                q,
-                k,
-                v,
-                selection.selected_blocks,
-                selection.query_ends,
-                cache=None,
-                scale=inner.scale,
-                block_size=ratio,
-                causal=True,
-                mask=None,
-                mask_factory=lambda: indexer.build_mask(selection),
-            )
+            parts = []
+            if dense:
+                parts.append(
+                    mx.fast.scaled_dot_product_attention(
+                        q[:, :, :dense],
+                        k[:, :, : past + dense],
+                        v[:, :, : past + dense],
+                        scale=inner.scale,
+                        mask="causal",
+                    )
+                )
+            if selection is not None:
+                parts.append(
+                    dispatch_qsa_attention(
+                        q[:, :, dense:],
+                        k,
+                        v,
+                        selection.selected_blocks,
+                        selection.query_ends,
+                        cache=None,
+                        scale=inner.scale,
+                        block_size=ratio,
+                        causal=True,
+                        mask=None,
+                        mask_factory=lambda: indexer.build_mask(selection),
+                        allow_sparse_decode=True,
+                    )
+                )
+            output = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
         output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
         return inner.o_proj(output * mx.sigmoid(gate))
 
