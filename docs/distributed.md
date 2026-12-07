@@ -278,6 +278,13 @@ On a normal API stop, the executor waits for both TP workers to finish cleanup
 before reaping them. With immediate request abort, the API defaults
 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to 20 seconds to allow EngineCore teardown.
 
+If Ray reports a lost worker, Metal interrupts pending TCP replies and local
+shared-memory overflow reads so the API can report the failure. A timed-out
+RPC also fails the remaining RPCs and skips graceful cleanup over the response
+queues. An untagged late reply could otherwise be mistaken for a later RPC's
+result. The executor reaps the actors through Ray in this case. For a new
+start, check that both workers exited and their RDMA queues were released.
+
 vLLM's `distributed_timeout_seconds` controls the Gloo rendezvous.
 `VLLM_METAL_TP_INIT_TIMEOUT` covers native ring or JACCL initialization and
 the first membership collective. Its default is 300 seconds, and 0 disables it.
