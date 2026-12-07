@@ -145,6 +145,7 @@ from vllm_metal.v1.sampling_policy import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+    resolve_async_ngram_drafts,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -414,7 +415,8 @@ class MetalModelRunner:
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
         self._spec_decode_controller = SpeculativeDecodeController(
-            vllm_config.speculative_config
+            vllm_config.speculative_config,
+            use_async_scheduling=self.use_async_scheduling,
         )
 
         self.model: Any = None
@@ -3255,6 +3257,10 @@ class MetalModelRunner:
         has_scheduled_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
         spec_decode_error: Exception | None = None
         try:
+            if self._spec_decode_controller.async_ngram:
+                scheduler_output = resolve_async_ngram_drafts(
+                    scheduler_output, self.take_draft_token_ids()
+                )
             self._validate_spec_decode_supported(scheduler_output)
         except (NotImplementedError, ValueError) as exc:
             spec_decode_error = exc

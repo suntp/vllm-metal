@@ -26,8 +26,9 @@ These methods currently have these Metal-specific constraints:
 - All methods draft plain greedy requests (`temperature=0`). See the
   [Qwen MTP sampling rules](#sampling-and-request-admission) for random requests
   and per-request fallback.
-- Scheduling must be synchronous. The Metal platform disables async scheduling
-  when speculative decoding is configured.
+- Text-only N-gram on dense full-attention MLX models supports async scheduling
+  with the single-process executor and no KV connector. Other MLX speculative
+  configurations use synchronous scheduling.
 - Pipeline parallelism is not supported with speculative decoding.
 - Qwen3.5-family MTP supports mixed image and text batches on the native MLX
   multimodal path when the adapter can reproduce the target output head. Other
@@ -269,12 +270,17 @@ Follow the upstream [N-gram guide](https://docs.vllm.ai/en/latest/features/specu
 for configuration details. N-gram speculation needs no additional model or KV
 cache. Its benefit depends on repeated token spans in the request history.
 
+On the async MLX path, the worker fills the scheduler's reserved slots with
+available drafts and verifies only those tokens. Greedy requests with
+structured outputs use ordinary decoding in this mode. Use
+`--no-async-scheduling` for a synchronous baseline or for structured-output drafting.
+
 ### Example
 
 ```bash
   vllm serve Qwen/Qwen3-8B \
     --max-model-len 2048 \
-    --no-async-scheduling \
+    --async-scheduling \
     --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":3}'
 ```
 

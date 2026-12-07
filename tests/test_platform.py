@@ -2043,16 +2043,10 @@ print("admission_without_mlx_core")
             ),
         )
 
-    def test_check_and_update_config_disables_async_scheduling_for_spec_decode(
+    def test_check_and_update_config_disables_async_scheduling_for_draft_model(
         self,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Metal speculative decoding requires synchronous scheduling.
-
-        vLLM 0.28.0 auto-enables async scheduling for draft-model SD
-        (vllm#48341) before the platform hook runs; Metal proposers hand
-        drafts back synchronously via take_draft_token_ids().
-        """
+        """A standalone draft model still uses the synchronous draft handoff."""
         vllm_config = self._platform_config(
             speculative_config=SimpleNamespace(
                 method="draft_model",
@@ -2065,6 +2059,40 @@ print("admission_without_mlx_core")
         MetalPlatform.check_and_update_config(vllm_config)
 
         assert vllm_config.scheduler_config.async_scheduling is False
+
+    @pytest.mark.parametrize(
+        ("async_requested", "sliding_window", "expected"),
+        [(True, None, True), (False, None, False), (True, 512, False)],
+    )
+    def test_dense_ngram_scheduling(
+        self, monkeypatch, async_requested, sliding_window, expected
+    ) -> None:
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        config = self._platform_config(
+            model_config=SimpleNamespace(
+                model="test-model",
+                hf_config=SimpleNamespace(model_type="qwen3"),
+                hf_text_config=SimpleNamespace(model_type="qwen3"),
+                max_model_len=2048,
+                multimodal_config=None,
+                enable_sleep_mode=False,
+                runner_type="generate",
+                is_hybrid=False,
+                has_inner_state=False,
+                is_attention_free=False,
+                is_encoder_decoder=False,
+                is_multimodal_model=False,
+                is_moe=False,
+                use_mla=False,
+                get_sliding_window=lambda: sliding_window,
+            ),
+            speculative_config=SimpleNamespace(
+                method="ngram", custom_method=None, num_speculative_tokens=3
+            ),
+            scheduler_config=SimpleNamespace(async_scheduling=async_requested),
+        )
+        MetalPlatform.check_and_update_config(config)
+        assert config.scheduler_config.async_scheduling is expected
 
     @pytest.mark.parametrize(
         ("method", "draft_model_type"),

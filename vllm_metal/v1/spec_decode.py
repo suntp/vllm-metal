@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 import mlx.core as mx
 import numpy as np
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.outputs import LogprobsLists
+from vllm.v1.outputs import DraftTokenIds, LogprobsLists
 
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
@@ -113,11 +113,75 @@ def gather_verified_logprobs(
     }
 
 
+def resolve_async_ngram_drafts(
+    scheduler_output: SchedulerOutput,
+    proposals: DraftTokenIds | None,
+) -> SchedulerOutput:
+    """Resolve AsyncScheduler's draft slots for the worker's forward."""
+    slots_by_request = scheduler_output.scheduled_spec_decode_tokens
+    if not slots_by_request:
+        return scheduler_output
+
+    proposed = (
+        dict(zip(proposals.req_ids, proposals.draft_token_ids, strict=True))
+        if proposals is not None
+        else {}
+    )
+    # MRv2 sends both newly admitted and recomputing requests as new requests.
+    continuing = set(scheduler_output.scheduled_cached_reqs.req_ids)
+    retired = scheduler_output.finished_req_ids | (
+        scheduler_output.preempted_req_ids or set()
+    )
+    effective_drafts: dict[str, list[int]] = {}
+    effective_counts = scheduler_output.num_scheduled_tokens.copy()
+    unused_slots: dict[str, int] = {}
+    for req_id, slots in slots_by_request.items():
+        width = len(slots)
+        if (
+            any(token != -1 for token in slots)
+            or effective_counts.get(req_id) != width + 1
+        ):
+            raise ValueError(f"Invalid async N-gram draft slots for {req_id!r}")
+        draft = (
+            proposed.get(req_id, [])[:width]
+            if req_id in continuing and req_id not in retired
+            else []
+        )
+        if draft:
+            effective_drafts[req_id] = draft
+        if len(draft) < width:
+            unused_slots[req_id] = width - len(draft)
+        effective_counts[req_id] = 1 + len(draft)
+
+    # UniProc shares the original output with AsyncScheduler. Its update still
+    # needs the reserved width to roll back computed tokens and placeholders.
+    # Unused slots count as rejected for accounting, but were never proposals.
+    scheduler_output.num_invalid_spec_tokens = unused_slots or None
+    return replace(
+        scheduler_output,
+        scheduled_spec_decode_tokens=effective_drafts,
+        num_scheduled_tokens=effective_counts,
+        total_num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens
+        - sum(unused_slots.values()),
+        num_invalid_spec_tokens=None,
+    )
+
+
 class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""
 
-    def __init__(self, speculative_config: SpeculativeConfig | None = None) -> None:
+    def __init__(
+        self,
+        speculative_config: SpeculativeConfig | None = None,
+        *,
+        use_async_scheduling: bool = False,
+    ) -> None:
         self._qwen_mtp = is_qwen_mtp(speculative_config)
+        self.async_ngram = (
+            use_async_scheduling
+            and speculative_config is not None
+            and speculative_config.method == "ngram"
+        )
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -166,10 +230,11 @@ class SpeculativeDecodeController:
         hybrid_family: str | None = None,
     ) -> None:
         """Fail fast for unsupported or inconsistent scheduler handoffs."""
-        # All three Metal proposers (draft-model, MTP, n-gram) hand drafts
-        # back to the scheduler synchronously via take_draft_token_ids(), so
-        # async scheduling is unsupported whenever SD is enabled.
-        if use_async_scheduling and speculative_config is not None:
+        if (
+            use_async_scheduling
+            and speculative_config is not None
+            and (not self.async_ngram or is_hybrid)
+        ):
             raise NotImplementedError(
                 "Speculative decoding on Metal requires synchronous scheduling "
                 "so take_draft_token_ids() can hand drafts back to the "
@@ -582,6 +647,9 @@ class SpeculativeDecodeController:
         self, state: _SpecDecodeRequestStateLike, *, greedy_only: bool = False
     ) -> bool:
         params = state.sampling_params
+        if self.async_ngram and has_structured_outputs(params):
+            # The scheduler builds grammar masks over unresolved draft slots.
+            return False
         lengths = [state.generated_tokens]
         allow_logprobs = (
             self._qwen_mtp

@@ -28,8 +28,9 @@ against the *next* step's committed history (which already reflects what the
 target actually accepted) to score it as a real hit or a miss, rather than
 trusting the lookup kernel's own optimism.
 
-The verify half is unchanged: drafts are handed back via ``take_draft_token_ids``
-and verified next step by ``SpeculativeDecodeController.verify_greedy``.
+The next step verifies drafts with ``SpeculativeDecodeController.verify_greedy``.
+The synchronous scheduler collects the drafts via ``take_draft_token_ids``;
+with async scheduling, the worker uses them to fill the scheduler's draft slots.
 """
 
 from __future__ import annotations
