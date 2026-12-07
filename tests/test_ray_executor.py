@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for the Metal TP Ray executor shutdown order."""
+"""Regression tests for Metal TP Ray executor integration."""
 
 from __future__ import annotations
 
@@ -31,6 +31,68 @@ def test_ray_tp_shutdown_grace_does_not_change_request_timeout(
     assert os.environ[name] == str(expected)
     assert get_engine_process_shutdown_timeout(0, 0) == expected
     assert get_engine_process_shutdown_timeout(7, 3) == 3
+
+
+@pytest.mark.parametrize("bind_ip", [None, "169.254.1.1"])
+def test_ray_tp_broadcast_queue_uses_optional_bind_ip(monkeypatch, bind_ip):
+    pytest.importorskip("ray")
+    pytest.importorskip("vllm")
+    from vllm.v1.executor import ray_executor_v2
+
+    from vllm_metal.distributed.ray_executor import MetalTPRayExecutor
+
+    ray_ip = "192.168.1.20"
+    name = "VLLM_METAL_TP_RPC_BIND_IP"
+    if bind_ip is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, bind_ip)
+    monkeypatch.setattr(ray_executor_v2, "initialize_ray_cluster", lambda _: None)
+    monkeypatch.setattr(
+        ray_executor_v2,
+        "get_bundles_sorted_by_node",
+        lambda _: [(0, "driver", ray_ip), (1, "peer", "192.168.1.21")],
+    )
+    monkeypatch.delenv("VLLM_RAY_BUNDLE_INDICES", raising=False)
+    ray = ray_executor_v2.ray
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: ray_ip)
+    monkeypatch.setattr(
+        ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "driver"),
+    )
+
+    class StopBeforeActorStartupError(Exception):
+        pass
+
+    class Queue:
+        def __init__(self, n_reader, n_local_reader, *, connect_ip, **kwargs):
+            self.binding = (n_reader, n_local_reader, connect_ip)
+
+        def export_handle(self):
+            # Stop the genuine vLLM initializer before starting Ray actors.
+            raise StopBeforeActorStartupError
+
+    monkeypatch.setattr(ray_executor_v2, "MessageQueue", Queue)
+    executor = object.__new__(MetalTPRayExecutor)
+    executor.parallel_config = SimpleNamespace(
+        placement_group=None,
+        world_size=2,
+        local_world_size=1,
+        nnodes_within_dp=1,
+        tensor_parallel_size=2,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+    )
+    try:
+        with pytest.raises(StopBeforeActorStartupError):
+            executor._init_executor()
+        assert type(executor.rpc_broadcast_mq) is Queue
+        assert executor.rpc_broadcast_mq.binding == (2, 1, bind_ip or ray_ip)
+        assert ray_executor_v2.MessageQueue is Queue
+        assert ray.util.get_node_ip_address() == ray_ip
+    finally:
+        executor._finalizer.detach()
 
 
 @pytest.fixture

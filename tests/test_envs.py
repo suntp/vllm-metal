@@ -92,6 +92,11 @@ def test_fast_synch_warns_when_mlx_may_have_cached_the_old_value(monkeypatch, ca
             "(0 disables the native TP init watchdog), got '-1'",
         ),
         (
+            "VLLM_METAL_TP_RPC_BIND_IP",
+            "0.0.0.0",
+            "VLLM_METAL_TP_RPC_BIND_IP must be a unicast IPv4 address, got '0.0.0.0'",
+        ),
+        (
             "VLLM_METAL_MM_PREFIX_PATH",
             "kernle",
             "VLLM_METAL_MM_PREFIX_PATH must be one of kernel, recompute, got 'kernle'",
