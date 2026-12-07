@@ -58,6 +58,17 @@ def test_reshape_and_cache_rejects_non_array_key():
         get_ops().reshape_and_cache([1], value, cache, cache, slots)
 
 
+@pytest.mark.parametrize("cache_dtype", [mx.uint8, mx.float32], ids=["bytes", "mixed"])
+def test_reshape_and_cache_rejects_unsupported_cache_dtype(cache_dtype):
+    if not mx.metal.is_available():
+        pytest.skip("Metal is not available")
+    kv = mx.zeros((1, 1, 64), dtype=mx.float16)
+    cache = mx.zeros((1, 16, 1, 64), dtype=cache_dtype)
+    slots = mx.array([0], dtype=mx.int64)
+    with pytest.raises(ValueError, match="requires matching fp16, bf16, or fp32"):
+        get_ops().reshape_and_cache(kv, kv, cache, cache, slots)
+
+
 def test_reshape_and_cache_skips_negative_slots():
     if not mx.metal.is_available():
         pytest.skip("Metal is not available")

@@ -12,6 +12,8 @@ from typing import cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.metal.constants import FWHT_SUPPORTED_HEAD_DIMS
+
 logger = init_logger(__name__)
 
 
@@ -133,8 +135,6 @@ V_QUANT_PARAMS = {
     "q5_0": {"signed": False, "bits": 5, "dtype": mx.uint8, "block_size": 32},
     "q8_0": {"signed": False, "bits": 8, "dtype": mx.uint8, "block_size": 32},
 }
-
-FWHT_SUPPORTED_HEAD_DIMS = (64, 128, 256, 512)
 
 
 @lru_cache(maxsize=len(FWHT_SUPPORTED_HEAD_DIMS))

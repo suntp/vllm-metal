@@ -57,7 +57,8 @@ class PagedAttention {
     if (it != pipelines_.end()) return it->second;
     auto constants = [[MTLFunctionConstantValues alloc] init];
     bool no = false;
-    for (NSUInteger i : {20, 30, 40, 50, 100, 120, 130})
+    // MPS reduces the full query batch from row zero (use_reduce_q_offset, 151).
+    for (NSUInteger i : {40, 50, 120, 130, 151})
       [constants setConstantValue:&no type:MTLDataTypeBool atIndex:i];
     // NAX prefill: 41 (nax_split_full) = false keeps the original guarded
     // loop. The split pipeline is only chosen by the MLX launcher.
@@ -166,7 +167,7 @@ class PagedAttention {
         && kernels::should_split_decode(heads, tokens, parts, gpu_cores_);
     const std::string dt = q.scalar_type() == at::kHalf ? "half" : "bfloat16_t";
     const auto cfg = kernels::select_tile_config(head_size).value();
-    auto scatter = pipeline(kernels::reshape_and_cache_name(dt, dt));
+    auto scatter = pipeline(kernels::reshape_and_cache_name(dt));
     auto name = nax ? kernels::nax_name(dt, head_size, block_size) :
         prefill ? kernels::tiled_name(dt, head_size, block_size, cfg) :
         kernels::paged_name(

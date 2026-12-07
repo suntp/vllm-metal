@@ -202,9 +202,8 @@ inline std::string paged_name(
       "_nt256_nsl32_ps" + std::to_string(partition_size);
 }
 
-inline std::string reshape_and_cache_name(
-    const std::string& dtype, const std::string& cache_dtype) {
-  return "reshape_and_cache_kv_" + dtype + "_cache_" + cache_dtype;
+inline std::string reshape_and_cache_name(const std::string& dtype) {
+  return "reshape_and_cache_kv_" + dtype + "_cache_" + dtype;
 }
 
 inline std::string paged_reduce_kernel_name(

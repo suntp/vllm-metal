@@ -297,6 +297,43 @@ def test_paged_attention_rejects_missing_turboquant_arrays(missing: str | None) 
         )
 
 
+@pytest.mark.parametrize(
+    "head_dim,use_turboquant,error",
+    [
+        (128, False, "Byte KV caches require TurboQuant"),
+        (96, True, "TurboQuant requires head_size 64, 128, 256, or 512"),
+    ],
+    ids=["byte-cache-without-turboquant", "head-size-without-fwht"],
+)
+def test_paged_attention_rejects_unsupported_byte_kv(
+    head_dim: int, use_turboquant: bool, error: str
+) -> None:
+    """Reject invalid byte-cache calls before encoding a shader."""
+    scales = mx.ones((1, 16, 1, head_dim // 32), dtype=mx.float16)
+    with pytest.raises(ValueError, match=error):
+        get_ops().paged_attention_primitive(
+            mx.zeros((1, 1, head_dim), dtype=mx.float16),
+            mx.zeros((1, 16, 1, head_dim), dtype=mx.uint8),
+            mx.zeros((1, 16, 1, head_dim * 3 // 8), dtype=mx.uint8),
+            1,
+            head_dim**-0.5,
+            0.0,
+            mx.array([[0]], dtype=mx.int32),
+            mx.array([16], dtype=mx.int32),
+            mx.array([0, 1], dtype=mx.int32),
+            16,
+            16,
+            -1,
+            use_turboquant=use_turboquant,
+            quant_type="uint8",
+            v_bits=3,
+            key_scale_cache=scales,
+            value_scale_cache=scales,
+            key_zero_cache=scales,
+            v_centroids=get_v_centroids(3),
+        )
+
+
 def test_turboquant_512_head_dim_matches_python_reference() -> None:
     """The 512-dim TurboQuant kernel path should match Python dequant attention."""
     num_blocks = 4

@@ -8,6 +8,9 @@ PARTITION_SIZE = 512
 # largest valid divisor first, minimising the block-table expansion ratio.
 KERNEL_BLOCK_SIZES = (32, 16, 8)
 
+# Head dimensions with FWHT sign tables for TurboQuant.
+FWHT_SUPPORTED_HEAD_DIMS = (64, 128, 256, 512)
+
 # The MLA single-pass decode kernel admits a narrower set than the general
 # paged kernel above: it is instantiated for block sizes 16 and 32 only.
 # Membership test only, so a frozenset (no picker order is needed).
