@@ -16,6 +16,7 @@ import pytest
 def test_ray_tp_shutdown_grace_does_not_change_request_timeout(
     monkeypatch, override, expected
 ):
+    pytest.importorskip("ray")
     pytest.importorskip("vllm")
     from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
