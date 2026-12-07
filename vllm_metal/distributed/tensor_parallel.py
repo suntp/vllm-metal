@@ -20,6 +20,7 @@ from vllm_metal.distributed.bootstrap import (
     init_ring_group,
     validate_group,
 )
+from vllm_metal.distributed.rdma_restart import reserve_jaccl_devices
 
 if TYPE_CHECKING:
     from mlx.core.distributed import Group
@@ -232,6 +233,33 @@ def _jaccl_matrix(peers: list[dict[str, Any]]) -> list[list[str | list[str] | No
     return matrix
 
 
+def _check_jaccl_restart(
+    row: list[str | list[str] | None], peer_ips: list[str], tp: GroupCoordinator
+) -> None:
+    devices = [
+        name
+        for devices in row
+        if devices is not None
+        for name in ([devices] if isinstance(devices, str) else devices)
+    ]
+    error = None
+    try:
+        reserve_jaccl_devices(devices)
+    except Exception as exc:
+        # Report local failures through Gloo so no peer enters native JACCL.
+        error = f"{type(exc).__name__}: {exc}"
+    failures = [
+        f"rank {rank} ({peer_ips[rank]}): {failure}"
+        for rank, failure in enumerate(_gather(error, tp))
+        if failure is not None
+    ]
+    if failures:
+        raise RuntimeError(
+            "JACCL TP startup blocked until every RDMA interface can be reserved. "
+            + " | ".join(failures)
+        )
+
+
 def init_tensor_parallel_group(
     parallel_config: ParallelConfig,
     tp: GroupCoordinator,
@@ -312,6 +340,8 @@ def init_tensor_parallel_group(
     if len(set(peer_ips)) != tp.world_size:
         raise ValueError("MLX TP requires one worker per node with distinct node IPs")
     devices = _jaccl_matrix(peers) if backend == "jaccl" else None
+    if devices is not None:
+        _check_jaccl_restart(devices[tp.rank_in_group], peer_ips, tp)
 
     import mlx.core as mx
 

@@ -283,15 +283,23 @@ shared-memory overflow reads so the API can report the failure. A timed-out
 RPC also fails the remaining RPCs and skips graceful cleanup over the response
 queues. An untagged late reply could otherwise be mistaken for a later RPC's
 result. The executor reaps the actors through Ray in this case. For a new
-start, check that both workers exited and their RDMA queues were released.
+JACCL start, each rank checks its configured RDMA interfaces before opening
+native queues. Startup stops on every rank if a previous TP worker still owns
+an interface, a user queue pair remains, or an interface cannot be inspected.
+Each macOS account keeps last-owner records under
+`~/Library/Application Support/vllm-metal/tp-rdma`. The records persist after
+shutdown and prevent Metal TP workers in that account from claiming the same
+local interface concurrently. The queue check also detects user queue pairs
+opened by other programs. Once the listed worker has exited and its queues
+have been released, start with fresh workers.
 
 vLLM's `distributed_timeout_seconds` controls the Gloo rendezvous.
 `VLLM_METAL_TP_INIT_TIMEOUT` covers native ring or JACCL initialization and
 the first membership collective. Its default is 300 seconds, and 0 disables it.
 The watchdog uses the worker process's faulthandler timer. On expiry it dumps
 thread stacks and exits that worker immediately. The exit skips Python cleanup
-and may leave a temporary group file. Check that the previous worker has exited
-and its RDMA queues are gone before restarting.
+and may leave a temporary group file. An RDMA queue retained by macOS still
+blocks JACCL startup after the worker has exited.
 
 ## Fast CPU/GPU synchronization
 
