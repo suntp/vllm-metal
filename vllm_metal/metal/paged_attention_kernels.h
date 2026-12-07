@@ -73,24 +73,32 @@ struct NaxConfig {
 
 inline constexpr NaxConfig kNaxBaseline{kNaxBQ, 1, kNaxThreads};
 
-// The caller has already selected ordinary causal NAX for one sequence.
-inline NaxConfig select_nax_config(
-    const NaxGeometry& geometry, NaxSequence sequence, bool upstream_split, int cores,
-    bool force_h2 = false) {
+// Geometry and length requirements shared by direct and partitioned grouped NAX.
+inline int grouped_nax_ratio(
+    const NaxGeometry& geometry, NaxSequence sequence, int cores) {
   if (cores <= 0 || sequence.query_tokens <= 1 || sequence.kv_tokens < sequence.query_tokens ||
       geometry.qk_dim != 256 || geometry.value_dim != 256 || geometry.heads <= 0 ||
-      geometry.kv_heads <= 0 || geometry.heads % geometry.kv_heads != 0) return kNaxBaseline;
+      geometry.kv_heads <= 0 || geometry.heads % geometry.kv_heads != 0) return 0;
   const int ratio = geometry.heads / geometry.kv_heads;
   if (!((ratio == 4 && (geometry.kernel_page == 16 || geometry.kernel_page == 32)) ||
         (ratio == 6 && geometry.kernel_page == 16) ||
-        (ratio == 8 && geometry.kernel_page == 32))) return kNaxBaseline;
+        (ratio == 8 && geometry.kernel_page == 32))) return 0;
   if (geometry.physical_page < geometry.kernel_page || geometry.physical_page % geometry.kernel_page ||
       (geometry.key_head_stride != geometry.qk_dim && geometry.key_head_stride != 2 * geometry.qk_dim) ||
-      geometry.key_token_stride != geometry.kv_heads * geometry.key_head_stride) return kNaxBaseline;
+      geometry.key_token_stride != geometry.kv_heads * geometry.key_head_stride) return 0;
+  return ratio;
+}
 
-  const int width = force_h2 ? 2
-      : nax_prefill_width(sequence, geometry.heads, ratio, upstream_split, cores);
-  return width == 1 ? kNaxBaseline : NaxConfig{kNaxGroupedBQ, width, 32 * width, ratio};
+inline constexpr NaxConfig grouped_nax_config(int ratio, int width) {
+  return {kNaxGroupedBQ, width, 32 * width, ratio};
+}
+
+// Direct selection uses one sequence and a ratio from the shared check.
+inline NaxConfig select_nax_config(
+    NaxSequence sequence, int heads, int ratio, bool split_full, int cores) {
+  if (ratio == 0) return kNaxBaseline;
+  const int width = nax_prefill_width(sequence, heads, ratio, split_full, cores);
+  return width == 1 ? kNaxBaseline : grouped_nax_config(ratio, width);
 }
 
 inline constexpr NaxConfig nax_config_for_pipeline(

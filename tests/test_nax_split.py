@@ -517,6 +517,7 @@ def test_nax_trace_reports_executed_layout(grouped_prefill_inputs):
         heads = inputs["query"].shape[1]
         assert event["function"].endswith(suffix)
         assert event["family"] == family
+        assert event["grouped_skip_bounds"] == 1
         assert event["HEADS_PER_TG"] == width and event["threads"] == width * 32
         assert (event["gridx"], event["gridy"], event["BQ"]) == (
             heads // width,

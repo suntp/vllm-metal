@@ -55,7 +55,7 @@ static void record_nax_prefill_dispatch(
     int block_size, int num_seqs, int total_q_blocks, kernels::NaxConfig cfg,
     int sliding_window, float softcap, bool use_sinks,
     const std::string& function, bool split_full, int max_seq_len, int q_block_offset,
-    int value_slices, int grouped_skip_bounds) {
+    int value_slices) {
   if (!g_nax_prefill_trace_enabled.load(std::memory_order_relaxed)) return;
   const auto started = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(g_nax_prefill_trace_mutex);
@@ -78,7 +78,7 @@ static void record_nax_prefill_dispatch(
         static_cast<int64_t>(key_cache.strides()[1]),
         static_cast<int64_t>(key_cache.strides()[2]),
         static_cast<int>(key_cache.shape(1)), sliding_window, softcap, use_sinks,
-        value_slices, grouped_skip_bounds, function, split_full, max_seq_len, q_block_offset};
+        value_slices, function, split_full, max_seq_len, q_block_offset};
   } else {
     ++g_nax_prefill_trace_dropped;
   }
@@ -374,27 +374,19 @@ struct NaxAttentionPipeline {
   MTL::ComputePipelineState* kernel;
 };
 
-static kernels::NaxConfig requested_nax_config(
+static int eligible_grouped_nax_ratio(
     const array& query, const array& key_cache, const array& value_cache,
-    int num_kv_heads, int num_seqs, int block_size, int max_seq_len,
-    int q_block_offset, int sliding_window, float softcap, bool use_sinks,
-    bool split_full, int cores, bool force_h2 = false) {
-  const int total_q_tokens = static_cast<int>(query.shape(0));
-  const int head_size = static_cast<int>(query.shape(2));
-  const int num_heads = static_cast<int>(query.shape(1));
-  auto cfg = kernels::kNaxBaseline;
-  if (nax_gqa_prefill_enabled_ && (force_h2 || (num_seqs == 1 && q_block_offset == 0)) &&
-      query.dtype() == bfloat16 && sliding_window < 0 && softcap <= 0.0f && !use_sinks) {
-    const kernels::NaxGeometry geometry{
-        num_heads, num_kv_heads, head_size, static_cast<int>(value_cache.shape(3)),
+    int num_kv_heads, int block_size, kernels::NaxSequence sequence,
+    int sliding_window, float softcap, bool use_sinks, int cores) {
+  if (nax_gqa_prefill_enabled_ && query.dtype() == bfloat16 &&
+      sliding_window < 0 && softcap <= 0.0f && !use_sinks) {
+    return kernels::grouped_nax_ratio({
+        static_cast<int>(query.shape(1)), num_kv_heads, static_cast<int>(query.shape(2)),
+        static_cast<int>(value_cache.shape(3)),
         block_size, static_cast<int>(key_cache.shape(1)),
-        key_cache.strides()[2], key_cache.strides()[1]};
-    // Serving supplies the sequence length. A direct caller may give a loose
-    // upper bound: only the width estimate uses it; shaders read seq_lens.
-    cfg = kernels::select_nax_config(
-        geometry, {total_q_tokens, max_seq_len}, split_full, cores, force_h2);
+        key_cache.strides()[2], key_cache.strides()[1]}, sequence, cores);
   }
-  return cfg;
+  return 0;
 }
 
 static NaxAttentionPipeline load_nax_attention_pipeline(
@@ -411,13 +403,11 @@ static NaxAttentionPipeline load_nax_attention_pipeline(
   auto* lib = d.get_library("paged_attention_nax_kern");
   auto load_kernel = [&]() {
     if (cfg.HEADS_PER_TG > 1) {
-      constexpr bool skip_bounds = true;
-      const std::string name = plan.hash_name + (partitioned ? "_gb1_kvp" : "_gb1")
+      const std::string name = plan.hash_name + (partitioned ? "_kvp" : "")
           + (extend_tail ? "_extend_tail" : "");
       return d.get_kernel(
           plan.base_kname, lib, name,
           {{&plan.use_sinks, MTL::DataType::DataTypeBool, NS::UInteger(40)},
-           {&skip_bounds, MTL::DataType::DataTypeBool, NS::UInteger(42)},
            {&partitioned, MTL::DataType::DataTypeBool, NS::UInteger(43)},
            {&extend_tail, MTL::DataType::DataTypeBool, NS::UInteger(44)}});
     }
@@ -458,10 +448,14 @@ static void dispatch_paged_attention_nax(
   int num_heads = static_cast<int>(query.shape(1));
   std::optional<NaxAttentionPipeline> loaded;
   if (cached_pipeline == nullptr) {
-    const auto cfg = requested_nax_config(
-        query, key_cache, value_cache, num_kv_heads, num_seqs, block_size,
-        max_seq_len, q_block_offset, sliding_window, softcap, sinks != nullptr,
-        split_full, detected_gpu_core_count());
+    const int cores = detected_gpu_core_count();
+    // The host KV bound can be loose. Shaders use the actual sequence lengths.
+    const kernels::NaxSequence sequence{total_q_tokens, max_seq_len};
+    const int ratio = num_seqs == 1 && q_block_offset == 0
+        ? eligible_grouped_nax_ratio(query, key_cache, value_cache, num_kv_heads,
+              block_size, sequence, sliding_window, softcap, sinks != nullptr, cores)
+        : 0;
+    const auto cfg = kernels::select_nax_config(sequence, num_heads, ratio, split_full, cores);
     loaded.emplace(load_nax_attention_pipeline(
         d, query.dtype(), total_q_tokens, head_size, num_seqs, block_size,
         q_block_offset, sinks != nullptr, split_full, cfg));
@@ -496,8 +490,7 @@ static void dispatch_paged_attention_nax(
   record_nax_prefill_dispatch(
       query, key_cache, num_kv_heads, block_size, num_seqs, plan.q_blocks,
       cfg, sliding_window, softcap, plan.use_sinks, plan.base_kname,
-      plan.split_full, max_seq_len, q_block_offset, plan.value_slices,
-      cfg.HEADS_PER_TG > 1 ? 1 : -1);
+      plan.split_full, max_seq_len, q_block_offset, plan.value_slices);
 }
 
 struct TiledAttentionPlan {
@@ -1240,17 +1233,18 @@ static bool dispatch_grouped_nax_split_kv(
   const int row_offset = mixed ? m.num_decode_tokens : 0;
   const int prefill_rows = m.query_tokens - row_offset;
   if (m.nax_max_prefill_kv == 0 || (!mixed && m.num_decode_requests > 0) ||
-      (m.num_heads != 6 * m.num_kv_heads && m.num_heads != 8 * m.num_kv_heads) ||
-      m.head_size != 256 ||
       m.query_dtype != m.value_dtype || !arrays.query.flags().row_contiguous ||
       arrays.key_cache.shape() != arrays.value_cache.shape() ||
       arrays.key_cache.strides() != arrays.value_cache.strides() ||
       arrays.key_cache.strides()[3] != 1) return false;
 
-  auto& d = metal::device(arrays.s.device);
   const int cores = detected_gpu_core_count();
-  if (cores <= 0) return false;
   const int prefill_kv = mixed ? m.nax_max_prefill_kv : m.max_seq_len;
+  const kernels::NaxSequence sequence{m.query_tokens, prefill_kv};
+  const int ratio = eligible_grouped_nax_ratio(
+      arrays.query, arrays.key_cache, arrays.value_cache, m.num_kv_heads,
+      m.block_size, sequence, m.sliding_window, m.softcap, m.use_sinks, cores);
+  if (ratio != 6 && ratio != 8) return false;
 
   int cap = kernels::kNaxMaxKvSplits;
   while (cap > 1 && !gqa_scratch_fits(
@@ -1258,23 +1252,20 @@ static bool dispatch_grouped_nax_split_kv(
     --cap;
   if (cap == 1) return false;
 
-  const auto request_config = [&](bool force_h2) {
-    return requested_nax_config(
-        arrays.query, arrays.key_cache, arrays.value_cache, m.num_kv_heads,
-        m.query_sequences, m.block_size, prefill_kv, row_offset, m.sliding_window,
-        m.softcap, m.use_sinks, /*split_full=*/false, cores, force_h2);
-  };
-  auto cfg = request_config(false);
+  auto& d = metal::device(arrays.s.device);
+  auto cfg = m.query_sequences == 1
+      ? kernels::select_nax_config(sequence, m.num_heads, ratio, /*split_full=*/false, cores)
+      : kernels::kNaxBaseline;
   if (cfg.HEADS_PER_TG > 1) {
     incumbent = load_nax_attention_pipeline(
         d, m.query_dtype, m.query_tokens, m.head_size, m.query_sequences,
         m.block_size, 0, false, false, cfg);
     cfg = incumbent->config;
   }
-  const bool ordinary_baseline = cfg.HEADS_PER_TG == 1;
-  if (ordinary_baseline) cfg = request_config(true);
   // Wide incumbent workgroups already reuse more KV. Keep that route.
-  if (cfg.HEADS_PER_TG != 2) return false;
+  if (cfg.HEADS_PER_TG > 2) return false;
+  const bool ordinary_baseline = cfg.HEADS_PER_TG == 1;
+  if (ordinary_baseline) cfg = kernels::grouped_nax_config(ratio, 2);
 
   const int prefill_seqs = m.query_sequences - (mixed ? m.num_decode_requests : 0);
   constexpr int tile = kernels::kNaxKvTile;

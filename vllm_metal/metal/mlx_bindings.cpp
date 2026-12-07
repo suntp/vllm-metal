@@ -196,7 +196,8 @@ static nb::dict take_nax_prefill_dispatch_trace_python() {
     row["gridx"] = event.gridx;
     row["gridy"] = event.gridy;
     row["gridz"] = event.value_slices;
-    row["grouped_skip_bounds"] = event.grouped_skip_bounds;
+    // Preserve the trace field for consumers of the former specialization flag.
+    row["grouped_skip_bounds"] = event.heads_per_tg > 1 ? 1 : -1;
     row["threads"] = event.threads;
     row["BQ"] = event.bq;
     row["HEADS_PER_TG"] = event.heads_per_tg;

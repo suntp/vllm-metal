@@ -727,9 +727,6 @@ instantiate_paged_attention_nax_d512(half);
 instantiate_paged_attention_nax_d512(bfloat16_t);
 
 // Grouped prefill for supported long-prefix work. Keep guarded tails.
-// Fixed-layout ablation: only the full-tile bounds checks differ between
-// these two function-constant specializations. Tail tiles remain guarded.
-constant bool nax_gqa_skip_bounds [[function_constant(42)]];
 constant bool nax_gqa_partitioned [[function_constant(43)]];
 constant bool nax_gqa_extend_tail [[function_constant(44)]];
 
@@ -872,19 +869,11 @@ void paged_attention_nax_grouped_full(
   const int kb_full_end = valid_q == BQ
       ? max(kb_start, min(kb_end, seq_len / TILE_KV)) : kb_start;
   for (int kb = kb_start; kb < kb_full_end; kb++) {
-    if (nax_gqa_skip_bounds) {
-      nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, HEAD_SIZE>(
-          kb * TILE_KV, q_row, q_ok, k_cache, v_cache, block_tables, bt_row,
-          kv_block_stride, kv_token_stride, kv_head_idx, kv_head_stride,
-          seq_len, fm, fn, valid_q, min_q_abs, min_q_abs, scale_log2,
-          softcapping, sliding_window, Otile, max_score, sum_score);
-    } else {
-      nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, HEAD_SIZE>(
-          kb * TILE_KV, q_row, q_ok, k_cache, v_cache, block_tables, bt_row,
-          kv_block_stride, kv_token_stride, kv_head_idx, kv_head_stride,
-          seq_len, fm, fn, valid_q, min_q_abs, min_q_abs, scale_log2,
-          softcapping, sliding_window, Otile, max_score, sum_score);
-    }
+    nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, false, HEAD_SIZE>(
+        kb * TILE_KV, q_row, q_ok, k_cache, v_cache, block_tables, bt_row,
+        kv_block_stride, kv_token_stride, kv_head_idx, kv_head_stride,
+        seq_len, fm, fn, valid_q, min_q_abs, min_q_abs, scale_log2,
+        softcapping, sliding_window, Otile, max_score, sum_score);
   }
   for (int kb = kb_full_end; kb < kb_end; kb++) {
     nax_kv_tile<T, HEAD_SIZE, BLOCK_SIZE, true, HEAD_SIZE>(
