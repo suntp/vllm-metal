@@ -34,7 +34,7 @@ _IMAGE_GRID_THW_2X2 = (1, 4, 4)
 _IMAGE_TOKEN_COUNT_2X2 = 4
 
 
-def test_qwen4_image_admission_follows_the_configured_limit() -> None:
+def test_qwen4_image_and_video_admission_follow_configured_limits() -> None:
     ctx = Mock()
     ctx.get_mm_config.return_value = MultiModalConfig(
         limit_per_prompt={"image": 2, "video": 1},
@@ -42,10 +42,11 @@ def test_qwen4_image_admission_follows_the_configured_limit() -> None:
     info = Qwen4MoeProcessingInfo(ctx)
 
     info.validate_num_items("image", 2)
+    info.validate_num_items("video", 1)
     with pytest.raises(VLLMValidationError, match=r"At most 2 image"):
         info.validate_num_items("image", 3)
-    with pytest.raises(VLLMValidationError, match=r"At most 0 video"):
-        info.validate_num_items("video", 1)
+    with pytest.raises(VLLMValidationError, match=r"At most 1 video"):
+        info.validate_num_items("video", 2)
 
 
 def _adapter(spatial_merge_size: int = _SPATIAL_MERGE_SIZE) -> Qwen3VLMultimodalAdapter:

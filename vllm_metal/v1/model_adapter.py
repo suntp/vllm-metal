@@ -721,9 +721,9 @@ class DefaultModelAdapter(ModelAdapter):
                 model_config.multimodal_config,
                 keep_image=True,
                 keep_audio=False,
-                keep_video=False,
+                keep_video=True,
             )
-            # The encoder requires pixel_values and image_grid_thw.
+            # The vision encoder consumes pixels and media grids.
             model_config.multimodal_config.enable_mm_embeds = False
             return
         if self._native_multimodal_family(hf_config) is None:

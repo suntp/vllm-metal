@@ -750,7 +750,7 @@ class TestNormalizeModelConfig:
 
         assert model_config.multimodal_config is None
 
-    def test_qwen4_only_enables_images_with_a_vision_tower(self) -> None:
+    def test_qwen4_keeps_configured_vision_limits_with_a_vision_tower(self) -> None:
         from vllm.config import MultiModalConfig
 
         adapter = DefaultModelAdapter()
@@ -759,12 +759,16 @@ class TestNormalizeModelConfig:
             architectures=["Qwen4MoeForConditionalGeneration"],
             language_model_only=False,
         )
-        mm = MultiModalConfig(enable_mm_embeds=True)
+        mm = MultiModalConfig(
+            limit_per_prompt={"image": 2, "video": {"count": 1, "num_frames": 4}},
+            enable_mm_embeds=True,
+        )
         config = SimpleNamespace(hf_config=hf, multimodal_config=mm, quantization=None)
         adapter.normalize_model_config(config)
         assert config.multimodal_config is mm
-        assert mm.get_limit_per_prompt("image") > 0
-        assert mm.get_limit_per_prompt("video") == 0
+        assert mm.get_limit_per_prompt("image") == 2
+        assert mm.get_limit_per_prompt("video") == 1
+        assert mm.limit_per_prompt["video"].num_frames == 4
         assert mm.get_limit_per_prompt("audio") == 0
         assert not mm.enable_mm_embeds
 
