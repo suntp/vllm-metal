@@ -1992,6 +1992,59 @@ class TestV1MetalModelRunnerExecuteModel:
         assert out.sampled_token_ids == []
         assert runner._execute_model_state is None
 
+    @pytest.mark.parametrize("advance_first", [False, True])
+    def test_async_ngram_samples_once_when_needed(
+        self, monkeypatch, advance_first
+    ) -> None:
+        spec = SimpleNamespace(method="ngram")
+        runner = self._make_runner()
+        runner.vllm_config.speculative_config = spec
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(
+            spec, use_async_scheduling=True
+        )
+        runner._execute_model_state = object()
+        scheduler_output = self._make_scheduler_output()
+        batch = mr._ExecutionBatch()
+        batch.add_output("r0", [7])
+
+        def sample(grammar_output):
+            assert grammar_output is None
+            runner._execute_model_state = None
+            return batch, scheduler_output
+
+        complete = Mock(side_effect=sample)
+        monkeypatch.setattr(runner, "_sample_paged_batch", complete)
+        monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)
+        pending = runner.sample_tokens(None)
+        complete.assert_not_called()
+        assert isinstance(pending, mr.AsyncModelRunnerOutput)
+        if advance_first:
+            runner.execute_model(scheduler_output)
+            complete.assert_called_once_with(None)
+        output = pending.get_output()
+        complete.assert_called_once_with(None)
+        assert output.sampled_token_ids == [[7]]
+
+    def test_async_ngram_deferred_failure_stops_the_next_step(
+        self, monkeypatch
+    ) -> None:
+        spec = SimpleNamespace(method="ngram")
+        runner = self._make_runner()
+        runner.vllm_config.speculative_config = spec
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(
+            spec, use_async_scheduling=True
+        )
+        runner._execute_model_state = object()
+        sample = Mock(side_effect=RuntimeError("verify failed"))
+        monkeypatch.setattr(runner, "_sample_paged_batch", sample)
+        monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)
+        pending = runner.sample_tokens(None)
+        with pytest.raises(RuntimeError, match="verify failed"):
+            runner.execute_model(self._make_scheduler_output())
+        with pytest.raises(RuntimeError, match="verify failed"):
+            pending.get_output()
+        sample.assert_called_once_with(None)
+
     def test_step_after_a_failed_sample_raises_the_sample_error(
         self, monkeypatch
     ) -> None:

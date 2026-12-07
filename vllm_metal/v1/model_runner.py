@@ -13,6 +13,7 @@ Key contracts:
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
@@ -81,6 +82,7 @@ from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
     DecodePipeline,
+    DeferredSamplingOutput,
     MetalAsyncModelRunnerOutput,
     PendingBackfillEntry,
     PendingSampleStep,
@@ -388,6 +390,7 @@ class MetalModelRunner:
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
     _expert_store: "ExpertStore | None" = None
+    _pending_ngram_sample: DeferredSamplingOutput | None = None
 
     def __init__(self, vllm_config: VllmConfig):
         """Initialize model runner.
@@ -3234,6 +3237,12 @@ class MetalModelRunner:
                 "so its requests never received their sampled tokens; no further "
                 "step can run"
             )
+        pending = self._pending_ngram_sample
+        if pending is not None:
+            self._pending_ngram_sample = None
+            # The next packed span needs the previous committed tokens and
+            # their CPU N-gram proposals before it can build its forward.
+            pending.resolve()
         if self.model is None:
             raise RuntimeError("Model not loaded")
         if self._uses_encoder_pooling_backend():
@@ -3372,6 +3381,25 @@ class MetalModelRunner:
         On pipeline-eligible steps the sync itself is deferred one step:
         a lazy native sample is submitted and an async output is returned.
         """
+        if (
+            self._spec_decode_controller.async_ngram
+            and envs.VLLM_METAL_DECODE_PIPELINE
+            and self._execute_model_state is not None
+        ):
+            if self._pending_ngram_sample is not None:
+                raise RuntimeError("Async N-gram sampling was already submitted")
+            # Let EngineCore deliver the previous batch while this forward is
+            # still running. UniProc would otherwise sample this batch inline.
+            output = DeferredSamplingOutput(
+                partial(self._sample_tokens_with_failure_tracking, grammar_output)
+            )
+            self._pending_ngram_sample = output
+            return output
+        return self._sample_tokens_with_failure_tracking(grammar_output)
+
+    def _sample_tokens_with_failure_tracking(
+        self, grammar_output: GrammarOutput | None
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         try:
             return self._sample_tokens(grammar_output)
         except Exception as exc:

@@ -30,6 +30,7 @@ Invariants the runner must keep (pinned by tests):
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -194,6 +195,41 @@ class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         return self._kv_connector_output
+
+
+class DeferredSamplingOutput(AsyncModelRunnerOutput):
+    """Run host sampling once, either at the next forward or on delivery."""
+
+    def __init__(
+        self,
+        sample: Callable[[], ModelRunnerOutput | AsyncModelRunnerOutput | None],
+    ) -> None:
+        self._sample: (
+            Callable[[], ModelRunnerOutput | AsyncModelRunnerOutput | None] | None
+        ) = sample
+        self._result: Future[ModelRunnerOutput] = Future()
+
+    def resolve(self) -> ModelRunnerOutput:
+        # The single-process executor calls both boundaries on the same thread.
+        if self._sample is not None:
+            sample, self._sample = self._sample, None
+            try:
+                output = sample()
+                if not isinstance(output, ModelRunnerOutput):
+                    raise RuntimeError(
+                        "Deferred paged sampling must produce model output"
+                    )
+            except Exception as exc:
+                self._result.set_exception(exc)
+            else:
+                self._result.set_result(output)
+        return self._result.result()
+
+    def get_output(self) -> ModelRunnerOutput:
+        return self.resolve()
+
+    def get_kv_connector_output(self) -> None:
+        return None
 
 
 class DecodePipeline:

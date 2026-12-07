@@ -274,6 +274,9 @@ On the async MLX path, the worker fills the scheduler's reserved slots with
 available drafts and verifies only those tokens. Greedy requests with
 structured outputs use ordinary decoding in this mode. Use
 `--no-async-scheduling` for a synchronous baseline or for structured-output drafting.
+The worker defers sampling until the scheduler needs the output or the next
+forward needs the committed history. Completed batches can be returned while
+the following batch runs on the GPU.
 
 ### Example
 
