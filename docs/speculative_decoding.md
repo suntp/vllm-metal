@@ -275,8 +275,9 @@ available drafts and verifies only those tokens. Greedy requests with
 structured outputs use ordinary decoding in this mode. Use
 `--no-async-scheduling` for a synchronous baseline or for structured-output drafting.
 The worker defers sampling until the scheduler needs the output or the next
-forward needs the committed history. Completed batches can be returned while
-the following batch runs on the GPU.
+forward needs the committed history. When an earlier batch has tokens ready
+for delivery, a following prefill waits until the queued output can be read.
+Decode-only steps can still overlap the following GPU forward with delivery.
 
 ### Example
 

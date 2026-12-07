@@ -208,6 +208,7 @@ class DeferredSamplingOutput(AsyncModelRunnerOutput):
             Callable[[], ModelRunnerOutput | AsyncModelRunnerOutput | None] | None
         ) = sample
         self._result: Future[ModelRunnerOutput] = Future()
+        self.output_read = False
 
     def resolve(self) -> ModelRunnerOutput:
         # The single-process executor calls both boundaries on the same thread.
@@ -226,7 +227,9 @@ class DeferredSamplingOutput(AsyncModelRunnerOutput):
         return self._result.result()
 
     def get_output(self) -> ModelRunnerOutput:
-        return self.resolve()
+        output = self.resolve()
+        self.output_read = True
+        return output
 
     def get_kv_connector_output(self) -> None:
         return None

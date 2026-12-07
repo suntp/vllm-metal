@@ -2025,6 +2025,71 @@ class TestV1MetalModelRunnerExecuteModel:
         complete.assert_called_once_with(None)
         assert output.sampled_token_ids == [[7]]
 
+    @pytest.mark.parametrize(
+        ("first_has_token", "read_first"),
+        [(True, False), (True, True), (False, False)],
+        ids=["ready-output", "already-read", "intermediate-prefill"],
+    )
+    def test_async_ngram_submits_prefill_after_ready_output(
+        self, monkeypatch, first_has_token, read_first
+    ) -> None:
+        spec = SimpleNamespace(method="ngram")
+        runner = make_stub_runner(
+            num_layers=0,
+            _paged_group_block_sizes=(4,),
+            _paged_scheduler_group_indices=(0,),
+            _paged_attention_runtime=SDPAPagedAttentionRuntime(
+                block_size=4, dtype=mx.float32
+            ),
+            _intermediate_forward_supported=False,
+            _spec_decode_controller=mr.SpeculativeDecodeController(
+                spec, use_async_scheduling=True
+            ),
+        )
+        runner.vllm_config.speculative_config = spec
+        submit = Mock()
+        monkeypatch.setattr(runner, "_submit_paged_forward_outputs", submit)
+        monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)
+        monkeypatch.setattr(
+            runner,
+            "_target_forward",
+            Mock(return_value=mr.TargetModelForwardOutput(logits=mx.zeros((1, 1, 16)))),
+        )
+        monkeypatch.setattr(
+            runner,
+            "_draw_paged_samples",
+            Mock(return_value=([], {}, mr._SamplingResult([7]))),
+        )
+
+        def execute_prefill(req_id, prompt_tokens):
+            req = self._make_new_request(req_id)
+            req.prompt_token_ids = prompt_tokens
+            req.prefill_token_ids = prompt_tokens
+            scheduler_output = self._make_scheduler_output(scheduled_new_reqs=[req])
+            scheduler_output.num_scheduled_tokens[req_id] = 1
+            scheduler_output.total_num_scheduled_tokens = 1
+            assert runner.execute_model(scheduler_output) is None
+            output = runner.sample_tokens(None)
+            assert isinstance(output, mr.AsyncModelRunnerOutput)
+            return output
+
+        first = execute_prefill("first", [1] if first_has_token else [1, 2])
+        submit.assert_called_once()
+        if read_first:
+            first.get_output()
+
+        following = execute_prefill("second", [3])
+        submissions_before_delivery = 1 if first_has_token and not read_first else 2
+        assert submit.call_count == submissions_before_delivery
+        assert first.get_output().sampled_token_ids == (
+            [[7]] if first_has_token else [[]]
+        )
+        assert submit.call_count == submissions_before_delivery
+        assert following.get_output().sampled_token_ids == [[7]]
+        assert following.get_output().sampled_token_ids == [[7]]
+        assert runner.execute_model(self._make_scheduler_output()).req_ids == []
+        assert submit.call_count == 2
+
     def test_async_ngram_deferred_failure_stops_the_next_step(
         self, monkeypatch
     ) -> None:
