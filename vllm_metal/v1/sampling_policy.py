@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 # too. SamplingParams clamps 0 < t < 0.01 to 0.01, so normally only exactly
 # zero lands here; the epsilon keeps mutated or cloned rows honest.
 GREEDY_TEMPERATURE_EPS = 1e-5
+_MAX_FP32_VALUE = float.fromhex("0x1.fffffep+127")
 
 
 def is_greedy_temperature(params: SamplingParams) -> bool:
@@ -87,6 +88,11 @@ def has_logit_bias(params: SamplingParams) -> bool:
     return bool(params.logit_bias)
 
 
+def is_valid_native_logit_bias(token_id: int, bias: float, vocab_size: int) -> bool:
+    """Check vocabulary bounds and finite FP32 representability."""
+    return 0 <= token_id < vocab_size and -_MAX_FP32_VALUE <= bias <= _MAX_FP32_VALUE
+
+
 def has_structured_outputs(params: SamplingParams) -> bool:
     return getattr(params, "structured_outputs", None) is not None
 
@@ -143,19 +149,29 @@ def any_min_tokens_pending(
 def _allows_logit_controls(
     sampling_params_list: Sequence[SamplingParams],
     output_lengths: Sequence[int] | None,
+    *,
     allow_controls: bool,
+    logit_bias_vocab_size: int | None,
 ) -> bool:
     if output_lengths is None:
         output_lengths = [0] * len(sampling_params_list)
-    # The Torch min-tokens processor can restore a stop token when a grammar
-    # leaves no alternative. Keep that composition on the existing path.
-    return not any(
-        (not allow_controls or has_structured_outputs(params))
-        and (min_tokens_pending(params, output_length) or has_logit_bias(params))
-        for params, output_length in zip(
-            sampling_params_list, output_lengths, strict=True
-        )
-    )
+    for params, output_length in zip(sampling_params_list, output_lengths, strict=True):
+        # With grammar, the Torch min-tokens processor can restore the only
+        # surviving stop token. Keep controlled grammar rows on that path.
+        if allow_controls and not has_structured_outputs(params):
+            continue
+        if min_tokens_pending(params, output_length):
+            return False
+        if params.logit_bias and (
+            logit_bias_vocab_size is None
+            or has_structured_outputs(params)
+            or not all(
+                is_valid_native_logit_bias(token_id, bias, logit_bias_vocab_size)
+                for token_id, bias in params.logit_bias.items()
+            )
+        ):
+            return False
+    return True
 
 
 def params_allow_native_greedy(
@@ -166,16 +182,21 @@ def params_allow_native_greedy(
     allow_penalties: bool = False,
     allow_logprobs: bool = False,
     allow_controls: bool = False,
+    logit_bias_vocab_size: int | None = None,
 ) -> bool:
     """Whether MLX argmax matches *sampling_params_list* exactly.
 
     Greedy temperature with no candidate filters (top-k/top-p).
     Synchronous callers can opt into score gathering, history processors,
-    logit bias and the pending min-tokens mask. ``None`` counts every row as
-    having generated nothing.
+    logit bias and the pending min-tokens mask. Passing a vocabulary size
+    admits validated logit bias to deferred sampling. An omitted
+    ``output_lengths`` counts every row as having generated nothing.
     """
     return _allows_logit_controls(
-        sampling_params_list, output_lengths, allow_controls
+        sampling_params_list,
+        output_lengths,
+        allow_controls=allow_controls,
+        logit_bias_vocab_size=logit_bias_vocab_size,
     ) and all(
         is_greedy_temperature(params)
         and params.top_k <= 0
@@ -195,6 +216,7 @@ def params_allow_native_random(
     allow_penalties: bool = False,
     allow_logprobs: bool = False,
     allow_controls: bool = False,
+    logit_bias_vocab_size: int | None = None,
 ) -> bool:
     """Whether the native MLX sampler supports *sampling_params_list*.
 
@@ -204,12 +226,16 @@ def params_allow_native_random(
     ``allow_seed`` (their keys are derived from the seed and output
     position). Requests with structured outputs stay on the torch path.
     Synchronous callers can opt into score gathering, history processors,
-    logit bias and the pending min-tokens mask. An empty batch has no rows.
+    logit bias and the pending min-tokens mask. Passing a vocabulary size
+    admits validated logit bias to deferred sampling. An empty batch has no rows.
     """
     if not sampling_params_list:
         return False
     return _allows_logit_controls(
-        sampling_params_list, output_lengths, allow_controls
+        sampling_params_list,
+        output_lengths,
+        allow_controls=allow_controls,
+        logit_bias_vocab_size=logit_bias_vocab_size,
     ) and all(
         (allow_seed or params.seed is None)
         and _allows_sample_logprobs(params, allow_logprobs)

@@ -348,34 +348,53 @@ class SamplingBatch:
         LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
-        With ``return_processed_logits`` the result also carries the logits
-        after temperature and candidate filters, from the same draw.
+        Apply any eligible logit bias before selecting a token.
+        With ``return_processed_logits`` the result also carries the scores
+        after bias, temperature and candidate filters from the same draw.
         Raises when neither native path admits the batch.
         """
-        if params_allow_native_greedy(
-            sampling_params_list, output_lengths, allow_logprobs=allow_logprobs
-        ):
-            processed = logits_2d if return_processed_logits else None
-            return _NativeSample(mlx_greedy_tokens(logits_2d), processed)
-        random_eligible = params_allow_native_random(
+        native_greedy = params_allow_native_greedy(
             sampling_params_list,
             output_lengths,
-            allow_seed=allow_seed,
             allow_logprobs=allow_logprobs,
+            logit_bias_vocab_size=vocab_size,
         )
-        if next_native_rng_key is not None and random_eligible:
-            return cls._draw_native_random(
-                logits_2d[..., :vocab_size],
+        if not native_greedy:
+            random_eligible = params_allow_native_random(
                 sampling_params_list,
                 output_lengths,
-                next_native_rng_key,
-                return_processed_logits=return_processed_logits,
+                allow_seed=allow_seed,
+                allow_logprobs=allow_logprobs,
+                logit_bias_vocab_size=vocab_size,
             )
-        key_state = "live" if next_native_rng_key is not None else "absent"
-        raise RuntimeError(
-            "Deferred sampling requires a native-greedy or native-random "
-            f"eligible batch (native sample key {key_state}, random-eligible="
-            f"{random_eligible}) — gate desync."
+            if next_native_rng_key is None or not random_eligible:
+                key_state = "live" if next_native_rng_key is not None else "absent"
+                raise RuntimeError(
+                    "Deferred sampling requires a native-greedy or native-random "
+                    f"eligible batch (native sample key {key_state}, random-eligible="
+                    f"{random_eligible}) — gate desync."
+                )
+
+        if any(map(has_logit_bias, sampling_params_list)):
+            biased_logits = apply_native_logit_bias(
+                logits_2d[..., :vocab_size], sampling_params_list
+            )
+            if biased_logits is None:
+                raise RuntimeError(
+                    "Deferred logit bias does not fit logits — gate desync."
+                )
+            logits_2d = biased_logits
+        if native_greedy:
+            processed = logits_2d if return_processed_logits else None
+            return _NativeSample(mlx_greedy_tokens(logits_2d), processed)
+
+        assert next_native_rng_key is not None
+        return cls._draw_native_random(
+            logits_2d[..., :vocab_size],
+            sampling_params_list,
+            output_lengths,
+            next_native_rng_key,
+            return_processed_logits=return_processed_logits,
         )
 
     @classmethod
