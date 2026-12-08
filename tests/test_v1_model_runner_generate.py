@@ -3941,40 +3941,50 @@ class TestPipelineGateSpecDecodeDerivation:
 
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
     @pytest.mark.parametrize(
-        ("token_ids", "expected_eligible", "expected_reason"),
+        ("generated", "stops", "allowed", "eligible"),
         [
-            ([1, 7], False, "non-native sampling"),
-            ([1, 7, 8], True, "eligible"),
+            (1, [1], None, True),
+            (1, [4], None, False),
+            (1, [-1], None, False),
+            (1, [0, 1, 2, 3], None, False),
+            (1, [1], [1], False),
+            (2, [1], [1], True),
+            (1, [1], [1, 2], True),
         ],
-        ids=["min-tokens-pending", "min-tokens-reached"],
+        ids=[
+            "valid",
+            "padded-stop",
+            "negative-stop",
+            "entire-vocab",
+            "exhausted-allowlist",
+            "minimum-reached",
+            "partial-allowlist",
+        ],
     )
-    def test_min_tokens_blocks_pipeline_only_until_reached(
-        self,
-        temperature: float,
-        token_ids: list[int],
-        expected_eligible: bool,
-        expected_reason: str,
+    def test_pipeline_requires_a_valid_minimum_length_mask(
+        self, temperature, generated, stops, allowed, eligible
     ) -> None:
-        # Pending stop-token masks require synchronous sampling.
         runner = self._runner(drafter=None)
+        runner._vocab_size = 4
         runner._native_sampling_enabled = True
-        runner._request_states = {
-            "r0": mr.RequestState(
-                token_ids=token_ids,
-                prompt_len=1,
-                sampling_params=SamplingParams(
-                    temperature=temperature, seed=7, min_tokens=2
-                ),
-                generator=None,
-                generated_tokens=len(token_ids) - 1,
-            )
-        }
-        scheduler_output = self._cached_decode_output("r0")
+        runner._request_states["r0"] = mr.RequestState(
+            token_ids=[3] + [2] * generated,
+            prompt_len=1,
+            sampling_params=SamplingParams(
+                temperature=temperature,
+                seed=7,
+                min_tokens=2,
+                stop_token_ids=stops,
+                allowed_token_ids=allowed,
+            ),
+            generator=None,
+            generated_tokens=generated,
+        )
 
-        decision = runner._evaluate_pipeline_gate(scheduler_output)
+        decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
 
-        assert decision.eligible is expected_eligible
-        assert decision.reason == expected_reason
+        assert decision.eligible is eligible
+        assert decision.reason == ("eligible" if eligible else "non-native sampling")
 
     @pytest.mark.parametrize(
         ("mode", "num_logprobs", "eligible"),
@@ -4005,7 +4015,7 @@ class TestPipelineGateSpecDecodeDerivation:
             ({1: 5.0}, 0, True),
             ({4: 5.0}, 0, False),
             ({1: float("inf")}, 0, False),
-            ({1: 5.0}, 2, False),
+            ({1: 5.0}, 2, True),
         ],
         ids=["valid", "padded-index", "nonfinite", "pending-minimum"],
     )
@@ -4043,7 +4053,7 @@ class TestPipelineGateSpecDecodeDerivation:
             ([4], None, {}, False),
             ([-1, 2], None, {}, False),
             ([1, 2], [[2, 1]], {}, False),
-            ([1, 2], None, {"min_tokens": 2}, False),
+            ([1, 2], None, {"min_tokens": 2, "stop_token_ids": [1]}, True),
             ([1, 2], None, {"min_tokens": 1}, True),
             ([1, 2], None, {"presence_penalty": 0.5}, False),
         ],
@@ -4158,6 +4168,7 @@ class TestPipelineGateSpecDecodeDerivation:
             "processed_logits",
             "logit_bias",
             "allowed_token_ids",
+            "min_tokens",
         ],
     )
     def test_ngram_keeps_host_sampling_for_ineligible_steps(self, blocker) -> None:
@@ -4188,6 +4199,8 @@ class TestPipelineGateSpecDecodeDerivation:
                 logprobs=scores.get(blocker),
                 logit_bias={1: 5.0} if blocker == "logit_bias" else None,
                 allowed_token_ids=[1, 2] if blocker == "allowed_token_ids" else None,
+                min_tokens=2 if blocker == "min_tokens" else 0,
+                stop_token_ids=[1],
             )
         if blocker == "finished":
             output.finished_req_ids = {"retired"}
@@ -4645,6 +4658,50 @@ class TestDeferredDecodeSampleThreading:
         result = output.get_output()
 
         assert result.sampled_token_ids == [[expected_token]]
+
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_deferred_minimum_unmasks_stops_before_token_backfill(
+        self, temperature: float, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runner = make_stub_runner(model_args={"vocab_size": 4})
+        runner._native_sampling_enabled = True
+        state = self._random_decode_state()
+        state.token_ids = [3, 2]
+        state.sampling_params = SamplingParams(
+            temperature=temperature,
+            top_k=1,
+            seed=7,
+            min_tokens=2,
+            stop_token_ids=[1],
+            allowed_token_ids=[1, 2],
+            logit_bias={1: 100.0},
+        )
+        requests = [("r0", state)]
+        logits = mx.array([[[0.0, 10.0, 5.0, 0.0, 99.0]]])
+        draw = mr.SamplingBatch.native_sample
+        draw_inputs = []
+
+        def record_draw(*args, **kwargs):
+            draw_inputs.append((kwargs["output_lengths"][0], state.token_ids[-1]))
+            return draw(*args, **kwargs)
+
+        monkeypatch.setattr(mr.SamplingBatch, "native_sample", record_draw)
+        outputs = []
+        for _ in range(2):
+            runner._decode_pipeline.begin_step(
+                mr.PipelineGateDecision(eligible=True, reason="eligible")
+            )
+            runner._execute_model_state = self._paged_state(runner, requests)._replace(
+                logits=logits
+            )
+            output = runner.sample_tokens(grammar_output=None)
+            assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
+            outputs.append(output)
+
+        assert draw_inputs == [(1, 2), (2, mr.PENDING_TOKEN_PLACEHOLDER)]
+        assert state.generated_tokens == 3
+        assert [v.get_output().sampled_token_ids for v in outputs] == [[[2]], [[1]]]
+        assert state.token_ids == [3, 2, 2, 1]
 
     def test_deferred_ineligible_batch_raises_gate_desync(self) -> None:
         # Arrange — a non-greedy batch with native sampling disabled must
