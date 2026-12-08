@@ -360,16 +360,16 @@ class SamplingBatch:
         LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
-        Apply any eligible logit bias before selecting a token.
+        Apply allowlists and logit bias before selecting a token.
         With ``return_processed_logits`` the result also carries the scores
-        after bias, temperature and candidate filters from the same draw.
+        after those controls, temperature and candidate filters from the same draw.
         Raises when neither native path admits the batch.
         """
         native_greedy = params_allow_native_greedy(
             sampling_params_list,
             output_lengths,
             allow_logprobs=allow_logprobs,
-            logit_bias_vocab_size=vocab_size,
+            deferred_vocab_size=vocab_size,
         )
         if not native_greedy:
             random_eligible = params_allow_native_random(
@@ -377,7 +377,7 @@ class SamplingBatch:
                 output_lengths,
                 allow_seed=allow_seed,
                 allow_logprobs=allow_logprobs,
-                logit_bias_vocab_size=vocab_size,
+                deferred_vocab_size=vocab_size,
             )
             if next_native_rng_key is None or not random_eligible:
                 key_state = "live" if next_native_rng_key is not None else "absent"
@@ -387,10 +387,21 @@ class SamplingBatch:
                     f"{random_eligible}) — gate desync."
                 )
 
-        if any(map(has_logit_bias, sampling_params_list)):
-            biased_logits = apply_native_logit_bias(
-                logits_2d[..., :vocab_size], sampling_params_list
+        allowlisted = any(sp.allowed_token_ids for sp in sampling_params_list)
+        biased = any(map(has_logit_bias, sampling_params_list))
+        if allowlisted or biased or not native_greedy:
+            logits_2d = logits_2d[..., :vocab_size]
+        if allowlisted:
+            masked_logits = apply_native_constraints(
+                logits_2d, sampling_params_list, None
             )
+            if masked_logits is None:
+                raise RuntimeError(
+                    "Deferred allowlist does not fit logits — gate desync."
+                )
+            logits_2d = masked_logits
+        if biased:
+            biased_logits = apply_native_logit_bias(logits_2d, sampling_params_list)
             if biased_logits is None:
                 raise RuntimeError(
                     "Deferred logit bias does not fit logits — gate desync."
@@ -402,7 +413,7 @@ class SamplingBatch:
 
         assert next_native_rng_key is not None
         return cls._draw_native_random(
-            logits_2d[..., :vocab_size],
+            logits_2d,
             sampling_params_list,
             output_lengths,
             next_native_rng_key,

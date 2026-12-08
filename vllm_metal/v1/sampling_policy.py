@@ -84,6 +84,11 @@ def has_token_constraints(params: SamplingParams) -> bool:
     return bool(params.allowed_token_ids) or bool(params.bad_words_token_ids)
 
 
+def allowed_token_ids_fit_vocab(token_ids: Sequence[int], vocab_size: int) -> bool:
+    """Check that a nonempty allowlist uses model vocabulary IDs."""
+    return bool(token_ids) and 0 <= min(token_ids) and max(token_ids) < vocab_size
+
+
 def has_logit_bias(params: SamplingParams) -> bool:
     return bool(params.logit_bias)
 
@@ -97,16 +102,26 @@ def has_structured_outputs(params: SamplingParams) -> bool:
     return getattr(params, "structured_outputs", None) is not None
 
 
-def _allows_history_processors(
-    params: SamplingParams, allow_constraints: bool, allow_penalties: bool
+def _allows_constraints_and_penalties(
+    params: SamplingParams,
+    allow_constraints: bool,
+    allow_penalties: bool,
+    deferred_vocab_size: int | None,
 ) -> bool:
     constrained = has_token_constraints(params)
     penalized = has_penalties(params)
-    return (
-        (allow_constraints or not constrained)
-        and (allow_penalties or not penalized)
-        and (not (constrained or penalized) or not has_structured_outputs(params))
-    )
+    if penalized and not allow_penalties:
+        return False
+    if constrained and not allow_constraints:
+        allowed = params.allowed_token_ids
+        if (
+            deferred_vocab_size is None
+            or params.bad_words_token_ids
+            or not allowed
+            or not allowed_token_ids_fit_vocab(allowed, deferred_vocab_size)
+        ):
+            return False
+    return not (constrained or penalized) or not has_structured_outputs(params)
 
 
 def _allows_sample_logprobs(params: SamplingParams, allow_logprobs: bool) -> bool:
@@ -151,7 +166,7 @@ def _allows_logit_controls(
     output_lengths: Sequence[int] | None,
     *,
     allow_controls: bool,
-    logit_bias_vocab_size: int | None,
+    deferred_vocab_size: int | None,
 ) -> bool:
     if output_lengths is None:
         output_lengths = [0] * len(sampling_params_list)
@@ -163,10 +178,10 @@ def _allows_logit_controls(
         if min_tokens_pending(params, output_length):
             return False
         if params.logit_bias and (
-            logit_bias_vocab_size is None
+            deferred_vocab_size is None
             or has_structured_outputs(params)
             or not all(
-                is_valid_native_logit_bias(token_id, bias, logit_bias_vocab_size)
+                is_valid_native_logit_bias(token_id, bias, deferred_vocab_size)
                 for token_id, bias in params.logit_bias.items()
             )
         ):
@@ -182,27 +197,29 @@ def params_allow_native_greedy(
     allow_penalties: bool = False,
     allow_logprobs: bool = False,
     allow_controls: bool = False,
-    logit_bias_vocab_size: int | None = None,
+    deferred_vocab_size: int | None = None,
 ) -> bool:
     """Whether MLX argmax matches *sampling_params_list* exactly.
 
     Greedy temperature with no candidate filters (top-k/top-p).
     Synchronous callers can opt into score gathering, history processors,
     logit bias and the pending min-tokens mask. Passing a vocabulary size
-    admits validated logit bias to deferred sampling. An omitted
+    admits validated allowlists and logit bias to deferred sampling. An omitted
     ``output_lengths`` counts every row as having generated nothing.
     """
     return _allows_logit_controls(
         sampling_params_list,
         output_lengths,
         allow_controls=allow_controls,
-        logit_bias_vocab_size=logit_bias_vocab_size,
+        deferred_vocab_size=deferred_vocab_size,
     ) and all(
         is_greedy_temperature(params)
         and params.top_k <= 0
         and params.top_p == 1.0
         and _allows_sample_logprobs(params, allow_logprobs)
-        and _allows_history_processors(params, allow_constraints, allow_penalties)
+        and _allows_constraints_and_penalties(
+            params, allow_constraints, allow_penalties, deferred_vocab_size
+        )
         for params in sampling_params_list
     )
 
@@ -216,7 +233,7 @@ def params_allow_native_random(
     allow_penalties: bool = False,
     allow_logprobs: bool = False,
     allow_controls: bool = False,
-    logit_bias_vocab_size: int | None = None,
+    deferred_vocab_size: int | None = None,
 ) -> bool:
     """Whether the native MLX sampler supports *sampling_params_list*.
 
@@ -227,7 +244,7 @@ def params_allow_native_random(
     position). Requests with structured outputs stay on the torch path.
     Synchronous callers can opt into score gathering, history processors,
     logit bias and the pending min-tokens mask. Passing a vocabulary size
-    admits validated logit bias to deferred sampling. An empty batch has no rows.
+    admits validated allowlists and logit bias to deferred sampling. An empty batch has no rows.
     """
     if not sampling_params_list:
         return False
@@ -235,12 +252,14 @@ def params_allow_native_random(
         sampling_params_list,
         output_lengths,
         allow_controls=allow_controls,
-        logit_bias_vocab_size=logit_bias_vocab_size,
+        deferred_vocab_size=deferred_vocab_size,
     ) and all(
         (allow_seed or params.seed is None)
         and _allows_sample_logprobs(params, allow_logprobs)
         and not has_structured_outputs(params)
-        and _allows_history_processors(params, allow_constraints, allow_penalties)
+        and _allows_constraints_and_penalties(
+            params, allow_constraints, allow_penalties, deferred_vocab_size
+        )
         for params in sampling_params_list
     )
 

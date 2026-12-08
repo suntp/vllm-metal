@@ -4035,6 +4035,51 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.eligible is eligible
         assert decision.reason == ("eligible" if eligible else "non-native sampling")
 
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    @pytest.mark.parametrize(
+        ("allowed", "bad_words", "options", "eligible"),
+        [
+            ([1, 2], None, {}, True),
+            ([4], None, {}, False),
+            ([-1, 2], None, {}, False),
+            ([1, 2], [[2, 1]], {}, False),
+            ([1, 2], None, {"min_tokens": 2}, False),
+            ([1, 2], None, {"min_tokens": 1}, True),
+            ([1, 2], None, {"presence_penalty": 0.5}, False),
+        ],
+        ids=[
+            "valid",
+            "padded-index",
+            "negative-index",
+            "bad-words",
+            "pending-minimum",
+            "minimum-reached",
+            "penalty",
+        ],
+    )
+    def test_pipeline_uses_only_static_allowed_tokens(
+        self, temperature, allowed, bad_words, options, eligible
+    ) -> None:
+        runner = self._runner(drafter=None)
+        runner._native_sampling_enabled = True
+        runner._vocab_size = 4
+        params = SamplingParams(
+            temperature=temperature, seed=7, allowed_token_ids=allowed, **options
+        )
+        params._bad_words_token_ids = bad_words
+        runner._request_states["r0"] = mr.RequestState(
+            token_ids=[1, 2],
+            prompt_len=1,
+            sampling_params=params,
+            generator=None,
+            generated_tokens=1,
+        )
+
+        decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
+
+        assert decision.eligible is eligible
+        assert decision.reason == ("eligible" if eligible else "non-native sampling")
+
     def test_clean_decode_step_is_eligible(self) -> None:
         # Arrange
         runner = self._runner(drafter=None)
@@ -4112,6 +4157,7 @@ class TestPipelineGateSpecDecodeDerivation:
             "processed_logprobs",
             "processed_logits",
             "logit_bias",
+            "allowed_token_ids",
         ],
     )
     def test_ngram_keeps_host_sampling_for_ineligible_steps(self, blocker) -> None:
@@ -4141,6 +4187,7 @@ class TestPipelineGateSpecDecodeDerivation:
                 temperature=0,
                 logprobs=scores.get(blocker),
                 logit_bias={1: 5.0} if blocker == "logit_bias" else None,
+                allowed_token_ids=[1, 2] if blocker == "allowed_token_ids" else None,
             )
         if blocker == "finished":
             output.finished_req_ids = {"retired"}
@@ -4245,8 +4292,11 @@ class TestDeferredDecodeSampleThreading:
     )
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
     @pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
+    @pytest.mark.parametrize(
+        "allowlisted", [False, True], ids=["full-vocab", "allowlist"]
+    )
     def test_deferred_scores_follow_the_sampled_rows(
-        self, mode, temperature, biased, monkeypatch
+        self, mode, temperature, biased, allowlisted, monkeypatch
     ):
         runner = make_stub_runner(model_args={"vocab_size": 4})
         runner.model_config.logprobs_mode = mode
@@ -4262,13 +4312,20 @@ class TestDeferredDecodeSampleThreading:
         for row, kwargs in enumerate(options):
             req_id = f"r{row}"
             state = self._decode_state(req_id)
+            allowed = {0: [0, 2], 2: [0, 1]}.get(row) if allowlisted else None
+            bias = None
+            if biased and row in (0, 2):
+                bias = {(row + 2) % 4: 20.0}
+                if allowed:
+                    bias[(row + 1) % 4] = 40.0
             state.sampling_params = SamplingParams(
                 temperature=0.0 if row == 0 else temperature,
                 seed=None if row == 2 else 17 + row,
                 top_k=3,
                 top_p=0.85,
                 min_p=0.1,
-                logit_bias={(row + 2) % 4: 20.0} if biased and row in (0, 2) else None,
+                logit_bias=bias,
+                allowed_token_ids=allowed,
                 **kwargs,
             )
             requests.append((req_id, state))
@@ -4293,6 +4350,8 @@ class TestDeferredDecodeSampleThreading:
         assert inline.logprobs is not None
         if biased:
             assert (inline.token_ids[0], inline.token_ids[2]) == (2, 0)
+        if allowlisted:
+            assert inline.token_ids[0] in (0, 2) and inline.token_ids[2] in (0, 1)
         expected_steps = int(temperature > 0)
         assert runner._native_sampling_step == expected_steps
         runner._native_sampling_step = 0
@@ -4559,18 +4618,18 @@ class TestDeferredDecodeSampleThreading:
         assert len({row[0] for row in streams[0]}) > 1
 
     @pytest.mark.parametrize(
-        ("temperature", "bias", "expected_token"),
-        [(0.7, None, 1), (0.0, {2: 20.0}, 2)],
-        ids=["random", "biased-greedy"],
+        ("temperature", "bias", "allowed", "expected_token"),
+        [(0.7, None, None, 1), (0.0, {2: 20.0}, None, 2), (0.0, None, [3], 3)],
+        ids=["random", "biased-greedy", "allowed-greedy"],
     )
     def test_deferred_sample_excludes_padded_vocab(
-        self, temperature, bias, expected_token
+        self, temperature, bias, allowed, expected_token
     ) -> None:
         runner = make_stub_runner(model_args={"vocab_size": 4})
         runner._native_sampling_enabled = True
         state = self._random_decode_state()
         state.sampling_params = SamplingParams(
-            temperature=temperature, top_k=1, logit_bias=bias
+            temperature=temperature, top_k=1, logit_bias=bias, allowed_token_ids=allowed
         )
         runner._paged_request_seq_lens = {"r0": 1}
         paged_state = self._paged_state(runner, [("r0", state)])._replace(
