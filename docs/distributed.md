@@ -329,6 +329,10 @@ With JACCL, each MLX worker finishes its forward pass before exchanging
 sampled tokens on the same native group. The ring data plane continues to
 use vLLM's Gloo group for sampled tokens.
 
+During paged serving with a replicated MLX output head, the output rank alone
+projects logits. Vocabulary-sharded heads project on both ranks and gather
+logits for sampling.
+
 MPS and MLX share bootstrap and worker/rank contracts. Their model definitions
 remain upstream in vLLM and mlx-lm respectively. mlx-vlm belongs behind the MLX
 model adapter when its model sharding and cache contracts have been qualified;
