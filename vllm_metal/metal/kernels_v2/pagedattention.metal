@@ -1676,9 +1676,10 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
     uint simd_lid [[thread_index_in_simdgroup]]) {
   const int num_heads = threadgroups_per_grid.x;
   const int head_idx = threadgroup_position_in_grid.x;
-  // Varlen: grid.y is q_token_idx (one per query token), not seq_idx.
-  const int q_token_idx = int(threadgroup_position_in_grid.y) +
-      (use_reduce_q_offset ? q_row_offset : 0);
+  // Dense scratch starts at the first row handled by this reducer.
+  // Query metadata and final output still use the batch-wide row index.
+  const int scratch_row = int(threadgroup_position_in_grid.y);
+  const int q_token_idx = scratch_row + (use_reduce_q_offset ? q_row_offset : 0);
   const int seq_idx = find_seq_idx(cu_seqlens_q, q_token_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
@@ -1696,7 +1697,7 @@ template <typename T, int HEAD_SIZE, int NUM_THREADS, int NUM_SIMD_LANES,
   const int64_t stats_offset = use_compact_scratch
       ? paged_attention_compact_offset(seq_idx, head_idx, num_heads, partition_offsets)
       : paged_attention_reduce_offset(
-          q_token_idx, head_idx, num_heads, max_num_partitions, 1);
+          scratch_row, head_idx, num_heads, max_num_partitions, 1);
   const int64_t partial_offset = stats_offset * HEAD_SIZE;
 
   // ========================================================================

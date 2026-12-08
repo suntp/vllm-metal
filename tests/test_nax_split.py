@@ -266,16 +266,75 @@ def test_grouped_kv_split_preserves_causal_rows(
     assert partitioned["kv_partition_size"] == span
     assert partitioned["extend_tail"] == (partitions * span < max(kv0, kv1))
     q, heads, dim = inputs["query"].shape
-    # The two float32 statistics and one bf16 partial span all query rows.
-    assert partitioned["scratch_bytes"] == q * heads * partitions * (2 * dim + 8)
+    prefill_rows = q - int(mixed)
+    assert partitioned["scratch_bytes"] == prefill_rows * heads * partitions * (
+        2 * dim + 8
+    )
     for event in (unsplit, partitioned):
         assert event["q"] == q
         assert event["q_block_offset"] == event["decode_rows"] == int(mixed)
-        assert event["prefill_rows"] == q - int(mixed)
+        assert event["prefill_rows"] == prefill_rows
         assert event["gridy"] == (q - 1) // event["BQ"] + 2 - int(mixed)
     _assert_close(output, reference, mx.bfloat16)
     if mixed:
         assert mx.array_equal(output[:1], decode).item()
+
+
+@pytest.mark.parametrize(
+    ("decode_rows", "full_batch_exceeds_budget"),
+    [(17, False), (384, True)],
+    ids=["cross-bq16", "scratch-budget"],
+)
+def test_grouped_kv_split_compacts_mixed_scratch(
+    nax_prefill, grouped_kv_geometry, decode_rows, full_batch_exceeds_budget
+):
+    ops = nax_prefill
+    geometry, physical_page = grouped_kv_geometry
+    heads, _, dim, _ = geometry
+    prefill_rows, prefill_kv, decode_kv = 16, 32768, 64
+    total_rows = decode_rows + prefill_rows
+    inputs = _mixed_inputs(
+        [decode_kv],
+        prefill_kv=prefill_kv,
+        geometry=geometry,
+        cache_block=physical_page,
+    )
+    # Share one decode page so the budget case exercises hundreds of rows
+    # without allocating a large cache. Each decode row has its own query.
+    tables = inputs["block_tables"]
+    inputs.update(
+        query=mx.random.normal((total_rows, heads, dim)).astype(mx.bfloat16),
+        block_tables=mx.concatenate(
+            (mx.repeat(tables[:1], decode_rows, axis=0), tables[1:])
+        ),
+        seq_lens=mx.array([decode_kv] * decode_rows + [prefill_kv], mx.int32),
+        cu_seqlens_q=mx.array([*range(decode_rows + 1), total_rows], mx.int32),
+        num_decode_requests=decode_rows,
+        num_decode_tokens=decode_rows,
+    )
+    ops._override_detected_gpu_core_count_for_test(40)
+    try:
+        reference = _mixed_call(inputs)
+        ops._start_nax_prefill_dispatch_trace()
+        try:
+            result = _mixed_call(inputs, nax_max_prefill_kv=prefill_kv)
+        finally:
+            trace = ops._take_nax_prefill_dispatch_trace()
+    finally:
+        ops._override_detected_gpu_core_count_for_test(-1)
+
+    assert mx.array_equal(result[:decode_rows], reference[:decode_rows])
+    _assert_close(result[decode_rows:], reference[decode_rows:], mx.bfloat16)
+    assert trace["dispatch_count"] == 1 and not trace["overflow"]
+    (event,) = trace["events"]
+    assert event["family"] == "mixed_nax_grouped_split_kv"
+    assert event["decode_rows"] == decode_rows
+    assert event["prefill_rows"] == prefill_rows
+    assert event["q_block_offset"] == decode_rows + decode_rows // 16
+    assert event["kv_partitions"] == 7
+    bytes_per_row = heads * event["kv_partitions"] * (2 * dim + 8)
+    assert event["scratch_bytes"] == prefill_rows * bytes_per_row
+    assert (total_rows * bytes_per_row > 16 * 1024**2) == full_batch_exceeds_budget
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
