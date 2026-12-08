@@ -325,6 +325,9 @@ layout and logits. vLLM retains KV allocation and request/block ownership.
 Qwen3.5's GDN state is described by its adapter rather than by generic TP code.
 The sampler runs on the owning rank and broadcasts selected tokens so all ranks
 advance the same request state.
+With JACCL, each MLX worker finishes its forward pass before exchanging
+sampled tokens on the same native group. The ring data plane continues to
+use vLLM's Gloo group for sampled tokens.
 
 MPS and MLX share bootstrap and worker/rank contracts. Their model definitions
 remain upstream in vLLM and mlx-lm respectively. mlx-vlm belongs behind the MLX

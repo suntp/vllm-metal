@@ -7,7 +7,10 @@ import mlx.core as mx
 from vllm.sampling_params import SamplingParams
 
 from vllm_metal.v1.sampling.ops.bad_words import matching_bad_word_token_ids
-from vllm_metal.v1.sampling_policy import min_tokens_pending
+from vllm_metal.v1.sampling_policy import (
+    is_valid_native_logit_bias,
+    min_tokens_pending,
+)
 
 
 def apply_native_constraints(
@@ -66,13 +69,12 @@ def apply_native_logit_bias(
 ) -> mx.array | None:
     """Add finite per-token biases in FP32 without changing masked logits."""
     vocab_size = logits.shape[-1]
-    max_bias = mx.finfo(mx.float32).max
     rows: list[int] = []
     token_ids: list[int] = []
     biases: list[float] = []
     for row, sp in enumerate(params):
         for token_id, bias in (sp.logit_bias or {}).items():
-            if not (0 <= token_id < vocab_size and -max_bias <= bias <= max_bias):
+            if not is_valid_native_logit_bias(token_id, bias, vocab_size):
                 return None
             rows.append(row)
             token_ids.append(token_id)
