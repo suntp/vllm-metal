@@ -19,21 +19,29 @@ inline int nax_partition_tiles(int kv_tiles, int splits) {
   return (kv_tiles + splits - 1) / splits;
 }
 
+struct NaxQueryBlocks {
+  int ordinary = 0;
+  int grouped = 0;
+
+  bool operator==(const NaxQueryBlocks& other) const {
+    return ordinary == other.ordinary && grouped == other.grouped;
+  }
+};
+
 // Compare one long producer scan with parallel shorter scans plus reduction.
 // Like FA3, prefer the smallest candidate reaching a fraction of the best
 // predicted throughput. All inputs are available on the host before launch.
-inline int nax_kv_splits(int prefill_rows, int prefill_seqs,
+inline int nax_kv_splits(int prefill_rows, NaxQueryBlocks q_blocks,
                          int heads, bool ordinary_baseline, int cores,
                          int kv_tiles, int max_splits) {
   constexpr double reduce_cost = 2.;
   constexpr double target_efficiency = .85;
   constexpr double groups_per_core = 5.;
   const double target_groups = groups_per_core * cores;
-  const double groups = double(std::max((prefill_rows + kNaxGroupedBQ - 1) / kNaxGroupedBQ,
-                                        prefill_seqs)) * (heads / 2);
+  const double groups = double(q_blocks.grouped) * (heads / 2);
   // The ordinary BQ64 threadgroup uses four SIMD groups, twice grouped h2.
   const double baseline_groups = ordinary_baseline
-      ? 2. * std::max((prefill_rows + kNaxBQ - 1) / kNaxBQ, prefill_seqs) * heads : groups;
+      ? 2. * q_blocks.ordinary * heads : groups;
   const double reduction = double(prefill_rows) * heads / (kNaxGroupedBQ * double(cores));
   std::array<double, kNaxMaxKvSplits + 1> costs;
   costs.fill(std::numeric_limits<double>::infinity());

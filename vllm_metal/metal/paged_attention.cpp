@@ -669,6 +669,7 @@ struct PagedAttentionMetadata {
   int nax_split_hint;
   int nax_prefill_split_hint;
   int nax_max_prefill_kv;
+  kernels::NaxQueryBlocks nax_prefill_q_blocks;
 };
 
 static bool gqa_decode_metadata_eligible(
@@ -1283,11 +1284,18 @@ static bool dispatch_grouped_nax_split_kv(
   const bool ordinary_baseline = cfg.HEADS_PER_TG == 1;
   if (ordinary_baseline) cfg = kernels::grouped_nax_config(ratio, 2);
 
-  const int prefill_seqs = m.query_sequences - (mixed ? m.num_decode_requests : 0);
+  auto q_blocks = m.nax_prefill_q_blocks;
+  if (q_blocks.grouped == 0) {
+    // Preserve the batch estimate for native callers without host Q counts.
+    const int prefill_seqs = m.query_sequences - (mixed ? m.num_decode_requests : 0);
+    q_blocks = {
+        std::max(1 + (prefill_rows - 1) / kernels::kNaxBQ, prefill_seqs),
+        std::max(1 + (prefill_rows - 1) / kernels::kNaxGroupedBQ, prefill_seqs)};
+  }
   constexpr int tile = kernels::kNaxKvTile;
   const int kv_tiles = 1 + (prefill_kv - 1) / tile;
   const int partitions = kernels::nax_kv_splits(
-      prefill_rows, prefill_seqs, m.num_heads,
+      prefill_rows, q_blocks, m.num_heads,
       ordinary_baseline, cores, kv_tiles, cap);
   if (partitions == 1) return false;
   // The selector admits only spans that realize exactly the chosen count.
@@ -1387,7 +1395,7 @@ static void dispatch_paged_attention_v2_online(
     bool force_gqa = false,
     const GqaDecodeLengthPlan& gqa_length_plan = {},
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-    int nax_max_prefill_kv = 0) {
+    int nax_max_prefill_kv = 0, kernels::NaxQueryBlocks nax_prefill_q_blocks = {}) {
   int head_size = static_cast<int>(query.shape(2));
   PagedAttentionMetadata metadata{
       gqa_length_plan, query.dtype(), key_cache.dtype(), value_cache.dtype()};
@@ -1419,6 +1427,7 @@ static void dispatch_paged_attention_v2_online(
   metadata.nax_split_hint = nax_split_hint;
   metadata.nax_prefill_split_hint = nax_prefill_split_hint;
   metadata.nax_max_prefill_kv = nax_max_prefill_kv;
+  metadata.nax_prefill_q_blocks = nax_prefill_q_blocks;
   const PagedAttentionArrays arrays{
       out, query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
       key_scale_cache, value_scale_cache, key_zero_cache, v_centroids,
@@ -1545,7 +1554,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
       bool gqa_disabled = false, bool force_gqa = false,
       const GqaDecodeLengthPlan& gqa_length_plan = {},
       int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-      int nax_max_prefill_kv = 0)
+      int nax_max_prefill_kv = 0, kernels::NaxQueryBlocks nax_prefill_q_blocks = {})
       : UnaryPrimitive(stream),
         num_kv_heads_(num_kv_heads), scale_(scale), softcap_(softcap),
         block_size_(block_size), max_seq_len_(max_seq_len),
@@ -1559,7 +1568,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         gqa_disabled_(gqa_disabled), force_gqa_(force_gqa),
         gqa_length_plan_(gqa_length_plan), nax_split_hint_(nax_split_hint),
         nax_prefill_split_hint_(nax_prefill_split_hint),
-        nax_max_prefill_kv_(nax_max_prefill_kv) {}
+        nax_max_prefill_kv_(nax_max_prefill_kv),
+        nax_prefill_q_blocks_(nax_prefill_q_blocks) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error(
@@ -1593,7 +1603,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         ks, vs, kz, vc, use_turboquant_, k_bits_, v_bits_, sk, mp,
         num_decode_requests_, num_decode_tokens_, max_decode_context_len_,
         0, gqa_disabled_, force_gqa_, gqa_length_plan_,
-        nax_split_hint_, nax_prefill_split_hint_, nax_max_prefill_kv_);
+        nax_split_hint_, nax_prefill_split_hint_, nax_max_prefill_kv_, nax_prefill_q_blocks_);
   }
 
   const char* name() const override { return "PagedAttention"; }
@@ -1619,7 +1629,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         && rhs->gqa_length_plan_ == gqa_length_plan_
         && rhs->nax_split_hint_ == nax_split_hint_
         && rhs->nax_prefill_split_hint_ == nax_prefill_split_hint_
-        && rhs->nax_max_prefill_kv_ == nax_max_prefill_kv_;
+        && rhs->nax_max_prefill_kv_ == nax_max_prefill_kv_
+        && rhs->nax_prefill_q_blocks_ == nax_prefill_q_blocks_;
   }
 
  private:
@@ -1644,6 +1655,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
   int nax_split_hint_;
   int nax_prefill_split_hint_;
   int nax_max_prefill_kv_;
+  kernels::NaxQueryBlocks nax_prefill_q_blocks_;
 };
 
 array paged_attention_primitive_fn(
@@ -1666,7 +1678,8 @@ array paged_attention_primitive_fn(
     int max_decode_context_len, bool gqa_disabled,
     bool force_gqa,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-    int nax_split_hint, int nax_prefill_split_hint, int nax_max_prefill_kv) {
+    int nax_split_hint, int nax_prefill_split_hint, int nax_max_prefill_kv,
+    kernels::NaxQueryBlocks nax_prefill_q_blocks) {
   if (nax_split_hint < -1 || nax_split_hint > 1)
     throw std::invalid_argument("nax_split_hint must be -1, 0 or 1");
   if (nax_prefill_split_hint < -1 || nax_prefill_split_hint > 1)
@@ -1674,6 +1687,12 @@ array paged_attention_primitive_fn(
   if (nax_max_prefill_kv < 0 ||
       (nax_max_prefill_kv > 0 && nax_max_prefill_kv > max_seq_len))
     throw std::invalid_argument("nax_max_prefill_kv is outside the KV bound");
+  const auto [ordinary_blocks, grouped_blocks] = nax_prefill_q_blocks;
+  if ((ordinary_blocks != 0 || grouped_blocks != 0) &&
+      (ordinary_blocks <= 0 || grouped_blocks < ordinary_blocks ||
+       grouped_blocks > int64_t(ordinary_blocks) * (kernels::kNaxBQ / kernels::kNaxGroupedBQ) ||
+       query.ndim() != 3 || grouped_blocks > query.shape(0)))
+    throw std::invalid_argument("nax_prefill_q_blocks must be valid BQ64 and BQ16 counts");
   const auto lengths =
       gqa_length_plan ? *gqa_length_plan : GqaDecodeLengthPlan{};
   if (gqa_length_plan) {
@@ -1840,7 +1859,7 @@ array paged_attention_primitive_fn(
       use_turboquant, k_bits, v_bits, window_seqlen_q, sinks != nullptr,
       mm_prefix_ranges != nullptr, num_decode_requests, num_decode_tokens,
       max_decode_context_len, gqa_disabled, force_gqa, lengths,
-      nax_split_hint, nax_prefill_split_hint, nax_max_prefill_kv);
+      nax_split_hint, nax_prefill_split_hint, nax_max_prefill_kv, nax_prefill_q_blocks);
   std::vector<array> inputs = {query, key_cache, value_cache,
                                block_tables, seq_lens, cu_seqlens_q};
   if (use_turboquant) {

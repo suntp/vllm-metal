@@ -2,6 +2,7 @@
 """Native NAX prefill dispatch, metadata, and numerical parity."""
 
 import os
+from itertools import accumulate
 
 import mlx.core as mx
 import numpy as np
@@ -270,6 +271,61 @@ def test_grouped_kv_split_preserves_causal_rows(
     _assert_close(output, reference, mx.bfloat16)
     if mixed:
         assert mx.array_equal(output[:1], decode).item()
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
+def test_grouped_kv_split_counts_ragged_prefill_blocks(
+    nax_prefill, grouped_kv_geometry, mixed
+):
+    ops = nax_prefill
+    geometry, page = grouped_kv_geometry
+    expected = (5, 4) if geometry[0] == 24 else (7, 6)
+    ops._override_detected_gpu_core_count_for_test(40)
+    try:
+        for prefill_q, partitions in zip(((16, 18), (17, 17)), expected, strict=True):
+            qs = (1, *prefill_q) if mixed else prefill_q
+            kv = (4097, 32768, 32768) if mixed else (32768, 32768)
+            cu = list(accumulate(qs, initial=0))
+            inputs = _mixed_inputs(
+                kv[:-1], prefill_kv=kv[-1], geometry=geometry, cache_block=page
+            )
+            inputs.update(
+                query=mx.random.normal((cu[-1], geometry[0], 256)).astype(mx.bfloat16),
+                cu_seqlens_q=mx.array(cu, mx.int32),
+                num_decode_requests=int(mixed),
+                num_decode_tokens=int(mixed),
+                max_decode_context_len=kv[0] if mixed else 0,
+            )
+            work, suffix = nax_tile_work_views(
+                cu, kv, prefill_start=1 if mixed else None
+            )
+            hints = nax_split_kwargs(work, 256, prefill_work=suffix)
+            reference = _mixed_call(inputs, nax_max_prefill_kv=32768)
+            assert (
+                ops.last_gqa_partition_size()
+                == ((1024 + expected[0] - 1) // expected[0]) * 32
+            )
+
+            ops._start_nax_prefill_dispatch_trace()
+            try:
+                output = _mixed_call(inputs, **hints)
+            finally:
+                trace = ops._take_nax_prefill_dispatch_trace()
+            assert trace["dispatch_count"] == 1 and not trace["overflow"]
+            (event,) = trace["events"]
+            assert event["family"] == (
+                "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
+            )
+            assert event["kv_partitions"] == partitions
+            assert event["q_block_offset"] == int(mixed)
+            assert event["scratch_bytes"] == cu[-1] * geometry[0] * partitions * (
+                2 * 256 + 8
+            )
+            _assert_close(output, reference, mx.bfloat16)
+            if mixed:
+                assert mx.array_equal(output[:1], reference[:1])
+    finally:
+        ops._override_detected_gpu_core_count_for_test(-1)
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
