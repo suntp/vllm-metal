@@ -3216,15 +3216,16 @@ class TestMergeVerifyWindows:
         )
         runner.model_config.dtype = torch.bfloat16
         selector = Mock(return_value=512)
-        monkeypatch.setattr(
-            mr, "get_ops", lambda: SimpleNamespace(packed_verify_partition=selector)
-        )
+        ops = SimpleNamespace(packed_verify_partition=selector)
+        monkeypatch.setattr(mr, "get_ops", lambda: ops)
         monkeypatch.setenv("VLLM_METAL_NAX_VERIFY", "auto")
         monkeypatch.setitem(vars(mr.vllm_envs), "VLLM_BATCH_INVARIANT", False)
         monkeypatch.delenv("VLLM_METAL_SPEC_VERIFY_WINDOW", raising=False)
         long = SimpleNamespace(cache_start_pos=8192, num_query_tokens=6)
         short = SimpleNamespace(cache_start_pos=1023, num_query_tokens=1)
-        assert runner._packed_verify_partition([long, short]) == 512
+        assert runner._packed_verify_partition([long, short], mixed=True) == -1
+        ops.supports_packed_verify_prefix = True
+        assert runner._packed_verify_partition([long, short], mixed=True) == 512
         selector.assert_called_once_with(
             32, 8, 128, 16, 16, [6, 1], [8198, 1024], False, False
         )

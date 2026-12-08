@@ -30,6 +30,7 @@ static bool set_paged_dispatch_diagnostics(bool enabled) {
   g_last_gqa_requests.store(0, std::memory_order_relaxed);
   g_last_nax_split.store(-1, std::memory_order_relaxed);
   g_last_nax_heads_per_tg.store(0, std::memory_order_relaxed);
+  g_last_packed_verify_partition.store(-1, std::memory_order_relaxed);
   return previous;
 }
 static int gqa_decode_plan_for_shape(int num_heads, int num_kv_heads,
@@ -293,6 +294,11 @@ NB_MODULE(_paged_ops, m) {
   m.def("min_decode_grid", &min_decode_grid,
         "Decode-grid threshold (threadgroups) below which split-KV decode "
         "engages on this machine.");
+  m.attr("supports_packed_verify_prefix") = true;
+  m.def("last_packed_verify_partition",
+        []() { return g_last_packed_verify_partition.load(std::memory_order_relaxed); },
+        "Executed verification partition, including mixed prefixes. "
+        "Returns -1 for no packed kernel, 0 for direct or 512 for split-KV.");
   m.def("packed_verify_partition",
         [](int heads, int kv_heads, int dim, int page, int physical,
            const std::vector<int>& widths, const std::vector<int>& lengths,
@@ -559,7 +565,7 @@ NB_MODULE(_paged_ops, m) {
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy paged attention array (read-only). Cache writes are handled "
         "by MLX-native scatter upstream.  window_seqlen_q must equal the "
-        "longest cu_seqlens_q segment (validated when > 1); small "
+        "longest verification segment (validated when > 1); small "
         "multi-token batches (spec-decode verification windows) route to "
         "the per-token kernel's window mode.  sinks is an optional float32 "
         "array of one learned logit per query head (GPT-OSS style attention "
@@ -580,7 +586,9 @@ NB_MODULE(_paged_ops, m) {
         "built once per forward with gqa_decode_length_plan; its immutable "
         "offsets are shared by the nodes. Omit it to retain legacy batch routing. "
         "packed_verify_partition selects scalar (-1), packed direct (0), or "
-        "packed split-KV (512) for a pure verification batch. The legacy "
+        "packed split-KV (512). For a mixed verification prefix the window "
+        "covers only the leading num_decode_requests segments, which must "
+        "span exactly num_decode_tokens rows. The legacy "
         "nax_split_hint (M5 NAX prefill only) selects the split full-tile "
         "pipeline (1) or the original loop (0); -1 uses the batch-average "
         "rule for head_size below 512. nax_prefill_split_hint optionally "

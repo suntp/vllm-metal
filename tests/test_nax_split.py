@@ -652,3 +652,34 @@ def test_packed_verify_preserves_causal_rows_across_kv_partition(
             scale=inputs["scale"],
         )
         _assert_close(out, reference, mx.bfloat16)
+
+
+def test_packed_verify_mixed_prefix(nax_prefill):
+    """Ragged verification and a longer prefill share tables but not grids."""
+    lengths = [513, 511, 1025]
+    inputs = _mixed_inputs(lengths[:2], prefill_kv=lengths[2], geometry=(8, 2, 128, 16))
+    inputs.update(
+        query=mx.random.normal((10, 8, 128)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array([0, 4, 5, 10]),
+        num_decode_tokens=5,
+        window_seqlen_q=4,
+    )
+    reference = _grouped_paged_reference(
+        query=inputs["query"],
+        key_cache=inputs["key_cache"],
+        value_cache=inputs["value_cache"],
+        query_lens=[4, 1, 5],
+        kv_lens=lengths,
+        block_tables=np.array(inputs["block_tables"]),
+        scale=inputs["scale"],
+    )
+    for partition in (0, 512):
+        out = _mixed_call(inputs, packed_verify_partition=partition)
+        assert nax_prefill.last_paged_dispatch() == "mixed_nax_prefill_decode"
+        assert nax_prefill.last_packed_verify_partition() == partition
+        _assert_close(out, reference, mx.bfloat16)
+
+    with pytest.raises(ValueError, match="prefix metadata"):
+        _mixed_call(inputs, packed_verify_partition=0, num_decode_tokens=4)
+    with pytest.raises(ValueError, match="prefix KV bound"):
+        _mixed_call(inputs, packed_verify_partition=512, max_decode_context_len=512)

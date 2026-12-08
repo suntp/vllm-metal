@@ -18,10 +18,21 @@ std::atomic<bool> g_dispatch_diagnostics_enabled{false};
 // 0 original loop, -1 none (non-NAX dispatch or diagnostics off).
 std::atomic<int> g_last_nax_split{-1};
 std::atomic<int> g_last_nax_heads_per_tg{0};
+std::atomic<int> g_last_packed_verify_partition{-1};
 inline void record_paged_dispatch(PagedDispatch family, int gqa_partition = 0,
                                   int gqa_requests = 0, int nax_heads_per_tg = 0) {
   if (!g_dispatch_diagnostics_enabled.load(std::memory_order_relaxed)) return;
   g_last_dispatch.store(family, std::memory_order_relaxed);
+  // Mixed wrappers record after the decode prefix. Preserve its actual
+  // producer, including scalar fallback, independently of the suffix family.
+  if (family != PagedDispatch::MixedNaxPrefillDecode &&
+      family != PagedDispatch::MixedPrefillDecode &&
+      family != PagedDispatch::MixedNaxGroupedSplitKv) {
+    const int partition = family == PagedDispatch::NaxVerifySplitKv
+        ? kernels::kPackedVerifyPartitionSize
+        : family == PagedDispatch::NaxVerifyDirect ? 0 : -1;
+    g_last_packed_verify_partition.store(partition, std::memory_order_relaxed);
+  }
   if (family != PagedDispatch::NaxPrefill &&
       family != PagedDispatch::MixedNaxPrefillDecode)
     g_last_nax_split.store(-1, std::memory_order_relaxed);
@@ -251,7 +262,7 @@ static void bind_paged_attn_buffers(
     const array& key_cache, const array& value_cache,
     int num_kv_heads, float softcap,
     const array& block_tables, const array& seq_lens,
-    const array& cu_seqlens_q,
+    const array& cu_seqlens_q, int num_seqs,
     int block_size, int sliding_window) {
   enc.set_output_array(out, 2);
   enc.set_input_array(query,        3);
@@ -272,7 +283,8 @@ static void bind_paged_attn_buffers(
   bind_paged_attn_strides(enc, query, key_cache, block_size);
 
   enc.set_input_array(cu_seqlens_q, 19);
-  int32_t num_seqs_i = static_cast<int32_t>(cu_seqlens_q.shape(0) - 1);
+  // Prefix grids index the first num_seqs segments of the shared table.
+  int32_t num_seqs_i = static_cast<int32_t>(num_seqs);
   enc.set_bytes(num_seqs_i, 20);
   int32_t sliding_window_i = static_cast<int32_t>(sliding_window);
   enc.set_bytes(sliding_window_i, 21);
@@ -448,7 +460,7 @@ static void dispatch_paged_attention_nax(
 
   bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
                           num_kv_heads, softcap, block_tables, seq_lens,
-                          cu_seqlens_q, block_size, sliding_window);
+                          cu_seqlens_q, num_seqs, block_size, sliding_window);
   enc.set_bytes(scale, 9);
   enc.set_bytes(q_block_offset, 30);
   if (plan.use_sinks) {
@@ -531,7 +543,7 @@ static void dispatch_paged_attention_tiled(
 
   bind_paged_attn_buffers(enc, out, query, key_cache, value_cache,
                           num_kv_heads, softcap, block_tables, seq_lens,
-                          cu_seqlens_q, block_size, sliding_window);
+                          cu_seqlens_q, num_seqs, block_size, sliding_window);
   enc.set_bytes(scale, 9);
   enc.set_bytes(q_block_offset, 30);
   if (plan.use_sinks) {
@@ -737,14 +749,15 @@ static PagedAttentionPlan select_paged_attention_route(
   // Tiled kernel for prefill batches, matching vLLM Triton's 2D/3D dispatch
   // split.  Pure-decode batches (every sequence has exactly 1 query token)
   // use the original per-token kernel.
-  // A mixed batch's decode prefix (decode_only_rows > 0) is a pure decode
-  // batch of its leading num_decode_requests sequences: cu_seqlens_q[0..D]
-  // is 0..D, so every per-sequence view below stops at D.
+  // The mixed prefix shares the batch tables. Its leading D segments
+  // cover num_decode_tokens rows, possibly several per request.
   int total_q_tokens = m.decode_only_rows > 0
       ? m.decode_only_rows : m.query_tokens;
   int num_seqs = m.decode_only_rows > 0
       ? m.num_decode_requests : m.query_sequences;
-  bool has_prefill = m.decode_only_rows == 0 && total_q_tokens > num_seqs;
+  const bool has_prefill = total_q_tokens > num_seqs;
+  const bool packed_prefix = m.packed_verify_partition >= 0 && m.window_seqlen_q > 1
+      && m.num_decode_requests > 0 && m.num_decode_requests < num_seqs;
   bool dtype_ok = m.query_dtype != float32
                && m.query_dtype == m.key_dtype;
 
@@ -756,8 +769,10 @@ static PagedAttentionPlan select_paged_attention_route(
   // no KV-length parallelism.  head_size <= kWindowMaxHeadSize holds for
   // every constructed primitive (the binding rejects wider hints), so a
   // verify batch here always takes window mode, never the tiled fallback.
-  const bool window_batch =
-      has_prefill && m.window_seqlen_q > 1 && m.head_size <= kWindowMaxHeadSize;
+  // Only the nested prefix plan runs in window mode. Its sequence count
+  // equals num_decode_requests, so it cannot recursively split the batch.
+  const bool window_batch = has_prefill && !packed_prefix &&
+      m.window_seqlen_q > 1 && m.head_size <= kWindowMaxHeadSize;
 
   const bool use_nax = has_prefill && !window_batch && !m.use_turboquant
       && dtype_ok && !m.use_mm_prefix
@@ -765,11 +780,10 @@ static PagedAttentionPlan select_paged_attention_route(
   const auto tile_config = has_prefill && !window_batch && !m.use_turboquant
       && dtype_ok ? kernels::select_tile_config(m.head_size) : std::nullopt;
 
-  // Give ordinary decode rows their own kernel alongside NAX or tiled
-  // prefill. Spec verify windows take their whole-batch route.
+  // Separate ordinary decode or an explicitly admitted verification prefix.
   const bool split_mixed_batch = m.num_decode_requests > 0
       && m.num_decode_requests < num_seqs
-      && m.num_decode_tokens == m.num_decode_requests
+      && (m.num_decode_tokens == m.num_decode_requests || packed_prefix)
       && (use_nax || tile_config.has_value());
   PagedAttentionPlan plan;
   plan.total_q_tokens = total_q_tokens;
@@ -779,7 +793,7 @@ static PagedAttentionPlan select_paged_attention_route(
   if (use_nax) {
     int split_hint = m.nax_split_hint;
     if (split_mixed_batch) {
-      // Only this route removes the ordinary decode prefix from NAX work.
+      // Only this route removes the decode prefix from NAX work.
       const int prefill_hint = m.nax_prefill_split_hint >= 0
           ? m.nax_prefill_split_hint : m.nax_split_hint;
       split_hint = prefill_hint;
@@ -1247,7 +1261,8 @@ static void dispatch_paged_attention_per_token(
     bind_paged_attn_buffers(
         enc, destination, arrays.query, arrays.key_cache, arrays.value_cache,
         metadata.num_kv_heads, metadata.softcap, arrays.block_tables,
-        arrays.seq_lens, arrays.cu_seqlens_q, metadata.block_size, metadata.sliding_window);
+        arrays.seq_lens, arrays.cu_seqlens_q, plan.num_seqs,
+        metadata.block_size, metadata.sliding_window);
     enc.set_bytes(metadata.scale, 9);
   };
   if (!partition) {
@@ -1360,7 +1375,7 @@ static bool dispatch_grouped_nax_split_kv(
   bind_paged_attn_buffers(enc, partials, arrays.query, arrays.key_cache,
                         arrays.value_cache, m.num_kv_heads, m.softcap,
                         arrays.block_tables, arrays.seq_lens, arrays.cu_seqlens_q,
-                        m.block_size, m.sliding_window);
+                        m.query_sequences, m.block_size, m.sliding_window);
   enc.set_output_array(exp_sums, 0);
   enc.set_output_array(max_logits, 1);
   enc.set_bytes(m.scale, 9);
@@ -1524,7 +1539,9 @@ static void dispatch_paged_attention_mixed(
   // A two-pass decode already overlaps under MLX hazard tracking because its
   // producer writes scratch. Its reducer needs that tracking.
   std::optional<metal::CommandEncoder::ConcurrentContext> scope;
-  if (decode.plan.route == PagedAttentionRoute::PerToken)
+  if (decode.plan.route == PagedAttentionRoute::PerToken ||
+      (decode.plan.route == PagedAttentionRoute::Window &&
+       metadata.packed_verify_partition == 0))
     scope.emplace(*decode.encoding.encoder);
   // Decode rows lead the batch, so the first prefill sequence starts at
   // q-block cu_seqlens_q[D] / BQ + D with D = num_decode_requests.
@@ -1803,7 +1820,7 @@ array paged_attention_primitive_fn(
           "{64, 96, 128, 256, 512}");
     }
   }
-  // window_seqlen_q must equal the longest cu_seqlens_q segment: window-mode
+  // window_seqlen_q must equal the longest verification segment: window-mode
   // threadgroups only exist for ceil(window_seqlen_q / kWindowRows)
   // sub-windows per segment, so an understated value leaves the tail rows of
   // a longer segment unwritten (garbage logits, no error), and an overstated
@@ -1829,9 +1846,9 @@ array paged_attention_primitive_fn(
     }
     array cu = cu_seqlens_q;
     cu.eval();
-    if (cu.dtype() != int32) {
+    if (cu.dtype() != int32 || cu.ndim() != 1 || !cu.flags().row_contiguous) {
       throw std::invalid_argument(
-          "cu_seqlens_q must be int32 for window-mode validation");
+          "cu_seqlens_q must be int32 for window-mode validation and a contiguous vector");
     }
     const int32_t* cu_data = cu.data<int32_t>();
     const int num_segments = static_cast<int>(cu.shape(0)) - 1;
@@ -1843,16 +1860,34 @@ array paged_attention_primitive_fn(
           std::to_string(total_q) + "), got " +
           std::to_string(num_segments) + " segment(s)");
     }
+    const bool packed_prefix = packed_verify_partition >= 0 &&
+        num_decode_requests > 0 && num_decode_requests < num_segments;
+    const int windows = packed_prefix ? num_decode_requests : num_segments;
+    if (packed_prefix) {
+      if (num_decode_tokens != cu_data[windows] ||
+          max_decode_context_len <= 0 || max_decode_context_len > max_seq_len ||
+          seq_lens.ndim() != 1 || seq_lens.shape(0) != num_segments ||
+          seq_lens.dtype() != int32 || !seq_lens.flags().row_contiguous)
+        throw std::invalid_argument("invalid packed verification prefix metadata");
+      // Both length arrays are small, host-built metadata. An underestimated
+      // bound would silently truncate the prefix's split-KV grid.
+      array lens = seq_lens;
+      lens.eval();
+      const auto* kv = lens.data<int32_t>();
+      for (int i = 0; i < windows; ++i) {
+        if (kv[i] > max_decode_context_len || kv[i] < int64_t(cu_data[i + 1]) - cu_data[i])
+          throw std::invalid_argument("invalid packed verification prefix KV bound");
+      }
+    }
     int max_segment = 0;
     for (int i = 0; i < num_segments; ++i) {
-      const int seg = cu_data[i + 1] - cu_data[i];
-      if (seg < 1) {
+      if (cu_data[i + 1] <= cu_data[i] || cu_data[i + 1] > total_q) {
         throw std::invalid_argument(
             "cu_seqlens_q segment " + std::to_string(i) + " is empty (" +
             std::to_string(cu_data[i]) + " -> " + std::to_string(cu_data[i + 1]) +
             "); every window-mode segment needs at least one query row");
       }
-      max_segment = std::max(max_segment, seg);
+      if (i < windows) max_segment = std::max(max_segment, cu_data[i + 1] - cu_data[i]);
     }
     if (max_segment != window_seqlen_q) {
       throw std::invalid_argument(

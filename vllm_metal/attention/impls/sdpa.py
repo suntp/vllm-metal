@@ -1105,10 +1105,14 @@ def sdpa_forward(
     else:
         paged_kwargs: dict[str, Any] = dict(mm_kwargs)
         paged_kwargs.update(_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops))
-        if ctx.packed_verify_partition < 0 and q_3d.shape[0] > len(ctx.context_lens):
+        num_decode = paged_kwargs["num_decode_requests"]
+        mixed = 0 < num_decode < len(ctx.context_lens)
+        if q_3d.shape[0] > len(ctx.context_lens) and (
+            ctx.packed_verify_partition < 0 or mixed
+        ):
             # Prefill batch: pick the NAX pipeline from per-sequence lengths
             # the kernel dispatcher could only read back from the GPU.
-            # Native alone decides whether to split off ordinary decode rows.
+            # Native decides whether to split off the decode prefix.
             work = prefill_work = None
             cache = ctx.nax_tile_work
             if cache is not None and layer_sliding_window in cache:
@@ -1120,19 +1124,17 @@ def sdpa_forward(
                 # Skip counting when native NAX cannot consume the hint.
                 and ops.nax_ready()
             ):
-                num_decode = paged_kwargs["num_decode_requests"]
-                prefill_start = (
-                    num_decode
-                    if 0 < num_decode < len(ctx.context_lens)
-                    and num_decode == ctx.num_decode_tokens
-                    and ctx.verify_window_q == 1
-                    else None
+                separate_prefix = mixed and (
+                    ctx.packed_verify_partition >= 0
+                    or (
+                        num_decode == ctx.num_decode_tokens and ctx.verify_window_q == 1
+                    )
                 )
                 work, prefill_work = nax_tile_work_views(
                     ctx.cu_seqlens,
                     ctx.context_lens,
                     layer_sliding_window,
-                    prefill_start=prefill_start,
+                    prefill_start=num_decode if separate_prefix else None,
                 )
                 if cache is None:
                     cache = ctx.nax_tile_work = {}

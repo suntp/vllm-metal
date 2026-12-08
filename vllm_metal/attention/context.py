@@ -121,13 +121,10 @@ class PagedAttentionContext:
     mm_prefix_rows: Any = None
     mm_prefix_rows_built: bool = False
     mm_prefix_row_count: int = 0
-    # Longest spec-decode verification window in this batch, or 1.  Set
-    # above 1 only when every multi-token segment is a decode window (no
-    # prefill segments), so the kernel dispatcher may route the batch to
-    # the per-token kernel's window mode; prefill batches keep the tiled
-    # kernel and stay numerically identical to the non-speculative path.
+    # Longest decode window routed separately from prefill, or 1.
+    # Only packed verification can route a merged prefix in a mixed batch.
     verify_window_q: int = 1
-    # The target runner admitted this pure verify step using host-side KV lengths.
+    # The target runner uses only decode widths and KV lengths for this choice.
     packed_verify_partition: int = -1
     # Per scheduler KV-cache-group slot mappings and block tables.
     # ``slot_mapping`` / ``block_tables`` above mirror group zero for the
@@ -363,10 +360,11 @@ def prepare_grouped(
             num_decode_requests=len(decode_requests),
             num_decode_tokens=num_decode_tokens,
             max_decode_context_len=max_decode_context_len,
-            # Window routing applies only to pure-verification batches. Any
-            # prefill segment keeps the whole batch on a prefill kernel (tiled,
-            # or NAX on M5), never the verification-window kernel.
-            verify_window_q=1 if prefill_requests else max_decode_window,
+            verify_window_q=(
+                max_decode_window
+                if not prefill_requests or packed_verify_partition >= 0
+                else 1
+            ),
             packed_verify_partition=packed_verify_partition,
             kv_groups=kv_groups,
             tq_prefill_workspace_bytes=tq_prefill_workspace_bytes,

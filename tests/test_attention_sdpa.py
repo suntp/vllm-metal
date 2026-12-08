@@ -719,8 +719,11 @@ class _PagedRoutingOpsSpy(_NoNaxOps):
         nax_split_hint: int = -1,
         nax_prefill_split_hint: int = -1,
         nax_max_prefill_kv: int = 0,
+        packed_verify_partition: int = -1,
     ) -> mx.array:
-        del window_seqlen_q, sinks
+        del sinks
+        self.calls[-1].window_seqlen_q = window_seqlen_q
+        self.calls[-1].packed_verify_partition = packed_verify_partition
         self.calls[-1].block_tables = block_tables.tolist()
         self.calls[-1].block_size = block_size
         self.calls[-1].num_decode_requests = num_decode_requests
@@ -1027,6 +1030,7 @@ class TestSDPAForward:
             ("prefill", True),
             ("mixed", True),
             ("expanded_verify", True),
+            ("packed_prefix", True),
             ("verify_window", True),
             ("prefill", False),
         ],
@@ -1035,10 +1039,11 @@ class TestSDPAForward:
         self, monkeypatch, kind, ready
     ) -> None:
         decode = [([[0] * 65], 511), ([[1] * 65], 511)] if kind != "prefill" else []
-        if kind == "expanded_verify":
+        if kind in ("expanded_verify", "packed_prefix"):
             decode = [([[0] * 65], 511, 2), ([[1] * 65], 511, 2)]
         prefill = [([[2] * 32], 256, 0)] if kind != "decode" else []
-        prepare_grouped(decode, prefill, (8,))
+        partition = 512 if kind == "packed_prefix" else -1
+        prepare_grouped(decode, prefill, (8,), packed_verify_partition=partition)
         ctx = get_context()
         if kind == "verify_window":
             # Isolate the window guard with an otherwise eligible decode prefix.
@@ -1063,7 +1068,7 @@ class TestSDPAForward:
         total = len(ctx.slot_mapping)
         x = mx.ones((1, total, _HIDDEN), mx.float16)
         zeros = mx.zeros((1, total, _N_HEADS * _HEAD_DIM), mx.float16)
-        subset = kind in ("mixed", "expanded_verify")
+        subset = kind in ("mixed", "expanded_verify", "packed_prefix")
         windows = (-1, 128, -1, 128) if kind == "mixed" else (-1,)
         with (
             patch.object(sdpa_mod, "get_ops", return_value=spy),
@@ -1079,6 +1084,10 @@ class TestSDPAForward:
         if kind == "expanded_verify":
             assert ctx.num_decode_requests == 2
             assert spy.calls[-1].num_decode_requests == 4
+        if kind == "packed_prefix":
+            assert spy.calls[-1].num_decode_requests == 2
+            assert spy.calls[-1].window_seqlen_q == 2
+            assert spy.calls[-1].packed_verify_partition == 512
         for window, call in zip(windows, spy.calls, strict=True):
             whole_hint = int(counted and (kind == "prefill" or window == 128))
             assert call.nax_split_hint == (whole_hint if forwarded else -1)
@@ -1088,7 +1097,7 @@ class TestSDPAForward:
         if not forwarded:
             nax_ready.assert_not_called()
 
-    def test_mixed_verification_only_splits_expanded_decode_rows(self) -> None:
+    def test_mixed_verification_routes_decode_segments(self) -> None:
         decode = [([[0]], 1, 2), ([[1]], 3)]
         prefill = [([[2]], 4, 0), ([[3]], 2, 0)]
         spy = _PagedRoutingOpsSpy()
@@ -1100,6 +1109,16 @@ class TestSDPAForward:
             kwargs = sdpa_mod._whole_batch_decode_routing_kwargs(ctx, 9, spy)
             assert kwargs["num_decode_requests"] == (2 if merged else 3)
             assert kwargs.get("gqa_length_plan") == (None if merged else (2, 3, 4))
+
+        prepare_grouped(decode, prefill, (8,), packed_verify_partition=0)
+        ctx = get_context()
+        assert ctx is not None and ctx.verify_window_q == 2
+        assert ctx.cu_seqlens == [0, 2, 3, 7, 9]
+        kwargs = sdpa_mod._whole_batch_decode_routing_kwargs(ctx, 9, spy)
+        assert kwargs["num_decode_requests"] == 2
+        assert kwargs["num_decode_tokens"] == 3
+        assert kwargs["packed_verify_partition"] == 0
+        assert "gqa_length_plan" not in kwargs
 
     def test_mixed_batch_routes_slots_and_page_tables_by_layer_group(self) -> None:
         """Full and sliding layers consume their scheduler-group metadata."""

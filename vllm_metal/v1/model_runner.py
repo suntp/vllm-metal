@@ -607,7 +607,9 @@ class MetalModelRunner:
             and (not self.is_hybrid or self.merge_verify_windows)
         )
 
-    def _packed_verify_partition(self, segments: Sequence[PagedDecodeSegment]) -> int:
+    def _packed_verify_partition(
+        self, segments: Sequence[PagedDecodeSegment], *, mixed: bool = False
+    ) -> int:
         """Select the verify kernel once using the scheduled row and KV counts."""
         cache = getattr(self._paged_attention_runtime, "kv_cache", None)
         if (
@@ -633,7 +635,10 @@ class MetalModelRunner:
         ):
             return -1
         # Older unstamped native builds keep their existing layout and signature.
-        select = getattr(get_ops(), "packed_verify_partition", None)
+        ops = get_ops()
+        if mixed and not getattr(ops, "supports_packed_verify_prefix", False):
+            return -1
+        select = getattr(ops, "packed_verify_partition", None)
         if select is None or self.num_attention_heads is None:
             return -1
         widths = [s.num_query_tokens for s in segments]
@@ -1735,8 +1740,9 @@ class MetalModelRunner:
                 else frozenset()
             ),
             packed_verify_partition=(
-                self._packed_verify_partition(decode_segments)
-                if not prefill_info and num_decode_tokens > len(decode_segments)
+                self._packed_verify_partition(decode_segments, mixed=bool(prefill_info))
+                if num_decode_tokens > len(decode_segments)
+                and not (prefill_info and use_mm_forward)
                 else -1
             ),
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
