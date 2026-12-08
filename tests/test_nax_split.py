@@ -318,7 +318,8 @@ def test_grouped_kv_split_counts_ragged_prefill_blocks(
             )
             assert event["kv_partitions"] == partitions
             assert event["q_block_offset"] == int(mixed)
-            assert event["scratch_bytes"] == cu[-1] * geometry[0] * partitions * (
+            prefill_rows = cu[-1] - int(mixed)
+            assert event["scratch_bytes"] == prefill_rows * geometry[0] * partitions * (
                 2 * 256 + 8
             )
             _assert_close(output, reference, mx.bfloat16)
