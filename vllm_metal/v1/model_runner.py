@@ -132,7 +132,7 @@ from vllm_metal.v1.proposer import (
     MetalProposer,
     ProposeContext,
 )
-from vllm_metal.v1.qwen4_replay import forward_qwen4_replay
+from vllm_metal.v1.qwen4_replay import AlignedReplayState, forward_qwen4_replay
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
@@ -1614,6 +1614,7 @@ class MetalModelRunner:
         scheduler_output: SchedulerOutput,
         *,
         replay_segment: PagedDecodeSegment | None = None,
+        aligned_replay: AlignedReplayState | None = None,
         skip_logits: bool = False,
         apply_block_updates: bool = True,
     ) -> _PagedForwardState:
@@ -1788,12 +1789,19 @@ class MetalModelRunner:
                             ctx.ngram_context = self._prepare_ngram_context(
                                 step_req_ids, step_positions, context_len
                             )
-                runtime.populate_step_context(
-                    req_ids=step_req_ids,
-                    ctx=ctx,
-                    state_block_ids=step_state_ids,
-                    step_positions=step_positions,
-                )
+                if aligned_replay is None:
+                    runtime.populate_step_context(
+                        req_ids=step_req_ids,
+                        ctx=ctx,
+                        state_block_ids=step_state_ids,
+                        step_positions=step_positions,
+                    )
+                else:
+                    assert isinstance(runtime, HybridPagedAttentionRuntime)
+                    assert step_state_ids is not None and step_positions is not None
+                    aligned_replay.populate(
+                        runtime, ctx, step_req_ids, step_state_ids, step_positions
+                    )
 
             # ---- forward (lazy graph + async submit) ----
             offset_caches = [OffsetCache(0, index=i) for i in range(self.num_layers)]

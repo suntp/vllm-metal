@@ -40,6 +40,7 @@ from vllm_metal.attention.context import clear_context, get_context
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
+from vllm_metal.attention.state import AlignStateManager
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
 from vllm_metal.v1.draft_model_proposer import DraftModelProposer
@@ -6088,6 +6089,75 @@ class TestRequestAdmission:
         assert state.generated_tokens == 3
         assert state.prompt_len == 4
         assert new_req.prefill_token_ids == [1, 2, 3, 4, 5, 6]
+
+    def test_qwen4_replay_uses_the_scheduled_align_slots(self, monkeypatch) -> None:
+        gdn, ple = Mock(), Mock()
+        gdn.layers_for_group_ordinal.side_effect = lambda group: (
+            (0,) if group == 0 else ()
+        )
+        ple.layers_for_group_ordinal.side_effect = lambda group: (
+            (0,) if group == 1 else ()
+        )
+        manager = AlignStateManager(gdn, 4, auxiliary_caches=(ple,))
+        runtime = Mock(spec=HybridPagedAttentionRuntime)
+        runtime.state_manager = manager
+        runtime.state_checkpoint_stride = manager.checkpoint_stride
+        runtime.populate_step_context.side_effect = manager.populate_step_context
+        runtime.slotless_kv_groups = frozenset()
+        runtime.ngram_context_len = 2
+        runner = make_stub_runner(
+            model_args={"vocab_size": 16},
+            _paged_attention_runtime=runtime,
+            _paged_scheduler_group_indices=(0,),
+            _paged_group_block_sizes=(4,),
+            _paged_state_group_indices=(1, 2),
+            _sampler=Sampler(),
+            _intermediate_forward_supported=False,
+            num_layers=0,
+        )
+        runner.hybrid_runtime_plan = SimpleNamespace(
+            qsa_indexer=object(), family=SimpleNamespace(label="gdn")
+        )
+
+        def forward(input_ids, **kwargs):
+            ctx = get_context()
+            assert ctx.state_group_slot_mappings == ([7], [8])
+            start = input_ids.tolist()[0][0]
+            assert ctx.ngram_context == [[start - 2, start - 1]]
+            return mr.TargetModelForwardOutput(
+                logits=mx.broadcast_to(mx.arange(16), (*input_ids.shape, 16)).astype(
+                    mx.float32
+                )
+            )
+
+        monkeypatch.setattr(runner, "_target_forward", forward)
+        history = list(range(13))
+        request = NewRequestData(
+            req_id="r",
+            prompt_token_ids=history[:7],
+            mm_features=[],
+            sampling_params=SamplingParams(temperature=0),
+            pooling_params=None,
+            # A prefix hit supplied the first state. The scheduler assigned
+            # only the final slot for this chunk, leaving intervening nulls.
+            block_ids=([20, 21, 22, 23], [5, 0, 0, 7], [6, 0, 0, 8]),
+            num_computed_tokens=4,
+            lora_request=None,
+            prefill_token_ids=history,
+        )
+        runner.execute_model(self._scheduler_output(request, 9))
+        assert runner.sample_tokens(None).sampled_token_ids == [[15]]
+        assert runner._request_states["r"].token_ids == [*history, 15]
+        assert [
+            call.args for call in gdn.copy_slots.call_args_list if call.args[2]
+        ] == [
+            ([5], [7], (0,)),
+        ]
+        assert [
+            call.args for call in ple.copy_slots.call_args_list if call.args[2]
+        ] == [
+            ([6], [8], (0,)),
+        ]
 
     def test_sampled_token_does_not_extend_the_scheduler_token_buffer(
         self, monkeypatch
