@@ -313,9 +313,11 @@ VLLM_METAL_NGRAM_INTERLEAVE=1 vllm serve Qwen/Qwen3-4B \
 When the mixed batch would select K=0 and the new prompt and scheduling
 budget are each at least 4,096 tokens, active streams can get up to eight
 decode-only steps to deliver their first eight tokens. Once prefill starts,
-the scheduler packs decode rows with roughly 2,048 tokens of total work per
-step and lets a final chunk absorb up to 64 extra prompt tokens. The original
-token and request ceilings still apply. A lone prompt keeps the normal budget.
+each mixed step schedules up to 1,024 prompt tokens alongside the decode
+rows and lets a final chunk absorb up to 64 extra prompt tokens. With vLLM's
+default prefill cadence, one decode-only step may run between chunks while
+another request can still generate. Decode and prefill both count against
+the configured step budget. A lone prompt keeps the normal budget.
 
 Extra forwards can reduce throughput or delay later requests. Compare time
 to the first eight tokens, the longest gap between streamed tokens and total

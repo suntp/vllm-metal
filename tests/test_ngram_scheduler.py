@@ -79,14 +79,15 @@ def _add(scheduler, name, size, *, max_tokens=32):
     scheduler.add_request(Request(name, [10] * size, params, None))
 
 
-@pytest.mark.parametrize("first_max", [32, 12])
+@pytest.mark.parametrize("first_max", [64, 12])
 def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
     scheduler = _scheduler(tmp_path)
     assert isinstance(scheduler, InterleavedNgramScheduler)
     _add(scheduler, "a", 8192, max_tokens=first_max)
     requests = {}
     pending = deque()
-    chunks = []
+    chunks = {"b": [], "c": []}
+    chunk_steps = {"b": [], "c": []}
     ready_at_admission = []
     # Keep one output outstanding, as on the two-entry async engine queue.
     for step in range(96):
@@ -94,9 +95,11 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
             _add(scheduler, "b", 8192)
             _add(scheduler, "c", 8192)
         requests.update(scheduler.requests)
+        first_is_running = "a" in scheduler.requests
         raw = scheduler.schedule()
         assert scheduler.max_num_scheduled_tokens == 8192
         assert scheduler.max_num_active_reqs == 4
+        assert scheduler.scheduler_config.long_prefill_token_threshold == 0
         if step == 0:
             assert raw.num_scheduled_tokens == {"a": 8192}
         if step == 1:
@@ -111,12 +114,15 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
         if any(rows.get(key, 0) > 1 for key in ("b", "c")):
             # If A has its last sample in flight, the spare decode slot
             # must not start C alongside the last chunk of B.
-            if rows.get("b", 0) > 1:
+            if rows.get("b", 0) > 1 and first_is_running:
                 assert "c" not in rows
-            if first_max == 32:
+            if first_max == 64:
                 assert rows["a"] == 1
                 assert raw.num_spec_tokens_to_schedule == 0
-            chunks.append(raw.total_num_scheduled_tokens)
+            for req_id, sizes in chunks.items():
+                if rows.get(req_id, 0) > 1:
+                    sizes.append(rows[req_id])
+                    chunk_steps[req_id].append(step)
         pending.append(
             (
                 raw,
@@ -134,9 +140,15 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
             while pending:
                 scheduler.update_from_output(*pending.popleft())
             break
-    assert ready_at_admission == [8, 8]
-    assert len(chunks) == 8
-    assert all(2048 <= n <= 2112 for n in chunks)
+    if first_max == 64:
+        assert ready_at_admission == [8, 8]
+        assert chunks == {"b": [1024] * 8, "c": [1024] * 8}
+        for steps in chunk_steps.values():
+            assert steps == list(range(steps[0], steps[0] + 16, 2))
+    else:
+        # The first stream has finished before B finishes its prefill. Stock
+        # scheduling can start C alongside B without delaying any decode.
+        assert ready_at_admission == [8, 0]
     assert [r.num_output_tokens for r in requests.values()] == [first_max, 32, 32]
     assert not scheduler.has_requests()
 
@@ -164,22 +176,63 @@ def test_stalled_output_cannot_hold_admission_indefinitely(tmp_path, monkeypatch
 
     monkeypatch.setattr(AsyncScheduler, "schedule", observe)
     assert [scheduler.schedule() for _ in range(8)] == [(8192, 1)] * 8
-    assert scheduler.schedule() == (2048, 2)
+    assert scheduler.schedule() == (1028, 2)
 
 
 def test_failed_schedule_restores_admission(tmp_path, monkeypatch):
-    scheduler = _scheduler(tmp_path)
+    scheduler = _scheduler(tmp_path, long_prefill_token_threshold_adaptive=True)
     _add(scheduler, "decode", 8192)
     scheduler.schedule()
     _add(scheduler, "next", 8192)
 
     def fail(scheduler, **kwargs):
-        assert scheduler.max_num_active_reqs == 1
+        assert scheduler.max_num_active_reqs == 2
+        assert scheduler.scheduler_config.long_prefill_token_threshold == 1024
+        assert not scheduler.adaptive_long_prefill_threshold
+        raise RuntimeError("schedule failed")
+
+    # Skip the bounded head start so the failing call owns a prefill cap.
+    scheduler._decode_only_steps = 8
+    monkeypatch.setattr(AsyncScheduler, "schedule", fail)
+    with pytest.raises(RuntimeError, match="schedule failed"):
+        scheduler.schedule()
+    assert scheduler.max_num_active_reqs == 4
+    assert scheduler.max_num_scheduled_tokens == 8192
+    assert scheduler.scheduler_config.long_prefill_token_threshold == 0
+    assert scheduler.adaptive_long_prefill_threshold
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_prefill_chunk_stays_bounded_when_decode_has_no_work(tmp_path, adaptive):
+    scheduler = _scheduler(tmp_path, long_prefill_token_threshold_adaptive=adaptive)
+    _add(scheduler, "decode", 8192, max_tokens=1)
+    scheduler.schedule()
+    _add(scheduler, "next", 8192)
+
+    # The first request has its last token in flight. Its decode reservation
+    # cannot grow the next request's prefill chunk.
+    assert scheduler.schedule().num_scheduled_tokens == {"next": 1024}
+
+
+def test_failed_decode_only_step_restores_prefill_capacity(tmp_path, monkeypatch):
+    scheduler = _scheduler(tmp_path)
+    _add(scheduler, "decode", 8192)
+    scheduler.schedule()
+    _add(scheduler, "prefill", 8192)
+    _add(scheduler, "waiting", 8192)
+    scheduler._decode_only_steps = 8
+    assert scheduler.schedule().num_scheduled_tokens["prefill"] == 1024
+    assert scheduler.prefill_capacity_bound
+
+    def fail(scheduler, *, throttle_prefills=False):
+        assert throttle_prefills
+        assert not scheduler.prefill_capacity_bound
         raise RuntimeError("schedule failed")
 
     monkeypatch.setattr(AsyncScheduler, "schedule", fail)
     with pytest.raises(RuntimeError, match="schedule failed"):
         scheduler.schedule()
+    assert scheduler.prefill_capacity_bound
     assert scheduler.max_num_active_reqs == 4
 
 
