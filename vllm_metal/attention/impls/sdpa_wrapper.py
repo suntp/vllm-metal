@@ -80,16 +80,11 @@ class SDPAPagedAttentionWrapper(nn.Module):
             )
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_mk_layer_idx", layer_idx)
-        object.__setattr__(self, "_mk_kv_cache", kv_cache)
-        object.__setattr__(self, "_mk_block_size", block_size)
         object.__setattr__(self, "_mk_attention_contract", contract)
         object.__setattr__(self, "_mk_llama4_scaling", llama4_scaling)
-        object.__setattr__(self, "_mk_looped", looped)
         # For compact caches (hybrid models), cache_idx maps to the
         # per-type cache array.  Defaults to layer_idx for non-hybrid.
-        object.__setattr__(
-            self, "_mk_cache_idx", cache_idx if cache_idx is not None else layer_idx
-        )
+        self.rebind_cache(kv_cache, block_size, cache_idx=cache_idx, looped=looped)
         # Warm the float32 sink cache at patch time (GPT-OSS stores fp16/bf16
         # sinks) so the first forward does not pay the cast in the hot path.
         # The cast is lazy, so evaluate it here to materialize the array now.
@@ -137,6 +132,14 @@ class SDPAPagedAttentionWrapper(nn.Module):
         looped: bool = False,
     ) -> None:
         """Rebind wrapper-owned paged-cache state in one place."""
+        # All target layers share the forward's query layout. Keep the base
+        # layout when even one layer uses a feature the packed shader lacks.
+        if isinstance(kv_cache, MetalPagedKVCache) and (
+            getattr(self._inner, self._mk_attention_contract.sinks_attr, None)
+            is not None
+            or getattr(self._inner, "attn_logit_softcapping", None)
+        ):
+            kv_cache.has_sinks_or_softcap = True
         object.__setattr__(self, "_mk_kv_cache", kv_cache)
         object.__setattr__(self, "_mk_block_size", block_size)
         object.__setattr__(self, "_mk_looped", looped)

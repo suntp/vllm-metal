@@ -293,6 +293,18 @@ NB_MODULE(_paged_ops, m) {
   m.def("min_decode_grid", &min_decode_grid,
         "Decode-grid threshold (threadgroups) below which split-KV decode "
         "engages on this machine.");
+  m.def("packed_verify_partition",
+        [](int heads, int kv_heads, int dim, int page, int physical,
+           const std::vector<int>& widths, const std::vector<int>& lengths,
+           bool scalar_window, bool force) {
+          if (!nax_lib_ready_ || !nax_enabled_ || widths.size() != lengths.size() ||
+              widths.size() > size_t(std::numeric_limits<int>::max()) ||
+              !kernels::packed_verify_kernel_name(dim, page, physical)) return -1;
+          return kernels::choose_verify_partition(heads, kv_heads, dim, page, int(widths.size()),
+              detected_gpu_core_count(), scalar_window, VLLM_METAL_PA_WINDOW_ROWS,
+              kGqaMaxScratchBytes, force,
+              [&](int i) { return std::pair{widths[i], lengths[i]}; });
+        }, "Select scalar (-1), packed direct (0), or packed split-KV (512) from host row lengths.");
   m.def("_gqa_decode_config_for_test", []() {
     nb::dict config;
     nb::list geometries;
@@ -504,7 +516,7 @@ NB_MODULE(_paged_ops, m) {
            int max_decode_context_len, bool gqa_disabled,
            const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
            int nax_split_hint, int nax_prefill_split_hint,
-           int nax_max_prefill_kv) {
+           int nax_max_prefill_kv, int packed_verify_partition) {
           return paged_attention_primitive_fn(
               query, key_cache, value_cache,
               num_kv_heads, scale, softcap,
@@ -515,7 +527,7 @@ NB_MODULE(_paged_ops, m) {
               window_seqlen_q, sinks, mm_prefix_ranges, num_decode_requests,
               num_decode_tokens, max_decode_context_len, gqa_disabled,
               /*force_gqa=*/false, gqa_length_plan, nax_split_hint,
-              nax_prefill_split_hint, nax_max_prefill_kv);
+              nax_prefill_split_hint, nax_max_prefill_kv, packed_verify_partition);
         },
         nb::arg("query"),
         nb::arg("key_cache"), nb::arg("value_cache"),
@@ -542,6 +554,7 @@ NB_MODULE(_paged_ops, m) {
         nb::arg("nax_split_hint") = -1,
         nb::arg("nax_prefill_split_hint") = -1,
         nb::arg("nax_max_prefill_kv") = 0,
+        nb::arg("packed_verify_partition") = -1,
         // Window validation may evaluate metadata with a Python-backed reader.
         nb::call_guard<nb::gil_scoped_release>(),
         "Return a lazy paged attention array (read-only). Cache writes are handled "
@@ -566,6 +579,8 @@ NB_MODULE(_paged_ops, m) {
         "gqa_length_plan is per-request KV lengths for ordinary decode rows, "
         "built once per forward with gqa_decode_length_plan; its immutable "
         "offsets are shared by the nodes. Omit it to retain legacy batch routing. "
+        "packed_verify_partition selects scalar (-1), packed direct (0), or "
+        "packed split-KV (512) for a pure verification batch. The legacy "
         "nax_split_hint (M5 NAX prefill only) selects the split full-tile "
         "pipeline (1) or the original loop (0); -1 uses the batch-average "
         "rule for head_size below 512. nax_prefill_split_hint optionally "
@@ -602,7 +617,9 @@ NB_MODULE(_paged_ops, m) {
       "eval (\"gqa_decode\", \"per_token_ps0\", \"per_token_ps512\", "
       "\"window_ps0\", \"window_ps512\", \"nax_prefill\", "
       "\"tiled_prefill\", \"mixed_prefill_decode\", \"mixed_nax_prefill_decode\", "
-      "\"nax_gqa4_prefill\", \"nax_gqa6_prefill\", \"nax_gqa8_prefill\"). "
+      "\"nax_gqa4_prefill\", \"nax_gqa6_prefill\", \"nax_gqa8_prefill\", "
+      "\"nax_grouped_split_kv\", \"mixed_nax_grouped_split_kv\", "
+      "\"nax_verify_split_kv\", \"nax_verify_direct\"). "
       "Diagnostic surface for routing tests; empty "
       "when diagnostics are disabled, cleared or before the first recorded eval.");
 

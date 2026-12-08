@@ -301,7 +301,11 @@ def run(args) -> bool:
                 "audit_continuations": args.audit_continuations,
                 "environment": {
                     name: os.environ.get(name)
-                    for name in ("MLX_ENABLE_TF32", "VLLM_METAL_SPEC_VERIFY_WINDOW")
+                    for name in (
+                        "MLX_ENABLE_TF32",
+                        "VLLM_METAL_SPEC_VERIFY_WINDOW",
+                        "VLLM_METAL_NAX_VERIFY",
+                    )
                 },
                 "versions": {
                     name: importlib.metadata.version(name)

@@ -4,10 +4,17 @@
 #include "nax_prefill_work.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
+
+#ifndef VLLM_METAL_PA_WINDOW_ROWS
+#define VLLM_METAL_PA_WINDOW_ROWS 2
+#endif
 
 // Host-side descriptions of the shared shaders. Stream ownership, feature
 // eligibility and pipeline-cache keys remain in each framework's launcher.
@@ -171,9 +178,105 @@ inline std::string nax_name(
 inline constexpr int kDecodeGroupsPerCore = 8;
 
 inline bool should_split_decode(
-    int heads, int query_tokens, int partitions, int gpu_cores) {
-  return heads * query_tokens < gpu_cores * kDecodeGroupsPerCore
+    int heads, int64_t query_tokens, int partitions, int gpu_cores) {
+  return int64_t(heads) * query_tokens < int64_t(gpu_cores) * kDecodeGroupsPerCore
       && partitions >= 2;
+}
+
+inline constexpr int kPackedVerifyPartitionSize = 512;
+
+// These are the compiled Metal entry points. Translated pages need the D256
+// addressing contract; the native call also checks the actual cache strides.
+inline const char* packed_verify_kernel_name(int head_size, int page_size, int cache_block_size) {
+  if (head_size == 128 && page_size == 16 && cache_block_size == 16)
+    return "nax_verify_packed_bf16_d128_p16";
+  if (head_size != 256 || (page_size != 16 && page_size != 32)
+      || cache_block_size < page_size || cache_block_size % page_size != 0)
+    return nullptr;
+  return page_size == 16 ? "nax_verify_packed_bf16_d256_p16" : "nax_verify_packed_bf16_d256_p32";
+}
+
+inline int64_t packed_verify_row_tiles(int width, int heads_per_kv) {
+  return (int64_t(width) * heads_per_kv + 15) / 16;
+}
+
+// Count the live scan in 512-token units, rounded to the kernel's KV tile.
+struct VerifyScan {
+  double work = 0;
+  double squared_depth = 0;
+  double longest = 0;
+  double groups = 0;
+
+  void add(double count, int kv) {
+    const double depth = ((int64_t(kv) + 31) / 32) / 16.;
+    work += count * depth;
+    squared_depth += count * depth * depth;
+    longest = std::max(longest, depth);
+    groups += count;
+  }
+};
+
+// -1 uses scalar verification, 0 uses packed direct, and 512 uses packed split-KV.
+template <class RowAt>
+int choose_verify_partition(int heads, int kv_heads, int dim, int page, int requests,
+    int cores, bool scalar_window, int scalar_window_rows, size_t scratch_budget,
+    bool force_packed, RowAt row_at) {
+  constexpr int partition = kPackedVerifyPartitionSize;
+  if (cores <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
+      (dim != 128 && dim != 256) || (page != 16 && page != 32) ||
+      requests <= 0 || scalar_window_rows < 1) return -1;
+  const int ratio = heads / kv_heads;
+  int max_width = 0, max_kv = 0;
+  int64_t query_rows = 0;
+  VerifyScan scalar, packed;
+  const int rows_per_window = scalar_window ? scalar_window_rows : 1;
+  for (int i = 0; i < requests; ++i) {
+    const auto [width, kv] = row_at(i);
+    if (width < 1 || width > 8 || kv < width) return -1;
+    query_rows += width;
+    max_width = std::max(max_width, width);
+    max_kv = std::max(max_kv, kv);
+    packed.add(double(kv_heads) * packed_verify_row_tiles(width, ratio), kv);
+    for (int row = 0; row < width; row += rows_per_window)
+      scalar.add(heads, kv - width + std::min(row + rows_per_window, width));
+  }
+  if (max_width < 2 || query_rows > std::numeric_limits<int>::max()) return -1;
+  const int64_t query_blocks = int64_t(requests) * packed_verify_row_tiles(max_width, ratio);
+  if (query_blocks > std::numeric_limits<int>::max()) return -1;
+
+  const int parts = 1 + (max_kv - 1) / partition;
+  const bool can_split = parts > 1 &&
+      double(query_rows) * heads * parts * (2 * dim + 8) <= double(scratch_budget);
+  if (force_packed && !can_split) return 0;
+
+  const double grid_load = double(kv_heads) * query_blocks / (16. * cores);
+  // A partially occupied final wave can still require a full-length KV scan.
+  const double direct_waves = std::max(1., std::ceil(grid_load) * packed.work /
+                                         (packed.groups * packed.longest));
+  const double load = grid_load / (1 + grid_load);
+  const double log_cores = std::log(cores / 20.);
+  const double core_balance = std::tanh(log_cores);
+  const double mean_depth_ratio = packed.squared_depth / (packed.work * packed.longest);
+  // Six fitted terms compare direct's wave depth against split's parallelism.
+  const double split_gain = -.13100
+      + load * (.12661 * log_cores - 2.18746 * std::log(mean_depth_ratio)
+                - .68305 * core_balance * core_balance)
+      + .38752 * std::log(packed.longest) / (1 + grid_load)
+      + .82273 * (std::log(direct_waves) - std::log1p(grid_load));
+  const bool use_split = can_split && split_gain > 0;
+  const int route = use_split ? partition : 0;
+  if (force_packed) return route;
+
+  const bool scalar_split = should_split_decode(heads, query_rows, parts, cores);
+  const double scalar_span = scalar_split ? std::min(1., scalar.longest) : scalar.longest;
+  const double scalar_depth = std::max(scalar_span, scalar.work / (2. * cores));
+  const double packed_depth = use_split
+      ? std::max(std::min(1., packed.longest), packed.work / (8. * cores))
+      : direct_waves * packed.longest;
+  // Three fitted terms compare the selected packed producer to scalar work.
+  const double packed_gain = -1.24045 - .53057 * std::log(dim / 128.)
+      + .76178 * std::log(scalar_depth / packed_depth);
+  return packed_gain > 0 ? route : -1;
 }
 
 inline size_t paged_threadgroup_bytes(

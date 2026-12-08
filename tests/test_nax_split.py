@@ -7,7 +7,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from tests.gqa_test_utils import _assert_close, _mixed_call, _mixed_inputs, _primitive
+from tests.gqa_test_utils import (
+    _assert_close,
+    _grouped_paged_reference,
+    _mixed_call,
+    _mixed_inputs,
+    _primitive,
+)
 from vllm_metal.attention.nax_split import (
     nax_split_kwargs,
     nax_tile_work_views,
@@ -543,3 +549,47 @@ def test_nax_trace_restart_and_drain(nax_prefill):
         assert_empty(ops._take_nax_prefill_dispatch_trace())
     finally:
         ops._take_nax_prefill_dispatch_trace()
+
+
+@pytest.mark.parametrize(
+    ("geometry", "cache_block", "width"),
+    [((7, 1, 128, 16), None, 3), ((24, 4, 256, 32), 96, 4), ((16, 2, 256, 16), 48, 4)],
+    ids=["d128", "d256-page32", "d256-page16"],
+)
+def test_packed_verify_preserves_causal_rows_across_kv_partition(
+    nax_prefill, geometry, cache_block, width
+):
+    heads, kv_heads, dim, page = geometry
+    inputs = _mixed_inputs(
+        [511], prefill_kv=513, geometry=geometry, cache_block=cache_block
+    )
+    inputs.update(
+        query=mx.random.normal((1 + width, heads, dim)).astype(mx.bfloat16),
+        cu_seqlens_q=mx.array([0, 1, 1 + width]),
+        num_decode_requests=2,
+        num_decode_tokens=1 + width,
+        window_seqlen_q=width,
+    )
+    # The CPU reference indexes the translated table in units of kernel pages.
+    ref_key = inputs["key_cache"].reshape(-1, page, kv_heads, dim)
+    ref_value = inputs["value_cache"].reshape(-1, page, kv_heads, dim)
+    for length, family in ((512, "nax_verify_direct"), (513, "nax_verify_split_kv")):
+        lengths = [511, length]
+        out = _mixed_call(
+            inputs,
+            seq_lens=mx.array(lengths),
+            max_seq_len=length,
+            max_decode_context_len=length,
+            packed_verify_partition=0 if length == 512 else 512,
+        )
+        assert nax_prefill.last_paged_dispatch() == family
+        reference = _grouped_paged_reference(
+            query=inputs["query"],
+            key_cache=ref_key,
+            value_cache=ref_value,
+            query_lens=[1, width],
+            kv_lens=lengths,
+            block_tables=np.array(inputs["block_tables"]),
+            scale=inputs["scale"],
+        )
+        _assert_close(out, reference, mx.bfloat16)

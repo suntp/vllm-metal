@@ -127,6 +127,8 @@ class PagedAttentionContext:
     # the per-token kernel's window mode; prefill batches keep the tiled
     # kernel and stay numerically identical to the non-speculative path.
     verify_window_q: int = 1
+    # The target runner admitted this pure verify step using host-side KV lengths.
+    packed_verify_partition: int = -1
     # Per scheduler KV-cache-group slot mappings and block tables.
     # ``slot_mapping`` / ``block_tables`` above mirror group zero for the
     # legacy single-group path.
@@ -232,6 +234,7 @@ def prepare_grouped(
     merge_verify_windows: bool = False,
     *,
     slotless_groups: frozenset[int] = frozenset(),
+    packed_verify_partition: int = -1,
     tq_prefill_workspace_bytes: int = 0,
     all_rows_consumed: bool = False,
 ) -> None:
@@ -266,10 +269,13 @@ def prepare_grouped(
             the tiled one.
         tq_prefill_workspace_bytes: allowance already reserved by the worker
             before KV allocation. Defaults to zero, disabling materialization.
+        packed_verify_partition: -1 keeps the base layout, zero selects packed
+            direct, and a positive partition size selects packed split-KV.
         all_rows_consumed: the caller reads (prompt logprobs) or routes (LoRA)
             every packed row's output, so row-reducing fast paths must keep
             every row. Defaults to False.
     """
+    merge_verify_windows = merge_verify_windows or packed_verify_partition >= 0
     group_slot_mappings: list[list[int]] = [[] for _ in block_sizes]
     group_block_tables: list[list[list[int]]] = [[] for _ in block_sizes]
     cu_seqlens: list[int] = [0]
@@ -361,6 +367,7 @@ def prepare_grouped(
             # prefill segment keeps the whole batch on a prefill kernel (tiled,
             # or NAX on M5), never the verification-window kernel.
             verify_window_q=1 if prefill_requests else max_decode_window,
+            packed_verify_partition=packed_verify_partition,
             kv_groups=kv_groups,
             tq_prefill_workspace_bytes=tq_prefill_workspace_bytes,
             all_rows_consumed=all_rows_consumed,

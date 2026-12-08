@@ -160,6 +160,7 @@ def nax_policy_binary(tmp_path_factory):
 #include <cassert>
 #include <iomanip>
 #include <iostream>
+#include <vector>
 
 static void check_trace() {
   constexpr int capacity = 8;
@@ -203,6 +204,17 @@ static void check_trace() {
 
 int main(int argc, char** argv) {
   using namespace vllm_metal::kernels;
+  if (argc == 2 && std::string(argv[1]) == "verify") {
+    int heads, kv, dim, cores, window, force, n;
+    size_t scratch;
+    while (std::cin >> heads >> kv >> dim >> cores >> window >> force >> scratch >> n) {
+      std::vector<std::pair<int,int>> rows(n);
+      for (auto& [w,l] : rows) std::cin >> w >> l;
+      std::cout << choose_verify_partition(heads, kv, dim, 16, n, cores, window, 2, scratch,
+          force, [&](int i) { return rows[i]; }) << '\n';
+    }
+    return 0;
+  }
   if (argc > 1 && std::string(argv[1]) == "trace") {
     check_trace();
     return 0;
@@ -526,3 +538,37 @@ def _nax_plan_config(
 )
 def test_nax_plan_selects_supported_width(nax_policy_binary, changes, expected):
     assert _nax_plan_config(nax_policy_binary, **changes) == expected
+
+
+def test_verify_policy_accounts_for_ragged_rows_and_partition_resources(
+    nax_policy_binary,
+):
+    # The first pair has the same maximum width and KV. The sparse batch
+    # wastes a second row tile for requests with a single query position.
+    sparse = "4 512 1 170 1 129 1 129 " + "4 258 1 170 1 129 1 129 " * 3
+    budget = 512 << 20
+    cases = [
+        (f"24 4 256 20 1 0 {budget} 16 " + sparse, -1),
+        (f"24 4 256 20 1 0 {budget} 16 " + "4 512 " * 16, 0),
+        # Four packed groups per request. One more request starts a new wave.
+        (f"16 2 256 20 1 1 {budget} 80 " + "4 7168 " * 80, 0),
+        (f"16 2 256 20 1 1 {budget} 81 " + "4 7168 " * 81, 512),
+        ("16 2 256 20 1 1 1 81 " + "4 7168 " * 81, 0),
+        (f"16 2 256 20 1 1 {budget} 1 1 32768", -1),
+        (f"23 4 256 20 1 1 {budget} 1 4 32768", -1),
+        (f"16 2 256 40 1 0 {budget} 1 2 16386", -1),
+        (f"16 2 256 40 1 0 {budget} 1 4 16388", 512),
+    ]
+    # At twice the core count this shape can finish a direct wave with 160
+    # requests. A 161st request has its own KV scan even in a sparse batch.
+    for requests, expected in [(160, 0), (161, 512)]:
+        rows = " ".join(f"{4 if i % 4 == 0 else 1} 7168" for i in range(requests))
+        cases.append((f"16 2 256 40 1 1 {budget} {requests} " + rows, expected))
+    result = subprocess.run(
+        [nax_policy_binary, "verify"],
+        input="".join(row + "\n" for row, _ in cases),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [str(route) for _, route in cases]

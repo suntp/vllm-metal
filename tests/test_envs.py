@@ -113,6 +113,11 @@ def test_fast_synch_warns_when_mlx_may_have_cached_the_old_value(monkeypatch, ca
             "VLLM_MLX_DEVICE must be one of gpu, cpu, got 'GPU'",
         ),
         (
+            "VLLM_METAL_NAX_VERIFY",
+            "yes",
+            "VLLM_METAL_NAX_VERIFY must be one of auto, 0, 1, got 'yes'",
+        ),
+        (
             "VLLM_METAL_TQ_PREFILL",
             "AUTO",
             "VLLM_METAL_TQ_PREFILL must be one of auto, 0, 1, got 'AUTO'",
@@ -155,6 +160,9 @@ def test_a_bad_value_names_the_variable_and_the_value(
         ("VLLM_METAL_MULTIMODAL_MODE", "text-only", "text-only"),
         ("VLLM_MLX_DEVICE", "cpu", "cpu"),
         ("VLLM_METAL_TQ_PREFILL", "1", "1"),
+        ("VLLM_METAL_NAX_VERIFY", "auto", "auto"),
+        ("VLLM_METAL_NAX_VERIFY", "1", "1"),
+        ("VLLM_METAL_NAX_VERIFY", "0", "0"),
         ("VLLM_METAL_TQ_PREFILL_MAX_MIB", "auto", "auto"),
         ("VLLM_METAL_TQ_PREFILL_MAX_MIB", "0", 0),
         ("VLLM_METAL_TQ_PREFILL_MAX_MIB", "256", 256),
@@ -214,6 +222,7 @@ def test_validate_environment_accepts_the_defaults(
         monkeypatch.delenv(name, raising=False)
 
     envs.validate_environment()
+    assert envs.VLLM_METAL_NAX_VERIFY == "0"
 
 
 def test_validate_environment_reports_every_bad_value_at_once(

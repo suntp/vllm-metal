@@ -113,6 +113,7 @@ class MetalPagedKVCache:
         self.num_blocks = num_blocks
         self.block_size = block_size
         self.dtype = dtype
+        self.has_sinks_or_softcap = False
         self.turboquant = turboquant
         self.k_quant = k_quant
         self.v_quant = v_quant

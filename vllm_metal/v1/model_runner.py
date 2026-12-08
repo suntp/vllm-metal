@@ -11,6 +11,7 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 import mlx.core as mx
 import numpy as np
 import torch
+from vllm import envs as vllm_envs
 from vllm.config import LoRAConfig, VllmConfig
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
@@ -54,6 +56,8 @@ from vllm.v1.worker.gpu.kv_connector import (
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 
 from vllm_metal import envs
+from vllm_metal.attention.block_tables import pick_kernel_block_size
+from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.qsa import QSAMRoPE
 from vllm_metal.attention.context import (
     OffsetCache,
@@ -571,7 +575,8 @@ class MetalModelRunner:
     def merge_verify_windows(self) -> bool:
         """Whether spec-verify windows stay one cu_seqlens segment.
 
-        Non-hybrid models opt into window mode with
+        This is the base layout. Per-step packed admission can also merge
+        an eligible target batch. Non-hybrid models opt into window mode with
         VLLM_METAL_SPEC_VERIFY_WINDOW; unsupported shapes keep the expanded
         per-token layout. Hybrid GDN speculation requires one segment per
         request for state rollback, so an unsupported window layout must
@@ -590,6 +595,58 @@ class MetalModelRunner:
                 "cannot preserve per-request recurrent state."
             )
         return mismatch is None
+
+    def _auto_packed_verify_configured(self) -> bool:
+        spec = self.vllm_config.speculative_config
+        return (
+            envs.VLLM_METAL_NAX_VERIFY != "0"
+            and not vllm_envs.VLLM_BATCH_INVARIANT
+            and spec is not None
+            and not self.is_mla
+            and (not self.is_hybrid or self.merge_verify_windows)
+        )
+
+    def _packed_verify_partition(self, segments: Sequence[PagedDecodeSegment]) -> int:
+        """Select the verify kernel once using the scheduled row and KV counts."""
+        cache = getattr(self._paged_attention_runtime, "kv_cache", None)
+        if (
+            not isinstance(cache, MetalPagedKVCache)
+            or not self._auto_packed_verify_configured()
+            or cache.dtype != mx.bfloat16
+            or cache.turboquant
+            or cache.has_sinks_or_softcap
+        ):
+            return -1
+        if (
+            self.model_config.dtype != torch.bfloat16
+            or self.head_dim_per_layer is not None
+            or self.kv_heads_per_layer is not None
+            or self.sliding_window_per_layer is not None
+            or self.model_args.get("sliding_window")
+        ):
+            return -1
+        if (
+            not self.is_hybrid
+            and "VLLM_METAL_SPEC_VERIFY_WINDOW" in os.environ
+            and not envs.VLLM_METAL_SPEC_VERIFY_WINDOW
+        ):
+            return -1
+        # Older unstamped native builds keep their existing layout and signature.
+        select = getattr(get_ops(), "packed_verify_partition", None)
+        if select is None or self.num_attention_heads is None:
+            return -1
+        widths = [s.num_query_tokens for s in segments]
+        return select(
+            self.num_attention_heads,
+            cache.num_kv_heads,
+            cache.head_dim,
+            pick_kernel_block_size(cache.block_size),
+            cache.block_size,
+            widths,
+            [s.cache_start_pos + s.num_query_tokens for s in segments],
+            self.merge_verify_windows,
+            envs.VLLM_METAL_NAX_VERIFY == "1",
+        )
 
     def _verify_window_mismatch(self) -> str | None:
         """Why spec-verify windows stay expanded, or ``None`` when they merge."""
@@ -1492,6 +1549,16 @@ class MetalModelRunner:
         """Validate and log the startup layout for speculative verification."""
         if self.merge_verify_windows:
             logger.info("Metal: spec-decode verify uses the window layout")
+        elif (
+            self._auto_packed_verify_configured()
+            and "VLLM_METAL_SPEC_VERIFY_WINDOW" not in os.environ
+            and not self.is_mla
+            and not self.is_hybrid
+        ):
+            logger.info(
+                "Metal: spec-decode verify uses expanded rows unless the batch "
+                "qualifies for packed NAX"
+            )
         else:
             logger.info(
                 "Metal: spec-decode verify uses the expanded per-token layout (%s)",
@@ -1640,6 +1707,11 @@ class MetalModelRunner:
                 runtime.slotless_kv_groups
                 if isinstance(runtime, HybridPagedAttentionRuntime)
                 else frozenset()
+            ),
+            packed_verify_partition=(
+                self._packed_verify_partition(decode_segments)
+                if not prefill_info and num_decode_tokens > len(decode_segments)
+                else -1
             ),
             tq_prefill_workspace_bytes=self.tq_prefill_workspace_bytes,
             # LoRA routing covers every packed row, so pruning rows (Gemma 4

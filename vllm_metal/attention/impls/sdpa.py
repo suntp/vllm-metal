@@ -618,6 +618,8 @@ def _whole_batch_decode_routing_kwargs(
         num_decode_tokens=ctx.num_decode_tokens,
         max_decode_context_len=ctx.max_decode_context_len,
     )
+    if ctx.packed_verify_partition >= 0:
+        kwargs["packed_verify_partition"] = ctx.packed_verify_partition
     num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
         not ctx.gqa_disabled
@@ -1092,7 +1094,7 @@ def sdpa_forward(
     else:
         paged_kwargs: dict[str, Any] = dict(mm_kwargs)
         paged_kwargs.update(_whole_batch_decode_routing_kwargs(ctx, q_3d.shape[0], ops))
-        if q_3d.shape[0] > len(ctx.context_lens):
+        if ctx.packed_verify_partition < 0 and q_3d.shape[0] > len(ctx.context_lens):
             # Prefill batch: pick the NAX pipeline from per-sequence lengths
             # the kernel dispatcher could only read back from the GPU.
             # Native alone decides whether to split off ordinary decode rows.

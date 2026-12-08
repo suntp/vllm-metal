@@ -107,7 +107,8 @@ METAL_FUNC void nax_row_reduce(const thread nax_frag8<float>& f,
 // general path, used for the boundary tile and for partial Q blocks.  On the
 // tiles GUARDED=false sees, every guard of the general path is true, so both
 // paths compute identical values.
-template <typename T, int HEAD_SIZE, int BLOCK_SIZE, bool GUARDED, int VALUE_SIZE>
+template <typename T, int HEAD_SIZE, int BLOCK_SIZE, bool GUARDED, int VALUE_SIZE,
+          bool PACKED_VERIFY = false>
 METAL_FUNC void nax_kv_tile(
     const int tile_start,
     const thread metal::array<const device T *, 2> &q_row,
@@ -131,7 +132,8 @@ METAL_FUNC void nax_kv_tile(
     const int sliding_window,
     thread nax_frag8<float> *Otile,
     thread float *max_score,
-    thread float *sum_score) {
+    thread float *sum_score,
+    int2 verify_positions = int2(0)) {
   constexpr int TILE_KV = 32;
   constexpr int TD = HEAD_SIZE / 16;
   constexpr int VD = VALUE_SIZE / 16;
@@ -208,7 +210,7 @@ METAL_FUNC void nax_kv_tile(
   } else {
 #pragma clang loop unroll(full)
     for (short i = 0; i < 2; i++) {
-      const int q_abs = q_abs_sg + fm + i * 8;
+      const int q_abs = PACKED_VERIFY ? verify_positions[i] : q_abs_sg + fm + i * 8;
       const bool row_masked = GUARDED && (fm + i * 8) >= row_lim;
 #pragma clang loop unroll(full)
       for (short j = 0; j < 4; j++) {
@@ -963,3 +965,105 @@ instantiate_paged_attention_nax_grouped_full(bfloat16_t, 16, 6, 6);
 instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 8, 2);
 instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 8, 4);
 instantiate_paged_attention_nax_grouped_full(bfloat16_t, 32, 8, 8);
+
+// One SIMD-group computes 16 (token, Q head) rows
+// for one KV head. Direct output scans the whole sequence; split output
+// writes the partials consumed by paged_attention_v2_reduce.
+constant bool nax_verify_partitioned [[function_constant(45)]];
+template <int D, int page_size>
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void nax_verify_packed_bf16(
+    device float *exp_sums [[buffer(0), function_constant(nax_verify_partitioned)]],
+    device float *max_logits [[buffer(1), function_constant(nax_verify_partitioned)]],
+    device bfloat *partials [[buffer(2)]],
+    device const bfloat *query [[buffer(3)]],
+    device const bfloat *keys [[buffer(4)]],
+    device const bfloat *values [[buffer(5)]],
+    constant int &num_kv_heads [[buffer(8)]],
+    constant float &scale [[buffer(9)]],
+    device const int *block_tables [[buffer(11)]],
+    device const int *lengths [[buffer(12)]],
+    constant int &table_stride [[buffer(13)]],
+    constant int &partition_size [[buffer(14)]],
+    constant int &q_stride [[buffer(15)]],
+    constant int &block_stride [[buffer(16)]],
+    constant int &head_stride [[buffer(17)]],
+    device const int *cu [[buffer(19)]],
+    constant int &num_seqs [[buffer(20)]],
+    constant int &sliding_window [[buffer(21)]],
+    uint3 group_id [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]]) {
+  constexpr int rows_per_tile = 16;
+  const int heads = q_stride / D;
+  const int group_size = heads / num_kv_heads;
+  const int tiles_per_seq = int(grid.y) / num_seqs;
+  const int seq = int(group_id.y) / tiles_per_seq;
+  const int first_row = (int(group_id.y) % tiles_per_seq) * rows_per_tile;
+  const int kv_head = int(group_id.x);
+  const int partition = int(group_id.z);
+  const int q_start = cu[seq], width = cu[seq + 1] - q_start;
+  const int valid_rows = min(rows_per_tile, width * group_size - first_row);
+  if (valid_rows <= 0) return;
+
+  const int seq_len = lengths[seq], prefix = seq_len - width;
+  const short2 coord = nax_coord();
+  metal::array<const device bfloat *, 2> q_row;
+  bool q_ok[2];
+  int2 positions;
+  long stats_index[2];
+  for (short i = 0; i < 2; ++i) {
+    const int local_row = coord.y + i * 8;
+    q_ok[i] = local_row < valid_rows;
+    const int row = first_row + (q_ok[i] ? local_row : 0);
+    const int token = row / group_size;
+    const int head = kv_head * group_size + row % group_size;
+    positions[i] = prefix + token;
+    const long token_head = long(q_start + token) * heads + head;
+    q_row[i] = query + token_head * D + coord.x;
+    stats_index[i] = token_head * grid.z + partition;
+  }
+
+  nax_frag8<float> output[D / 16];
+  for (short d = 0; d < D / 16; ++d) output[d] = nax_frag8<float>(0.0f);
+  float maxima[2] = {NAX_FINITE_MIN, NAX_FINITE_MIN};
+  float sums[2] = {0.0f, 0.0f};
+  const int start = nax_verify_partitioned ? partition * partition_size : 0;
+  const int end = nax_verify_partitioned ? min(start + partition_size, seq_len) : seq_len;
+  const int earliest_position = prefix + first_row / group_size;
+  for (int k = start; k < end; k += 32) {
+    nax_kv_tile<bfloat, D, page_size, true, D, true>(
+        k, q_row, q_ok, keys, values, block_tables, long(seq) * table_stride,
+        block_stride, long(num_kv_heads) * head_stride, kv_head, head_stride,
+        seq_len, coord.y, coord.x, valid_rows, prefix, earliest_position,
+        scale * M_LOG2E_F, 0.0f, sliding_window, output, maxima, sums, positions);
+  }
+
+  for (short i = 0; i < 2; ++i) {
+    if (!q_ok[i]) continue;
+    const long slot = stats_index[i];
+    if (nax_verify_partitioned && coord.x == 0) {
+      max_logits[slot] = maxima[i];
+      exp_sums[slot] = sums[i];
+    }
+    const float inv_sum = 1.0f / (sums[i] + 1e-6f);
+    for (short d = 0; d < D / 16; ++d) {
+      bfloat4 v;
+      for (short j = 0; j < 4; ++j) v[j] = bfloat(output[d][i * 4 + j] * inv_sum);
+      *(device bfloat4 *)(partials + slot * D + d * 16 + coord.x) = v;
+    }
+  }
+}
+
+#define INSTANTIATE_PACKED_VERIFY(dim, page)                                     \
+  template [[host_name("nax_verify_packed_bf16_d" #dim "_p" #page)]]             \
+  [[kernel]] void nax_verify_packed_bf16<dim, page>(                              \
+      device float*, device float*, device bfloat*,                              \
+      device const bfloat*, device const bfloat*, device const bfloat*,          \
+      constant int&, constant float&, device const int*, device const int*,       \
+      constant int&, constant int&, constant int&, constant int&, constant int&, \
+      device const int*, constant int&, constant int&, uint3, uint3);
+
+INSTANTIATE_PACKED_VERIFY(128, 16)
+INSTANTIATE_PACKED_VERIFY(256, 16)
+INSTANTIATE_PACKED_VERIFY(256, 32)
+#undef INSTANTIATE_PACKED_VERIFY

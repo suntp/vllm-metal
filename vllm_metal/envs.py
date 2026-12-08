@@ -16,7 +16,8 @@ environment variable" warnings.
 ``validate_environment`` parses every variable once at startup (from
 ``MetalPlatform.check_and_update_config``) and reports every bad value
 together, so a typo fails the startup rather than the first request that
-reads it.  Boolean switches treat ``"1"`` as on and anything else as off.
+reads it. Boolean switches use ``"1"`` for explicit enablement. Packed
+verification also accepts ``"auto"`` for per-batch selection.
 """
 
 import logging
@@ -29,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 MLX_DEVICES = ("gpu", "cpu")
 MULTIMODAL_MODES = ("auto", "multimodal-native", "text-only")
 MM_PREFIX_PATHS = ("kernel", "recompute")
-TQ_PREFILL_MODES = ("auto", "0", "1")
+AUTO_MODES = ("auto", "0", "1")
 logger = logging.getLogger(__name__)
 
 
@@ -177,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_METAL_TQ_PREFILL: str = "auto"
     VLLM_METAL_TQ_PREFILL_MAX_MIB: int | str = "auto"
     VLLM_METAL_SPEC_VERIFY_WINDOW: bool = False
+    VLLM_METAL_NAX_VERIFY: str = "0"
     VLLM_METAL_SPEC_INGEST_CHUNK: int = 1024
     VLLM_METAL_BUILD_FROM_SOURCE: bool = False
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
@@ -246,22 +248,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_DISABLE_GQA_DECODE": _bool("VLLM_METAL_DISABLE_GQA_DECODE", False),
     # TQ materialized prefill: auto enables only when NAX is available;
     # 1 explicitly opts into tiled prefill on older GPUs, 0 disables it.
-    "VLLM_METAL_TQ_PREFILL": _choice("VLLM_METAL_TQ_PREFILL", "auto", TQ_PREFILL_MODES),
+    "VLLM_METAL_TQ_PREFILL": _choice("VLLM_METAL_TQ_PREFILL", "auto", AUTO_MODES),
     # Temporary-workspace allowance, deducted before KV sizing. Auto takes
     # 2% of the recommended working set (256 MiB to 2 GiB). A numeric value
     # sets an explicit MiB limit; 0 disables. Set before worker startup.
     "VLLM_METAL_TQ_PREFILL_MAX_MIB": _auto_or_nonnegative_int(
         "VLLM_METAL_TQ_PREFILL_MAX_MIB", unit="MiB"
     ),
-    # Spec-decode verification window mode (issue #465). Off by default —
-    # verify windows keep the expanded per-token layout (main behavior)
-    # unless this opt-in is set. Set to "1" to merge K+1 verify windows
-    # into one segment and share each KV block load across the window
+    # Explicitly merge K+1 rows on eligible ordinary targets. Automatic
+    # packed verification can also merge an individual eligible target step.
+    # Scalar window attention shares a KV block load across the verification
     # rows. Profitability is chip- and shape-dependent: measured wins at
     # conc >= 4 with 8k+ context (M2 Ultra / M3 Ultra / M4 Pro, up to
     # +40% e2e at conc 16-32), measured losses single-stream on M4 Pro
     # and at conc 32 on M2 Max. Outputs are bitwise identical either way.
     "VLLM_METAL_SPEC_VERIFY_WINDOW": _bool("VLLM_METAL_SPEC_VERIFY_WINDOW", False),
+    "VLLM_METAL_NAX_VERIFY": _choice("VLLM_METAL_NAX_VERIFY", "0", AUTO_MODES),
     # Max tokens of cold draft KV ingested per forward (issue #482,
     # direction 3). The first propose of a fresh prefix ingests the whole
     # prompt into the draft model's KV in one tiled prefill forward;

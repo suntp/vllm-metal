@@ -4,6 +4,7 @@
 
 #include <unordered_map>
 #include <cstdlib>
+#include <limits>
 
 // ---------------------------------------------------------------------------
 // Library caching
@@ -669,6 +670,7 @@ struct PagedAttentionMetadata {
   int nax_split_hint;
   int nax_prefill_split_hint;
   int nax_max_prefill_kv;
+  int packed_verify_partition;
 };
 
 static bool gqa_decode_metadata_eligible(
@@ -1145,97 +1147,131 @@ static void dispatch_paged_attention_gqa_decode(
   return;
 }
 
+// The two variants use the same packed MMA. Only the split variant needs
+// intermediate statistics and a second dispatch.
+struct PackedVerifyPlan {
+  const char* kernel_name;
+  int64_t query_blocks;
+  int partitions;
+  MTL::ComputePipelineState* reducer;  // null for direct output
+};
+
+static std::optional<PackedVerifyPlan> packed_verify_plan(
+    const PagedAttentionArrays& arrays, const PagedAttentionMetadata& m,
+    const PagedAttentionPlan& plan, const PagedAttentionEncoding& encoding) {
+  if (!plan.window_batch || m.packed_verify_partition < 0) return std::nullopt;
+  if (!m.nax_ready || !m.nax_enabled || m.use_turboquant || m.use_mm_prefix ||
+      m.use_sinks || m.softcap != 0 || m.sliding_window >= 0 || m.query_dtype != bfloat16 ||
+      m.key_dtype != bfloat16 || m.value_dtype != bfloat16 || m.window_seqlen_q > 8 ||
+      m.num_heads <= 0 || m.num_kv_heads <= 0 || m.num_heads % m.num_kv_heads != 0 ||
+      !arrays.query.flags().row_contiguous ||
+      arrays.key_cache.ndim() != 4 || arrays.key_cache.shape() != arrays.value_cache.shape() ||
+      arrays.key_cache.strides() != arrays.value_cache.strides() ||
+      arrays.key_cache.shape(2) != m.num_kv_heads ||
+      arrays.key_cache.shape(3) != m.head_size) return std::nullopt;
+  const int cache_block_size = arrays.key_cache.shape(1);
+  const char* kernel_name = kernels::packed_verify_kernel_name(
+      m.head_size, m.block_size, cache_block_size);
+  if (!kernel_name) return std::nullopt;
+  const auto& strides = arrays.key_cache.strides();
+  if (strides[3] != 1 || (strides[2] != m.head_size && strides[2] != 2 * m.head_size) ||
+      strides[1] != m.num_kv_heads * strides[2] ||
+      strides[0] < m.block_size * strides[1] || strides[0] % 4 != 0) return std::nullopt;
+  // Translated block IDs address subpages with one fixed stride across physical blocks.
+  if (cache_block_size != m.block_size && strides[0] != cache_block_size * strides[1])
+    return std::nullopt;
+
+  const int group = m.num_heads / m.num_kv_heads;
+  const int64_t tiles = kernels::packed_verify_row_tiles(m.window_seqlen_q, group);
+  const int64_t query_blocks = int64_t(plan.num_seqs) * tiles;
+  if (query_blocks > std::numeric_limits<int>::max()) return std::nullopt;
+  const int partitions = 1 + (m.max_seq_len - 1) / kernels::kPackedVerifyPartitionSize;
+  if (m.packed_verify_partition == 0)
+    return PackedVerifyPlan{kernel_name, query_blocks, 1, nullptr};
+  if (partitions < 2 || !gqa_scratch_fits(plan.total_q_tokens, m.num_heads, partitions,
+                                          m.head_size, m.item_size)) return std::nullopt;
+
+  auto* reducer = paged_attention_v2_reduce_kernel(
+      *encoding.device, encoding.dt, m.head_size, kernels::kPackedVerifyPartitionSize, false, false);
+  if (!paged_reduce_memory_fits(kernels::paged_reduce_threadgroup_bytes(partitions),
+                                reducer->staticThreadgroupMemoryLength(),
+                                encoding.device->mtl_device()->maxThreadgroupMemoryLength()))
+    return std::nullopt;
+  return PackedVerifyPlan{kernel_name, query_blocks, partitions, reducer};
+}
+
 static void dispatch_paged_attention_per_token(
     const PagedAttentionArrays& arrays, const PagedAttentionMetadata& metadata,
     const PagedAttentionPlan& plan, const PagedAttentionEncoding& encoding) {
   auto& enc = *encoding.encoder;
-  const auto kernel_plan = make_paged_attention_kernel_plan(
-      encoding.dt, encoding.k_cache_dt, encoding.v_cache_dt,
-      metadata.head_size, metadata.block_size, plan.partition,
-      arrays.sinks != nullptr, metadata.use_turboquant,
-      metadata.k_bits, metadata.v_bits, plan.window_q);
-  auto* kernel = encoding.device->get_kernel(
-      kernel_plan.kernel_name, encoding.library, kernel_plan.hash_name,
-      {{&kernel_plan.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)},
-       {&kernel_plan.use_sinks,        MTL::DataType::DataTypeBool, NS::UInteger(40)},
-       {&kernel_plan.use_tq,           MTL::DataType::DataTypeBool, NS::UInteger(50)},
-       {&kernel_plan.k_bits,           MTL::DataType::DataTypeInt,  NS::UInteger(60)},
-       {&kernel_plan.v_bits,           MTL::DataType::DataTypeInt,  NS::UInteger(70)},
-       {&kernel_plan.window_q,         MTL::DataType::DataTypeInt,  NS::UInteger(110)}});
-
-  const size_t shmem = kernels::paged_threadgroup_bytes(
-      metadata.head_size, metadata.block_size, static_cast<int>(arrays.query.itemsize()),
-      plan.window_batch, kWindowRows);
-  const int grid_z = plan.partition ? plan.max_num_partitions : 1;
-  constexpr int num_threads = 256;
-
-  auto bind_turboquant = [&]() {
+  const auto packed = packed_verify_plan(arrays, metadata, plan, encoding);
+  const bool partition = packed ? packed->reducer != nullptr : plan.partition;
+  const int grid_z = packed ? packed->partitions : (partition ? plan.max_num_partitions : 1);
+  const int partition_size = packed ? kernels::kPackedVerifyPartitionSize : kPartitionSize;
+  const auto grid = packed
+      ? MTL::Size::Make(metadata.num_kv_heads, packed->query_blocks, grid_z)
+      : MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z);
+  const auto threads = MTL::Size::Make(packed ? 32 : 256, 1, 1);
+  if (packed) {
+    const std::string name = packed->kernel_name;
+    auto* lib = encoding.device->get_library("paged_attention_nax_kern");
+    enc.set_compute_pipeline_state(encoding.device->get_kernel(
+        name, lib, name + (partition ? "_split" : "_direct"),
+        {{&partition, MTL::DataType::DataTypeBool, NS::UInteger(45)}}));
+    enc.set_bytes(partition_size, 14);
+    record_paged_dispatch(partition ? PagedDispatch::NaxVerifySplitKv : PagedDispatch::NaxVerifyDirect);
+  } else {
+    const auto scalar = make_paged_attention_kernel_plan(
+        encoding.dt, encoding.k_cache_dt, encoding.v_cache_dt,
+        metadata.head_size, metadata.block_size, partition,
+        arrays.sinks != nullptr, metadata.use_turboquant, metadata.k_bits, metadata.v_bits, plan.window_q);
+    enc.set_compute_pipeline_state(encoding.device->get_kernel(
+        scalar.kernel_name, encoding.library, scalar.hash_name,
+        {{&scalar.use_partitioning, MTL::DataType::DataTypeBool, NS::UInteger(10)},
+         {&scalar.use_sinks,        MTL::DataType::DataTypeBool, NS::UInteger(40)},
+         {&scalar.use_tq,           MTL::DataType::DataTypeBool, NS::UInteger(50)},
+         {&scalar.k_bits,           MTL::DataType::DataTypeInt,  NS::UInteger(60)},
+         {&scalar.v_bits,           MTL::DataType::DataTypeInt,  NS::UInteger(70)},
+         {&scalar.window_q,         MTL::DataType::DataTypeInt,  NS::UInteger(110)}}));
+    enc.set_threadgroup_memory_length(kernels::paged_threadgroup_bytes(
+        metadata.head_size, metadata.block_size, static_cast<int>(arrays.query.itemsize()),
+        plan.window_batch, kWindowRows), 0);
     if (metadata.use_turboquant) bind_turboquant_buffers(enc, arrays);
-  };
+    if (arrays.sinks) enc.set_input_array(*arrays.sinks, 18);
+    record_paged_dispatch(plan.window_batch
+        ? (partition ? PagedDispatch::WindowSplitKv : PagedDispatch::Window)
+        : (partition ? PagedDispatch::SplitKv : PagedDispatch::PerToken));
+  }
 
-  // Sink logits (slot 18); bound only when the kernel was specialized with
-  // use_sinks, since the argument is declared under that function constant.
-  auto bind_sinks = [&]() {
-    if (!kernel_plan.use_sinks) return;
-    enc.set_input_array(*arrays.sinks, 18);
-  };
-
-  if (!plan.partition) {
-    // Single-pass path (grid.z = 1): the original decode/per-token kernel.
-    record_paged_dispatch(
-        plan.window_batch ? PagedDispatch::Window : PagedDispatch::PerToken);
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_threadgroup_memory_length(shmem, 0);
+  auto bind_output_and_inputs = [&](array& destination) {
     bind_paged_attn_buffers(
-        enc, arrays.out, arrays.query, arrays.key_cache, arrays.value_cache,
+        enc, destination, arrays.query, arrays.key_cache, arrays.value_cache,
         metadata.num_kv_heads, metadata.softcap, arrays.block_tables,
-        arrays.seq_lens, arrays.cu_seqlens_q,
-        metadata.block_size, metadata.sliding_window);
+        arrays.seq_lens, arrays.cu_seqlens_q, metadata.block_size, metadata.sliding_window);
     enc.set_bytes(metadata.scale, 9);
-    bind_turboquant();
-    bind_sinks();
-    enc.dispatch_threadgroups(
-        MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z),
-        MTL::Size::Make(num_threads, 1, 1));
+  };
+  if (!partition) {
+    bind_output_and_inputs(arrays.out);
+    enc.dispatch_threadgroups(grid, threads);
     return;
   }
 
-  // ----- Split-KV path: paged_attention(_ps512) -> paged_attention_v2_reduce.
-  record_paged_dispatch(
-      plan.window_batch ? PagedDispatch::WindowSplitKv : PagedDispatch::SplitKv);
-  Shape stats_shape{plan.total_q_tokens, metadata.num_heads, plan.max_num_partitions};
+  Shape stats_shape{plan.total_q_tokens, metadata.num_heads, grid_z};
   Shape output_shape = stats_shape;
   output_shape.push_back(metadata.head_size);
   array tmp_out = make_paged_attention_temp(enc, output_shape, arrays.query.dtype());
   array exp_sums = make_paged_attention_temp(enc, stats_shape, float32);
   array max_logits = make_paged_attention_temp(enc, stats_shape, float32);
-
-  // Pass 1: partitioned kernel writes partials.  Out slot (2) = tmp_out scratch.
-  enc.set_compute_pipeline_state(kernel);
-  enc.set_threadgroup_memory_length(shmem, 0);
-  bind_paged_attn_buffers(
-      enc, tmp_out, arrays.query, arrays.key_cache, arrays.value_cache,
-      metadata.num_kv_heads, metadata.softcap, arrays.block_tables,
-      arrays.seq_lens, arrays.cu_seqlens_q,
-      metadata.block_size, metadata.sliding_window);
-  enc.set_bytes(metadata.scale, 9);
+  bind_output_and_inputs(tmp_out);
   enc.set_output_array(exp_sums, 0);
   enc.set_output_array(max_logits, 1);
-  bind_turboquant();
-  // The partitioned kernel does not fold the sink itself (the reduce does, so
-  // it is counted once rather than once per partition), but slot 18 is still a
-  // declared argument under function constant 40, so it must be bound here.
-  bind_sinks();
-  enc.dispatch_threadgroups(
-      MTL::Size::Make(metadata.num_heads, plan.grid_y, grid_z),
-      MTL::Size::Make(num_threads, 1, 1));
-
-  // Pass 2: reduce per-partition partials -> out (log-sum-exp combine).
+  enc.dispatch_threadgroups(grid, threads);
   dispatch_paged_attention_v2_reduce(
       *encoding.device, enc, arrays.out, exp_sums, max_logits, tmp_out,
       arrays.seq_lens, arrays.cu_seqlens_q, plan.num_seqs, plan.total_q_tokens,
-      metadata.num_heads, metadata.head_size, plan.max_num_partitions, encoding.dt,
-      kernel_plan.use_sinks, arrays.sinks, kernel_plan.use_tq);
+      metadata.num_heads, metadata.head_size, grid_z, encoding.dt,
+      arrays.sinks != nullptr, arrays.sinks, metadata.use_turboquant, partition_size,
+      packed ? packed->reducer : nullptr);
 }
 
 static void dispatch_paged_attention_mixed(
@@ -1387,7 +1423,7 @@ static void dispatch_paged_attention_v2_online(
     bool force_gqa = false,
     const GqaDecodeLengthPlan& gqa_length_plan = {},
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-    int nax_max_prefill_kv = 0) {
+    int nax_max_prefill_kv = 0, int packed_verify_partition = -1) {
   int head_size = static_cast<int>(query.shape(2));
   PagedAttentionMetadata metadata{
       gqa_length_plan, query.dtype(), key_cache.dtype(), value_cache.dtype()};
@@ -1419,6 +1455,7 @@ static void dispatch_paged_attention_v2_online(
   metadata.nax_split_hint = nax_split_hint;
   metadata.nax_prefill_split_hint = nax_prefill_split_hint;
   metadata.nax_max_prefill_kv = nax_max_prefill_kv;
+  metadata.packed_verify_partition = packed_verify_partition;
   const PagedAttentionArrays arrays{
       out, query, key_cache, value_cache, block_tables, seq_lens, cu_seqlens_q,
       key_scale_cache, value_scale_cache, key_zero_cache, v_centroids,
@@ -1545,7 +1582,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
       bool gqa_disabled = false, bool force_gqa = false,
       const GqaDecodeLengthPlan& gqa_length_plan = {},
       int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-      int nax_max_prefill_kv = 0)
+      int nax_max_prefill_kv = 0, int packed_verify_partition = -1)
       : UnaryPrimitive(stream),
         num_kv_heads_(num_kv_heads), scale_(scale), softcap_(softcap),
         block_size_(block_size), max_seq_len_(max_seq_len),
@@ -1559,7 +1596,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         gqa_disabled_(gqa_disabled), force_gqa_(force_gqa),
         gqa_length_plan_(gqa_length_plan), nax_split_hint_(nax_split_hint),
         nax_prefill_split_hint_(nax_prefill_split_hint),
-        nax_max_prefill_kv_(nax_max_prefill_kv) {}
+        nax_max_prefill_kv_(nax_max_prefill_kv),
+        packed_verify_partition_(packed_verify_partition) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error(
@@ -1593,7 +1631,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         ks, vs, kz, vc, use_turboquant_, k_bits_, v_bits_, sk, mp,
         num_decode_requests_, num_decode_tokens_, max_decode_context_len_,
         0, gqa_disabled_, force_gqa_, gqa_length_plan_,
-        nax_split_hint_, nax_prefill_split_hint_, nax_max_prefill_kv_);
+        nax_split_hint_, nax_prefill_split_hint_, nax_max_prefill_kv_, packed_verify_partition_);
   }
 
   const char* name() const override { return "PagedAttention"; }
@@ -1619,7 +1657,8 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
         && rhs->gqa_length_plan_ == gqa_length_plan_
         && rhs->nax_split_hint_ == nax_split_hint_
         && rhs->nax_prefill_split_hint_ == nax_prefill_split_hint_
-        && rhs->nax_max_prefill_kv_ == nax_max_prefill_kv_;
+        && rhs->nax_max_prefill_kv_ == nax_max_prefill_kv_
+        && rhs->packed_verify_partition_ == packed_verify_partition_;
   }
 
  private:
@@ -1644,6 +1683,7 @@ class PagedAttentionPrimitive : public UnaryPrimitive {
   int nax_split_hint_;
   int nax_prefill_split_hint_;
   int nax_max_prefill_kv_;
+  int packed_verify_partition_;
 };
 
 array paged_attention_primitive_fn(
@@ -1666,7 +1706,8 @@ array paged_attention_primitive_fn(
     int max_decode_context_len, bool gqa_disabled,
     bool force_gqa,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan,
-    int nax_split_hint, int nax_prefill_split_hint, int nax_max_prefill_kv) {
+    int nax_split_hint, int nax_prefill_split_hint, int nax_max_prefill_kv,
+    int packed_verify_partition) {
   if (nax_split_hint < -1 || nax_split_hint > 1)
     throw std::invalid_argument("nax_split_hint must be -1, 0 or 1");
   if (nax_prefill_split_hint < -1 || nax_prefill_split_hint > 1)
@@ -1833,6 +1874,9 @@ array paged_attention_primitive_fn(
         "Byte KV caches require TurboQuant");
   }
   int k_bits = use_turboquant ? get_bits(quant_type) : 8;
+  if (packed_verify_partition != -1 && packed_verify_partition != 0 &&
+      packed_verify_partition != kernels::kPackedVerifyPartitionSize)
+    throw std::invalid_argument("invalid packed verification partition");
   auto prim = std::make_shared<PagedAttentionPrimitive>(
       default_stream(Device::gpu),
       num_kv_heads, scale, softcap,
@@ -1840,7 +1884,7 @@ array paged_attention_primitive_fn(
       use_turboquant, k_bits, v_bits, window_seqlen_q, sinks != nullptr,
       mm_prefix_ranges != nullptr, num_decode_requests, num_decode_tokens,
       max_decode_context_len, gqa_disabled, force_gqa, lengths,
-      nax_split_hint, nax_prefill_split_hint, nax_max_prefill_kv);
+      nax_split_hint, nax_prefill_split_hint, nax_max_prefill_kv, packed_verify_partition);
   std::vector<array> inputs = {query, key_cache, value_cache,
                                block_tables, seq_lens, cu_seqlens_q};
   if (use_turboquant) {

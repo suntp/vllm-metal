@@ -3062,6 +3062,47 @@ class TestMergeVerifyWindows:
     def test_false_by_default_without_opt_in(self) -> None:
         assert make_stub_runner().merge_verify_windows is False
 
+    def test_automatic_verify_passes_actual_widths_and_lengths(self, monkeypatch):
+        cache = Mock(spec=mr.MetalPagedKVCache)
+        cache.num_kv_heads, cache.head_dim, cache.block_size = 8, 128, 16
+        cache.dtype = mx.bfloat16
+        cache.turboquant = cache.has_sinks_or_softcap = False
+        runner = make_stub_runner(
+            kv_cache_dtype=mx.bfloat16,
+            num_attention_heads=32,
+            _paged_attention_runtime=SimpleNamespace(kv_cache=cache),
+        )
+        runner.vllm_config.speculative_config = SimpleNamespace(
+            method="ngram",
+            num_speculative_tokens=5,
+        )
+        runner.model_config.dtype = torch.bfloat16
+        selector = Mock(return_value=512)
+        monkeypatch.setattr(
+            mr, "get_ops", lambda: SimpleNamespace(packed_verify_partition=selector)
+        )
+        monkeypatch.setenv("VLLM_METAL_NAX_VERIFY", "auto")
+        monkeypatch.setitem(vars(mr.vllm_envs), "VLLM_BATCH_INVARIANT", False)
+        monkeypatch.delenv("VLLM_METAL_SPEC_VERIFY_WINDOW", raising=False)
+        long = SimpleNamespace(cache_start_pos=8192, num_query_tokens=6)
+        short = SimpleNamespace(cache_start_pos=1023, num_query_tokens=1)
+        assert runner._packed_verify_partition([long, short]) == 512
+        selector.assert_called_once_with(
+            32, 8, 128, 16, 16, [6, 1], [8198, 1024], False, False
+        )
+        runner.vllm_config.speculative_config.method = "mtp"
+        selector.return_value = 0
+        assert runner._packed_verify_partition([long]) == 0
+        with monkeypatch.context() as patch:
+            patch.setenv("VLLM_METAL_NAX_VERIFY", "1")
+            patch.setitem(vars(mr.vllm_envs), "VLLM_BATCH_INVARIANT", True)
+            assert runner._packed_verify_partition([long]) == -1
+        cache.has_sinks_or_softcap = True
+        assert runner._packed_verify_partition([long]) == -1
+        cache.has_sinks_or_softcap = False
+        monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "0")
+        assert runner._packed_verify_partition([long]) == -1
+
     def test_true_for_plain_attention_when_opted_in(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
         assert make_stub_runner().merge_verify_windows is True

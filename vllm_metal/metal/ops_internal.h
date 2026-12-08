@@ -35,7 +35,7 @@ enum class PagedDispatch {
   None, GqaDecode, PerToken, SplitKv, Window, WindowSplitKv, NaxPrefill,
   TiledPrefill, MixedPrefillDecode, MixedNaxPrefillDecode,
   NaxGqa6Prefill, NaxGqa8Prefill, NaxGqa4Prefill, NaxGroupedSplitKv,
-  MixedNaxGroupedSplitKv, Count
+  MixedNaxGroupedSplitKv, NaxVerifySplitKv, NaxVerifyDirect, Count
 };
 
 inline const char* paged_dispatch_name(PagedDispatch family) {
@@ -43,7 +43,8 @@ inline const char* paged_dispatch_name(PagedDispatch family) {
       "", "gqa_decode", "per_token_ps0", "per_token_ps512", "window_ps0",
       "window_ps512", "nax_prefill", "tiled_prefill", "mixed_prefill_decode",
       "mixed_nax_prefill_decode", "nax_gqa6_prefill", "nax_gqa8_prefill",
-      "nax_gqa4_prefill", "nax_grouped_split_kv", "mixed_nax_grouped_split_kv"};
+      "nax_gqa4_prefill", "nax_grouped_split_kv", "mixed_nax_grouped_split_kv",
+      "nax_verify_split_kv", "nax_verify_direct"};
   static_assert(std::size(names) == static_cast<size_t>(PagedDispatch::Count),
                 "PagedDispatch and its diagnostic names must stay in sync");
   return names[static_cast<size_t>(family)];
@@ -168,7 +169,7 @@ array paged_attention_primitive_fn(
     bool force_gqa = false,
     const std::optional<GqaDecodeLengthPlan>& gqa_length_plan = std::nullopt,
     int nax_split_hint = -1, int nax_prefill_split_hint = -1,
-    int nax_max_prefill_kv = 0);
+    int nax_max_prefill_kv = 0, int packed_verify_partition = -1);
 std::tuple<array, array, array, array, array> tq_encode_primitive_fn(
     const array& key, const array& value,
     const array& key_cache, const array& value_cache,
