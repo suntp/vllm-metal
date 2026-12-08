@@ -95,7 +95,11 @@ def control(monkeypatch):
         assert group is control_group.cpu_group
         if isinstance(value, dict):
             assert value == peers[1]
-        output[:] = deepcopy(peers) if isinstance(value, dict) else [b"ab", b"cd"]
+            output[:] = deepcopy(peers)
+        elif isinstance(value, bytes):
+            output[:] = [b"ab", b"cd"]
+        else:
+            output[:] = [None, value]
 
     control_group = group
     monkeypatch.setattr(tp_mod.secrets, "randbits", lambda n: 29)
@@ -105,6 +109,7 @@ def control(monkeypatch):
     monkeypatch.setattr(tp_mod.dist, "get_world_size", lambda g=None: 2)
     monkeypatch.setattr(tp_mod.dist, "get_process_group_ranks", lambda g: [0, 1])
     monkeypatch.setattr(tp_mod.dist, "all_gather_object", Mock(side_effect=gather))
+    monkeypatch.setattr(tp_mod, "reserve_jaccl_devices", Mock())
     monkeypatch.setenv("VLLM_HOST_IP", "10.0.0.2")
     monkeypatch.delenv("VLLM_METAL_RING_BASE_PORT", raising=False)
     return SimpleNamespace(config=config, group=group, peers=peers)
@@ -197,6 +202,7 @@ def test_tp_binds_control_and_data_plane_member_order(control, mlx):
     assert (bound.rank, bound.size, bound.ranks) == (1, 2, (0, 1))
     assert bound.group is mlx.distributed.all_gather.call_args.kwargs["group"]
     assert mlx.distributed.all_gather.call_args.args == ([1, 29],)
+    tp_mod.reserve_jaccl_devices.assert_not_called()
     mlx.eval.assert_called_once()
     with pytest.raises(RuntimeError, match="restart worker"):
         _init(control)
@@ -359,7 +365,38 @@ def test_jaccl_preserves_device_lists_through_native_json(control, mlx, first, s
 
     mlx.distributed.init.side_effect = initialize
     assert _init(control, backend=backend, jaccl_devices=devices).rank == 1
+    tp_mod.reserve_jaccl_devices.assert_called_once_with(
+        [second] if isinstance(second, str) else second
+    )
     mlx.distributed.init.assert_called_once()
+
+
+def test_jaccl_peer_restart_failure_stops_before_native_init(control, mlx):
+    gather = tp_mod.dist.all_gather_object.side_effect
+
+    def peer_rejected(output, value, *, group):
+        gather(output, value, group=group)
+        if value is None:
+            output[0] = "RDMA interface rdma_en5 still has user queue pairs 0x77"
+
+    tp_mod.dist.all_gather_object.side_effect = peer_rejected
+    with pytest.raises(RuntimeError, match=r"rank 0 \(10\.0\.0\.9\).*rdma_en5.*0x77"):
+        _init(control, backend="jaccl", jaccl_devices=_jaccl_topology(control))
+
+    tp_mod.reserve_jaccl_devices.assert_called_once_with(["rdma_en7"])
+    mlx.distributed.init.assert_not_called()
+    assert not tp_mod._bootstrap_attempted
+
+
+def test_jaccl_reports_local_restart_failure_through_gloo(control, mlx):
+    tp_mod.reserve_jaccl_devices.side_effect = RuntimeError("TP worker PID 99")
+    with pytest.raises(RuntimeError, match=r"rank 1 \(10\.0\.0\.2\).*PID 99"):
+        _init(control, backend="jaccl", jaccl_devices=_jaccl_topology(control))
+
+    assert tp_mod.dist.all_gather_object.call_args.args[1] == (
+        "RuntimeError: TP worker PID 99"
+    )
+    mlx.distributed.init.assert_not_called()
 
 
 @pytest.mark.parametrize(
