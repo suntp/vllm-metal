@@ -1300,7 +1300,7 @@ static bool dispatch_grouped_nax_split_kv(
 
   int cap = kernels::kNaxMaxKvSplits;
   while (cap > 1 && !gqa_scratch_fits(
-      m.query_tokens, m.num_heads, cap, m.head_size, m.item_size, nullptr, kScratchLimit))
+      prefill_rows, m.num_heads, cap, m.head_size, m.item_size, nullptr, kScratchLimit))
     --cap;
   if (cap == 1) return false;
 
@@ -1348,9 +1348,11 @@ static bool dispatch_grouped_nax_split_kv(
   const auto decode = mixed ? std::optional{plan_mixed_decode_prefix(arrays, m)}
                             : std::nullopt;
   auto& enc = kv_cache_command_encoder(arrays.s);
-  const Shape stats_shape{m.query_tokens, m.num_heads, partitions};
+  // The grouped producer only writes prefill rows. Match the budget and
+  // the scratch layout to that suffix, independent of the decode prefix.
+  const Shape stats_shape{prefill_rows, m.num_heads, partitions};
   array partials = make_paged_attention_temp(
-      enc, {m.query_tokens, m.num_heads, partitions, m.head_size}, m.query_dtype);
+      enc, {prefill_rows, m.num_heads, partitions, m.head_size}, m.query_dtype);
   array exp_sums = make_paged_attention_temp(enc, stats_shape, float32);
   array max_logits = make_paged_attention_temp(enc, stats_shape, float32);
 
@@ -1363,6 +1365,7 @@ static bool dispatch_grouped_nax_split_kv(
   enc.set_output_array(max_logits, 1);
   enc.set_bytes(m.scale, 9);
   enc.set_bytes(tiles_per_partition, 22);
+  enc.set_bytes(row_offset, 23);
   enc.set_bytes(q_block_offset, 30);
   enc.dispatch_threadgroups(
       MTL::Size::Make(m.num_heads / cfg.HEADS_PER_TG, producer.plan.q_blocks, partitions),

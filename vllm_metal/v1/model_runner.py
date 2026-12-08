@@ -132,6 +132,7 @@ from vllm_metal.v1.proposer import (
     MetalProposer,
     ProposeContext,
 )
+from vllm_metal.v1.qwen4_replay import forward_qwen4_replay
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
@@ -1592,16 +1593,41 @@ class MetalModelRunner:
         decode_reqs: list[tuple[str, RequestState]],
         scheduler_output: SchedulerOutput,
     ) -> None:
-        """Build graph and submit forward pass to GPU (async).
-
-        Stashes all state needed by ``sample_tokens`` in
-        ``_execute_model_state`` (mirrors upstream's pattern).
-        """
-        decode_segments = self._spec_decode_controller.build_decode_segments(
-            decode_reqs,
-            self._spec_decode_controller.active_spec_decode_tokens(scheduler_output),
-            self._paged_request_seq_lens,
+        """Submit the scheduled forward work and stash its sampling state."""
+        plan = self.hybrid_runtime_plan if prefill_reqs else None
+        if plan is not None and plan.qsa_indexer is not None and self._drafter is None:
+            replay = forward_qwen4_replay(
+                self, batch, prefill_reqs, decode_reqs, scheduler_output
+            )
+            if replay is not None:
+                self._execute_model_state = replay
+                return
+        self._execute_model_state = self._forward_paged(
+            batch, prefill_reqs, decode_reqs, scheduler_output
         )
+
+    def _forward_paged(
+        self,
+        batch: _ExecutionBatch,
+        prefill_reqs: list[PrefillRequest],
+        decode_reqs: list[tuple[str, RequestState]],
+        scheduler_output: SchedulerOutput,
+        *,
+        replay_segment: PagedDecodeSegment | None = None,
+        skip_logits: bool = False,
+        apply_block_updates: bool = True,
+    ) -> _PagedForwardState:
+        """Run one packed forward without sampling or advancing history."""
+        if replay_segment is not None:
+            decode_segments = (replay_segment,)
+        else:
+            decode_segments = self._spec_decode_controller.build_decode_segments(
+                decode_reqs,
+                self._spec_decode_controller.active_spec_decode_tokens(
+                    scheduler_output
+                ),
+                self._paged_request_seq_lens,
+            )
         # Any GDN verify-span stash left from a prior step is stale (consumed
         # or dropped when that step's verification resolved); start clean.
         hybrid_runtime = self._paged_attention_runtime
@@ -1722,13 +1748,13 @@ class MetalModelRunner:
         )
         try:
             ctx = get_context()
-            if runtime is not None and scheduler_output.new_block_ids_to_zero:
-                runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
-            if runtime is not None and scheduler_output.kv_cache_block_copies:
-                # vLLM has already rewritten request block tables to the CoW
-                # destinations. Populate those physical blocks before the
-                # hybrid state manager reads the rewritten tables.
-                runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
+            if runtime is not None and apply_block_updates:
+                if scheduler_output.new_block_ids_to_zero:
+                    runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
+                if scheduler_output.kv_cache_block_copies:
+                    # Populate the rewritten CoW destinations before the
+                    # hybrid state manager reads their block tables.
+                    runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
             if ctx is not None and runtime is not None and runtime.needs_step_context():
                 step_req_ids = [req_id for req_id, _ in decode_reqs]
                 step_req_ids.extend(pr.req_id for pr in prefill_reqs)
@@ -1826,7 +1852,9 @@ class MetalModelRunner:
                         num_decode_segments=len(decode_segments),
                     )
                 hidden_states_only = (
-                    collect_mm_hidden or logits_layout.indices is not None
+                    (skip_logits and selects)
+                    or collect_mm_hidden
+                    or logits_layout.indices is not None
                 )
                 model_output, mm_prefill_deltas = self._run_mm_paged_forward(
                     input_ids,
@@ -1835,7 +1863,9 @@ class MetalModelRunner:
                     decode_segments,
                     hidden_states_only=hidden_states_only,
                 )
-                if hidden_states_only:
+                if hidden_states_only and skip_logits:
+                    intermediate_hidden = model_output
+                elif hidden_states_only:
                     logits = self._model_adapter.project_logits(
                         self._forward_model,
                         model_output,
@@ -1879,7 +1909,7 @@ class MetalModelRunner:
                     and self._drafter is None
                 )
                 if (
-                    intermediate_only
+                    (intermediate_only or skip_logits)
                     and self._intermediate_forward_supported
                     and not needs_prompt_logprob_rows
                 ):
@@ -1932,7 +1962,7 @@ class MetalModelRunner:
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
         # describes the tensor the head actually produced.
-        self._execute_model_state = _PagedForwardState(
+        return _PagedForwardState(
             batch=batch,
             prefill_reqs=prefill_reqs,
             decode_reqs=decode_reqs,
