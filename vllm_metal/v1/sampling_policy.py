@@ -63,9 +63,9 @@ def needs_full_vocab_sample_logprobs(params: SamplingParams) -> bool:
     return params.logprobs == -1
 
 
-def is_raw_logprobs_mode(logprobs_mode: str) -> bool:
-    """Whether output scores come from logits before sampling processors."""
-    return logprobs_mode in ("raw_logprobs", "raw_logits")
+def uses_processed_scores(logprobs_mode: str | None) -> bool:
+    """Whether output scores should use logits after sampling processors."""
+    return logprobs_mode in ("processed_logprobs", "processed_logits")
 
 
 def returns_logits(logprobs_mode: str) -> bool:

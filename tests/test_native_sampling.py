@@ -410,13 +410,13 @@ class TestNativeSamplingKey:
         logits = mx.zeros((8, VOCAB_SIZE))
         params = [_random_params(temperature=0.8, top_k=0, top_p=1.0)] * 8
         tokens = [
-            SamplingBatch.native_sample_tokens(
+            SamplingBatch.native_sample(
                 logits,
                 params,
                 vocab_size=VOCAB_SIZE,
                 next_native_rng_key=lambda k=k: k,
                 output_lengths=[0] * len(params),
-            )
+            ).token_ids
             for k in (key, same_key, next_key)
         ]
         mx.eval(key, same_key, next_key, *tokens)
@@ -449,14 +449,14 @@ class TestSeededNativeSampling:
         engine_seed: int = 0,
     ) -> list[int]:
         key = mx.random.key(engine_seed)
-        tokens = SamplingBatch.native_sample_tokens(
+        tokens = SamplingBatch.native_sample(
             logits,
             params,
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=output_lengths,
             allow_seed=True,
-        )
+        ).token_ids
         mx.eval(tokens)
         return tokens.tolist()
 
@@ -476,14 +476,14 @@ class TestSeededNativeSampling:
         runner = make_stub_runner(_native_sampling_enabled=True)
         steps = 4
         for n in range(steps):
-            tokens = SamplingBatch.native_sample_tokens(
+            tokens = SamplingBatch.native_sample(
                 logits,
                 params,
                 vocab_size=VOCAB_SIZE,
                 next_native_rng_key=runner._next_native_sample_key,
                 output_lengths=[n] * len(params),
                 allow_seed=True,
-            )
+            ).token_ids
             mx.eval(tokens)
         assert runner._native_sampling_step == steps_per_call * steps
 
@@ -556,21 +556,21 @@ class TestSeededNativeSampling:
         with_seed = [plain[0], _random_params(seed=5), plain[2]]
         key = mx.random.key(77)
         base = SamplingBatch._native_random_tokens(logits, plain, key)
-        mixed = SamplingBatch.native_sample_tokens(
+        mixed = SamplingBatch.native_sample(
             logits,
             with_seed,
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0, 0],
             allow_seed=True,
-        )
+        ).token_ids
         mx.eval(base, mixed)
         assert [base.tolist()[i] for i in (0, 2)] == [mixed.tolist()[i] for i in (0, 2)]
 
     def test_native_call_without_allow_seed_rejects_seeded_rows(self) -> None:
         logits = mx.zeros((1, VOCAB_SIZE))
         with pytest.raises(RuntimeError, match="gate desync"):
-            SamplingBatch.native_sample_tokens(
+            SamplingBatch.native_sample(
                 logits,
                 [_random_params(seed=1)],
                 vocab_size=VOCAB_SIZE,
