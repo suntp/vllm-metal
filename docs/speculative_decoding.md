@@ -295,6 +295,34 @@ sampling. The runner backfills pending tokens before drafting resumes.
     --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":3}'
 ```
 
+### Interleaving long prefills
+
+Set `VLLM_METAL_NGRAM_INTERLEAVE=1` at server startup to reduce long pauses
+between streamed tokens when a new prompt competes with active decodes.
+This option is off by default. It uses vLLM's custom scheduler interface
+for async dense N-gram with first-come-first-served scheduling, chunked
+prefill, dynamic K, prefix caching disabled and no explicit long-prefill cap.
+
+```bash
+VLLM_METAL_NGRAM_INTERLEAVE=1 vllm serve Qwen/Qwen3-4B \
+  --async-scheduling --no-enable-prefix-caching \
+  --max-num-batched-tokens 8192 --max-num-seqs 4 \
+  --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":3,"num_speculative_tokens_per_batch_size":[[1,1,3],[2,4,0]]}'
+```
+
+When the mixed batch would select K=0 and the new prompt and scheduling
+budget are each at least 4,096 tokens, active streams can get up to eight
+decode-only steps to deliver their first eight tokens. Once prefill starts,
+the scheduler packs decode rows with roughly 2,048 tokens of total work per
+step and lets a final chunk absorb up to 64 extra prompt tokens. The original
+token and request ceilings still apply. A lone prompt keeps the normal budget.
+
+Extra forwards can reduce throughput or delay later requests. Compare time
+to the first eight tokens, the longest gap between streamed tokens and total
+request time together. A shorter time to first token can raise reported TPOT
+even if the completion time stays constant. Different chunk boundaries can
+also change greedy choices when logits are nearly tied.
+
 ## Benchmarking
 
 The [DFlash guide](dflash.md) covers its experimental serving restrictions and

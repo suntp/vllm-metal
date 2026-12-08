@@ -68,7 +68,7 @@ from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
-from vllm_metal.config import get_config
+from vllm_metal.config import INTERLEAVED_NGRAM_SCHEDULER, get_config
 from vllm_metal.distributed import (
     PipelinedModel,
     PipelineGroup,
@@ -166,6 +166,7 @@ logger = init_logger(__name__)
 
 # Long, per-request prefills can spend seconds in MLX submission.
 _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS = 4096
+_MIN_DEFERRED_INTERLEAVED_CHUNK = 512
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
@@ -3167,6 +3168,18 @@ class MetalModelRunner:
             return False
         return bool(self.encoder_cache.mm_features.get(req_id))
 
+    def _defer_ngram_prefill(self, prefill: PrefillRequest) -> bool:
+        size = len(prefill.token_ids)
+        if size >= _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS:
+            return True
+        # Submitting an interleaved chunk can still block delivery for
+        # hundreds of milliseconds. Keep ordinary short prompts unchanged.
+        return (
+            size >= _MIN_DEFERRED_INTERLEAVED_CHUNK
+            and (prefill.prompt_len is None or prefill.start_pos > 0)
+            and self.scheduler_config.scheduler_cls == INTERLEAVED_NGRAM_SCHEDULER
+        )
+
     def _build_prefill_pack(
         self,
         batch: _ExecutionBatch,
@@ -3445,8 +3458,7 @@ class MetalModelRunner:
                 prefill_pack
                 and unread_output is not None
                 and any(unread_output.sampled_token_ids)
-                and max(len(prefill.token_ids) for prefill in prefill_pack)
-                >= _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS
+                and any(self._defer_ngram_prefill(pr) for pr in prefill_pack)
             ):
                 # UniProc dispatches the next batch inline before reading the
                 # queued output. Keep prefill work out of that delivery path.

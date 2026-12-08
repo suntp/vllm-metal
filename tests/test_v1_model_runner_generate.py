@@ -2104,18 +2104,46 @@ class TestV1MetalModelRunnerExecuteModel:
         assert output.sampled_token_ids == [[7]]
 
     @pytest.mark.parametrize(
-        ("first_has_token", "read_first", "following_tokens"),
+        (
+            "previous",
+            "prompt_len",
+            "start_pos",
+            "following_tokens",
+            "interleave",
+            "deferred",
+        ),
         [
-            (True, False, 4096),
-            (True, True, 4096),
-            (False, False, 4096),
-            (True, False, 2048),
+            ("ready", 4096, 0, 4096, False, True),
+            ("read", 4096, 0, 4096, False, False),
+            ("intermediate", 4096, 0, 4096, False, False),
+            ("ready", 2048, 0, 2048, True, False),
+            ("ready", 8192, 0, 2048, False, False),
+            ("ready", 8192, 0, 2048, True, True),
+            ("ready", 8192, 6144, 2048, True, True),
+            ("ready", 8192, 0, 511, True, False),
         ],
-        ids=["ready-output", "already-read", "intermediate-prefill", "short-prefill"],
+        ids=[
+            "ready-output",
+            "already-read",
+            "intermediate-prefill",
+            "short-prefill",
+            "stock-chunk",
+            "interleaved-chunk",
+            "final-chunk",
+            "tiny-chunk",
+        ],
     )
     def test_async_ngram_submits_prefill_after_ready_output(
-        self, monkeypatch, first_has_token, read_first, following_tokens
+        self,
+        monkeypatch,
+        previous,
+        prompt_len,
+        start_pos,
+        following_tokens,
+        interleave,
+        deferred,
     ) -> None:
+        first_has_token = previous != "intermediate"
         spec = SimpleNamespace(method="ngram")
         runner = make_stub_runner(
             num_layers=0,
@@ -2130,6 +2158,9 @@ class TestV1MetalModelRunnerExecuteModel:
             ),
         )
         runner.vllm_config.speculative_config = spec
+        runner.scheduler_config = SimpleNamespace(
+            scheduler_cls=mr.INTERLEAVED_NGRAM_SCHEDULER if interleave else None
+        )
         submit = Mock()
         monkeypatch.setattr(runner, "_submit_paged_forward_outputs", submit)
         monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)
@@ -2144,11 +2175,12 @@ class TestV1MetalModelRunnerExecuteModel:
             Mock(return_value=([], {}, mr._SamplingResult([7]))),
         )
 
-        def execute_prefill(req_id, prompt_tokens, scheduled_tokens):
+        def execute_prefill(req_id, prompt_tokens, scheduled_tokens, offset=0):
             req = self._make_new_request(req_id)
             req.prompt_token_ids = prompt_tokens
             req.prefill_token_ids = prompt_tokens
-            req.block_ids = (list(range((scheduled_tokens + 3) // 4)),)
+            req.num_computed_tokens = offset
+            req.block_ids = (list(range((offset + scheduled_tokens + 3) // 4)),)
             scheduler_output = self._make_scheduler_output(scheduled_new_reqs=[req])
             scheduler_output.num_scheduled_tokens[req_id] = scheduled_tokens
             scheduler_output.total_num_scheduled_tokens = scheduled_tokens
@@ -2159,19 +2191,21 @@ class TestV1MetalModelRunnerExecuteModel:
 
         first = execute_prefill("first", [1] if first_has_token else [1, 2], 1)
         submit.assert_called_once()
-        if read_first:
+        if previous == "read":
             first.get_output()
 
-        following = execute_prefill("second", [3] * following_tokens, following_tokens)
-        deferred = first_has_token and not read_first and following_tokens == 4096
+        following = execute_prefill(
+            "second", [3] * prompt_len, following_tokens, start_pos
+        )
         submissions_before_delivery = 1 if deferred else 2
         assert submit.call_count == submissions_before_delivery
         assert first.get_output().sampled_token_ids == (
             [[7]] if first_has_token else [[]]
         )
         assert submit.call_count == submissions_before_delivery
-        assert following.get_output().sampled_token_ids == [[7]]
-        assert following.get_output().sampled_token_ids == [[7]]
+        expected = [[]] if start_pos + following_tokens < prompt_len else [[7]]
+        assert following.get_output().sampled_token_ids == expected
+        assert following.get_output().sampled_token_ids == expected
         assert runner.execute_model(self._make_scheduler_output()).req_ids == []
         assert submit.call_count == 2
 
