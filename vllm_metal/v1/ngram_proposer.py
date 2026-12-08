@@ -8,17 +8,17 @@ tokens that followed it (vLLM ``method="ngram"``). Unlike
 and keeps no KV cache: the matching is the pure-Python + Numba KMP kernel in
 :mod:`vllm_metal.v1.ngram_matcher`, which this class wraps.
 
-The wrapper's only job is to translate the per-step :class:`ProposeContext` into
+The wrapper translates the per-step :class:`ProposeContext` into
 the runtime draft count and array arguments that the matcher's stateless
 ``propose`` expects (``num_speculative_tokens``, ``num_tokens_no_spec``,
 ``token_ids_cpu``) and hand the result back as
 :class:`DraftTokenIds`. The committed history lives in
 ``state.token_ids`` (already updated with this step's accepted/sampled tokens by
-the time the runner builds the context).
+the time the runner builds the context). Stable rows copy only the appended
+suffix. A row change or a new token list requires a fresh copy.
 
-The one piece of per-request bookkeeping this wrapper does keep: a consecutive-
-miss streak per request, so a request with no exploitable repetition (free-form
-prose, for instance) stops paying the match kernel's per-step scan cost after
+A consecutive-miss counter lets a request with no exploitable repetition (free-form
+prose, for instance) skip the match kernel's per-step scan cost after
 a few misses in a row, with periodic retries in case the content turns
 repetitive later. See ``_record_miss``/``_on_cooldown``.
 
@@ -58,8 +58,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # The match kernel scans a request's whole committed history every decode
-# step whether or not it finds anything -- an O(history length) Numba scan
-# plus a full-history copy into token_ids_cpu, paid regardless of outcome.
+# step whether or not it finds anything -- an O(history length) Numba scan.
 # A request whose content has no exploitable repetition (free-form prose,
 # for instance) pays that tax every step for nothing. After this many
 # consecutive misses, stop attempting a request for _COOLDOWN_STEPS steps
@@ -111,10 +110,13 @@ class NgramProposer(NoOwnKVProposer):
         # ``token_ids_cpu[i, :num_tokens_no_spec[i]]`` per row, so the buffer
         # just needs to be large enough to hold the longest any request's
         # committed history can ever be, across every simultaneously-scheduled
-        # request. Reusing it removes a per-step ``np.zeros`` allocation.
+        # request. Unused tails are outside every matcher's input slice.
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         max_model_len = vllm_config.model_config.max_model_len
-        self._token_ids_cpu = np.zeros((max_num_seqs, max_model_len), dtype=np.int32)
+        self._token_ids_cpu = np.empty((max_num_seqs, max_model_len), dtype=np.int32)
+        # Each row mirrors an append-only committed history. The decode
+        # pipeline backfills pending tokens before proposal resumes.
+        self._history_rows: list[tuple[list[int], int]] = []
         logger.info(
             "N-gram speculative decoding enabled "
             "(prompt_lookup=[%d, %d], num_speculative_tokens=%d, "
@@ -150,10 +152,9 @@ class NgramProposer(NoOwnKVProposer):
         return False
 
     def release_requests(self, req_ids: set[str]) -> None:
-        # The miss-streak throttle is per-request bookkeeping, not a bounded
-        # resource: a preempted request keeps its counters across resume, and
-        # they are dropped when its id finishes.
-        del req_ids
+        # Do not retain released histories. Preemption keeps the miss counters.
+        if req_ids:
+            self._history_rows.clear()
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
         # Bookkeeping runs unconditionally, before the num_speculative_tokens
@@ -196,9 +197,19 @@ class NgramProposer(NoOwnKVProposer):
             [len(state.token_ids) for _, state in drafting], dtype=np.int32
         )
         token_ids_cpu = self._token_ids_cpu[:num_requests]
-        token_ids_cpu[:, :] = 0
+        previous = self._history_rows
+        self._history_rows = []
         for i, (_, state) in enumerate(drafting):
-            token_ids_cpu[i, : len(state.token_ids)] = state.token_ids
+            history = state.token_ids
+            start = 0
+            if i < len(previous):
+                source, copied = previous[i]
+                if history is source and copied <= len(history):
+                    start = copied
+            token_ids_cpu[i, start : len(history)] = (
+                history[start:] if start else history
+            )
+            self._history_rows.append((history, len(history)))
 
         drafts = self._ngram.propose(
             ctx.num_speculative_tokens,

@@ -1063,8 +1063,8 @@ class TestSDPAForward:
         total = len(ctx.slot_mapping)
         x = mx.ones((1, total, _HIDDEN), mx.float16)
         zeros = mx.zeros((1, total, _N_HEADS * _HEAD_DIM), mx.float16)
-        subset = kind == "mixed"
-        windows = (-1, 128, -1, 128) if subset else (-1,)
+        subset = kind in ("mixed", "expanded_verify")
+        windows = (-1, 128, -1, 128) if kind == "mixed" else (-1,)
         with (
             patch.object(sdpa_mod, "get_ops", return_value=spy),
             patch.object(sdpa_mod, "truncate_padded_output", return_value=zeros),
@@ -1076,6 +1076,9 @@ class TestSDPAForward:
         counted = forwarded and ready
         # The long decode prefix only outweighs the prefill tiles without a window.
         expected_kv = 256 if subset else max(ctx.context_lens)
+        if kind == "expanded_verify":
+            assert ctx.num_decode_requests == 2
+            assert spy.calls[-1].num_decode_requests == 4
         for window, call in zip(windows, spy.calls, strict=True):
             whole_hint = int(counted and (kind == "prefill" or window == 128))
             assert call.nax_split_hint == (whole_hint if forwarded else -1)
@@ -1084,6 +1087,19 @@ class TestSDPAForward:
         assert work.call_count == (len(set(windows)) if counted else 0)
         if not forwarded:
             nax_ready.assert_not_called()
+
+    def test_mixed_verification_only_splits_expanded_decode_rows(self) -> None:
+        decode = [([[0]], 1, 2), ([[1]], 3)]
+        prefill = [([[2]], 4, 0), ([[3]], 2, 0)]
+        spy = _PagedRoutingOpsSpy()
+        for merged in (True, False):
+            prepare_grouped(decode, prefill, (8,), merge_verify_windows=merged)
+            ctx = get_context()
+            assert ctx is not None and ctx.num_decode_requests == 2
+            ctx.gqa_disabled = False
+            kwargs = sdpa_mod._whole_batch_decode_routing_kwargs(ctx, 9, spy)
+            assert kwargs["num_decode_requests"] == (2 if merged else 3)
+            assert kwargs.get("gqa_length_plan") == (None if merged else (2, 3, 4))
 
     def test_mixed_batch_routes_slots_and_page_tables_by_layer_group(self) -> None:
         """Full and sliding layers consume their scheduler-group metadata."""

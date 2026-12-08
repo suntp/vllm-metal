@@ -3549,6 +3549,22 @@ class MetalModelRunner:
         self._validate_scheduled_outputs(batch, scheduler_output)
         return self._finalize_model_runner_output(batch)
 
+    def _should_defer_ngram_sample(self) -> bool:
+        if not self._spec_decode_controller.async_ngram:
+            return False
+        if self._pending_ngram_forward is not None:
+            # The preceding output must still be delivered before this forward.
+            return True
+        state = self._execute_model_state
+        if state is None:
+            return False
+        # No verification or next proposal: use ordinary inline prefill
+        # sampling. The normal sampler still runs proposer bookkeeping.
+        output = state.scheduler_output
+        return bool(
+            output.num_spec_tokens_to_schedule or output.scheduled_spec_decode_tokens
+        )
+
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
@@ -3562,13 +3578,9 @@ class MetalModelRunner:
         a lazy native sample is submitted and an async output is returned.
         """
         if (
-            self._spec_decode_controller.async_ngram
+            self._should_defer_ngram_sample()
             and not self._decode_pipeline.step_eligible
             and envs.VLLM_METAL_DECODE_PIPELINE
-            and (
-                self._execute_model_state is not None
-                or self._pending_ngram_forward is not None
-            )
         ):
             if self._pending_ngram_sample is not None:
                 raise RuntimeError("Async N-gram sampling was already submitted")

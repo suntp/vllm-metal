@@ -2069,6 +2069,24 @@ class TestV1MetalModelRunnerExecuteModel:
         assert state.token_ids == [1, 2, 3, 4, 5, 6, 7]
         assert not runner._decode_pipeline.has_pending
 
+    def test_paused_ngram_prefill_returns_inline(self, monkeypatch) -> None:
+        """A paused prefill must not hold up the next forward for delivery."""
+        runner = self._make_runner()
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(
+            SimpleNamespace(method="ngram"), use_async_scheduling=True
+        )
+        output = self._make_scheduler_output(
+            scheduled_new_reqs=[self._make_new_request()]
+        )
+        output.num_spec_tokens_to_schedule = 0
+        runner._execute_model_state = SimpleNamespace(scheduler_output=output)
+        monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)
+        sample = Mock(return_value=mr.EMPTY_MODEL_RUNNER_OUTPUT)
+        monkeypatch.setattr(runner, "_sample_tokens", sample)
+        assert runner.sample_tokens(None) is mr.EMPTY_MODEL_RUNNER_OUTPUT
+        sample.assert_called_once_with(None)
+        assert runner._pending_ngram_sample is None
+
     @pytest.mark.parametrize("advance_first", [False, True])
     def test_async_ngram_samples_once_when_needed(
         self, monkeypatch, advance_first
@@ -2079,8 +2097,9 @@ class TestV1MetalModelRunnerExecuteModel:
         runner._spec_decode_controller = mr.SpeculativeDecodeController(
             spec, use_async_scheduling=True
         )
-        runner._execute_model_state = object()
         scheduler_output = self._make_scheduler_output()
+        scheduler_output.num_spec_tokens_to_schedule = 1
+        runner._execute_model_state = SimpleNamespace(scheduler_output=scheduler_output)
         batch = mr._ExecutionBatch()
         batch.add_output("r0", [7])
 
@@ -2151,6 +2170,7 @@ class TestV1MetalModelRunnerExecuteModel:
             scheduler_output = self._make_scheduler_output(scheduled_new_reqs=[req])
             scheduler_output.num_scheduled_tokens[req_id] = scheduled_tokens
             scheduler_output.total_num_scheduled_tokens = scheduled_tokens
+            scheduler_output.num_spec_tokens_to_schedule = 1
             assert runner.execute_model(scheduler_output) is None
             output = runner.sample_tokens(None)
             assert isinstance(output, mr.AsyncModelRunnerOutput)
@@ -2183,7 +2203,9 @@ class TestV1MetalModelRunnerExecuteModel:
         runner._spec_decode_controller = mr.SpeculativeDecodeController(
             spec, use_async_scheduling=True
         )
-        runner._execute_model_state = object()
+        runner._execute_model_state = SimpleNamespace(
+            scheduler_output=SimpleNamespace(num_spec_tokens_to_schedule=1)
+        )
         sample = Mock(side_effect=RuntimeError("verify failed"))
         monkeypatch.setattr(runner, "_sample_paged_batch", sample)
         monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)

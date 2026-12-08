@@ -150,6 +150,22 @@ class TestNgramProposerProtocol:
 
 
 class TestNgramProposePropose:
+    def test_history_follows_the_request_when_rows_move(self) -> None:
+        proposer = _proposer()
+        a, b = _request_state([1, 2, 7, 1]), _request_state([1, 2, 8, 1])
+        rows = [("a", a), ("b", b)]
+        proposer.propose(_context(decode_reqs=rows))
+        for state in (a, b):
+            state.token_ids.append(2)
+        for current, expected in ((rows, [7, 8]), (rows[::-1], [8, 7])):
+            drafts = proposer.propose(_context(decode_reqs=current))
+            assert drafts is not None
+            assert [row[0] for row in drafts.draft_token_ids] == expected
+        # A new history can occupy the same batch row under the same ID.
+        b.token_ids = [1, 2, 9, 1, 2]
+        resumed = proposer.propose(_context(decode_reqs=[("b", b)]))
+        assert resumed is not None and resumed.draft_token_ids == [[9, 1, 2]]
+
     def test_matches_repetitive_suffix_and_drafts_continuation(self) -> None:
         # Suffix [1, 2] recurs earlier; the tokens that followed it were 3, 1, 2.
         proposer = _proposer(prompt_lookup_min=2, prompt_lookup_max=3)

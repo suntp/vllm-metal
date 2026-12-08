@@ -613,14 +613,25 @@ def _whole_batch_decode_routing_kwargs(
 ) -> dict[str, Any]:
     """Decode routing keywords for a call over every query row of the batch."""
     kwargs = _gqa_disabled_kwargs(ctx)
+    num_decode = ctx.num_decode_requests
+    rows = ctx.num_decode_tokens
+    if (
+        0 < num_decode < rows < len(ctx.context_lens) < num_query_rows
+        and ctx.verify_window_q == 1
+        and ctx.cu_seqlens is not None
+        and ctx.cu_seqlens[rows] == rows
+    ):
+        # Expanded verification has a separate length and page table per
+        # causal row. Native mixed dispatch counts those one-row segments,
+        # while the runner and recurrent layers still count requests.
+        num_decode = rows
     kwargs.update(
-        num_decode_requests=ctx.num_decode_requests,
+        num_decode_requests=num_decode,
         num_decode_tokens=ctx.num_decode_tokens,
         max_decode_context_len=ctx.max_decode_context_len,
     )
     if ctx.packed_verify_partition >= 0:
         kwargs["packed_verify_partition"] = ctx.packed_verify_partition
-    num_decode = ctx.num_decode_requests
     ordinary_decode_rows = (
         not ctx.gqa_disabled
         and num_decode == ctx.num_decode_tokens
@@ -1109,7 +1120,7 @@ def sdpa_forward(
                 # Skip counting when native NAX cannot consume the hint.
                 and ops.nax_ready()
             ):
-                num_decode = ctx.num_decode_requests
+                num_decode = paged_kwargs["num_decode_requests"]
                 prefill_start = (
                     num_decode
                     if 0 < num_decode < len(ctx.context_lens)

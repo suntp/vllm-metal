@@ -42,7 +42,7 @@ The planner uses the actual draft counts after the worker resolves asynchronous 
 
 Packed direct scans each request's full KV span. Packed split-KV launches 512-token partitions and merges their softmax states. A single partition uses direct. The runtime checks temporary space and reducer threadgroup memory before dispatching split-KV. The scalar path uses its existing occupancy rule.
 
-The packed kernels support plain BF16 causal attention with D128 on 16-token physical pages, or D256 on 16- or 32-token kernel pages with compatible cache strides. Automatic selection applies to pure multi-position verification and leaves the configured draft budget to the scheduler. Prefill, mixed prefill/decode and one-position decode use their usual paths. Batch-invariant mode keeps the base verification path in automatic mode. An explicit `VLLM_METAL_SPEC_VERIFY_WINDOW=0` keeps expanded rows on ordinary targets. Hybrid GDN verification uses merged windows.
+The packed kernels support plain BF16 causal attention with D128 on 16-token physical pages, or D256 on 16- or 32-token kernel pages with compatible cache strides. Automatic selection applies to pure multi-position verification and leaves the configured draft budget to the scheduler. In mixed batches, expanded one-row verification segments can run on the decode kernel alongside prefill. Merged windows keep the whole-batch prefill path. Batch-invariant mode keeps the base verification path in automatic mode. An explicit `VLLM_METAL_SPEC_VERIFY_WINDOW=0` keeps expanded rows on ordinary targets. Hybrid GDN verification uses merged windows.
 
 ## MLX Command-Buffer Defaults
 
