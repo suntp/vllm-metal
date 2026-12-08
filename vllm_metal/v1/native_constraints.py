@@ -8,6 +8,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_metal.v1.sampling.ops.bad_words import matching_bad_word_token_ids
 from vllm_metal.v1.sampling_policy import (
+    allowed_token_ids_fit_vocab,
     is_valid_native_logit_bias,
     min_tokens_pending,
 )
@@ -16,9 +17,12 @@ from vllm_metal.v1.sampling_policy import (
 def apply_native_constraints(
     logits: mx.array,
     params: Sequence[SamplingParams],
-    output_token_ids: Sequence[list[int]],
+    output_token_ids: Sequence[list[int]] | None,
 ) -> mx.array | None:
     """Mask disallowed tokens, including stops before the minimum length.
+
+    Deferred callers pass None after the gate admits static allowlists.
+    Committed histories enable suffix matching and stop-token masking.
 
     Return None when the constraints leave a row without candidates, have
     out-of-vocabulary indices, or require unresolved output history. The
@@ -29,18 +33,23 @@ def apply_native_constraints(
     allowed_ids: list[int] = []
     banned_rows: list[int] = []
     banned_ids: list[int] = []
-    for row, (sp, output_ids) in enumerate(zip(params, output_token_ids, strict=True)):
+    histories = (
+        output_token_ids if output_token_ids is not None else [None] * len(params)
+    )
+    for row, (sp, output_ids) in enumerate(zip(params, histories, strict=True)):
         bad_words = sp.bad_words_token_ids
-        if bad_words and -1 in output_ids:
+        if bad_words and (output_ids is None or -1 in output_ids):
             return None
-        banned = set(matching_bad_word_token_ids(bad_words or [], output_ids))
-        if min_tokens_pending(sp, len(output_ids)):
-            banned.update(sp.all_stop_token_ids)
+        banned: set[int] = set()
+        if output_ids is not None:
+            banned.update(matching_bad_word_token_ids(bad_words or [], output_ids))
+            if min_tokens_pending(sp, len(output_ids)):
+                banned.update(sp.all_stop_token_ids)
         if banned and (min(banned) < 0 or max(banned) >= vocab_size):
             return None
         allowed = sp.allowed_token_ids
         if allowed:
-            if min(allowed) < 0 or max(allowed) >= vocab_size:
+            if not allowed_token_ids_fit_vocab(allowed, vocab_size):
                 return None
             if banned and all(token_id in banned for token_id in allowed):
                 return None

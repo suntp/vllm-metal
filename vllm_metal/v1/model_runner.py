@@ -2080,7 +2080,7 @@ class MetalModelRunner:
             decode_req_ids=tuple(decode_req_ids),
         )
         allow_logprobs = not dynamic_ngram
-        logit_bias_vocab_size = None if dynamic_ngram else self._vocab_size
+        deferred_vocab_size = None if dynamic_ngram else self._vocab_size
         sampling = SamplingShape(
             native_greedy=(
                 not states_missing
@@ -2088,7 +2088,7 @@ class MetalModelRunner:
                     decode_params,
                     decode_output_lengths,
                     allow_logprobs=allow_logprobs,
-                    logit_bias_vocab_size=logit_bias_vocab_size,
+                    deferred_vocab_size=deferred_vocab_size,
                 )
             ),
             native_random=(
@@ -2100,7 +2100,7 @@ class MetalModelRunner:
                     decode_output_lengths,
                     allow_seed=True,
                     allow_logprobs=allow_logprobs,
-                    logit_bias_vocab_size=logit_bias_vocab_size,
+                    deferred_vocab_size=deferred_vocab_size,
                 )
             ),
         )
