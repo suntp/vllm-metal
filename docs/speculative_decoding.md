@@ -280,6 +280,12 @@ for delivery, a following prefill of at least 4,096 new tokens for one request
 waits until the queued output can be read. Both shorter prefills and decode-only
 steps can overlap the following GPU forward with delivery.
 
+With `num_speculative_tokens_per_batch_size`, the scheduler can pause N-gram
+drafting by selecting K=0. Eligible greedy decode steps without output score
+requests then pass sampled tokens directly to the next MLX forward on device.
+Steps that verify earlier drafts or clean up finished requests still use host
+sampling. The runner backfills pending tokens before drafting resumes.
+
 ### Example
 
 ```bash
