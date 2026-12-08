@@ -34,6 +34,7 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.impls import qsa
 from vllm_metal.attention.impls.qwen4_prefill import (
+    _PackedProjection,
     _project_narrow_prefill,
     install_qwen4_prefill,
 )
@@ -81,6 +82,38 @@ def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:
     actual = _project_narrow_prefill(project, rows)
     assert [c.args[0].shape[1] for c in project.call_args_list] == [2048, 1025]
     np.testing.assert_array_equal(actual, rows + 1)
+
+
+def test_qwen4_packed_decode_projection_matches_singleton_rows() -> None:
+    # Model a projection whose original arithmetic depends on the input width.
+    project = _PackedProjection(Mock(side_effect=lambda rows: rows + rows.shape[1]))
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[10, 11, 12, 13],
+        cu_seqlens=[0, 1, 2, 3, 4],
+        num_decode_requests=4,
+        num_decode_tokens=4,
+    )
+    set_context(ctx)
+    try:
+        with (
+            mx.stream(mx.cpu),
+            patch(
+                "vllm_metal.attention.impls.qwen4_prefill._target_verify_linear",
+                side_effect=lambda _linear, x: x + 1,
+            ),
+        ):
+            rows = mx.arange(4).reshape(1, 4, 1)
+            np.testing.assert_array_equal(project(rows), rows + 1)
+
+            ctx.offsets = [10, 11, 0]
+            ctx.cu_seqlens = [0, 1, 2, 4]
+            ctx.num_decode_requests = ctx.num_decode_tokens = 2
+            np.testing.assert_array_equal(
+                project(rows), rows + mx.array([1, 1, 2, 2])[None, :, None]
+            )
+    finally:
+        clear_context()
 
 
 def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
