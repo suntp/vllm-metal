@@ -109,8 +109,8 @@ torch.mps.synchronize()
 @pytest.mark.parametrize(
     "force_tiled,counts,starts,prefilling",
     [
-        (False, [39, 1], [17, 700], [True, False]),
-        (True, [39, 1], [17, 700], [True, False]),
+        (False, [63, 1], [17, 700], [True, False]),
+        (True, [63, 1], [17, 700], [True, False]),
         (False, [1, 1], [17, 700], None),
         (False, [1, 1], [17, 40], [False, False]),
         (False, [3, 4], [511, 700], [False, False]),

@@ -211,7 +211,8 @@ class PagedAttention {
         scalar<int>(enc, 21, sliding_window);
         int grid_y = window ? seqs * window_q : tokens, threads = 256;
         if (prefill) {
-          grid_y = tokens / (nax ? kernels::kNaxBQ : cfg.BQ) + seqs;
+          grid_y = kernels::prefill_q_block_bound(
+              tokens, seqs, nax ? kernels::kNaxBQ : cfg.BQ);
           threads = nax ? kernels::kNaxThreads : cfg.NUM_THREADS;
           scalar<int>(enc, 30, 0);  // q_block_offset: this launch covers every block.
           if (!nax) {

@@ -13,6 +13,13 @@
 // eligibility and pipeline-cache keys remain in each framework's launcher.
 namespace vllm_metal::kernels {
 
+// The varlen shaders start sequence s at floor(cu[s] / bq) + s.
+// A live block starts at a row at most total_q - 1, in a sequence at
+// most num_seqs - 1. An empty query yields one placeholder per sequence.
+inline constexpr int prefill_q_block_bound(int total_q, int num_seqs, int bq) {
+  return (std::max(total_q, 1) - 1) / bq + num_seqs;
+}
+
 // Tiled kernel: Flash-Attention-style with simdgroup 8×8 MMA.
 // One TileConfig per supported HEAD_SIZE. NUM_THREADS = NUM_SG * 32.
 struct TileConfig {
