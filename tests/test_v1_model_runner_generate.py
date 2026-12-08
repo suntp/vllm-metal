@@ -3860,6 +3860,27 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.eligible is expected_eligible
         assert decision.reason == expected_reason
 
+    @pytest.mark.parametrize(
+        ("mode", "num_logprobs", "eligible"),
+        [
+            ("raw_logprobs", 0, True),
+            ("raw_logits", 2, True),
+            ("raw_logprobs", -1, False),
+            ("processed_logprobs", 2, False),
+            ("processed_logits", 2, False),
+        ],
+    )
+    def test_pipeline_admits_only_supported_raw_sample_scores(
+        self, mode, num_logprobs, eligible
+    ):
+        runner = self._runner()
+        runner.model_config.logprobs_mode = mode
+        runner._native_sampling_enabled = True
+        scheduler_output = self._native_random_decode_setup(runner, seed=7)
+        runner._request_states["r0"].sampling_params.logprobs = num_logprobs
+
+        assert runner._evaluate_pipeline_gate(scheduler_output).eligible is eligible
+
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
     def test_logit_bias_blocks_pipeline(self, temperature: float) -> None:
         runner = self._runner(drafter=None)
@@ -4045,6 +4066,88 @@ class TestDeferredDecodeSampleThreading:
             generator=None,
             generated_tokens=1,
         )
+
+    @pytest.mark.parametrize("mode", ["raw_logprobs", "raw_logits"])
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_deferred_raw_scores_follow_the_sampled_rows(
+        self, mode, temperature, monkeypatch
+    ):
+        runner = make_stub_runner(model_args={"vocab_size": 4})
+        runner.model_config.logprobs_mode = mode
+        runner._native_sampling_enabled = True
+        runner._sampler = Sampler(logprobs_mode=mode)
+        options = [
+            {"logprob_token_ids": [0, 2]},
+            {},
+            {"logprobs": 2},
+            {"logprobs": 0},
+        ]
+        requests = []
+        for row, kwargs in enumerate(options):
+            req_id = f"r{row}"
+            state = self._decode_state(req_id)
+            state.sampling_params = SamplingParams(
+                temperature=temperature, seed=17 + row, top_k=3, **kwargs
+            )
+            requests.append((req_id, state))
+        logits = mx.array(
+            [
+                [
+                    [1.0, 4.0, 2.0, 3.0, 99.0],
+                    [4.0, 1.0, 3.0, 2.0, 99.0],
+                    [2.0, 1.0, 5.0, 3.0, 99.0],
+                    [1.0, 2.0, 3.0, 5.0, 99.0],
+                ]
+            ]
+        )
+        inline = mr.sample_decode_tokens(
+            logits,
+            requests,
+            len(requests),
+            runner._sampler,
+            vocab_size=4,
+            next_native_rng_key=runner._next_native_sample_key,
+        )
+        assert inline.logprobs is not None
+        pending = self._paged_state(runner, requests)._replace(logits=logits)
+        runner._execute_model_state = pending
+        runner._decode_pipeline.begin_step(
+            mr.PipelineGateDecision(eligible=True, reason="eligible")
+        )
+        with monkeypatch.context() as ctx:
+            ctx.setattr(
+                sampling_module.NativeLogprobs,
+                "tolists",
+                lambda *_: pytest.fail("scores materialized before resolve"),
+            )
+            output = runner.sample_tokens(grammar_output=None)
+
+        assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
+        assert pending.batch.sample_logprobs == [None] * len(requests)
+        assert all(s.token_ids[-1] == mr.PENDING_TOKEN_PLACEHOLDER for _, s in requests)
+
+        # A transition to synchronous sampling must still deliver these scores.
+        runner._decode_pipeline.begin_step(
+            mr.PipelineGateDecision(eligible=False, reason="new requests scheduled")
+        )
+        result = output.get_output()
+        assert result.req_ids == [req_id for req_id, _ in requests]
+        assert result.sampled_token_ids == [[token] for token in inline.token_ids]
+        assert result.logprobs is not None
+        assert pending.batch.sample_logprobs[1] is None
+        for row in (0, 2, 3):
+            got = result.logprobs.slice_request(row, 1)
+            expected = inline.logprobs.slice_request(row, 1)
+            np.testing.assert_array_equal(
+                got.logprob_token_ids, expected.logprob_token_ids
+            )
+            np.testing.assert_allclose(
+                got.logprobs, expected.logprobs, rtol=1e-6, atol=1e-6
+            )
+            np.testing.assert_array_equal(
+                got.sampled_token_ranks, expected.sampled_token_ranks
+            )
+        assert runner._native_sampling_step == 0
 
     def test_sync_and_deferred_native_sampling_share_counter(self) -> None:
         """Sync/deferred transitions preserve RNG consumption and token ownership."""

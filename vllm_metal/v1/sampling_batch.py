@@ -34,7 +34,7 @@ from vllm_metal.v1.native_constraints import (
     apply_native_constraints,
     apply_native_logit_bias,
 )
-from vllm_metal.v1.native_logprobs import gather_native_logprobs
+from vllm_metal.v1.native_logprobs import NativeLogprobs, gather_native_logprobs
 from vllm_metal.v1.native_penalties import apply_native_penalties
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
 from vllm_metal.v1.sampling.builtin_logits_processors import (
@@ -332,6 +332,7 @@ class SamplingBatch:
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
         allow_seed: bool = False,
+        allow_logprobs: bool = False,
     ) -> mx.array:
         """Build the lazy native token graph for an eligible batch.
 
@@ -345,13 +346,19 @@ class SamplingBatch:
         LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
-        Raises on batches neither native path admits — the caller must not
-        let those reach here.
+        With ``allow_logprobs`` the caller also gathers output scores from
+        the returned token graph. Raises when neither native path admits the
+        batch.
         """
-        if params_allow_native_greedy(sampling_params_list, output_lengths):
+        if params_allow_native_greedy(
+            sampling_params_list, output_lengths, allow_logprobs=allow_logprobs
+        ):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = params_allow_native_random(
-            sampling_params_list, output_lengths, allow_seed=allow_seed
+            sampling_params_list,
+            output_lengths,
+            allow_seed=allow_seed,
+            allow_logprobs=allow_logprobs,
         )
         if next_native_rng_key is not None and random_eligible:
             return cls._draw_native_random(
@@ -674,8 +681,9 @@ class SamplingBatch:
                 result[i] = sp.bad_words_token_ids
         return result
 
+    @staticmethod
     def _split_logprob_requests(
-        self,
+        sampling_params_list: Sequence[SamplingParams],
     ) -> tuple[dict[int, list[int]], list[tuple[int, int]]]:
         """Split rows into specific-token requests and top-k requests.
 
@@ -683,22 +691,28 @@ class SamplingBatch:
         matching vLLM, which prefers the specific IDs over ``logprobs``.
         """
         token_ids_by_row: dict[int, list[int]] = {}
-        for i, sampling_params in enumerate(self.sampling_params_list):
+        for i, sampling_params in enumerate(sampling_params_list):
             if sampling_params.logprob_token_ids:
                 token_ids_by_row[i] = list(sampling_params.logprob_token_ids)
         topk_requests = [
             (i, sampling_params.logprobs)
-            for i, sampling_params in enumerate(self.sampling_params_list)
+            for i, sampling_params in enumerate(sampling_params_list)
             if i not in token_ids_by_row and sampling_params.logprobs is not None
         ]
         return token_ids_by_row, topk_requests
 
+    @classmethod
     def gather_native_scores(
-        self, logits: mx.array, tokens: mx.array, *, logits_mode: bool
-    ) -> LogprobsLists:
-        """Gather the selected token and each row's requested alternatives."""
-        requested, topk_requests = self._split_logprob_requests()
-        counts = [0] * len(self.sampling_params_list)
+        cls,
+        logits: mx.array,
+        tokens: mx.array,
+        sampling_params_list: Sequence[SamplingParams],
+        *,
+        logits_mode: bool,
+    ) -> NativeLogprobs:
+        """Build the lazy score graph for selected tokens and alternatives."""
+        requested, topk_requests = cls._split_logprob_requests(sampling_params_list)
+        counts = [0] * len(sampling_params_list)
         for row, count in topk_requests:
             counts[row] = count
         return gather_native_logprobs(
@@ -707,7 +721,7 @@ class SamplingBatch:
             counts,
             logits_mode=logits_mode,
             requested_token_ids=requested,
-        ).tolists()
+        )
 
     @property
     def mixes_topk_and_specific_logprobs(self) -> bool:
@@ -716,7 +730,9 @@ class SamplingBatch:
 
         Such a batch needs :meth:`gather_mixed_logprobs` after sampling.
         """
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        token_ids_by_row, topk_requests = self._split_logprob_requests(
+            self.sampling_params_list
+        )
         return bool(token_ids_by_row) and any(
             num_logprobs > 0 for _, num_logprobs in topk_requests
         )
@@ -734,7 +750,9 @@ class SamplingBatch:
         max_num_logprobs = self.max_num_logprobs
         if self.mixes_topk_and_specific_logprobs:
             return -1, None
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        token_ids_by_row, topk_requests = self._split_logprob_requests(
+            self.sampling_params_list
+        )
         if not token_ids_by_row:
             return max_num_logprobs, None
         for i, _ in topk_requests:
@@ -758,7 +776,9 @@ class SamplingBatch:
             )
         logprobs = output.logprobs_tensors.logprobs
         sampled = output.sampled_token_ids[:, 0]
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        token_ids_by_row, topk_requests = self._split_logprob_requests(
+            self.sampling_params_list
+        )
         max_topk = max(num_logprobs for _, num_logprobs in topk_requests)
         topk_token_ids = torch.topk(logprobs, max_topk, dim=-1).indices
         for i, num_logprobs in topk_requests:
@@ -986,9 +1006,9 @@ def sample_from_logits(
             if mode is not None:
                 scores = sample.processed_logits if processed else raw_logits
                 assert scores is not None
-                logprobs = batch.gather_native_scores(
-                    scores, tokens, logits_mode=returns_logits(mode)
-                )
+                logprobs = SamplingBatch.gather_native_scores(
+                    scores, tokens, params, logits_mode=returns_logits(mode)
+                ).tolists()
                 return _SamplingResult(
                     logprobs.logprob_token_ids[:, 0].tolist(), logprobs
                 )

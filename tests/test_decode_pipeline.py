@@ -85,7 +85,7 @@ class _Batch:
         self.sampled_tokens.append(token_ids)
         return len(self.req_ids) - 1
 
-    def set_output(self, output_idx: int, token_ids: list[int]) -> None:
+    def set_output(self, output_idx: int, token_ids: list[int], logprobs=None) -> None:
         self.sampled_tokens[output_idx] = token_ids
 
 
