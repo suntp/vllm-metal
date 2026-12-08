@@ -30,6 +30,7 @@ _INTERNAL = _THIS_DIR / "ops_internal.h"
 _MLX_PATCH = _THIS_DIR / "mlx_patch.cpp"
 _KERNELS = _THIS_DIR / "paged_attention_kernels.h"
 _NAX_WORK = _THIS_DIR / "nax_prefill_work.h"
+_NAX_TRACE = _THIS_DIR / "nax_prefill_trace.h"
 _DEVICE = _THIS_DIR / "metal_device.h"
 _DEVICE_SRC = _THIS_DIR / "metal_device.cpp"
 _BUILD = _THIS_DIR / "build.py"
@@ -403,6 +404,7 @@ def _input_hash() -> str:
         _MLX_PATCH,
         _KERNELS,
         _NAX_WORK,
+        _NAX_TRACE,
         _DEVICE,
         _DEVICE_SRC,
         _BUILD,

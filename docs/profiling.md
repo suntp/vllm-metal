@@ -184,7 +184,10 @@ for event in trace["events"]:
 
 | Returned key | Meaning |
 |---|---|
-| `events` | One dict per encoded dispatch: kernel `function`, `family`, `dtype`, `BQ`, `HEADS_PER_TG`, grid and `threads`, query geometry (`q`, `hq`, `hkv`, `d`, `numseq`, `max_seq_len`), translated KV strides, and `sliding_window` / `softcap` / `use_sinks` |
+| `events` | One dict per encoded NAX prefill producer, including grouped split-KV. It contains the kernel `function`, `family`, `dtype`, `BQ`, `HEADS_PER_TG`, grid and `threads`, query geometry (`q`, `hq`, `hkv`, `d`, `numseq`, `max_seq_len`), translated KV strides, and `sliding_window` / `softcap` / `use_sinks`. |
+| `events[*].prefill_rows`, `decode_rows` | Query rows assigned to the prefill producer, and rows handled by a separately dispatched decode prefix. Their sum is `q`. |
+| `events[*].kv_partitions`, `kv_partition_size` | KV segment count and nominal span in tokens. A launch without KV partitioning reports one segment and a zero span. For D512, `gridz` can count two output-column slices with one KV segment. |
+| `events[*].scratch_bytes`, `extend_tail` | Combined logical bytes of the three producer/reducer temporary arrays, including any decode rows in their shapes. `extend_tail` means the producer can read beyond the nominal span of its last partition to cover a loose batch KV bound. |
 | `capacity` | Maximum events kept per process (8192) |
 | `overflow`, `dropped_events` | Whether, and how many, events were dropped after the buffer filled |
 | `dispatch_count` | Kept plus dropped events |

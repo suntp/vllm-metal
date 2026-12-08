@@ -27,6 +27,7 @@ class _Paths:
     patch: Path
     kernels: Path
     nax_work: Path
+    nax_trace: Path
     device: Path
     device_src: Path
     bld: Path
@@ -48,6 +49,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     patch = tmp_path / "mlx_patch.cpp"
     kernels = tmp_path / "paged_attention_kernels.h"
     nax_work = tmp_path / "nax_prefill_work.h"
+    nax_trace = tmp_path / "nax_prefill_trace.h"
     device = tmp_path / "metal_device.h"
     device_src = tmp_path / "metal_device.cpp"
     bld = tmp_path / "build.py"
@@ -60,6 +62,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     patch.write_bytes(b"// patch v1")
     kernels.write_bytes(b"// kernel descriptions v1")
     nax_work.write_bytes(b"// NAX work v1")
+    nax_trace.write_bytes(b"// NAX trace v1")
     device.write_bytes(b"// hardware detection v1")
     device_src.write_bytes(b"// hardware detection source v1")
     bld.write_bytes(b"# build v1")
@@ -79,6 +82,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     monkeypatch.setattr(build, "_MLX_PATCH", patch)
     monkeypatch.setattr(build, "_KERNELS", kernels)
     monkeypatch.setattr(build, "_NAX_WORK", nax_work)
+    monkeypatch.setattr(build, "_NAX_TRACE", nax_trace)
     monkeypatch.setattr(build, "_DEVICE", device)
     monkeypatch.setattr(build, "_DEVICE_SRC", device_src)
     monkeypatch.setattr(build, "_BUILD", bld)
@@ -100,6 +104,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
         patch,
         kernels,
         nax_work,
+        nax_trace,
         device,
         device_src,
         bld,
@@ -165,6 +170,7 @@ def test_old_content_with_newer_so_mtime_still_rebuilds(patched):
         "patch",
         "kernels",
         "nax_work",
+        "nax_trace",
         "device",
         "paged_attention",
         "gdn",

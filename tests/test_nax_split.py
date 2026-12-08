@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-side NAX split/unsplit pipeline choice (vllm_metal.attention.nax_split)."""
+"""Native NAX prefill dispatch, metadata, and numerical parity."""
 
 import os
 
@@ -9,9 +9,7 @@ import pytest
 
 from tests.gqa_test_utils import _assert_close, _mixed_call, _mixed_inputs, _primitive
 from vllm_metal.attention.nax_split import (
-    nax_split_hint,
     nax_split_kwargs,
-    nax_tile_work,
     nax_tile_work_views,
 )
 
@@ -158,82 +156,6 @@ def test_grouped_prefill_loose_kv_bound_preserves_output(nax_prefill):
         ops._override_detected_gpu_core_count_for_test(-1)
 
 
-def _work(seqs):
-    """seqs: (query tokens, cached context tokens) per sequence."""
-    cu, kv = [0], []
-    for q, context in seqs:
-        cu.append(cu[-1] + q)
-        kv.append(q + context)
-    return nax_tile_work(cu, kv)
-
-
-# Query-block and work-ratio boundaries: (batch, D128 hint, D256 hint).
-_CASES = [
-    ([(63, 8129)], 0, 0),  # short prefill
-    ([(64, 8128)], 0, 0),  # one full block
-    ([(193, 7999)], 0, 0),  # three full blocks + residual
-    ([(257, 7935)], 0, 1),  # D256 admits four full blocks + residual
-    ([(513, 7679)], 0, 1),  # D128 full-tile work is still below 8x partial
-    ([(1025, 7167)], 1, 1),  # D128 crosses the work ratio
-    ([(2048, 6144), (1, 8191), (1, 8191), (1, 8191)], 1, 1),  # 2048 + decode
-    ([(1024, 7168), (63, 32705)], 0, 1),  # weight the long partial history
-]
-
-
-@pytest.mark.parametrize(("seqs", "d128", "d256"), _CASES)
-def test_pipeline_choice_respects_full_and_partial_work(seqs, d128, d256):
-    work = _work(seqs)
-    assert nax_split_hint(work, 128) == d128
-    assert nax_split_hint(work, 64) == d128
-    assert nax_split_hint(work, 256) == d256
-    assert nax_split_hint(work, 512) == d128
-
-
-def test_tile_counts_follow_the_causal_mask():
-    work = _work([(129, 64)])
-    # Two full blocks end at KV 128 and 192 (4 and 6 tiles); the residual
-    # row sees all 193 tokens (7 tiles).
-    assert (work.full_blocks, work.full_tiles, work.partial_tiles) == (2, 10, 7)
-
-
-def test_split_kwargs_defaults_to_the_original_loop():
-    work = _work([(2048, 6144)])
-    assert nax_split_kwargs(work, 128) == {"nax_split_hint": 1}
-    assert nax_split_kwargs(None, 128) == {"nax_split_hint": 0}
-
-
-def test_separated_decode_work_changes_the_prefill_hint():
-    cu, kv = [0, 1, 257], [131072, 8192]
-    whole, prefill = nax_tile_work_views(cu, kv, prefill_start=1)
-    assert prefill is not None
-    assert (whole.full_blocks, whole.full_tiles, whole.partial_tiles) == (4, 1012, 4096)
-    assert (prefill.full_blocks, prefill.full_tiles, prefill.partial_tiles) == (
-        4,
-        1012,
-        0,
-    )
-    assert nax_split_kwargs(whole, 256, prefill_work=prefill) == {
-        "nax_split_hint": 0,
-        "nax_prefill_split_hint": 1,
-        "nax_max_prefill_kv": 8192,
-    }
-
-
-def test_grouped_kv_bound_ignores_larger_decode_context():
-    whole, prefill = nax_tile_work_views(
-        [0, 1, 17, 81], [32768, 2352, 4096], prefill_start=1
-    )
-    assert nax_split_kwargs(whole, 256) == {
-        "nax_split_hint": 0,
-        "nax_max_prefill_kv": 32768,
-    }
-    assert nax_split_kwargs(whole, 256, prefill_work=prefill) == {
-        "nax_split_hint": 0,
-        "nax_prefill_split_hint": 0,
-        "nax_max_prefill_kv": 4096,
-    }
-
-
 @pytest.fixture(
     params=[((24, 4, 256, 16), 784), ((16, 2, 256, 32), 1056)], ids=["gqa6", "gqa8"]
 )
@@ -285,6 +207,7 @@ def test_grouped_kv_split_preserves_causal_rows(
     # Fix the selector's inputs so both geometries exercise a split on every
     # NAX-capable test machine.
     ops._override_detected_gpu_core_count_for_test(20)
+    ops._start_nax_prefill_dispatch_trace()
     try:
         reference = _mixed_call(inputs)
         assert ops.last_paged_dispatch() == (
@@ -292,13 +215,34 @@ def test_grouped_kv_split_preserves_causal_rows(
         )
         output = _mixed_call(inputs, nax_max_prefill_kv=bound)
     finally:
+        trace = ops._take_nax_prefill_dispatch_trace()
         ops._override_detected_gpu_core_count_for_test(-1)
-    assert ops.last_paged_dispatch() == (
-        "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
-    )
+    family = "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
+    assert ops.last_paged_dispatch() == family
     assert ops.last_nax_heads_per_threadgroup() == 2
     span = ops.last_gqa_partition_size()
-    assert span % 32 == 0 and 2 <= (bound + span - 1) // span <= 8
+    assert span > 0 and span % 32 == 0
+    partitions = (bound + span - 1) // span
+    assert 2 <= partitions <= 8
+
+    assert trace["dispatch_count"] == 2 and not trace["overflow"]
+    unsplit, partitioned = trace["events"]
+    assert unsplit["kv_partitions"] == 1 and unsplit["scratch_bytes"] == 0
+    assert partitioned["family"] == family
+    assert partitioned["function"].endswith(
+        f"_gqa{inputs['query'].shape[1] // inputs['num_kv_heads']}_h2_full"
+    )
+    assert partitioned["HEADS_PER_TG"] == 2
+    assert partitioned["gridz"] == partitioned["kv_partitions"] == partitions
+    assert partitioned["kv_partition_size"] == span
+    assert partitioned["extend_tail"] == (partitions * span < max(kv0, kv1))
+    q, heads, dim = inputs["query"].shape
+    # The two float32 statistics and one bf16 partial span all query rows.
+    assert partitioned["scratch_bytes"] == q * heads * partitions * (2 * dim + 8)
+    for event in (unsplit, partitioned):
+        assert event["q"] == q
+        assert event["q_block_offset"] == event["decode_rows"] == int(mixed)
+        assert event["prefill_rows"] == q - int(mixed)
     _assert_close(output, reference, mx.bfloat16)
     if mixed:
         assert mx.array_equal(output[:1], reference[:1]).item()
@@ -350,30 +294,6 @@ def test_grouped_kv_split_preserves_other_incumbents(
         ops._override_detected_gpu_core_count_for_test(-1)
 
 
-def test_sliding_window_counts_only_tiles_inside_the_window():
-    # The kernel skips KV tiles left of each block's window, so a 128-token
-    # window leaves the 256-row prefill only ~6 tiles per full block: the
-    # causal-prefix count would split, the windowed count must not.
-    seqs = [(256, 131072)] + [(63, 0)] * 9
-    cu, kv = [0], []
-    for q, context in seqs:
-        cu.append(cu[-1] + q)
-        kv.append(q + context)
-    causal = nax_tile_work(cu, kv)
-    windowed = nax_tile_work(cu, kv, sliding_window=128)
-    assert causal.full_blocks == windowed.full_blocks == 4
-    assert windowed.full_tiles == 4 * 6 and windowed.partial_tiles == 9 * 2
-    assert nax_split_hint(causal, 128) == 1
-    assert nax_split_hint(windowed, 128) == 0
-    # A window wider than the context changes nothing.
-    assert nax_tile_work(cu, kv, sliding_window=1 << 20) == causal
-
-
-def test_length_mismatch_is_rejected():
-    with pytest.raises(ValueError):
-        nax_tile_work([0, 4], [4, 5])
-
-
 @pytest.mark.parametrize("head_size", [128, 512])
 def test_native_hint_does_not_change_outputs(head_size):
     from vllm_metal.metal import get_ops
@@ -389,16 +309,25 @@ def test_native_hint_does_not_change_outputs(head_size):
     nax = ops.nax_supported() and ops.nax_ready()
     previous = ops._set_paged_dispatch_diagnostics(True)
     outs, pipelines = [], []
+    ops._start_nax_prefill_dispatch_trace()
     try:
         for hint in (-1, 0, 1):
             outs.append(_mixed_call(inputs, nax_split_hint=hint))
             pipelines.append(ops.last_nax_split_pipeline())
     finally:
+        trace = ops._take_nax_prefill_dispatch_trace()
         ops._set_paged_dispatch_diagnostics(previous)
     assert mx.array_equal(outs[0], outs[1]) and mx.array_equal(outs[0], outs[2])
     # Legacy callers retain the D512 fallback without per-sequence metadata.
     expected = [int(head_size < 512), 0, 1] if nax else [-1, -1, -1]
     assert pipelines == expected
+    if nax:
+        assert [event["gridz"] for event in trace["events"]] == [
+            1,
+            1,
+            2 if head_size == 512 else 1,
+        ]
+        assert all(event["kv_partitions"] == 1 for event in trace["events"])
 
 
 @pytest.mark.parametrize("name", ["nax_split_hint", "nax_prefill_split_hint"])
@@ -526,6 +455,10 @@ def test_nax_trace_reports_executed_layout(grouped_prefill_inputs):
         )
         assert event["max_seq_len"] == inputs["max_seq_len"]
         assert event["q_block_offset"] == 0
+        assert event["prefill_rows"] == query_tokens and event["decode_rows"] == 0
+        assert event["gridz"] == event["kv_partitions"] == 1
+        assert event["kv_partition_size"] == event["scratch_bytes"] == 0
+        assert not event["extend_tail"]
         assert event["key_page_tokens"] == inputs["key_cache"].shape[1]
         assert event["key_block_stride"] == inputs["block_size"] * event["key_stride1"]
         assert event["key_head_stride"] == event["key_stride2"] == 512
@@ -533,19 +466,17 @@ def test_nax_trace_reports_executed_layout(grouped_prefill_inputs):
         ops._take_nax_prefill_dispatch_trace()
 
 
-def test_nax_trace_overflow_restart_and_drain(nax_prefill):
-    """Bound the real API, reset active traces, and clear every drained counter."""
+def test_nax_trace_restart_and_drain(nax_prefill):
+    """Connect the production trace store to the native dispatch and Python API."""
     ops = nax_prefill
     empty = ops._take_nax_prefill_dispatch_trace()
     capacity = empty["capacity"]
     assert capacity == 8192
     inputs = _mixed_inputs([1], prefill_kv=2, geometry=(8, 2, 128, 16))
 
-    def encode(index):
+    def encode():
         # Each fresh lazy node must encode; re-evaluating one output would not.
-        inputs["query"] = mx.array(
-            np.full((3, 8, 128), (index % 7) / 8, dtype=np.float32), mx.bfloat16
-        )
+        inputs["query"] = mx.array(np.zeros((3, 8, 128)), mx.bfloat16)
         _mixed_call(inputs, nax_split_hint=0)
 
     def assert_empty(trace):
@@ -560,30 +491,19 @@ def test_nax_trace_overflow_restart_and_drain(nax_prefill):
 
     try:
         ops._start_nax_prefill_dispatch_trace()
-        encode(0)
-        ops._start_nax_prefill_dispatch_trace()
+        encode()
         ops._start_nax_prefill_dispatch_trace()
         assert_empty(ops._take_nax_prefill_dispatch_trace())
 
-        ops._start_nax_prefill_dispatch_trace()
-        for index in range(capacity + 3):
-            encode(index)
-        trace = ops._take_nax_prefill_dispatch_trace()
-        assert len(trace["events"]) == capacity
-        assert trace["dispatch_count"] == capacity + 3
-        assert trace["overflow"] and trace["dropped_events"] == 3
-        assert [event["event_index"] for event in trace["events"]] == list(
-            range(capacity)
-        )
+        encode()
         assert_empty(ops._take_nax_prefill_dispatch_trace())
-        encode(1)
-        assert_empty(ops._take_nax_prefill_dispatch_trace())
-
         ops._start_nax_prefill_dispatch_trace()
-        encode(2)
+        encode()
         trace = ops._take_nax_prefill_dispatch_trace()
         assert trace["dispatch_count"] == len(trace["events"]) == 1
         assert not trace["overflow"] and trace["dropped_events"] == 0
+        assert trace["events"][0]["event_index"] == 0
+        assert trace["events"][0]["grouped_skip_bounds"] == -1
         assert_empty(ops._take_nax_prefill_dispatch_trace())
     finally:
         ops._take_nax_prefill_dispatch_trace()

@@ -9,8 +9,9 @@ silently skips itself is worse than no check. Run it on an M5 before touching
     python tools/nax_prefill_parity.py
     VLLM_METAL_NAX_GQA_PREFILL=0 python tools/nax_prefill_parity.py
 
-The default run includes GQA4/GQA6/GQA8 head groups and tails. Run the second command
-in a fresh process for the upstream control; the feature flag is read at load.
+The default run includes GQA4/GQA6/GQA8 head groups, tails, and GQA6/GQA8 KV
+partitions. Run the second command in a fresh process to check the fallback.
+The feature flag is read at load.
 
 Covers every compiled specialization -- {float16, bfloat16} x head_size
 {64, 96, 128, 256, 512} x block_size {8, 16, 32} -- in both masking regimes:
@@ -112,6 +113,8 @@ class Case:
     cache_page: int = 0
     expected_widths: tuple[int, int] | None = None
     planning_cores: int = 40
+    num_decode_requests: int = 0
+    prefill_kv_hint: int = 0
 
     def __str__(self) -> str:
         return (
@@ -341,6 +344,32 @@ def _grouped_cases() -> list[Case]:
     return cases
 
 
+def _kv_split_cases() -> list[Case]:
+    return [
+        Case(
+            mx.bfloat16,
+            256,
+            page,
+            f"kv-split-{name}",
+            seqs=seqs,
+            poison_padding=True,
+            q_heads=heads,
+            kv_heads=kv_heads,
+            cache_page=physical,
+            planning_cores=20,
+            num_decode_requests=decodes,
+            prefill_kv_hint=bound,
+        )
+        for heads, kv_heads, page, physical in ((24, 4, 16, 784), (16, 2, 32, 1056))
+        for name, seqs, decodes, bound in (
+            ("single", ((16, 8177),), 0, 8193),
+            ("packed", ((17, 8176), (33, 16352)), 0, 16385),
+            ("mixed", ((1, 8192), (33, 16352)), 1, 16385),
+            ("mixed-underhint", ((1, 16384), (1, 4096), (33, 8160)), 2, 4097),
+        )
+    ]
+
+
 def _build_case(case: Case):
     mx.random.seed(3)
     block_size, head_size = case.cache_page or case.block_size, case.head_size
@@ -404,6 +433,8 @@ def _run(
 ) -> tuple[mx.array, str, int]:
     key_cache, value_cache, query, block_tables, seq_lens, cu_seqlens, sinks = built
     ops.set_nax_enabled(enabled)
+    lengths = seq_lens.tolist()
+    decodes = case.num_decode_requests
     out = ops.paged_attention_primitive(
         query,
         key_cache,
@@ -415,9 +446,13 @@ def _run(
         seq_lens,
         cu_seqlens,
         case.block_size,
-        max(int(x) for x in seq_lens.tolist()),
+        max(lengths),
         case.sliding_window,
         sinks=sinks,
+        num_decode_requests=decodes,
+        num_decode_tokens=decodes,  # All decode requests in this matrix have one row.
+        max_decode_context_len=max(lengths[:decodes], default=0),
+        nax_max_prefill_kv=case.prefill_kv_hint,
         **({} if split_hint is None else {"nax_split_hint": split_hint}),
     )
     mx.eval(out)
@@ -453,20 +488,74 @@ def _forced_hints(case: Case) -> bool:
 
 def _check(ops, case: Case) -> tuple[bool, str]:
     # This is route correctness under fixed host planning, not GPU timing.
-    if case.expected_widths is not None:
+    fixed_cores = case.expected_widths is not None or case.prefill_kv_hint > 0
+    if fixed_cores:
         ops._override_detected_gpu_core_count_for_test(case.planning_cores)
     try:
         return _check_case(ops, case)
     finally:
-        if case.expected_widths is not None:
+        if fixed_cores:
             ops._override_detected_gpu_core_count_for_test(-1)
+
+
+def _check_kv_split_case(ops, case: Case, built, tiled: mx.array) -> tuple[bool, str]:
+    ops._start_nax_prefill_dispatch_trace()
+    try:
+        nax, dispatch, _ = _run(ops, case, built, enabled=True, split_hint=0)
+    finally:
+        trace = ops._take_nax_prefill_dispatch_trace()
+    if trace["overflow"] or trace["dispatch_count"] != 1:
+        return (
+            False,
+            f"expected one encoded prefill event, got {trace['dispatch_count']}",
+        )
+
+    mixed = case.num_decode_requests > 0
+    grouped_enabled = os.environ.get("VLLM_METAL_NAX_GQA_PREFILL", "1") == "1"
+    event = trace["events"][0]
+    partitions = event["kv_partitions"]
+    span = event["kv_partition_size"]
+    scratch = event["scratch_bytes"]
+    q, heads, dim = nax.shape
+    if grouped_enabled:
+        expected = "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
+        expected_bytes = q * heads * partitions * (dim * 2 + 8)
+        batch_bound = max(new_q + prefix for new_q, prefix in case.seqs)
+        if (
+            event["family"] != expected
+            or event["HEADS_PER_TG"] != 2
+            or not 2 <= partitions <= 8
+            or event["gridz"] != partitions
+            or span % 32
+            or not (partitions - 1) * span < case.prefill_kv_hint <= partitions * span
+            or scratch != expected_bytes
+            or event["extend_tail"] != (partitions * span < batch_bound)
+        ):
+            return False, f"incorrect KV partition geometry: {event}"
+    else:
+        expected = "mixed_nax_prefill_decode" if mixed else "nax_prefill"
+        if (partitions, span, scratch) != (1, 0, 0):
+            return False, f"KV partitions ran with grouped NAX disabled: {event}"
+    if dispatch != expected or (event["prefill_rows"], event["decode_rows"]) != (
+        q - case.num_decode_requests,
+        case.num_decode_requests,
+    ):
+        return False, f"unexpected route or query rows: {dispatch}, {event}"
+
+    ok, detail = _compare(case, nax, tiled)
+    return ok, f"{dispatch}/{partitions} parts/{span} tokens/{scratch} bytes: {detail}"
 
 
 def _check_case(ops, case: Case) -> tuple[bool, str]:
     built = _build_case(case)
     tiled, tiled_dispatch, _ = _run(ops, case, built, enabled=False)
-    if tiled_dispatch != "tiled_prefill":
+    expected_tiled = (
+        "mixed_prefill_decode" if case.num_decode_requests else "tiled_prefill"
+    )
+    if tiled_dispatch != expected_tiled:
         return False, f"unexpected dispatch: tiled={tiled_dispatch}"
+    if case.prefill_kv_hint > 0:
+        return _check_kv_split_case(ops, case, built, tiled)
     details = []
     for hint in (0, 1) if _forced_hints(case) else (None,):
         nax, nax_dispatch, pipeline = _run(
@@ -516,7 +605,7 @@ def main() -> int:
         )
         return 2
 
-    cases = _cases() + _boundary_cases() + _grouped_cases()
+    cases = _cases() + _boundary_cases() + _grouped_cases() + _kv_split_cases()
     failures = []
     previous_diagnostics = ops._set_paged_dispatch_diagnostics(True)
     try:
