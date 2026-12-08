@@ -336,3 +336,21 @@ offloading, KV connectors, batch-sharded sampling and expert parallelism are
 not supported in this mode. Prefix caching uses the existing
 vLLM planner and cache views. Strict cross-TP greedy token identity is not
 guaranteed; evaluate output parity with matching inputs and checkpoints.
+
+### MLX hybrid prefix caching
+
+Set `--enable-prefix-caching --enable-prompt-tokens-details` to enable APC and
+inspect the cached token count in the response usage. For the supported GDN
+models, align mode uses the same prefix boundary for attention KV and recurrent
+state. Each TP rank reuses its local attention KV and reads its local cached
+recurrent state. The 2,048-token chunked prefill setting is the scheduler's
+per-step budget. State block alignment can produce smaller prefill chunks
+within that budget.
+
+Two-host MLX TP2 qualification over dual Thunderbolt 5 covered text-only,
+4-bit affine checkpoints of Qwen3.8-27B dense and Qwen3.6-35B-A3B. On the
+8,197-token input, the checkpoints reused 7,840 and 7,392 tokens respectively.
+Greedy and seeded cold/hit completions matched generated IDs and returned
+logprobs for both checkpoints. A scheduler step combining a cached prefill
+tail with another request's decode also matched both isolated completions'
+greedy token IDs. Some logprobs changed with the batch composition.
