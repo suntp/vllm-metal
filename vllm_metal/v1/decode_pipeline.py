@@ -135,8 +135,8 @@ class SamplingShape:
         """First sampling fact that rules the pipeline out, or ``None``.
 
         Either native mode (greedy argmax or eligible random sampling with
-        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable. Raw sample
-        scores can be gathered on the same lazy graph. Prompt logprobs are
+        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable. Sample scores
+        can be gathered on the same lazy graph. Prompt logprobs are
         gathered on the completing prefill step before decode
         rows enter ``decode_req_ids``, so they never reach this gate.
         """

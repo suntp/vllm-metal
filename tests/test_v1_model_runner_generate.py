@@ -3866,11 +3866,12 @@ class TestPipelineGateSpecDecodeDerivation:
             ("raw_logprobs", 0, True),
             ("raw_logits", 2, True),
             ("raw_logprobs", -1, False),
-            ("processed_logprobs", 2, False),
-            ("processed_logits", 2, False),
+            ("processed_logprobs", 2, True),
+            ("processed_logits", 2, True),
+            ("processed_logits", -1, False),
         ],
     )
-    def test_pipeline_admits_only_supported_raw_sample_scores(
+    def test_pipeline_admits_supported_sample_scores(
         self, mode, num_logprobs, eligible
     ):
         runner = self._runner()
@@ -4067,9 +4068,11 @@ class TestDeferredDecodeSampleThreading:
             generated_tokens=1,
         )
 
-    @pytest.mark.parametrize("mode", ["raw_logprobs", "raw_logits"])
+    @pytest.mark.parametrize(
+        "mode", ["raw_logprobs", "raw_logits", "processed_logprobs", "processed_logits"]
+    )
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
-    def test_deferred_raw_scores_follow_the_sampled_rows(
+    def test_deferred_scores_follow_the_sampled_rows(
         self, mode, temperature, monkeypatch
     ):
         runner = make_stub_runner(model_args={"vocab_size": 4})
@@ -4087,7 +4090,12 @@ class TestDeferredDecodeSampleThreading:
             req_id = f"r{row}"
             state = self._decode_state(req_id)
             state.sampling_params = SamplingParams(
-                temperature=temperature, seed=17 + row, top_k=3, **kwargs
+                temperature=0.0 if row == 0 else temperature,
+                seed=None if row == 2 else 17 + row,
+                top_k=3,
+                top_p=0.85,
+                min_p=0.1,
+                **kwargs,
             )
             requests.append((req_id, state))
         logits = mx.array(
@@ -4109,6 +4117,9 @@ class TestDeferredDecodeSampleThreading:
             next_native_rng_key=runner._next_native_sample_key,
         )
         assert inline.logprobs is not None
+        expected_steps = int(temperature > 0)
+        assert runner._native_sampling_step == expected_steps
+        runner._native_sampling_step = 0
         pending = self._paged_state(runner, requests)._replace(logits=logits)
         runner._execute_model_state = pending
         runner._decode_pipeline.begin_step(
@@ -4147,7 +4158,7 @@ class TestDeferredDecodeSampleThreading:
             np.testing.assert_array_equal(
                 got.sampled_token_ranks, expected.sampled_token_ranks
             )
-        assert runner._native_sampling_step == 0
+        assert runner._native_sampling_step == expected_steps
 
     def test_sync_and_deferred_native_sampling_share_counter(self) -> None:
         """Sync/deferred transitions preserve RNG consumption and token ownership."""

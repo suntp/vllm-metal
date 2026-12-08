@@ -142,11 +142,11 @@ from vllm_metal.v1.sampling_batch import (
     sample_prefill_tokens,
 )
 from vllm_metal.v1.sampling_policy import (
-    is_raw_logprobs_mode,
     needs_sample_logprobs,
     params_allow_native_greedy,
     params_allow_native_random,
     returns_logits,
+    uses_processed_scores,
 )
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -1950,12 +1950,11 @@ class MetalModelRunner:
             has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
         )
-        allow_logprobs = is_raw_logprobs_mode(self.model_config.logprobs_mode)
         sampling = SamplingShape(
             native_greedy=(
                 not states_missing
                 and params_allow_native_greedy(
-                    decode_params, decode_output_lengths, allow_logprobs=allow_logprobs
+                    decode_params, decode_output_lengths, allow_logprobs=True
                 )
             ),
             native_random=(
@@ -1965,7 +1964,7 @@ class MetalModelRunner:
                     decode_params,
                     decode_output_lengths,
                     allow_seed=True,
-                    allow_logprobs=allow_logprobs,
+                    allow_logprobs=True,
                 )
             ),
         )
@@ -3539,7 +3538,8 @@ class MetalModelRunner:
         if scored_rows:
             # Match synchronous sampling when scores exclude padded LM-head columns.
             logits_2d = logits_2d[..., : self._vocab_size]
-        tokens = SamplingBatch.native_sample_tokens(
+        processed = bool(scored_rows) and uses_processed_scores(mode)
+        sample = SamplingBatch.native_sample(
             logits_2d,
             params,
             vocab_size=self._vocab_size,
@@ -3548,13 +3548,16 @@ class MetalModelRunner:
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             allow_seed=True,
-            allow_logprobs=is_raw_logprobs_mode(mode),
+            allow_logprobs=True,
+            return_processed_logits=processed,
         )
+        tokens = sample.token_ids
         # Queue scores from this draw before preparing the next forward.
         # Only the sampled IDs feed that forward's input.
         scores = None
         if scored_rows:
-            score_logits = logits_2d
+            score_logits = sample.processed_logits if processed else logits_2d
+            assert score_logits is not None
             score_tokens = tokens
             if len(scored_rows) != len(params):
                 rows = mx.array(scored_rows, dtype=mx.int32)
