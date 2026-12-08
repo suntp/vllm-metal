@@ -264,6 +264,31 @@ vllm serve Qwen/Qwen3-8B \
     }'
 ```
 
+### Automatic K on MLX
+
+Set `VLLM_METAL_AUTO_SPEC_K=1` with n-gram or Qwen MTP to tune the next draft
+budget from live decode steps. The scheduler's K is the upper bound, including
+any configured Dynamic SD table. Tuning is off by default and runs with batch
+invariance disabled.
+
+For asynchronous dense N-gram, the scheduler selects the next K before
+reserving draft slots. It measures committed tokens between consecutive
+completed decode steps. At K=0, eligible steps use the ordinary MLX decode
+pipeline once outstanding drafts have been verified. A switch back to K>0
+drains the pending sample before the proposer reads the token history.
+With synchronous scheduling the runner measures from target forward
+through drafting. Enable `VLLM_METAL_NAX_VERIFY=auto` independently to
+let the attention planner use the actual draft widths.
+
+The tuner tries zero through the scheduled limit in both orders. Each
+window measures eight stable steps. A smaller K must beat the scheduled
+limit in both passes by more than 1% and the observed baseline drift.
+Measurements use consecutive decode steps with the same requests,
+batch size, KV length band and K. Mixed prefill and preemption use the
+scheduled budget. The chosen K is logged and reused for that shape in this
+engine process. Tuning can take several requests to settle, and a change in
+traffic within a previously tuned shape can change the best K.
+
 ## N-gram
 
 Follow the upstream [N-gram guide](https://docs.vllm.ai/en/latest/features/speculative_decoding/n_gram/)

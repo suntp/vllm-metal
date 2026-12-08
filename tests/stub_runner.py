@@ -246,6 +246,7 @@ def make_stub_runner(
         "head_dim_per_layer": None,
         "sliding_window_per_layer": None,
         "use_async_scheduling": True,
+        "scheduler_config": SimpleNamespace(scheduler_cls=None),
         "_sampler": None,
         "_native_sampling_enabled": False,
         "_native_sampling_step": 0,

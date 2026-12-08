@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import psutil
 import torch
+from vllm import envs as vllm_envs
 from vllm.platforms.interface import Platform, PlatformEnum
 
 import vllm_metal.envs as envs
@@ -18,6 +19,7 @@ from vllm_metal.config import (
     get_config,
     non_affine_quantization_paths,
 )
+from vllm_metal.v1.auto_speculative_k import AUTO_K_SCHEDULER
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -985,6 +987,16 @@ class MetalPlatform(Platform):
                 "synchronous scheduling; disabled async_scheduling."
             )
 
+        if (
+            backend == "mlx"
+            and speculative_config is not None
+            and scheduler_config.async_scheduling
+            and envs.VLLM_METAL_AUTO_SPEC_K
+            and not vllm_envs.VLLM_BATCH_INVARIANT
+        ):
+            # Only dense N-gram survives the async admission check above.
+            scheduler_config.scheduler_cls = AUTO_K_SCHEDULER
+
         # Pipeline parallelism relays each sampled token to the first stage via the
         # scheduler's CachedRequestData.new_token_ids — the first stage has no
         # sampler and rebuilds the token stream from the scheduler (see
@@ -1214,7 +1226,7 @@ class MetalPlatform(Platform):
             )
             and model.runner_type == "generate"
             and vllm_config.parallel_config.distributed_executor_backend == "uni"
-            and vllm_config.scheduler_config.scheduler_cls is None
+            and vllm_config.scheduler_config.scheduler_cls in (None, AUTO_K_SCHEDULER)
             and vllm_config.kv_transfer_config is None
         )
 

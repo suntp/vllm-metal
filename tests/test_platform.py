@@ -2093,6 +2093,16 @@ print("admission_without_mlx_core")
         )
         MetalPlatform.check_and_update_config(config)
         assert config.scheduler_config.async_scheduling is expected
+        if expected:
+            monkeypatch.setenv("VLLM_METAL_AUTO_SPEC_K", "1")
+            monkeypatch.setitem(
+                vars(platform_module.vllm_envs), "VLLM_BATCH_INVARIANT", False
+            )
+            MetalPlatform.check_and_update_config(config)
+            assert (
+                config.scheduler_config.scheduler_cls
+                == platform_module.AUTO_K_SCHEDULER
+            )
 
     @pytest.mark.parametrize(
         ("method", "draft_model_type"),

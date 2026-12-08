@@ -4124,6 +4124,11 @@ class TestPipelineGateSpecDecodeDerivation:
         if blocker == "finished":
             output.finished_req_ids = {"retired"}
         assert not runner._evaluate_pipeline_gate(output).eligible
+        if blocker == "fixed":
+            runner.scheduler_config.scheduler_cls = mr.AUTO_K_SCHEDULER
+            assert runner._evaluate_pipeline_gate(output).eligible
+            output.scheduled_spec_decode_tokens = {"r0": [-1]}
+            assert not runner._evaluate_pipeline_gate(output).eligible
 
     def test_installed_drafter_disables_pipeline_without_a_schedule(self) -> None:
         # Arrange

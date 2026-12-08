@@ -16,6 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.metadata import entry_points
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
 import mlx.core as mx
@@ -83,6 +84,7 @@ from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
+from vllm_metal.v1.auto_speculative_k import AUTO_K_SCHEDULER, AutoSpeculativeK
 from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
@@ -390,6 +392,7 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
+    auto_k_start: float | None = None
 
 
 class MetalModelRunner:
@@ -405,6 +408,7 @@ class MetalModelRunner:
     _expert_store: "ExpertStore | None" = None
     _pending_ngram_sample: DeferredSamplingOutput | None = None
     _pending_ngram_forward: Callable[[], None] | None = None
+    _auto_spec_k: AutoSpeculativeK | None = None
 
     def __init__(self, vllm_config: VllmConfig):
         """Initialize model runner.
@@ -431,10 +435,19 @@ class MetalModelRunner:
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
+        spec = vllm_config.speculative_config
         self._spec_decode_controller = SpeculativeDecodeController(
-            vllm_config.speculative_config,
-            use_async_scheduling=self.use_async_scheduling,
+            spec, use_async_scheduling=self.use_async_scheduling
         )
+        # The async scheduler must choose K before it reserves draft slots.
+        if (
+            envs.VLLM_METAL_AUTO_SPEC_K
+            and not self.use_async_scheduling
+            and not vllm_envs.VLLM_BATCH_INVARIANT
+            and spec is not None
+            and (spec.method == "ngram" or is_qwen_mtp(spec))
+        ):
+            self._auto_spec_k = AutoSpeculativeK()
 
         self.model: Any = None
         self.model_args: dict[str, Any] = {}
@@ -457,7 +470,6 @@ class MetalModelRunner:
         # Cache planning needs the draft shape before weights load.
         # The paged cache binds after planning.
         self._draft_dims: DraftDims | None = None
-        spec = vllm_config.speculative_config
         if spec is not None and spec.uses_draft_model():
             self._draft_dims = resolve_draft_dims(spec, vllm_config.parallel_config)
         self.encoder_cache: EncoderCache | None = None
@@ -1618,6 +1630,16 @@ class MetalModelRunner:
         apply_block_updates: bool = True,
     ) -> _PagedForwardState:
         """Run one packed forward without sampling or advancing history."""
+        auto_k_start = None
+        if self._auto_spec_k is not None:
+            if (
+                decode_reqs
+                and not prefill_reqs
+                and not scheduler_output.preempted_req_ids
+            ):
+                auto_k_start = perf_counter()
+            else:
+                self._auto_spec_k.interrupt()
         if replay_segment is not None:
             decode_segments = (replay_segment,)
         else:
@@ -1977,6 +1999,7 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            auto_k_start=auto_k_start,
         )
 
     def _prepare_ngram_context(
@@ -2024,7 +2047,10 @@ class MetalModelRunner:
             self._spec_decode_controller.async_ngram
             and self._drafter is not None
             and spec is not None
-            and bool(spec.num_speculative_tokens_per_batch_size)
+            and (
+                bool(spec.num_speculative_tokens_per_batch_size)
+                or self.scheduler_config.scheduler_cls == AUTO_K_SCHEDULER
+            )
         )
         if dynamic_ngram:
             # K controls the next proposal. Even when it is zero, this step
@@ -2411,6 +2437,23 @@ class MetalModelRunner:
             batch.add_output(req_id, decode_token_ids[i], decode_logprobs_rows.get(i))
 
         num_speculative_tokens = scheduler_output.num_spec_tokens_to_schedule
+        auto_spec_k = self._auto_spec_k
+        if auto_spec_k is not None and paged_state.auto_k_start is not None:
+            if all(
+                tokens
+                and not state.sampling_params.stop
+                and self._spec_decode_controller.can_draft(state, tokens)
+                for (_, state), tokens in zip(
+                    decode_reqs, decode_token_ids, strict=True
+                )
+            ):
+                num_speculative_tokens = auto_spec_k.choose(
+                    num_speculative_tokens,
+                    tuple(req_id for req_id, _ in decode_reqs),
+                    max(segment.cache_start_pos + 1 for segment in decode_segments),
+                )
+            else:
+                auto_spec_k.interrupt()
         draft_ctx = ProposeContext(
             target_hidden_states=target_hidden_states,
             target_aux_hidden_states=paged_state.target_aux_hidden_states,
@@ -2434,6 +2477,11 @@ class MetalModelRunner:
         self._draft_token_ids = (
             self._drafter.propose(draft_ctx) if self._drafter is not None else None
         )
+        if auto_spec_k is not None and paged_state.auto_k_start is not None:
+            auto_spec_k.record(
+                sum(len(tokens) for tokens in decode_token_ids),
+                perf_counter() - paged_state.auto_k_start,
+            )
 
         return batch, scheduler_output
 

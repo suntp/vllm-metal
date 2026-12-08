@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_METAL_TQ_PREFILL_MAX_MIB: int | str = "auto"
     VLLM_METAL_SPEC_VERIFY_WINDOW: bool = False
     VLLM_METAL_NAX_VERIFY: str = "0"
+    VLLM_METAL_AUTO_SPEC_K: bool = False
     VLLM_METAL_SPEC_INGEST_CHUNK: int = 1024
     VLLM_METAL_BUILD_FROM_SOURCE: bool = False
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
@@ -264,6 +265,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and at conc 32 on M2 Max. Outputs are bitwise identical either way.
     "VLLM_METAL_SPEC_VERIFY_WINDOW": _bool("VLLM_METAL_SPEC_VERIFY_WINDOW", False),
     "VLLM_METAL_NAX_VERIFY": _choice("VLLM_METAL_NAX_VERIFY", "0", AUTO_MODES),
+    "VLLM_METAL_AUTO_SPEC_K": _bool("VLLM_METAL_AUTO_SPEC_K", False),
     # Max tokens of cold draft KV ingested per forward (issue #482,
     # direction 3). The first propose of a fresh prefix ingests the whole
     # prompt into the draft model's KV in one tiled prefill forward;
