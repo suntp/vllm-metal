@@ -182,34 +182,55 @@ def _cached_batch_inputs(qs, lengths, geometry, cache_page, mixed):
 
 
 @pytest.mark.parametrize(
-    ("mixed", "kv0", "kv1", "bound"),
+    ("mixed", "kv0", "kv1", "bound", "with_gqa"),
     [
-        (False, 8193, 16385, 16385),
-        (True, 8193, 16385, 16385),
-        (True, 8193, 8193, 8193),
-        (True, 16385, 8193, 8193),
-        (True, 16385, 8193, 4097),
+        (False, 8193, 16385, 16385, False),
+        (True, 64, 16385, 16385, False),
+        (True, 8193, 16385, 16385, False),
+        (True, 8193, 8193, 8193, False),
+        (True, 16385, 8193, 8193, False),
+        (True, 16385, 8193, 4097, False),
+        (True, 16385, 8193, 8193, True),
     ],
     ids=[
         "packed",
+        "mixed-single-pass",
         "mixed",
         "mixed-equal",
         "mixed-decode-longer",
         "mixed-underestimate",
+        "mixed-gqa-decode",
     ],
 )
 def test_grouped_kv_split_preserves_causal_rows(
-    nax_prefill, grouped_kv_geometry, mixed, kv0, kv1, bound
+    nax_prefill, grouped_kv_geometry, mixed, kv0, kv1, bound, with_gqa
 ):
     ops = nax_prefill
     # Both totals are divisible by BQ16, with a partial partitioned Q tile.
     q0, q1 = (1 if mixed else 17), 31
     inputs = _cached_batch_inputs((q0, q1), (kv0, kv1), *grouped_kv_geometry, mixed)
+    if with_gqa:
+        inputs["gqa_length_plan"] = ops.gqa_decode_length_plan([kv0])
     # Fix the selector's inputs so both geometries exercise a split on every
     # NAX-capable test machine.
     ops._override_detected_gpu_core_count_for_test(20)
     ops._start_nax_prefill_dispatch_trace()
     try:
+        if mixed:
+            decode = _primitive(
+                inputs["query"][:1],
+                inputs["key_cache"],
+                inputs["value_cache"],
+                inputs["block_tables"][:1],
+                inputs["seq_lens"][:1],
+                inputs["block_size"],
+                kv0,
+                [kv0],
+                gqa_disabled=not with_gqa,
+            )
+            mx.eval(decode)
+            if with_gqa:
+                assert ops.last_paged_dispatch() == "gqa_decode"
         reference = _mixed_call(inputs)
         assert ops.last_paged_dispatch() == (
             "mixed_nax_prefill_decode" if mixed else "nax_prefill"
@@ -220,6 +241,7 @@ def test_grouped_kv_split_preserves_causal_rows(
         ops._override_detected_gpu_core_count_for_test(-1)
     family = "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
     assert ops.last_paged_dispatch() == family
+    assert ops.last_gqa_num_requests() == int(with_gqa)
     assert ops.last_nax_heads_per_threadgroup() == 2
     span = ops.last_gqa_partition_size()
     assert span > 0 and span % 32 == 0
@@ -247,7 +269,7 @@ def test_grouped_kv_split_preserves_causal_rows(
         assert event["gridy"] == (q - 1) // event["BQ"] + 2 - int(mixed)
     _assert_close(output, reference, mx.bfloat16)
     if mixed:
-        assert mx.array_equal(output[:1], reference[:1]).item()
+        assert mx.array_equal(output[:1], decode).item()
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["packed", "mixed"])
@@ -307,6 +329,9 @@ def test_native_hint_does_not_change_outputs(head_size):
     inputs.update(
         query=mx.random.normal((256, 8, head_size)).astype(mx.float16),
         cu_seqlens_q=mx.array([0, 1, 256], mx.int32),
+        num_decode_requests=0,
+        num_decode_tokens=0,
+        max_decode_context_len=0,
     )
     nax = ops.nax_supported() and ops.nax_ready()
     previous = ops._set_paged_dispatch_diagnostics(True)
@@ -347,7 +372,7 @@ def test_native_rejects_invalid_hints_before_evaluation(name):
     "decode_kv,decode_rows,metadata,separated,head_size",
     [
         (4096, 1, True, True, 256),
-        (128, 1, True, False, 256),
+        (128, 1, True, True, 256),
         (4096, 1, False, False, 256),
         (4096, 3, True, False, 256),
         (4096, 1, True, True, 512),
