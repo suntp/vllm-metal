@@ -755,6 +755,7 @@ void paged_attention_nax_grouped_full(
     const constant int &num_seqs [[buffer(20)]],
     const constant int &sliding_window [[buffer(21)]],
     const constant int &tiles_per_partition [[buffer(22), function_constant(nax_gqa_partitioned)]],
+    const constant int &q_row_offset [[buffer(23), function_constant(nax_gqa_partitioned)]],
     const constant int &q_block_offset [[buffer(30), function_constant(nax_gqa_partitioned)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     uint3 tgpg [[threadgroups_per_grid]],
@@ -885,24 +886,24 @@ void paged_attention_nax_grouped_full(
 
   // Normalize and store valid rows only.
   threadgroup_barrier(mem_flags::mem_none);
-  device T *out_base = out
-      + long(q_seq_start + q_pos_start) * q_stride
-      + head_idx * HEAD_SIZE;
 #pragma clang loop unroll(full)
   for (short i = 0; i < 2; i++) {
     if (q_ok[i]) {
       // Match tiled attention's zero-denominator guard for fully masked rows.
       const float rcp = 1.0f / (sum_score[i] + 1e-6f);
-      device T *out_row = out_base + (fm + i * 8) * q_stride + fn;
+      const int q_token_idx = q_seq_start + q_pos_start + fm + i * 8;
+      device T *out_row;
       if (nax_gqa_partitioned) {
-        const int row = q_seq_start + q_pos_start + fm + i * 8;
+        const int scratch_row = q_token_idx - q_row_offset;
         const int num_heads = int(tgpg.x) * HEADS_PER_TG;
-        const long index = (long(row) * num_heads + head_idx) * tgpg.z + tgp.z;
+        const long index = (long(scratch_row) * num_heads + head_idx) * tgpg.z + tgp.z;
         if (fn == 0) {
           partition_sums[index] = sum_score[i];
           partition_maxes[index] = max_score[i];
         }
         out_row = out + index * HEAD_SIZE + fn;
+      } else {
+        out_row = out + long(q_token_idx) * q_stride + head_idx * HEAD_SIZE + fn;
       }
 #pragma clang loop unroll(full)
       for (short d = 0; d < TD; d++) {
@@ -947,6 +948,8 @@ void paged_attention_nax_grouped_full(
       const constant int &sliding_window [[buffer(21)]],                     \
       const constant int &tiles_per_partition                                \
       [[buffer(22), function_constant(nax_gqa_partitioned)]],                 \
+      const constant int &q_row_offset                                       \
+      [[buffer(23), function_constant(nax_gqa_partitioned)]],                 \
       const constant int &q_block_offset                                     \
       [[buffer(30), function_constant(nax_gqa_partitioned)]],                 \
       uint3 tgp [[threadgroup_position_in_grid]],                            \

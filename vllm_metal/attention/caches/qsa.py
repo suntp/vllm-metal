@@ -48,13 +48,22 @@ class QSAMRoPE:
         first = start - start % self.ratio
         stop = end - end % self.ratio
         if end == positions.shape[-1]:
-            if stop < end:
-                self.prompt_tail = (
-                    stop,
-                    mx.contiguous(positions[..., stop : stop + 1]),
-                )
-            self.positions = None
+            self.finish_prefill(end)
         return positions[..., start:end], positions[..., first : stop : self.ratio]
+
+    def finish_prefill(self, end: int) -> None:
+        """Keep the unfinished group's anchor when switching to decode."""
+        if self.positions is None:
+            return
+        if not 0 < end <= self.positions.shape[-1]:
+            raise ValueError(f"Invalid QSA prompt end {end}")
+        stop = end - end % self.ratio
+        if stop < end:
+            self.prompt_tail = (
+                stop,
+                mx.contiguous(self.positions[..., stop : stop + 1]),
+            )
+        self.positions = None
 
     def decode_groups(self, start: int, end: int) -> mx.array | None:
         """Only a group starting before decode needs a saved grid position."""

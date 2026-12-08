@@ -128,6 +128,7 @@ from vllm_metal.v1.proposer import (
     MetalProposer,
     ProposeContext,
 )
+from vllm_metal.v1.qwen4_replay import forward_qwen4_replay
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
@@ -142,8 +143,11 @@ from vllm_metal.v1.sampling_batch import (
     sample_prefill_tokens,
 )
 from vllm_metal.v1.sampling_policy import (
+    needs_sample_logprobs,
     params_allow_native_greedy,
     params_allow_native_random,
+    returns_logits,
+    uses_processed_scores,
 )
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -919,7 +923,7 @@ class MetalModelRunner:
             runtime.extend_forward_eval_outputs(eval_outputs)
         if self.tp is not None and self.tp.size > 1:
             # Drain native collectives and local cache writes on both ranks
-            # before either can rendezvous in the CPU sampling broadcast.
+            # before sending the sampling payload on the same JACCL group.
             mx.eval(*eval_outputs)
         else:
             mx.async_eval(*eval_outputs)
@@ -1522,16 +1526,41 @@ class MetalModelRunner:
         decode_reqs: list[tuple[str, RequestState]],
         scheduler_output: SchedulerOutput,
     ) -> None:
-        """Build graph and submit forward pass to GPU (async).
-
-        Stashes all state needed by ``sample_tokens`` in
-        ``_execute_model_state`` (mirrors upstream's pattern).
-        """
-        decode_segments = self._spec_decode_controller.build_decode_segments(
-            decode_reqs,
-            self._spec_decode_controller.active_spec_decode_tokens(scheduler_output),
-            self._paged_request_seq_lens,
+        """Submit the scheduled forward work and stash its sampling state."""
+        plan = self.hybrid_runtime_plan if prefill_reqs else None
+        if plan is not None and plan.qsa_indexer is not None and self._drafter is None:
+            replay = forward_qwen4_replay(
+                self, batch, prefill_reqs, decode_reqs, scheduler_output
+            )
+            if replay is not None:
+                self._execute_model_state = replay
+                return
+        self._execute_model_state = self._forward_paged(
+            batch, prefill_reqs, decode_reqs, scheduler_output
         )
+
+    def _forward_paged(
+        self,
+        batch: _ExecutionBatch,
+        prefill_reqs: list[PrefillRequest],
+        decode_reqs: list[tuple[str, RequestState]],
+        scheduler_output: SchedulerOutput,
+        *,
+        replay_segment: PagedDecodeSegment | None = None,
+        skip_logits: bool = False,
+        apply_block_updates: bool = True,
+    ) -> _PagedForwardState:
+        """Run one packed forward without sampling or advancing history."""
+        if replay_segment is not None:
+            decode_segments = (replay_segment,)
+        else:
+            decode_segments = self._spec_decode_controller.build_decode_segments(
+                decode_reqs,
+                self._spec_decode_controller.active_spec_decode_tokens(
+                    scheduler_output
+                ),
+                self._paged_request_seq_lens,
+            )
         # Any GDN verify-span stash left from a prior step is stale (consumed
         # or dropped when that step's verification resolved); start clean.
         hybrid_runtime = self._paged_attention_runtime
@@ -1647,13 +1676,13 @@ class MetalModelRunner:
         )
         try:
             ctx = get_context()
-            if runtime is not None and scheduler_output.new_block_ids_to_zero:
-                runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
-            if runtime is not None and scheduler_output.kv_cache_block_copies:
-                # vLLM has already rewritten request block tables to the CoW
-                # destinations. Populate those physical blocks before the
-                # hybrid state manager reads the rewritten tables.
-                runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
+            if runtime is not None and apply_block_updates:
+                if scheduler_output.new_block_ids_to_zero:
+                    runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
+                if scheduler_output.kv_cache_block_copies:
+                    # Populate the rewritten CoW destinations before the
+                    # hybrid state manager reads their block tables.
+                    runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
             if ctx is not None and runtime is not None and runtime.needs_step_context():
                 step_req_ids = [req_id for req_id, _ in decode_reqs]
                 step_req_ids.extend(pr.req_id for pr in prefill_reqs)
@@ -1751,7 +1780,9 @@ class MetalModelRunner:
                         num_decode_segments=len(decode_segments),
                     )
                 hidden_states_only = (
-                    collect_mm_hidden or logits_layout.indices is not None
+                    (skip_logits and selects)
+                    or collect_mm_hidden
+                    or logits_layout.indices is not None
                 )
                 model_output, mm_prefill_deltas = self._run_mm_paged_forward(
                     input_ids,
@@ -1760,7 +1791,9 @@ class MetalModelRunner:
                     decode_segments,
                     hidden_states_only=hidden_states_only,
                 )
-                if hidden_states_only:
+                if hidden_states_only and skip_logits:
+                    intermediate_hidden = model_output
+                elif hidden_states_only:
                     logits = self._model_adapter.project_logits(
                         self._forward_model,
                         model_output,
@@ -1803,10 +1836,22 @@ class MetalModelRunner:
                     and all(pr.prompt_len is None for pr in prefill_reqs)
                     and self._drafter is None
                 )
-                if (
-                    intermediate_only
-                    and self._intermediate_forward_supported
-                    and not needs_prompt_logprob_rows
+                tp_model = (
+                    self._model_adapter.tensor_parallel_model(self._forward_model)
+                    if not self._is_tp_output_rank
+                    else None
+                )
+                # Only the output rank consumes logits. A sharded head still
+                # needs both ranks to participate in the vocabulary gather.
+                skip_replicated_head = (
+                    tp_model is not None and not tp_model.vocabulary_is_sharded
+                )
+                if self._intermediate_forward_supported and (
+                    skip_replicated_head
+                    or (
+                        (intermediate_only or skip_logits)
+                        and not needs_prompt_logprob_rows
+                    )
                 ):
                     intermediate_hidden = self._model_adapter.intermediate_forward(
                         self._forward_model, input_ids, cache=offset_caches
@@ -1837,8 +1882,7 @@ class MetalModelRunner:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
         elif intermediate_hidden is not None:
-            # Intermediate-only prefill: the KV/GDN cache writes are the real
-            # output; the hidden states force them through the lazy graph.
+            # Force backbone collectives and KV/GDN writes even without logits.
             self._submit_paged_forward_outputs(intermediate_hidden)
         elif pp_send_handle is not None:
             # Non-last pipeline stage: no logits, just push the hidden state to
@@ -1857,7 +1901,7 @@ class MetalModelRunner:
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
         # describes the tensor the head actually produced.
-        self._execute_model_state = _PagedForwardState(
+        return _PagedForwardState(
             batch=batch,
             prefill_reqs=prefill_reqs,
             decode_reqs=decode_reqs,
@@ -1914,6 +1958,26 @@ class MetalModelRunner:
 
         adapter = self._multimodal_adapter
         mm_forward_forced = self._mm_forward_forced(adapter)
+        spec = self.vllm_config.speculative_config
+        dynamic_ngram = (
+            self._spec_decode_controller.async_ngram
+            and self._drafter is not None
+            and spec is not None
+            and bool(spec.num_speculative_tokens_per_batch_size)
+        )
+        if dynamic_ngram:
+            # K controls the next proposal. Even when it is zero, this step
+            # may own unresolved slots from the last proposal, or need the
+            # proposer's finished-request cleanup.
+            has_spec_work = bool(
+                scheduler_output.num_spec_tokens_to_schedule
+                or scheduler_output.scheduled_spec_decode_tokens
+                or scheduler_output.finished_req_ids
+            )
+        else:
+            has_spec_work = bool(
+                self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
+            )
         capabilities = RunnerCapabilities(
             pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
             use_async_scheduling=self.use_async_scheduling,
@@ -1925,10 +1989,8 @@ class MetalModelRunner:
                 and self.hybrid_runtime_plan.family.label == "gdn"
                 and not envs.VLLM_METAL_GDN_LAZY_KERNELS
             ),
-            spec_decode_configured=(
-                self.vllm_config.speculative_config is not None
-                or self._drafter is not None
-            ),
+            spec_decode_always_active=(spec is not None or self._drafter is not None)
+            and not dynamic_ngram,
             uniproc_executor=(
                 self.vllm_config.parallel_config.distributed_executor_backend == "uni"
             ),
@@ -1940,23 +2002,33 @@ class MetalModelRunner:
             has_prefill_phase_requests=has_prefill_phase,
             has_preempted_requests=bool(scheduler_output.preempted_req_ids),
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
-            has_spec_tokens=bool(
-                self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
-            ),
+            has_spec_work=has_spec_work,
             has_structured_output=scheduler_output.has_structured_output_requests,
             has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
         )
+        allow_logprobs = not dynamic_ngram
+        logit_bias_vocab_size = None if dynamic_ngram else self._vocab_size
         sampling = SamplingShape(
             native_greedy=(
                 not states_missing
-                and params_allow_native_greedy(decode_params, decode_output_lengths)
+                and params_allow_native_greedy(
+                    decode_params,
+                    decode_output_lengths,
+                    allow_logprobs=allow_logprobs,
+                    logit_bias_vocab_size=logit_bias_vocab_size,
+                )
             ),
             native_random=(
                 self._native_sampling_enabled
+                and not dynamic_ngram
                 and not states_missing
                 and params_allow_native_random(
-                    decode_params, decode_output_lengths, allow_seed=True
+                    decode_params,
+                    decode_output_lengths,
+                    allow_seed=True,
+                    allow_logprobs=allow_logprobs,
+                    logit_bias_vocab_size=logit_bias_vocab_size,
                 )
             ),
         )
@@ -2205,7 +2277,7 @@ class MetalModelRunner:
                     ]
             except Exception:
                 if tp_active:
-                    announce_sample_failure(num_rows)
+                    announce_sample_failure(num_rows, native_tp=self.tp)
                 raise
         else:
             decode_logprobs_rows = {}
@@ -2215,7 +2287,7 @@ class MetalModelRunner:
         if tp_active:
             # Packing errors already report failure. A transport error must not
             # trigger a second collective on the same group.
-            token_rows = broadcast_sampled_tokens(offered_rows)
+            token_rows = broadcast_sampled_tokens(offered_rows, native_tp=self.tp)
             decode_token_ids = token_rows[: len(decode_reqs)]
             prefill_result = _SamplingResult(
                 [row[0] if row else 0 for row in token_rows[len(decode_reqs) :]],
@@ -2363,8 +2435,7 @@ class MetalModelRunner:
             if not self._prompt_logprobs_tracker.wants(prefill.req_id):
                 continue
             if not self._is_tp_output_rank:
-                # Keep the full-head projection decision identical on both ranks
-                # without copying or scoring the vocabulary on the follower.
+                # Retire tracked prompt scores on the follower when the prompt ends.
                 window = prompt_logprobs_window(
                     prefill.start_pos,
                     len(prefill.token_ids),
@@ -3420,6 +3491,7 @@ class MetalModelRunner:
         """
         if (
             self._spec_decode_controller.async_ngram
+            and not self._decode_pipeline.step_eligible
             and envs.VLLM_METAL_DECODE_PIPELINE
             and (
                 self._execute_model_state is not None
@@ -3521,20 +3593,51 @@ class MetalModelRunner:
         assert logits is not None
         self._draft_token_ids = None
 
-        tokens = SamplingBatch.native_sample_tokens(
-            logits[0, : len(decode_reqs), :],
-            [state.sampling_params for _, state in decode_reqs],
+        params = [state.sampling_params for _, state in decode_reqs]
+        mode = self.model_config.logprobs_mode
+        scored_rows = [
+            row for row, sp in enumerate(params) if needs_sample_logprobs(sp)
+        ]
+        logits_2d = logits[0, : len(decode_reqs)]
+        if scored_rows:
+            # Match synchronous sampling when scores exclude padded LM-head columns.
+            logits_2d = logits_2d[..., : self._vocab_size]
+        processed = bool(scored_rows) and uses_processed_scores(mode)
+        sample = SamplingBatch.native_sample(
+            logits_2d,
+            params,
             vocab_size=self._vocab_size,
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             allow_seed=True,
+            allow_logprobs=True,
+            return_processed_logits=processed,
         )
-        # Submit now: the token buffer is scheduled right after this step's
-        # forward and ahead of the next step's encode, so the deferred
-        # resolve is a pure wait on already-queued GPU work.
-        mx.async_eval(tokens)
+        tokens = sample.token_ids
+        # Queue scores from this draw before preparing the next forward.
+        # Only the sampled IDs feed that forward's input.
+        scores = None
+        if scored_rows:
+            score_logits = sample.processed_logits if processed else logits_2d
+            assert score_logits is not None
+            score_tokens = tokens
+            if len(scored_rows) != len(params):
+                rows = mx.array(scored_rows, dtype=mx.int32)
+                score_logits = score_logits[rows]
+                score_tokens = score_tokens[rows]
+            scores = SamplingBatch.gather_native_scores(
+                score_logits,
+                score_tokens,
+                [params[row] for row in scored_rows],
+                logits_mode=returns_logits(mode),
+            )
+            mx.async_eval(tokens, scores.token_ids, scores.scores, scores.ranks)
+        else:
+            mx.async_eval(tokens)
+
+        logprobs_rows = {row: index for index, row in enumerate(scored_rows)}
 
         entries: list[PendingBackfillEntry] = []
         for row, (req_id, state) in enumerate(decode_reqs):
@@ -3553,6 +3656,7 @@ class MetalModelRunner:
                     row=row,
                     token_index=len(state.token_ids) - 1,
                     output_idx=output_idx,
+                    logprobs_row=logprobs_rows.get(row),
                 )
             )
 
@@ -3569,5 +3673,6 @@ class MetalModelRunner:
                 batch=batch,
                 scheduler_output=paged_state.scheduler_output,
                 kv_connector_output=self.finish_kv_connector_step(),
+                logprobs=scores,
             )
         )

@@ -9,7 +9,10 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.v1 import sampling_batch
-from vllm_metal.v1.native_constraints import apply_native_constraints
+from vllm_metal.v1.native_constraints import (
+    apply_native_constraints,
+    apply_native_logit_bias,
+)
 from vllm_metal.v1.native_penalties import apply_native_penalties
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
@@ -407,13 +410,13 @@ class TestNativeSamplingKey:
         logits = mx.zeros((8, VOCAB_SIZE))
         params = [_random_params(temperature=0.8, top_k=0, top_p=1.0)] * 8
         tokens = [
-            SamplingBatch.native_sample_tokens(
+            SamplingBatch.native_sample(
                 logits,
                 params,
                 vocab_size=VOCAB_SIZE,
                 next_native_rng_key=lambda k=k: k,
                 output_lengths=[0] * len(params),
-            )
+            ).token_ids
             for k in (key, same_key, next_key)
         ]
         mx.eval(key, same_key, next_key, *tokens)
@@ -446,14 +449,14 @@ class TestSeededNativeSampling:
         engine_seed: int = 0,
     ) -> list[int]:
         key = mx.random.key(engine_seed)
-        tokens = SamplingBatch.native_sample_tokens(
+        tokens = SamplingBatch.native_sample(
             logits,
             params,
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=output_lengths,
             allow_seed=True,
-        )
+        ).token_ids
         mx.eval(tokens)
         return tokens.tolist()
 
@@ -473,14 +476,14 @@ class TestSeededNativeSampling:
         runner = make_stub_runner(_native_sampling_enabled=True)
         steps = 4
         for n in range(steps):
-            tokens = SamplingBatch.native_sample_tokens(
+            tokens = SamplingBatch.native_sample(
                 logits,
                 params,
                 vocab_size=VOCAB_SIZE,
                 next_native_rng_key=runner._next_native_sample_key,
                 output_lengths=[n] * len(params),
                 allow_seed=True,
-            )
+            ).token_ids
             mx.eval(tokens)
         assert runner._native_sampling_step == steps_per_call * steps
 
@@ -553,21 +556,21 @@ class TestSeededNativeSampling:
         with_seed = [plain[0], _random_params(seed=5), plain[2]]
         key = mx.random.key(77)
         base = SamplingBatch._native_random_tokens(logits, plain, key)
-        mixed = SamplingBatch.native_sample_tokens(
+        mixed = SamplingBatch.native_sample(
             logits,
             with_seed,
             vocab_size=VOCAB_SIZE,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0, 0],
             allow_seed=True,
-        )
+        ).token_ids
         mx.eval(base, mixed)
         assert [base.tolist()[i] for i in (0, 2)] == [mixed.tolist()[i] for i in (0, 2)]
 
     def test_native_call_without_allow_seed_rejects_seeded_rows(self) -> None:
         logits = mx.zeros((1, VOCAB_SIZE))
         with pytest.raises(RuntimeError, match="gate desync"):
-            SamplingBatch.native_sample_tokens(
+            SamplingBatch.native_sample(
                 logits,
                 [_random_params(seed=1)],
                 vocab_size=VOCAB_SIZE,
@@ -694,6 +697,47 @@ class TestNativeConstraints:
             [False, False, False, False, False],
         ]
         assert logits.tolist() == raw
+
+    def test_logit_bias_preserves_small_fp32_adjustments_on_bf16_input(self):
+        logits = mx.array([[256.0]], dtype=mx.bfloat16)
+        params = [SamplingParams(logit_bias={0: 0.5})]
+
+        biased = apply_native_logit_bias(logits, params)
+
+        assert biased is not None
+        assert biased.dtype == mx.float32
+        assert biased.tolist() == [[256.5]]
+        assert logits.tolist() == [[256.0]]
+
+    @pytest.mark.parametrize(
+        "bias",
+        [{0: float("nan")}, {0: 1e39}, {1: 0.5}],
+        ids=["nan", "fp32-overflow", "out-of-vocab"],
+    )
+    def test_logit_bias_declines_unsupported_values_and_indices(self, bias):
+        params = [SamplingParams(logit_bias=bias)]
+        assert apply_native_logit_bias(mx.array([[1.0]]), params) is None
+
+    def test_min_tokens_masks_all_stops_only_before_boundary(self):
+        controlled = SamplingParams(min_tokens=2, stop_token_ids=[1])
+        controlled.all_stop_token_ids.add(3)  # Model EOS.
+        params = [controlled, controlled, SamplingParams()]
+        raw = [[1.0, 2.0, 3.0, 4.0]] * 3
+        logits = mx.array(raw, dtype=mx.bfloat16)
+
+        masked = apply_native_constraints(logits, params, [[0], [0, 2], []])
+
+        assert masked is not None
+        assert masked.tolist() == [
+            [1.0, -float("inf"), 3.0, -float("inf")],
+            raw[1],
+            raw[2],
+        ]
+        assert logits.tolist() == raw
+
+    def test_min_tokens_detects_exhausted_allowlist(self):
+        params = SamplingParams(allowed_token_ids=[1], min_tokens=1, stop_token_ids=[1])
+        assert apply_native_constraints(mx.array([[2.0, 1.0]]), [params], [[]]) is None
 
     @pytest.mark.parametrize("temperature", [0.0, 0.8])
     def test_sync_uses_current_output_suffix_and_real_vocab(
@@ -1079,6 +1123,32 @@ class TestNativeLogprobs:
         )
         ranks = (reference >= expected[:, :1]).sum(dim=-1)
         assert result.logprobs.sampled_token_ranks.tolist() == ranks.tolist()
+
+    @pytest.mark.parametrize("temperature", [0.0, 0.8])
+    def test_controls_compose_with_masks_and_penalties(
+        self, monkeypatch, logprobs_mode, temperature
+    ):
+        params = SamplingParams(
+            temperature=temperature,
+            top_k=1,
+            seed=7,
+            min_tokens=2,
+            stop_token_ids=[4],
+            logit_bias={0: -1.0, 1: 12.0, 3: 100.0, 4: 100.0, 5: 100.0},
+            allowed_token_ids=[0, 1, 2, 3, 4],
+            repetition_penalty=2.0,
+            frequency_penalty=0.5,
+            presence_penalty=0.25,
+            logprob_token_ids=[0, 1, 2, 3, 4, 5],
+        )
+        params._bad_words_token_ids = [[1, 3]]
+        batch = SamplingBatch([params], [[0]], [[1]], vocab_size=6)
+        result, reference = self._sample_with_reference(
+            monkeypatch, logprobs_mode, [[1.0, 4.0, 6.0, 8.0, 10.0, 20.0, 100.0]], batch
+        )
+
+        assert result.token_ids == [1]
+        self._assert_single_row_scores(result, reference)
 
     @pytest.mark.parametrize(("logits_mode", "rank"), [(True, 2), (False, 3)])
     def test_rank_uses_requested_score_space(self, logits_mode, rank):

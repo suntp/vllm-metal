@@ -529,9 +529,10 @@ def _check_kv_split_case(ops, case: Case, built, tiled: mx.array) -> tuple[bool,
     span = event["kv_partition_size"]
     scratch = event["scratch_bytes"]
     q, heads, dim = nax.shape
+    prefill_rows = q - case.num_decode_requests
     if grouped_enabled:
         expected = "mixed_nax_grouped_split_kv" if mixed else "nax_grouped_split_kv"
-        expected_bytes = q * heads * partitions * (dim * 2 + 8)
+        expected_bytes = prefill_rows * heads * partitions * (dim * 2 + 8)
         batch_bound = max(new_q + prefix for new_q, prefix in case.seqs)
         if (
             event["family"] != expected
@@ -549,7 +550,7 @@ def _check_kv_split_case(ops, case: Case, built, tiled: mx.array) -> tuple[bool,
         if (partitions, span, scratch) != (1, 0, 0):
             return False, f"KV partitions ran with grouped NAX disabled: {event}"
     if dispatch != expected or (event["prefill_rows"], event["decode_rows"]) != (
-        q - case.num_decode_requests,
+        prefill_rows,
         case.num_decode_requests,
     ):
         return False, f"unexpected route or query rows: {dispatch}, {event}"

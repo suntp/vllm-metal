@@ -9,14 +9,12 @@ import os
 import pytest
 
 
-def _run_chunked_prefill_sampling(with_draft):
+def _load_model(**kwargs):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    import torch
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
 
-    model = "Qwen/Qwen3-0.6B"
-    llm = LLM(
-        model=model,
+    return LLM(
+        model="Qwen/Qwen3-0.6B",
         max_model_len=128,
         max_num_seqs=2,
         max_num_batched_tokens=32,
@@ -25,12 +23,25 @@ def _run_chunked_prefill_sampling(with_draft):
         gpu_memory_utilization=0.2,
         enable_prefix_caching=False,
         async_scheduling=False,
+        **kwargs,
+    )
+
+
+def _run_chunked_prefill_sampling(with_draft):
+    llm = _load_model(
         speculative_config=(
-            {"method": "draft_model", "model": model, "num_speculative_tokens": 3}
+            {
+                "method": "draft_model",
+                "model": "Qwen/Qwen3-0.6B",
+                "num_speculative_tokens": 3,
+            }
             if with_draft
             else None
         ),
     )
+    import torch
+    from vllm import SamplingParams
+
     engine = llm.llm_engine
     runner = engine.model_executor.driver_worker.model_runner
     original_sample = runner._sample_paged_batch
@@ -123,3 +134,47 @@ def test_chunked_prefill_preserves_seeded_sampling_e2e(
     with_draft, run_in_spawn_process
 ):
     run_in_spawn_process(_run_chunked_prefill_sampling, with_draft)
+
+
+def _run_native_sampling_controls():
+    llm = _load_model()
+    from vllm import SamplingParams
+
+    engine = llm.llm_engine
+    runner = engine.model_executor.driver_worker.model_runner
+
+    def reject_fallback(*args, **kwargs):
+        raise AssertionError("Supported sampling controls fell back to Torch")
+
+    runner._sampler.forward = reject_fallback
+    try:
+        tokenizer = llm.get_tokenizer()
+        fill = tokenizer.encode(" the", add_special_tokens=False)[0]
+        stop = tokenizer.encode(" and", add_special_tokens=False)[0]
+        prompt = tokenizer.encode("Tell a story about the ocean.")
+        controlled, plain = llm.generate(
+            [{"prompt_token_ids": prompt}, {"prompt_token_ids": prompt}],
+            [
+                SamplingParams(
+                    temperature=0.8,
+                    top_k=1,
+                    seed=7,
+                    max_tokens=6,
+                    min_tokens=3,
+                    stop_token_ids=[stop],
+                    logit_bias={fill: 60.0, stop: 100.0},
+                ),
+                SamplingParams(temperature=0.8, seed=8, max_tokens=6, ignore_eos=True),
+            ],
+            use_tqdm=False,
+        )
+        assert list(controlled.outputs[0].token_ids) == [fill, fill, fill, stop]
+        assert controlled.outputs[0].finish_reason == "stop"
+        assert len(plain.outputs[0].token_ids) == 6
+    finally:
+        engine.engine_core.shutdown()
+
+
+@pytest.mark.slow
+def test_native_sampling_controls_in_mixed_batch_e2e(run_in_spawn_process):
+    run_in_spawn_process(_run_native_sampling_controls)

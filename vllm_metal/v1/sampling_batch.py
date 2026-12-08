@@ -30,8 +30,11 @@ from vllm_metal.v1.logits_processors import (
     LogitsProcessor,
     LogitsProcessors,
 )
-from vllm_metal.v1.native_constraints import apply_native_constraints
-from vllm_metal.v1.native_logprobs import gather_native_logprobs
+from vllm_metal.v1.native_constraints import (
+    apply_native_constraints,
+    apply_native_logit_bias,
+)
+from vllm_metal.v1.native_logprobs import NativeLogprobs, gather_native_logprobs
 from vllm_metal.v1.native_penalties import apply_native_penalties
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
 from vllm_metal.v1.sampling.builtin_logits_processors import (
@@ -41,6 +44,7 @@ from vllm_metal.v1.sampling.builtin_logits_processors import (
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 from vllm_metal.v1.sampling_policy import (
     any_min_tokens_pending,
+    has_logit_bias,
     has_penalties,
     has_token_constraints,
     is_greedy_temperature,
@@ -49,9 +53,11 @@ from vllm_metal.v1.sampling_policy import (
     params_allow_native_greedy,
     params_allow_native_random,
     returns_logits,
+    uses_processed_scores,
 )
 
 if TYPE_CHECKING:
+    from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
     from vllm_metal.v1.model_runner import RequestState
 
 
@@ -72,11 +78,18 @@ class _NativeSample:
     processed_logits: mx.array | None = None
 
 
-def _broadcast_token_rows(rows: torch.Tensor, tp: GroupCoordinator) -> None:
+def _broadcast_token_rows(
+    rows: torch.Tensor, tp: GroupCoordinator, native_tp: "TensorParallelGroup | None"
+) -> torch.Tensor:
+    if native_tp is not None and native_tp.backend == "jaccl":
+        return native_tp.broadcast_sample_payload(rows.view(-1)).view_as(rows)
     dist.broadcast(rows, src=tp.ranks[0], group=tp.cpu_group)
+    return rows
 
 
-def announce_sample_failure(num_rows: int) -> None:
+def announce_sample_failure(
+    num_rows: int, *, native_tp: "TensorParallelGroup | None" = None
+) -> None:
     """Meet the token broadcast that followers already wait on; never raise.
 
     The TP output rank calls this when its sampler failed, then re-raises that
@@ -86,12 +99,16 @@ def announce_sample_failure(num_rows: int) -> None:
     with reporting_sample_failure():
         tp = get_tp_group()
         _broadcast_token_rows(
-            torch.full((num_rows or 1, 2), -1, dtype=torch.int64, device="cpu"), tp
+            torch.full((num_rows or 1, 2), -1, dtype=torch.int64, device="cpu"),
+            tp,
+            native_tp,
         )
 
 
-def broadcast_sampled_tokens(token_ids: list[list[int]]) -> list[list[int]]:
-    """Share one token and its valid length per row over the existing TP CPU group.
+def broadcast_sampled_tokens(
+    token_ids: list[list[int]], *, native_tp: "TensorParallelGroup | None" = None
+) -> list[list[int]]:
+    """Share one token and its valid length per row after the forward completes.
 
     The admitted synchronous, non-speculative path emits zero or one token per
     request. All ranks already have the row order from the executor. With PP=1,
@@ -113,9 +130,9 @@ def broadcast_sampled_tokens(token_ids: list[list[int]]) -> list[list[int]]:
             # Followers already wait on these rows.
             with reporting_sample_failure():
                 rows[-1, 1] = -1
-                _broadcast_token_rows(rows, tp)
+                _broadcast_token_rows(rows, tp, native_tp)
             raise
-    _broadcast_token_rows(rows, tp)
+    rows = _broadcast_token_rows(rows, tp, native_tp)
     raise_if_sample_failed(rows, src=tp.ranks[0])
     sampled = rows[: len(token_ids)].tolist()
     return [[token] if length else [] for token, length in sampled]
@@ -306,6 +323,7 @@ class SamplingBatch:
         allow_constraints: bool = False,
         allow_penalties: bool = False,
         allow_logprobs: bool = False,
+        allow_controls: bool = False,
     ) -> bool:
         """Return whether MLX argmax matches the requested sampling behavior."""
         return params_allow_native_greedy(
@@ -314,10 +332,11 @@ class SamplingBatch:
             allow_constraints=allow_constraints,
             allow_penalties=allow_penalties,
             allow_logprobs=allow_logprobs,
+            allow_controls=allow_controls,
         )
 
     @classmethod
-    def native_sample_tokens(
+    def native_sample(
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
@@ -326,8 +345,10 @@ class SamplingBatch:
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
         allow_seed: bool = False,
-    ) -> mx.array:
-        """Build the lazy native token graph for an eligible batch.
+        allow_logprobs: bool = False,
+        return_processed_logits: bool = False,
+    ) -> _NativeSample:
+        """Build the lazy native sample for an eligible batch.
 
         ``output_lengths`` holds the tokens already generated per row. With
         ``allow_seed`` each seeded row draws from :func:`native_sampling_key`
@@ -339,26 +360,53 @@ class SamplingBatch:
         LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
-        Raises on batches neither native path admits — the caller must not
-        let those reach here.
+        Apply any eligible logit bias before selecting a token.
+        With ``return_processed_logits`` the result also carries the scores
+        after bias, temperature and candidate filters from the same draw.
+        Raises when neither native path admits the batch.
         """
-        if params_allow_native_greedy(sampling_params_list, output_lengths):
-            return mlx_greedy_tokens(logits_2d)
-        random_eligible = params_allow_native_random(
-            sampling_params_list, output_lengths, allow_seed=allow_seed
+        native_greedy = params_allow_native_greedy(
+            sampling_params_list,
+            output_lengths,
+            allow_logprobs=allow_logprobs,
+            logit_bias_vocab_size=vocab_size,
         )
-        if next_native_rng_key is not None and random_eligible:
-            return cls._draw_native_random(
-                logits_2d[..., :vocab_size],
+        if not native_greedy:
+            random_eligible = params_allow_native_random(
                 sampling_params_list,
                 output_lengths,
-                next_native_rng_key,
-            ).token_ids
-        key_state = "live" if next_native_rng_key is not None else "absent"
-        raise RuntimeError(
-            "Deferred sampling requires a native-greedy or native-random "
-            f"eligible batch (native sample key {key_state}, random-eligible="
-            f"{random_eligible}) — gate desync."
+                allow_seed=allow_seed,
+                allow_logprobs=allow_logprobs,
+                logit_bias_vocab_size=vocab_size,
+            )
+            if next_native_rng_key is None or not random_eligible:
+                key_state = "live" if next_native_rng_key is not None else "absent"
+                raise RuntimeError(
+                    "Deferred sampling requires a native-greedy or native-random "
+                    f"eligible batch (native sample key {key_state}, random-eligible="
+                    f"{random_eligible}) — gate desync."
+                )
+
+        if any(map(has_logit_bias, sampling_params_list)):
+            biased_logits = apply_native_logit_bias(
+                logits_2d[..., :vocab_size], sampling_params_list
+            )
+            if biased_logits is None:
+                raise RuntimeError(
+                    "Deferred logit bias does not fit logits — gate desync."
+                )
+            logits_2d = biased_logits
+        if native_greedy:
+            processed = logits_2d if return_processed_logits else None
+            return _NativeSample(mlx_greedy_tokens(logits_2d), processed)
+
+        assert next_native_rng_key is not None
+        return cls._draw_native_random(
+            logits_2d[..., :vocab_size],
+            sampling_params_list,
+            output_lengths,
+            next_native_rng_key,
+            return_processed_logits=return_processed_logits,
         )
 
     @classmethod
@@ -668,8 +716,9 @@ class SamplingBatch:
                 result[i] = sp.bad_words_token_ids
         return result
 
+    @staticmethod
     def _split_logprob_requests(
-        self,
+        sampling_params_list: Sequence[SamplingParams],
     ) -> tuple[dict[int, list[int]], list[tuple[int, int]]]:
         """Split rows into specific-token requests and top-k requests.
 
@@ -677,22 +726,28 @@ class SamplingBatch:
         matching vLLM, which prefers the specific IDs over ``logprobs``.
         """
         token_ids_by_row: dict[int, list[int]] = {}
-        for i, sampling_params in enumerate(self.sampling_params_list):
+        for i, sampling_params in enumerate(sampling_params_list):
             if sampling_params.logprob_token_ids:
                 token_ids_by_row[i] = list(sampling_params.logprob_token_ids)
         topk_requests = [
             (i, sampling_params.logprobs)
-            for i, sampling_params in enumerate(self.sampling_params_list)
+            for i, sampling_params in enumerate(sampling_params_list)
             if i not in token_ids_by_row and sampling_params.logprobs is not None
         ]
         return token_ids_by_row, topk_requests
 
+    @classmethod
     def gather_native_scores(
-        self, logits: mx.array, tokens: mx.array, *, logits_mode: bool
-    ) -> LogprobsLists:
-        """Gather the selected token and each row's requested alternatives."""
-        requested, topk_requests = self._split_logprob_requests()
-        counts = [0] * len(self.sampling_params_list)
+        cls,
+        logits: mx.array,
+        tokens: mx.array,
+        sampling_params_list: Sequence[SamplingParams],
+        *,
+        logits_mode: bool,
+    ) -> NativeLogprobs:
+        """Build the lazy score graph for selected tokens and alternatives."""
+        requested, topk_requests = cls._split_logprob_requests(sampling_params_list)
+        counts = [0] * len(sampling_params_list)
         for row, count in topk_requests:
             counts[row] = count
         return gather_native_logprobs(
@@ -701,7 +756,7 @@ class SamplingBatch:
             counts,
             logits_mode=logits_mode,
             requested_token_ids=requested,
-        ).tolists()
+        )
 
     @property
     def mixes_topk_and_specific_logprobs(self) -> bool:
@@ -710,7 +765,9 @@ class SamplingBatch:
 
         Such a batch needs :meth:`gather_mixed_logprobs` after sampling.
         """
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        token_ids_by_row, topk_requests = self._split_logprob_requests(
+            self.sampling_params_list
+        )
         return bool(token_ids_by_row) and any(
             num_logprobs > 0 for _, num_logprobs in topk_requests
         )
@@ -728,7 +785,9 @@ class SamplingBatch:
         max_num_logprobs = self.max_num_logprobs
         if self.mixes_topk_and_specific_logprobs:
             return -1, None
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        token_ids_by_row, topk_requests = self._split_logprob_requests(
+            self.sampling_params_list
+        )
         if not token_ids_by_row:
             return max_num_logprobs, None
         for i, _ in topk_requests:
@@ -752,7 +811,9 @@ class SamplingBatch:
             )
         logprobs = output.logprobs_tensors.logprobs
         sampled = output.sampled_token_ids[:, 0]
-        token_ids_by_row, topk_requests = self._split_logprob_requests()
+        token_ids_by_row, topk_requests = self._split_logprob_requests(
+            self.sampling_params_list
+        )
         max_topk = max(num_logprobs for _, num_logprobs in topk_requests)
         topk_token_ids = torch.topk(logprobs, max_topk, dim=-1).indices
         for i, num_logprobs in topk_requests:
@@ -784,7 +845,7 @@ class SamplingBatch:
             for processor_cls, needed in (
                 (
                     LogitBiasLogitsProcessor,
-                    any(sp.logit_bias for sp in self.sampling_params_list),
+                    any(map(has_logit_bias, self.sampling_params_list)),
                 ),
                 (
                     MinTokensLogitsProcessor,
@@ -907,9 +968,10 @@ def sample_from_logits(
     """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
 
     Chooses native MLX greedy or random sampling for eligible requests.
-    Synchronous sampling applies token constraints before penalties, using
-    committed histories. Raw scores use the sampler input. Processed scores
-    use the logits from the same native draw, in vocabulary order.
+    Synchronous sampling applies token masks and logit bias before
+    penalties, using committed histories. Raw scores use the sampler input.
+    Processed scores use the logits from the same native draw, in vocabulary
+    order.
     Other requests use the vLLM torch sampler on ``SamplingBatch.SAMPLER_DEVICE``.
 
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
@@ -917,7 +979,10 @@ def sample_from_logits(
     """
     params = batch.sampling_params_list
     native_greedy = batch.can_use_native_greedy(
-        allow_constraints=True, allow_penalties=True, allow_logprobs=True
+        allow_constraints=True,
+        allow_penalties=True,
+        allow_logprobs=True,
+        allow_controls=True,
     )
     native_random = (
         not native_greedy
@@ -930,20 +995,27 @@ def sample_from_logits(
             allow_constraints=True,
             allow_penalties=True,
             allow_logprobs=True,
+            allow_controls=True,
         )
     )
     if native_greedy or native_random:
-        constrained = any(map(has_token_constraints, params))
+        constrained = any(map(has_token_constraints, params)) or any_min_tokens_pending(
+            params, batch.output_lengths
+        )
+        biased = any(map(has_logit_bias, params))
         penalized = not batch.no_penalties
         wants_scores = batch.needs_logprobs
         raw_logits = logits_2d
-        if constrained or penalized or native_random or wants_scores:
+        if constrained or biased or penalized or native_random or wants_scores:
             raw_logits = raw_logits[..., : batch.vocab_size]
         native_logits: mx.array | None = raw_logits
         if constrained:
             native_logits = apply_native_constraints(
                 native_logits, params, batch.output_token_id_lists
             )
+        if biased and native_logits is not None:
+            # Finite bias preserves the masks, including the min-tokens mask.
+            native_logits = apply_native_logit_bias(native_logits, params)
         if penalized and native_logits is not None:
             native_logits = apply_native_penalties(
                 native_logits,
@@ -953,7 +1025,7 @@ def sample_from_logits(
             )
         if native_logits is not None:
             mode = sampler.logprobs_mode if wants_scores else None
-            processed = mode is not None and mode.startswith("processed_")
+            processed = uses_processed_scores(mode)
             if native_greedy:
                 sample = _NativeSample(mlx_greedy_tokens(native_logits), native_logits)
             else:
@@ -969,9 +1041,9 @@ def sample_from_logits(
             if mode is not None:
                 scores = sample.processed_logits if processed else raw_logits
                 assert scores is not None
-                logprobs = batch.gather_native_scores(
-                    scores, tokens, logits_mode=returns_logits(mode)
-                )
+                logprobs = SamplingBatch.gather_native_scores(
+                    scores, tokens, params, logits_mode=returns_logits(mode)
+                ).tolists()
                 return _SamplingResult(
                     logprobs.logprob_token_ids[:, 0].tolist(), logprobs
                 )

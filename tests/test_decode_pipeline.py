@@ -32,7 +32,7 @@ _CAPABLE_KWARGS = {
     "is_pooling": False,
     "pp_active": False,
     "hybrid_without_lazy_gdn": False,
-    "spec_decode_configured": False,
+    "spec_decode_always_active": False,
     "uniproc_executor": True,
 }
 
@@ -41,7 +41,7 @@ _CLEAN_STEP_KWARGS = {
     "has_prefill_phase_requests": False,
     "has_preempted_requests": False,
     "has_encoder_inputs": False,
-    "has_spec_tokens": False,
+    "has_spec_work": False,
     "has_structured_output": False,
     "has_mm_decode": False,
     "decode_req_ids": (),
@@ -85,7 +85,7 @@ class _Batch:
         self.sampled_tokens.append(token_ids)
         return len(self.req_ids) - 1
 
-    def set_output(self, output_idx: int, token_ids: list[int]) -> None:
+    def set_output(self, output_idx: int, token_ids: list[int], logprobs=None) -> None:
         self.sampled_tokens[output_idx] = token_ids
 
 
@@ -186,7 +186,7 @@ class TestGate:
                 True,
                 "hybrid model without lazy GDN kernels",
             ),
-            ("spec_decode_configured", True, "speculative decode"),
+            ("spec_decode_always_active", True, "speculative decode"),
             ("uniproc_executor", False, "non-uniproc executor"),
         ],
     )
@@ -203,7 +203,7 @@ class TestGate:
             ("has_prefill_phase_requests", True, "prefill-phase requests"),
             ("has_preempted_requests", True, "preempted requests"),
             ("has_encoder_inputs", True, "encoder inputs scheduled"),
-            ("has_spec_tokens", True, "speculative decode"),
+            ("has_spec_work", True, "speculative decode"),
             ("has_structured_output", True, "structured output"),
             ("has_mm_decode", True, "multimodal decode state"),
         ],
