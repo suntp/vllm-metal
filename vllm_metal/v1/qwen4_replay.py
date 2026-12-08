@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING
 
 import mlx.core as mx
 
+from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
+    from vllm_metal.attention.context import PagedAttentionContext
     from vllm_metal.v1.model_runner import (
         MetalModelRunner,
         PrefillRequest,
@@ -19,6 +21,46 @@ if TYPE_CHECKING:
         _ExecutionBatch,
         _PagedForwardState,
     )
+
+
+class AlignedReplayState:
+    """Use each scheduler step's writable slots for all of its replay forwards."""
+
+    def __init__(self, prefill_reqs: list[PrefillRequest]) -> None:
+        self._scheduled_positions = {
+            pr.req_id: (pr.start_pos, len(pr.token_ids)) for pr in prefill_reqs
+        }
+        self._slots: dict[str, tuple[int, ...]] = {}
+
+    def populate(
+        self,
+        runtime: HybridPagedAttentionRuntime,
+        ctx: PagedAttentionContext,
+        req_ids: list[str],
+        block_ids: list[list[list[int]]],
+        positions: list[tuple[int, int]],
+    ) -> None:
+        # Once its state has been prepared, a replay runs one request at a time.
+        # Intermediate blocks in the scheduler table may be null placeholders.
+        if len(req_ids) == 1 and (slots := self._slots.get(req_ids[0])) is not None:
+            runtime.state_manager.apply_pending_states()
+            ctx.state_group_slot_mappings = tuple([slot] for slot in slots)
+            return
+
+        runtime.populate_step_context(
+            req_ids=req_ids,
+            ctx=ctx,
+            state_block_ids=block_ids,
+            step_positions=[
+                self._scheduled_positions.get(req_id, position)
+                for req_id, position in zip(req_ids, positions, strict=True)
+            ],
+        )
+        mappings = ctx.state_group_slot_mappings
+        assert mappings is not None
+        for row, req_id in enumerate(req_ids):
+            if req_id in self._scheduled_positions:
+                self._slots[req_id] = tuple(group[row] for group in mappings)
 
 
 def forward_qwen4_replay(
@@ -45,11 +87,23 @@ def forward_qwen4_replay(
     if not replay_rows:
         return None
 
+    runtime = runner._paged_attention_runtime
+    aligned_state = (
+        AlignedReplayState([pr for pr, _ in replay_rows])
+        if isinstance(runtime, HybridPagedAttentionRuntime)
+        and runtime.state_checkpoint_stride is not None
+        else None
+    )
+
     regular = None
     if decode_reqs or prompt_rows:
         runner._lora.prepare_step(runner._paged_lora_routing(decode_reqs, prompt_rows))
         regular = runner._forward_paged(
-            batch, prompt_rows, decode_reqs, scheduler_output
+            batch,
+            prompt_rows,
+            decode_reqs,
+            scheduler_output,
+            aligned_replay=aligned_state,
         )
 
     last_forward = regular
@@ -77,6 +131,7 @@ def forward_qwen4_replay(
                 [(pr.req_id, state)],
                 scheduler_output,
                 replay_segment=segment,
+                aligned_replay=aligned_state,
                 skip_logits=offset < len(pr.token_ids) - 1,
                 apply_block_updates=last_forward is None,
             )

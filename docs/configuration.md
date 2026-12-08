@@ -118,6 +118,14 @@ Sleep mode supports dense, hybrid and MLA models on the MLX backend.
 Supported speculative decoding methods are `ngram`, `draft_model`, `dflash` and
 `dspark`.
 
+## Qwen4 Prefix Caching
+
+Serve Qwen4 with `--language-model-only --enable-prefix-caching` to reuse
+text prompt prefixes. This uses chunked prefill and aligned checkpoints for GDN and PLE
+and reuses the QSA KV and compressed index pages at the same boundary.
+If set, `--prefix-match-unit` must be a multiple of the QSA compression ratio.
+Prefix caching is disabled when serving Qwen4 with multimodal inputs.
+
 ## KV Cache Memory Settings
 
 The paged KV cache budget follows vLLM's standard `--gpu-memory-utilization`
