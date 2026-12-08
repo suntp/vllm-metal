@@ -142,8 +142,11 @@ from vllm_metal.v1.sampling_batch import (
     sample_prefill_tokens,
 )
 from vllm_metal.v1.sampling_policy import (
+    is_raw_logprobs_mode,
+    needs_sample_logprobs,
     params_allow_native_greedy,
     params_allow_native_random,
+    returns_logits,
 )
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -1947,16 +1950,22 @@ class MetalModelRunner:
             has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
         )
+        allow_logprobs = is_raw_logprobs_mode(self.model_config.logprobs_mode)
         sampling = SamplingShape(
             native_greedy=(
                 not states_missing
-                and params_allow_native_greedy(decode_params, decode_output_lengths)
+                and params_allow_native_greedy(
+                    decode_params, decode_output_lengths, allow_logprobs=allow_logprobs
+                )
             ),
             native_random=(
                 self._native_sampling_enabled
                 and not states_missing
                 and params_allow_native_random(
-                    decode_params, decode_output_lengths, allow_seed=True
+                    decode_params,
+                    decode_output_lengths,
+                    allow_seed=True,
+                    allow_logprobs=allow_logprobs,
                 )
             ),
         )
@@ -3521,20 +3530,47 @@ class MetalModelRunner:
         assert logits is not None
         self._draft_token_ids = None
 
+        params = [state.sampling_params for _, state in decode_reqs]
+        mode = self.model_config.logprobs_mode
+        scored_rows = [
+            row for row, sp in enumerate(params) if needs_sample_logprobs(sp)
+        ]
+        logits_2d = logits[0, : len(decode_reqs)]
+        if scored_rows:
+            # Match synchronous sampling when scores exclude padded LM-head columns.
+            logits_2d = logits_2d[..., : self._vocab_size]
         tokens = SamplingBatch.native_sample_tokens(
-            logits[0, : len(decode_reqs), :],
-            [state.sampling_params for _, state in decode_reqs],
+            logits_2d,
+            params,
             vocab_size=self._vocab_size,
             next_native_rng_key=(
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             allow_seed=True,
+            allow_logprobs=is_raw_logprobs_mode(mode),
         )
-        # Submit now: the token buffer is scheduled right after this step's
-        # forward and ahead of the next step's encode, so the deferred
-        # resolve is a pure wait on already-queued GPU work.
-        mx.async_eval(tokens)
+        # Queue scores from this draw before preparing the next forward.
+        # Only the sampled IDs feed that forward's input.
+        scores = None
+        if scored_rows:
+            score_logits = logits_2d
+            score_tokens = tokens
+            if len(scored_rows) != len(params):
+                rows = mx.array(scored_rows, dtype=mx.int32)
+                score_logits = score_logits[rows]
+                score_tokens = score_tokens[rows]
+            scores = SamplingBatch.gather_native_scores(
+                score_logits,
+                score_tokens,
+                [params[row] for row in scored_rows],
+                logits_mode=returns_logits(mode),
+            )
+            mx.async_eval(tokens, scores.token_ids, scores.scores, scores.ranks)
+        else:
+            mx.async_eval(tokens)
+
+        logprobs_rows = {row: index for index, row in enumerate(scored_rows)}
 
         entries: list[PendingBackfillEntry] = []
         for row, (req_id, state) in enumerate(decode_reqs):
@@ -3553,6 +3589,7 @@ class MetalModelRunner:
                     row=row,
                     token_index=len(state.token_ids) - 1,
                     output_idx=output_idx,
+                    logprobs_row=logprobs_rows.get(row),
                 )
             )
 
@@ -3569,5 +3606,6 @@ class MetalModelRunner:
                 batch=batch,
                 scheduler_output=paged_state.scheduler_output,
                 kv_connector_output=self.finish_kv_connector_step(),
+                logprobs=scores,
             )
         )

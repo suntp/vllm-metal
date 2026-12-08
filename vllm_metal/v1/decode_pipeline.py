@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput
 
     from vllm_metal.v1.model_runner import RequestState, _ExecutionBatch
+    from vllm_metal.v1.native_logprobs import NativeLogprobs
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 logger = init_logger(__name__)
@@ -134,8 +135,9 @@ class SamplingShape:
         """First sampling fact that rules the pipeline out, or ``None``.
 
         Either native mode (greedy argmax or eligible random sampling with
-        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable.  Prompt
-        logprobs are gathered on the completing prefill step before decode
+        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable. Raw sample
+        scores can be gathered on the same lazy graph. Prompt logprobs are
+        gathered on the completing prefill step before decode
         rows enter ``decode_req_ids``, so they never reach this gate.
         """
         if not (self.native_greedy or self.native_random):
@@ -162,6 +164,7 @@ class PendingBackfillEntry:
     row: int
     token_index: int
     output_idx: int
+    logprobs_row: int | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +178,7 @@ class PendingSampleStep:
     # Collected at submit, because the connector step must close before the
     # next step runs. None when no KV connector is configured.
     kv_connector_output: KVConnectorOutput | None
+    logprobs: NativeLogprobs | None = None
 
 
 class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
@@ -408,7 +412,12 @@ class DecodePipeline:
         self._pending = None
         self._rows = {}
 
-        mx.eval(pending.tokens)
+        scores = None
+        if pending.logprobs is not None:
+            # The score graph consumes the sampled token graph.
+            scores = pending.logprobs.tolists()
+        else:
+            mx.eval(pending.tokens)
         token_values = pending.tokens.tolist()
         for entry in pending.entries:
             value = int(token_values[entry.row])  # type: ignore[index]
@@ -419,7 +428,11 @@ class DecodePipeline:
                     "desynced."
                 )
             entry.state.token_ids[entry.token_index] = value
-            pending.batch.set_output(entry.output_idx, [value])
+            row_scores = None
+            if entry.logprobs_row is not None:
+                assert scores is not None
+                row_scores = scores.slice_request(entry.logprobs_row, 1)
+            pending.batch.set_output(entry.output_idx, [value], row_scores)
 
         self._validate(pending.batch, pending.scheduler_output)
         output = self._build_output(pending.batch)
