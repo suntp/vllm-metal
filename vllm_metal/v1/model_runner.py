@@ -923,7 +923,7 @@ class MetalModelRunner:
             runtime.extend_forward_eval_outputs(eval_outputs)
         if self.tp is not None and self.tp.size > 1:
             # Drain native collectives and local cache writes on both ranks
-            # before either can rendezvous in the CPU sampling broadcast.
+            # before sending the sampling payload on the same JACCL group.
             mx.eval(*eval_outputs)
         else:
             mx.async_eval(*eval_outputs)
@@ -2261,7 +2261,7 @@ class MetalModelRunner:
                     ]
             except Exception:
                 if tp_active:
-                    announce_sample_failure(num_rows)
+                    announce_sample_failure(num_rows, native_tp=self.tp)
                 raise
         else:
             decode_logprobs_rows = {}
@@ -2271,7 +2271,7 @@ class MetalModelRunner:
         if tp_active:
             # Packing errors already report failure. A transport error must not
             # trigger a second collective on the same group.
-            token_rows = broadcast_sampled_tokens(offered_rows)
+            token_rows = broadcast_sampled_tokens(offered_rows, native_tp=self.tp)
             decode_token_ids = token_rows[: len(decode_reqs)]
             prefill_result = _SamplingResult(
                 [row[0] if row else 0 for row in token_rows[len(decode_reqs) :]],
