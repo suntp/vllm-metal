@@ -328,7 +328,7 @@ class ModelAdapter(Protocol):
         *,
         cache: Any | None = None,
     ) -> IntermediateForwardOutput:
-        """Run *model* without the output projection (cache writes only)."""
+        """Run the backbone without the output projection."""
 
     def target_forward(
         self,
@@ -846,12 +846,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         *,
         cache: Any | None = None,
     ) -> IntermediateForwardOutput:
-        """Run *model*'s transformer body without the output projection.
-
-        For a prefill chunk that samples nothing, the KV/GDN cache writes
-        are the real output; skipping the vocab projection over the chunk
-        is pure dead-compute elimination.
-        """
+        """Return hidden states that the caller can evaluate with cache writes."""
         body = self._transformer_body(model)
         if body is None:
             raise ValueError(
