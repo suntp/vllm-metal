@@ -27,11 +27,6 @@ _TILE_KV = 32  # KV tokens per tile
 # Fewer full Q blocks than this leave too little split work to pay for the
 # slower partial blocks (measured: one to three full blocks lose 1-12%).
 MIN_FULL_BLOCKS = 4
-# Split only when full-block KV tiles outnumber partial-block KV tiles by
-# this factor.  head_size 256 gains ~45% per full tile, head_size <= 128
-# only ~15%, so the latter needs a much larger share of full-block work.
-_MIN_FULL_TO_PARTIAL = {256: 1, 512: 8}
-_MIN_FULL_TO_PARTIAL_DEFAULT = 8
 
 
 @dataclass(frozen=True)
@@ -46,6 +41,10 @@ class NaxTileWork:
 
 def _tiles(kv_end: int) -> int:
     return (kv_end + _TILE_KV - 1) // _TILE_KV
+
+
+def _first_window_tile(q_abs: int, sliding_window: int) -> int:
+    return max(0, (q_abs + 1 - sliding_window) // _TILE_KV)
 
 
 def nax_tile_work(
@@ -74,11 +73,7 @@ def nax_tile_work_views(
     if prefill_start is not None and not 0 < prefill_start < len(kv_lens):
         raise ValueError("prefill_start must identify a nonempty suffix")
 
-    def first_tile(q_abs: int) -> int:
-        if sliding_window < 0:
-            return 0
-        return max(0, (q_abs + 1 - sliding_window) // _TILE_KV)
-
+    windowed = sliding_window >= 0
     prefix = None
     max_kv_tokens = 0
     full_blocks = full_tiles = partial_tiles = 0
@@ -92,13 +87,23 @@ def nax_tile_work_views(
             continue
         context = kv - q
         max_kv_tokens = max(max_kv_tokens, kv)
-        n_full = q // _BQ
+        n_full, tail = divmod(q, _BQ)
         full_blocks += n_full
-        for j in range(n_full):
-            start = context + j * _BQ
-            full_tiles += _tiles(start + _BQ) - first_tile(start)
-        if q % _BQ:
-            partial_tiles += _tiles(kv) - first_tile(context + n_full * _BQ)
+        if windowed:
+            for j in range(n_full):
+                start = context + j * _BQ
+                full_tiles += _tiles(start + _BQ) - _first_window_tile(
+                    start, sliding_window
+                )
+        elif n_full:
+            # Full Q blocks add 2, 4, ..., 2*n_full KV32 tiles to the prefix.
+            full_tiles += n_full * (_tiles(context) + n_full + 1)
+        if tail:
+            partial_tiles += _tiles(kv)
+            if windowed:
+                partial_tiles -= _first_window_tile(
+                    context + n_full * _BQ, sliding_window
+                )
     work = NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv_tokens)
     if prefix is None:
         return work, None
@@ -115,7 +120,8 @@ def nax_split_hint(work: NaxTileWork, head_size: int) -> int:
     """1 to use the split pipeline, 0 for the original loop."""
     if head_size > 512 or work.full_blocks < MIN_FULL_BLOCKS:
         return 0
-    factor = _MIN_FULL_TO_PARTIAL.get(head_size, _MIN_FULL_TO_PARTIAL_DEFAULT)
+    # D256 sees a larger speedup per full tile than the other head sizes.
+    factor = 1 if head_size == 256 else 8
     return int(work.full_tiles >= factor * work.partial_tiles)
 
 

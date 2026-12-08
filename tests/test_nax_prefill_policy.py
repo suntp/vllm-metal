@@ -3,11 +3,13 @@
 
 import shutil
 import subprocess
+from itertools import accumulate
 from pathlib import Path
 
 import pytest
 
 from vllm_metal.attention.nax_split import (
+    NaxTileWork,
     nax_split_hint,
     nax_split_kwargs,
     nax_tile_work,
@@ -51,6 +53,35 @@ def test_tile_counts_follow_the_causal_mask():
     # Two full blocks end at KV 128 and 192 (4 and 6 tiles); the residual
     # row sees all 193 tokens (7 tiles).
     assert (work.full_blocks, work.full_tiles, work.partial_tiles) == (2, 10, 7)
+
+
+@pytest.mark.parametrize("sliding_window", [-1, 0, 31, 32, 33, 128])
+def test_tile_work_views_match_causal_block_walk(sliding_window):
+    # Ragged rows in both batch views straddle KV and Q tile boundaries.
+    qs = [1, 64, 0, 63, 65, 193, 8192]
+    lengths = [32769, 96, 131072, 94, 98, 224, 8192]
+    cu = list(accumulate(qs, initial=0))
+
+    def count(seqs):
+        full_blocks = full_tiles = partial_tiles = max_kv = 0
+        for q, kv in seqs:
+            if q:
+                max_kv = max(max_kv, kv)
+            for start in range(kv - q, kv, 64):
+                end = min(start + 64, kv)
+                first = 0 if sliding_window < 0 else max(0, start + 1 - sliding_window)
+                touched = (end + 31) // 32 - first // 32
+                if end - start == 64:
+                    full_blocks += 1
+                    full_tiles += touched
+                else:
+                    partial_tiles += touched
+        return NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv)
+
+    seqs = list(zip(qs, lengths, strict=True))
+    whole, suffix = nax_tile_work_views(cu, lengths, sliding_window, prefill_start=3)
+    assert whole == count(seqs)
+    assert suffix == count(seqs[3:])
 
 
 def test_split_kwargs_defaults_to_the_original_loop():
