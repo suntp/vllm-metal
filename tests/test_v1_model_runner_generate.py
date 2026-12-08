@@ -1996,6 +1996,79 @@ class TestV1MetalModelRunnerExecuteModel:
         assert out.sampled_token_ids == []
         assert runner._execute_model_state is None
 
+    def test_paused_ngram_pipelines_until_drafting_resumes(self, monkeypatch) -> None:
+        """Feed the next graph on device, then draft from committed history."""
+        monkeypatch.setattr(metal_envs, "VLLM_METAL_DECODE_PIPELINE", True)
+        spec = SimpleNamespace(
+            method="ngram", num_speculative_tokens_per_batch_size=[(1, 1, 1), (2, 4, 0)]
+        )
+        state = mr.RequestState(
+            token_ids=[1, 2],
+            prompt_len=1,
+            generated_tokens=1,
+            generator=None,
+            sampling_params=SamplingParams(temperature=0),
+            block_ids=[[0]],
+        )
+        drafter = Mock()
+        drafter.needs_target_hidden_states.return_value = False
+        runner = make_stub_runner(
+            model_args={"vocab_size": 16},
+            num_layers=0,
+            _paged_attention_runtime=ForwardOutputRuntimeStub([]),
+            _paged_group_block_sizes=(16,),
+            _paged_scheduler_group_indices=(0,),
+            _request_states={"r": state},
+            _paged_request_seq_lens={"r": 1},
+            _drafter=drafter,
+            _spec_decode_controller=mr.SpeculativeDecodeController(
+                spec, use_async_scheduling=True
+            ),
+        )
+        runner.vllm_config.speculative_config = spec
+        inputs = []
+
+        def forward(input_ids, **kwargs):
+            inputs.append((input_ids.tolist()[0], state.token_ids[-1]))
+            logits = (mx.arange(16) == (input_ids[..., None] + 1)) * 10.0
+            return mr.TargetModelForwardOutput(logits=logits)
+
+        def propose(ctx):
+            assert mr.PENDING_TOKEN_PLACEHOLDER not in state.token_ids
+            if ctx.num_speculative_tokens:
+                assert state.token_ids == [1, 2, 3, 4, 5]
+                return DraftTokenIds(["r"], [[6]])
+            return None
+
+        monkeypatch.setattr(runner, "_target_forward", forward)
+        drafter.propose.side_effect = propose
+
+        def step(k, *, verify=False):
+            output = self._make_scheduler_output(["r"])
+            output.num_spec_tokens_to_schedule = k
+            if verify:
+                output.scheduled_spec_decode_tokens = {"r": [-1]}
+                output.num_scheduled_tokens["r"] = output.total_num_scheduled_tokens = 2
+            assert runner.execute_model(output) is None
+            return runner.sample_tokens(None)
+
+        first = step(0)
+        assert isinstance(first, mr.MetalAsyncModelRunnerOutput)
+        second = step(0)
+        assert inputs[-1] == ([3], mr.PENDING_TOKEN_PLACEHOLDER)
+        assert first.get_output().sampled_token_ids == [[3]]
+        drafter.propose.assert_not_called()
+
+        resumed = step(1)
+        assert inputs[-1] == ([4], 4)
+        assert second.get_output().sampled_token_ids == [[4]]
+        verifying = step(0, verify=True)
+        assert resumed.get_output().sampled_token_ids == [[5]]
+        assert inputs[-1] == ([5, 6], 5)
+        assert verifying.get_output().sampled_token_ids == [[6, 7]]
+        assert state.token_ids == [1, 2, 3, 4, 5, 6, 7]
+        assert not runner._decode_pipeline.has_pending
+
     @pytest.mark.parametrize("advance_first", [False, True])
     def test_async_ngram_samples_once_when_needed(
         self, monkeypatch, advance_first
@@ -3969,9 +4042,49 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.eligible is False
         assert decision.reason == "non-uniproc executor"
 
-    def test_installed_drafter_disables_pipeline_for_whole_serve(self) -> None:
-        # A configured drafter turns the pipeline off even on steps that
-        # schedule no draft tokens — the honest stated limit of the feature.
+    @pytest.mark.parametrize(
+        "blocker",
+        [
+            "finished",
+            "fixed",
+            "random",
+            "raw_logprobs",
+            "raw_logits",
+            "processed_logprobs",
+            "processed_logits",
+        ],
+    )
+    def test_ngram_keeps_host_sampling_for_ineligible_steps(self, blocker) -> None:
+        runner = self._runner(drafter=object())
+        runner._native_sampling_enabled = True
+        spec = SimpleNamespace(
+            method="ngram",
+            num_speculative_tokens_per_batch_size=(
+                None if blocker == "fixed" else [(1, 1, 0), (2, 4, 3)]
+            ),
+        )
+        runner.vllm_config.speculative_config = spec
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(
+            spec, use_async_scheduling=True
+        )
+        output = self._native_random_decode_setup(runner)
+        if blocker != "random":
+            scores = {
+                "raw_logprobs": 0,
+                "raw_logits": 5,
+                "processed_logprobs": 0,
+                "processed_logits": 5,
+            }
+            if blocker in scores:
+                runner.model_config.logprobs_mode = blocker
+            runner._request_states["r0"].sampling_params = SamplingParams(
+                temperature=0, logprobs=scores.get(blocker)
+            )
+        if blocker == "finished":
+            output.finished_req_ids = {"retired"}
+        assert not runner._evaluate_pipeline_gate(output).eligible
+
+    def test_installed_drafter_disables_pipeline_without_a_schedule(self) -> None:
         # Arrange
         runner = self._runner(drafter=object())
         scheduler_output = self._scheduler_output({})
@@ -3996,9 +4109,6 @@ class TestPipelineGateSpecDecodeDerivation:
         assert decision.reason == "speculative decode"
 
     def test_configured_spec_decode_disables_pipeline_without_drafter(self) -> None:
-        # A speculative_config alone must disable the pipeline — the
-        # whole-serve exclusion is structural, not dependent on a drafter
-        # having been installed or drafts being scheduled this step.
         # Arrange
         runner = self._runner(drafter=None)
         runner.vllm_config = SimpleNamespace(

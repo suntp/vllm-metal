@@ -1917,6 +1917,26 @@ class MetalModelRunner:
 
         adapter = self._multimodal_adapter
         mm_forward_forced = self._mm_forward_forced(adapter)
+        spec = self.vllm_config.speculative_config
+        dynamic_ngram = (
+            self._spec_decode_controller.async_ngram
+            and self._drafter is not None
+            and spec is not None
+            and bool(spec.num_speculative_tokens_per_batch_size)
+        )
+        if dynamic_ngram:
+            # K controls the next proposal. Even when it is zero, this step
+            # may own unresolved slots from the last proposal, or need the
+            # proposer's finished-request cleanup.
+            has_spec_work = bool(
+                scheduler_output.num_spec_tokens_to_schedule
+                or scheduler_output.scheduled_spec_decode_tokens
+                or scheduler_output.finished_req_ids
+            )
+        else:
+            has_spec_work = bool(
+                self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
+            )
         capabilities = RunnerCapabilities(
             pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
             use_async_scheduling=self.use_async_scheduling,
@@ -1928,10 +1948,8 @@ class MetalModelRunner:
                 and self.hybrid_runtime_plan.family.label == "gdn"
                 and not envs.VLLM_METAL_GDN_LAZY_KERNELS
             ),
-            spec_decode_configured=(
-                self.vllm_config.speculative_config is not None
-                or self._drafter is not None
-            ),
+            spec_decode_always_active=(spec is not None or self._drafter is not None)
+            and not dynamic_ngram,
             uniproc_executor=(
                 self.vllm_config.parallel_config.distributed_executor_backend == "uni"
             ),
@@ -1943,28 +1961,28 @@ class MetalModelRunner:
             has_prefill_phase_requests=has_prefill_phase,
             has_preempted_requests=bool(scheduler_output.preempted_req_ids),
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
-            has_spec_tokens=bool(
-                self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
-            ),
+            has_spec_work=has_spec_work,
             has_structured_output=scheduler_output.has_structured_output_requests,
             has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
         )
+        allow_logprobs = not dynamic_ngram
         sampling = SamplingShape(
             native_greedy=(
                 not states_missing
                 and params_allow_native_greedy(
-                    decode_params, decode_output_lengths, allow_logprobs=True
+                    decode_params, decode_output_lengths, allow_logprobs=allow_logprobs
                 )
             ),
             native_random=(
                 self._native_sampling_enabled
+                and not dynamic_ngram
                 and not states_missing
                 and params_allow_native_random(
                     decode_params,
                     decode_output_lengths,
                     allow_seed=True,
-                    allow_logprobs=True,
+                    allow_logprobs=allow_logprobs,
                 )
             ),
         )
@@ -3428,6 +3446,7 @@ class MetalModelRunner:
         """
         if (
             self._spec_decode_controller.async_ngram
+            and not self._decode_pipeline.step_eligible
             and envs.VLLM_METAL_DECODE_PIPELINE
             and (
                 self._execute_model_state is not None
