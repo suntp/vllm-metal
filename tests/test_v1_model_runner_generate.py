@@ -1712,8 +1712,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         fully_native = blocker in ("eligible", "eligible_mixed", "speculative_mixed")
         if mixed:
             state.sampling_params.top_k = 1
+            # Direct SamplingParams can supply a non-finite bias that
+            # must use the Torch sampler.
             if blocker == "mixed_decode_fallback":
-                state.sampling_params.logit_bias = {0: -1.0}
+                state.sampling_params.logit_bias = {0: -float("inf")}
             prefill = mr.PrefillRequest(
                 req_id="p0",
                 token_ids=[5],
@@ -1721,7 +1723,9 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                     temperature=0.7,
                     top_k=1,
                     logit_bias=(
-                        {0: -1.0} if blocker == "mixed_prefill_fallback" else None
+                        {0: -float("inf")}
+                        if blocker == "mixed_prefill_fallback"
+                        else None
                     ),
                 ),
                 block_ids=[[1]],
@@ -3835,8 +3839,7 @@ class TestPipelineGateSpecDecodeDerivation:
         expected_eligible: bool,
         expected_reason: str,
     ) -> None:
-        # Stop tokens stay masked on the torch sampler until the request
-        # has generated min_tokens outputs.
+        # Pending stop-token masks require synchronous sampling.
         runner = self._runner(drafter=None)
         runner._native_sampling_enabled = True
         runner._request_states = {
@@ -4114,7 +4117,7 @@ class TestDeferredDecodeSampleThreading:
         prefill = prefill._replace(
             req_id="p0",
             sampling_params=SamplingParams(
-                temperature=0.7, top_k=1, logit_bias={0: -1.0}
+                temperature=0.7, top_k=1, logit_bias={0: -float("inf")}
             ),
         )
         decode_reqs = [("r0", state)]

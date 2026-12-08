@@ -361,7 +361,7 @@ class TestSamplerDevicePolicy:
             ({"repetition_penalty": 1.1}, True),
             ({"logprobs": 1}, True),
             ({"logprob_token_ids": [1, 2]}, True),
-            ({"logprobs": 1, "logit_bias": {1: -1.0}}, False),
+            ({"logprobs": 1, "logit_bias": {1: -1.0}}, True),
             ({"presence_penalty": 0.5}, True),
             ({"allowed_token_ids": [1, 2]}, True),
         ],

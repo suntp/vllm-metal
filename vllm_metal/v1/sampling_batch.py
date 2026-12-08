@@ -30,7 +30,10 @@ from vllm_metal.v1.logits_processors import (
     LogitsProcessor,
     LogitsProcessors,
 )
-from vllm_metal.v1.native_constraints import apply_native_constraints
+from vllm_metal.v1.native_constraints import (
+    apply_native_constraints,
+    apply_native_logit_bias,
+)
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.native_penalties import apply_native_penalties
 from vllm_metal.v1.sampling import Sampler, SamplingMetadata
@@ -41,6 +44,7 @@ from vllm_metal.v1.sampling.builtin_logits_processors import (
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 from vllm_metal.v1.sampling_policy import (
     any_min_tokens_pending,
+    has_logit_bias,
     has_penalties,
     has_token_constraints,
     is_greedy_temperature,
@@ -306,6 +310,7 @@ class SamplingBatch:
         allow_constraints: bool = False,
         allow_penalties: bool = False,
         allow_logprobs: bool = False,
+        allow_controls: bool = False,
     ) -> bool:
         """Return whether MLX argmax matches the requested sampling behavior."""
         return params_allow_native_greedy(
@@ -314,6 +319,7 @@ class SamplingBatch:
             allow_constraints=allow_constraints,
             allow_penalties=allow_penalties,
             allow_logprobs=allow_logprobs,
+            allow_controls=allow_controls,
         )
 
     @classmethod
@@ -784,7 +790,7 @@ class SamplingBatch:
             for processor_cls, needed in (
                 (
                     LogitBiasLogitsProcessor,
-                    any(sp.logit_bias for sp in self.sampling_params_list),
+                    any(map(has_logit_bias, self.sampling_params_list)),
                 ),
                 (
                     MinTokensLogitsProcessor,
@@ -907,9 +913,10 @@ def sample_from_logits(
     """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
 
     Chooses native MLX greedy or random sampling for eligible requests.
-    Synchronous sampling applies token constraints before penalties, using
-    committed histories. Raw scores use the sampler input. Processed scores
-    use the logits from the same native draw, in vocabulary order.
+    Synchronous sampling applies token masks and logit bias before
+    penalties, using committed histories. Raw scores use the sampler input.
+    Processed scores use the logits from the same native draw, in vocabulary
+    order.
     Other requests use the vLLM torch sampler on ``SamplingBatch.SAMPLER_DEVICE``.
 
     The bridged tensor aliases ``logits_2d``, so a penalized call rewrites the
@@ -917,7 +924,10 @@ def sample_from_logits(
     """
     params = batch.sampling_params_list
     native_greedy = batch.can_use_native_greedy(
-        allow_constraints=True, allow_penalties=True, allow_logprobs=True
+        allow_constraints=True,
+        allow_penalties=True,
+        allow_logprobs=True,
+        allow_controls=True,
     )
     native_random = (
         not native_greedy
@@ -930,20 +940,27 @@ def sample_from_logits(
             allow_constraints=True,
             allow_penalties=True,
             allow_logprobs=True,
+            allow_controls=True,
         )
     )
     if native_greedy or native_random:
-        constrained = any(map(has_token_constraints, params))
+        constrained = any(map(has_token_constraints, params)) or any_min_tokens_pending(
+            params, batch.output_lengths
+        )
+        biased = any(map(has_logit_bias, params))
         penalized = not batch.no_penalties
         wants_scores = batch.needs_logprobs
         raw_logits = logits_2d
-        if constrained or penalized or native_random or wants_scores:
+        if constrained or biased or penalized or native_random or wants_scores:
             raw_logits = raw_logits[..., : batch.vocab_size]
         native_logits: mx.array | None = raw_logits
         if constrained:
             native_logits = apply_native_constraints(
                 native_logits, params, batch.output_token_id_lists
             )
+        if biased and native_logits is not None:
+            # Finite bias preserves the masks, including the min-tokens mask.
+            native_logits = apply_native_logit_bias(native_logits, params)
         if penalized and native_logits is not None:
             native_logits = apply_native_penalties(
                 native_logits,
