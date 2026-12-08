@@ -132,10 +132,8 @@ def test_init_cancels_watchdog_after_native_success(control, mlx, monkeypatch):
     monkeypatch.setenv("VLLM_METAL_TP_INIT_TIMEOUT", "300")
     armed, cancelled = _install_faulthandler(monkeypatch)
 
-    assert (
-        _init(control, backend="jaccl", jaccl_devices=_jaccl_topology(control)).rank
-        == 1
-    )
+    group = _init(control, backend="jaccl", jaccl_devices=_jaccl_topology(control))
+    assert (group.rank, group.backend) == (1, "jaccl")
     assert armed == [_ARMED_300]
     assert cancelled == [True]
 

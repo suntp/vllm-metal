@@ -3997,15 +3997,31 @@ class TestPipelineGateSpecDecodeDerivation:
         assert runner._evaluate_pipeline_gate(scheduler_output).eligible is eligible
 
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
-    def test_logit_bias_blocks_pipeline(self, temperature: float) -> None:
+    @pytest.mark.parametrize(
+        ("bias", "min_tokens", "eligible"),
+        [
+            ({1: 5.0}, 0, True),
+            ({4: 5.0}, 0, False),
+            ({1: float("inf")}, 0, False),
+            ({1: 5.0}, 2, False),
+        ],
+        ids=["valid", "padded-index", "nonfinite", "pending-minimum"],
+    )
+    def test_pipeline_requires_valid_static_logit_bias(
+        self, temperature, bias, min_tokens, eligible
+    ) -> None:
         runner = self._runner(drafter=None)
+        runner._vocab_size = 4
         runner._native_sampling_enabled = True
         runner._request_states = {
             "r0": mr.RequestState(
-                token_ids=[1, 7],
+                token_ids=[1, 2],
                 prompt_len=1,
                 sampling_params=SamplingParams(
-                    temperature=temperature, seed=7, logit_bias={1: 5.0}
+                    temperature=temperature,
+                    seed=7,
+                    logit_bias=bias,
+                    min_tokens=min_tokens,
                 ),
                 generator=None,
                 generated_tokens=1,
@@ -4014,8 +4030,8 @@ class TestPipelineGateSpecDecodeDerivation:
 
         decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
 
-        assert decision.eligible is False
-        assert decision.reason == "non-native sampling"
+        assert decision.eligible is eligible
+        assert decision.reason == ("eligible" if eligible else "non-native sampling")
 
     def test_clean_decode_step_is_eligible(self) -> None:
         # Arrange
@@ -4093,6 +4109,7 @@ class TestPipelineGateSpecDecodeDerivation:
             "raw_logits",
             "processed_logprobs",
             "processed_logits",
+            "logit_bias",
         ],
     )
     def test_ngram_keeps_host_sampling_for_ineligible_steps(self, blocker) -> None:
@@ -4119,7 +4136,9 @@ class TestPipelineGateSpecDecodeDerivation:
             if blocker in scores:
                 runner.model_config.logprobs_mode = blocker
             runner._request_states["r0"].sampling_params = SamplingParams(
-                temperature=0, logprobs=scores.get(blocker)
+                temperature=0,
+                logprobs=scores.get(blocker),
+                logit_bias={1: 5.0} if blocker == "logit_bias" else None,
             )
         if blocker == "finished":
             output.finished_req_ids = {"retired"}
@@ -4228,8 +4247,9 @@ class TestDeferredDecodeSampleThreading:
         "mode", ["raw_logprobs", "raw_logits", "processed_logprobs", "processed_logits"]
     )
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    @pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
     def test_deferred_scores_follow_the_sampled_rows(
-        self, mode, temperature, monkeypatch
+        self, mode, temperature, biased, monkeypatch
     ):
         runner = make_stub_runner(model_args={"vocab_size": 4})
         runner.model_config.logprobs_mode = mode
@@ -4251,6 +4271,7 @@ class TestDeferredDecodeSampleThreading:
                 top_k=3,
                 top_p=0.85,
                 min_p=0.1,
+                logit_bias={(row + 2) % 4: 20.0} if biased and row in (0, 2) else None,
                 **kwargs,
             )
             requests.append((req_id, state))
@@ -4273,6 +4294,8 @@ class TestDeferredDecodeSampleThreading:
             next_native_rng_key=runner._next_native_sample_key,
         )
         assert inline.logprobs is not None
+        if biased:
+            assert (inline.token_ids[0], inline.token_ids[2]) == (2, 0)
         expected_steps = int(temperature > 0)
         assert runner._native_sampling_step == expected_steps
         runner._native_sampling_step = 0
@@ -4538,12 +4561,20 @@ class TestDeferredDecodeSampleThreading:
         assert streams[0] == streams[1]
         assert len({row[0] for row in streams[0]}) > 1
 
-    def test_deferred_random_step_never_samples_padded_vocab(self) -> None:
-        """Columns past the model vocab must be unreachable even when a
-        padded column holds the largest logit."""
+    @pytest.mark.parametrize(
+        ("temperature", "bias", "expected_token"),
+        [(0.7, None, 1), (0.0, {2: 20.0}, 2)],
+        ids=["random", "biased-greedy"],
+    )
+    def test_deferred_sample_excludes_padded_vocab(
+        self, temperature, bias, expected_token
+    ) -> None:
         runner = make_stub_runner(model_args={"vocab_size": 4})
         runner._native_sampling_enabled = True
         state = self._random_decode_state()
+        state.sampling_params = SamplingParams(
+            temperature=temperature, top_k=1, logit_bias=bias
+        )
         runner._paged_request_seq_lens = {"r0": 1}
         paged_state = self._paged_state(runner, [("r0", state)])._replace(
             logits=mx.array([[[0.0, 10.0, 0.0, 0.0, 99.0]]])
@@ -4557,7 +4588,7 @@ class TestDeferredDecodeSampleThreading:
         assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
         result = output.get_output()
 
-        assert result.sampled_token_ids == [[1]]
+        assert result.sampled_token_ids == [[expected_token]]
 
     def test_deferred_ineligible_batch_raises_gate_desync(self) -> None:
         # Arrange — a non-greedy batch with native sampling disabled must
@@ -6073,14 +6104,20 @@ class _TPModelRecorder:
 
 
 @pytest.mark.parametrize(
-    "temperature, native",
-    [(0.0, True), (0.8, True), (0.8, False)],
-    ids=["greedy", "seeded-native", "seeded-torch"],
+    "temperature, native, backend",
+    [
+        (0.0, True, "ring"),
+        (0.8, True, "ring"),
+        (0.8, False, "ring"),
+        (0.0, True, "jaccl"),
+    ],
+    ids=["greedy", "seeded-native", "seeded-torch", "greedy-jaccl"],
 )
 def test_tp_sampling_lifecycle_and_collective_order(
     monkeypatch: pytest.MonkeyPatch,
     temperature: float,
     native: bool,
+    backend: str,
 ) -> None:
     """Run actual execute/sample paths on simulated peers, including no-work steps."""
     active_rank = 0
@@ -6128,9 +6165,21 @@ def test_tp_sampling_lifecycle_and_collective_order(
             value.copy_(messages[received])
             received += 1
 
+    def native_broadcast(tp, payload):
+        assert tp.rank == active_rank and payload.ndim == 1
+        broadcast(payload.view(-1, 2), src=0, group=cpu_group)
+        return payload
+
     monkeypatch.setattr(mx.distributed, "all_sum", all_sum)
     monkeypatch.setattr(mx.distributed, "all_gather", all_gather)
     monkeypatch.setattr(sampling_module.dist, "broadcast", broadcast)
+    if backend == "jaccl":
+        monkeypatch.setattr(
+            TensorParallelGroup, "broadcast_sample_payload", native_broadcast
+        )
+        monkeypatch.setattr(
+            sampling_module.dist, "broadcast", lambda *_, **__: pytest.fail("used Gloo")
+        )
     monkeypatch.setattr(
         sampling_module,
         "get_tp_group",
@@ -6161,7 +6210,7 @@ def test_tp_sampling_lifecycle_and_collective_order(
             model=model,
             model_args={"vocab_size": 8},
             num_layers=0,
-            tp=TensorParallelGroup(group, rank, 2, (0, 1)),
+            tp=TensorParallelGroup(group, rank, 2, (0, 1), backend=backend),
             _paged_attention_runtime=runtime,
             _paged_block_size=4,
             _selective_logits_supported=True,
@@ -6404,7 +6453,9 @@ def test_tp_sampling_reports_owner_preparation_errors(monkeypatch, failure):
     report = Mock()
     monkeypatch.setattr(mr, "announce_sample_failure", report)
     monkeypatch.setattr(
-        mr, "broadcast_sampled_tokens", lambda _: pytest.fail("sent a success packet")
+        mr,
+        "broadcast_sampled_tokens",
+        lambda *_, **__: pytest.fail("sent a success packet"),
     )
     if failure == "grammar":
         monkeypatch.setattr(
@@ -6420,7 +6471,7 @@ def test_tp_sampling_reports_owner_preparation_errors(monkeypatch, failure):
         )
     with pytest.raises(ValueError, match=failure):
         runner.sample_tokens(object() if failure == "grammar" else None)
-    report.assert_called_once_with(1)
+    report.assert_called_once_with(1, native_tp=runner.tp)
     assert state.token_ids == [1]
 
 
@@ -6451,27 +6502,37 @@ def test_tp_follower_finishes_local_step_without_building_output(monkeypatch):
     batch.to_model_runner_output.assert_not_called()
 
 
-def test_tp_token_broadcast_does_not_retry_transport_errors(monkeypatch) -> None:
+@pytest.mark.parametrize("backend", ["ring", "jaccl"])
+def test_tp_token_broadcast_does_not_retry_transport_errors(
+    monkeypatch, backend
+) -> None:
     """A failed broadcast is raised as is, never announced as a failed sample."""
     attempts: list[tuple[int, ...]] = []
-    transport_error = RuntimeError("gloo send failed")
+    transport_error = RuntimeError("sampling transport failed")
 
     def broadcast(value, *, src, group):
         attempts.append(tuple(value.shape))
         raise transport_error
 
+    def native_broadcast(tp, payload):
+        broadcast(payload.view(-1, 2), src=0, group=None)
+
     monkeypatch.setattr(sampling_module.dist, "broadcast", broadcast)
+    monkeypatch.setattr(
+        TensorParallelGroup, "broadcast_sample_payload", native_broadcast
+    )
     monkeypatch.setattr(
         sampling_module,
         "get_tp_group",
         lambda: SimpleNamespace(rank_in_group=0, ranks=[0, 1], cpu_group=object()),
     )
+    tp = TensorParallelGroup(None, 0, 2, (0, 1), backend=backend)
     with pytest.raises(RuntimeError) as info:
-        sampling_module.broadcast_sampled_tokens([[3], []])
+        sampling_module.broadcast_sampled_tokens([[3], []], native_tp=tp)
     assert info.value is transport_error and attempts == [(2, 2)]
 
     # A rejection before the broadcast reuses its rows for one announcement, and
     # a failed announcement does not hide the rejection that came first.
     with pytest.raises(ValueError, match="speculative tokens"):
-        sampling_module.broadcast_sampled_tokens([[3, 4]])
+        sampling_module.broadcast_sampled_tokens([[3, 4]], native_tp=tp)
     assert attempts == [(2, 2), (1, 2)]
