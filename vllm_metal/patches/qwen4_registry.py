@@ -49,8 +49,10 @@ def register_qwen4_moe() -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+    from vllm.reasoning import ReasoningParserManager
     from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers.registry import TokenizerRegistry
+    from vllm.tool_parsers import ToolParserManager
 
     if Qwen4MoeConfig.model_type not in CONFIG_MAPPING:
         AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)
@@ -66,4 +68,13 @@ def register_qwen4_moe() -> None:
     if "qwen4" not in RENDERER_REGISTRY.renderers:
         RENDERER_REGISTRY.register(
             "qwen4", "vllm_metal.patches.qwen4_renderer", "Qwen4Renderer"
+        )
+    parser_module = "vllm_metal.patches.qwen4_parser"
+    if "qwen4" not in ReasoningParserManager.list_registered():
+        ReasoningParserManager.register_lazy_module(
+            "qwen4", parser_module, "Qwen4ReasoningParser"
+        )
+    if "qwen4" not in ToolParserManager.list_registered():
+        ToolParserManager.register_lazy_module(
+            "qwen4", parser_module, "Qwen4ToolParser"
         )
