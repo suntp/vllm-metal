@@ -56,6 +56,7 @@ from vllm_metal.v1.sampling_policy import (
 )
 
 if TYPE_CHECKING:
+    from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
     from vllm_metal.v1.model_runner import RequestState
 
 
@@ -76,11 +77,18 @@ class _NativeSample:
     processed_logits: mx.array | None = None
 
 
-def _broadcast_token_rows(rows: torch.Tensor, tp: GroupCoordinator) -> None:
+def _broadcast_token_rows(
+    rows: torch.Tensor, tp: GroupCoordinator, native_tp: "TensorParallelGroup | None"
+) -> torch.Tensor:
+    if native_tp is not None and native_tp.backend == "jaccl":
+        return native_tp.broadcast_sample_payload(rows.view(-1)).view_as(rows)
     dist.broadcast(rows, src=tp.ranks[0], group=tp.cpu_group)
+    return rows
 
 
-def announce_sample_failure(num_rows: int) -> None:
+def announce_sample_failure(
+    num_rows: int, *, native_tp: "TensorParallelGroup | None" = None
+) -> None:
     """Meet the token broadcast that followers already wait on; never raise.
 
     The TP output rank calls this when its sampler failed, then re-raises that
@@ -90,12 +98,16 @@ def announce_sample_failure(num_rows: int) -> None:
     with reporting_sample_failure():
         tp = get_tp_group()
         _broadcast_token_rows(
-            torch.full((num_rows or 1, 2), -1, dtype=torch.int64, device="cpu"), tp
+            torch.full((num_rows or 1, 2), -1, dtype=torch.int64, device="cpu"),
+            tp,
+            native_tp,
         )
 
 
-def broadcast_sampled_tokens(token_ids: list[list[int]]) -> list[list[int]]:
-    """Share one token and its valid length per row over the existing TP CPU group.
+def broadcast_sampled_tokens(
+    token_ids: list[list[int]], *, native_tp: "TensorParallelGroup | None" = None
+) -> list[list[int]]:
+    """Share one token and its valid length per row after the forward completes.
 
     The admitted synchronous, non-speculative path emits zero or one token per
     request. All ranks already have the row order from the executor. With PP=1,
@@ -117,9 +129,9 @@ def broadcast_sampled_tokens(token_ids: list[list[int]]) -> list[list[int]]:
             # Followers already wait on these rows.
             with reporting_sample_failure():
                 rows[-1, 1] = -1
-                _broadcast_token_rows(rows, tp)
+                _broadcast_token_rows(rows, tp, native_tp)
             raise
-    _broadcast_token_rows(rows, tp)
+    rows = _broadcast_token_rows(rows, tp, native_tp)
     raise_if_sample_failed(rows, src=tp.ranks[0])
     sampled = rows[: len(token_ids)].tolist()
     return [[token] if length else [] for token, length in sampled]

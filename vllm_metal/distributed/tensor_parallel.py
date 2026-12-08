@@ -23,6 +23,7 @@ from vllm_metal.distributed.bootstrap import (
 from vllm_metal.distributed.rdma_restart import reserve_jaccl_devices
 
 if TYPE_CHECKING:
+    import torch
     from mlx.core.distributed import Group
     from vllm.config import ParallelConfig
     from vllm.distributed.parallel_state import GroupCoordinator
@@ -39,6 +40,38 @@ class TensorParallelGroup:
     rank: int
     size: int
     ranks: tuple[int, ...]
+    backend: str = "ring"
+
+    def broadcast_sample_payload(self, payload: torch.Tensor) -> torch.Tensor:
+        """Exchange a packed CPU sampling payload on the bound JACCL stream."""
+        import mlx.core as mx
+        import torch
+
+        from vllm_metal.tensor_bridge import mlx_to_torch, torch_to_mlx
+
+        if self.size != 2:
+            raise RuntimeError("Native sampling broadcast requires a bound TP2 group")
+        if (
+            payload.device.type != "cpu"
+            or payload.dtype != torch.int64
+            or payload.ndim != 1
+            or payload.numel() == 0
+            or not payload.is_contiguous()
+        ):
+            raise ValueError(
+                "Native sampling broadcast requires a contiguous CPU int64 row"
+            )
+        if self.rank == 0:
+            shared = torch_to_mlx(payload)
+            sent = mx.distributed.send(shared, 1, group=self.group, stream=mx.cpu)
+            mx.eval(sent, shared)
+            return payload
+
+        received = mx.distributed.recv(
+            payload.shape, mx.int64, 0, group=self.group, stream=mx.cpu
+        )
+        mx.eval(received)
+        return mlx_to_torch(received, device="cpu")
 
 
 def _validate_jaccl_wires(rows: Iterable[Mapping[str, str | list[str]]]) -> None:
@@ -403,4 +436,6 @@ def init_tensor_parallel_group(
         ranks,
         peer_ips,
     )
-    return TensorParallelGroup(group, tp.rank_in_group, tp.world_size, ranks)
+    return TensorParallelGroup(
+        group, tp.rank_in_group, tp.world_size, ranks, backend=backend
+    )
