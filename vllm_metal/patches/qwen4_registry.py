@@ -39,9 +39,29 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
             raise NotImplementedError(
                 "Qwen4 MoE on Metal supports committed tokens only in its PLE and QSA caches."
             )
-        if vllm_config.cache_config.enable_prefix_caching:
-            logger.info("Disabling prefix caching for Qwen4 MoE on Metal.")
-            vllm_config.cache_config.enable_prefix_caching = False
+        cache_config = vllm_config.cache_config
+        if not cache_config.enable_prefix_caching:
+            return
+        model_config = vllm_config.model_config
+        mm_config = model_config.multimodal_config
+        if mm_config is not None and not mm_config.language_model_only:
+            logger.info(
+                "Disabling prefix caching for Qwen4 with multimodal inputs. "
+                "Use --language-model-only for text prefix caching."
+            )
+            cache_config.enable_prefix_caching = False
+            return
+        # The raw index ring belongs to the current request. A cached prefix
+        # can restore only whole groups from the paged compressed index.
+        unit = cache_config.prefix_match_unit
+        if (
+            unit is not None
+            and unit % model_config.hf_text_config.indexer_compress_ratio
+        ):
+            raise ValueError(
+                "Qwen4 prefix caching requires --prefix-match-unit to be a "
+                "multiple of the QSA compression ratio."
+            )
 
 
 def register_qwen4_moe() -> None:
