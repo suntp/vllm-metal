@@ -5801,9 +5801,13 @@ class TestRequestAdmission:
         assert state.generator.initial_seed() == 7
         assert state.mrope_position_delta is None
 
-    @pytest.mark.parametrize("preempted", [False, True], ids=["fresh", "readmitted"])
-    def test_full_history_survives_chunked_prefill(self, monkeypatch, preempted):
-        """History is admitted before sampling; replay stays prefill until complete."""
+    @pytest.mark.parametrize(
+        ("preempted", "qwen4"),
+        [(False, False), (True, False), (True, True)],
+        ids=["fresh", "readmitted", "qwen4-readmitted"],
+    )
+    def test_full_history_survives_chunked_prefill(self, monkeypatch, preempted, qwen4):
+        """Sample only after the entire scheduled history has been rebuilt."""
         runner = make_stub_runner(
             model_args={"vocab_size": 8},
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
@@ -5812,14 +5816,21 @@ class TestRequestAdmission:
             _sampler=Sampler(),
             num_layers=0,
         )
+        if qwen4:
+            runner.hybrid_runtime_plan = SimpleNamespace(
+                qsa_indexer=object(), family=SimpleNamespace(label="gdn")
+            )
         seen_inputs = []
 
         def forward(input_ids, **kwargs):
-            seen_inputs.append(input_ids.tolist()[0])
+            ctx = get_context()
+            assert ctx is not None
+            seen_inputs.append(
+                (input_ids.tolist()[0], ctx.offsets, ctx.num_decode_requests)
+            )
+            winning_ids = mx.minimum(input_ids[..., None] + 1, 7)
             return mr.TargetModelForwardOutput(
-                logits=mx.broadcast_to(mx.arange(8), (*input_ids.shape, 8)).astype(
-                    mx.float32
-                )
+                logits=(mx.arange(8) == winning_ids).astype(mx.float32)
             )
 
         monkeypatch.setattr(runner, "_target_forward", forward)
@@ -5833,24 +5844,49 @@ class TestRequestAdmission:
             runner.execute_model(
                 self._scheduler_output(None, 0, preempted_req_ids={"r"})
             )
-        runner.execute_model(self._scheduler_output(new_req, 2))
+        first_chunk = 1 if qwen4 else 2
+        runner.execute_model(self._scheduler_output(new_req, first_chunk))
         state = runner._request_states["r"]
         assert state.token_ids == [1, 2, 3, 4, 5, 6]
         assert runner.sample_tokens(None).sampled_token_ids == [[]]
 
-        continuation = self._scheduler_output(None, 2)
+        continuation = self._scheduler_output(None, 4 - first_chunk)
         continuation.scheduled_cached_reqs = CachedRequestData(
             req_ids=["r"],
             new_token_ids=[],
             new_block_ids=[None],
-            num_computed_tokens=[4],
+            num_computed_tokens=[2 + first_chunk],
             num_output_tokens=[2],
         )
+        if qwen4:
+            runner._request_states["other"] = mr.RequestState(
+                token_ids=[1, 2, 3],
+                prompt_len=2,
+                sampling_params=SamplingParams(temperature=0),
+                generated_tokens=1,
+                block_ids=[[20]],
+            )
+            continuation.num_scheduled_tokens["other"] = 1
+            continuation.total_num_scheduled_tokens += 1
+            other = continuation.scheduled_cached_reqs
+            other.req_ids.append("other")
+            other.new_block_ids.append(None)
+            other.num_computed_tokens.append(2)
+            other.num_output_tokens.append(1)
         runner.execute_model(continuation)
         output = runner.sample_tokens(None)
 
-        assert seen_inputs == [[3, 4], [5, 6]]
-        assert output.sampled_token_ids == [[7]]
+        if qwen4:
+            assert seen_inputs == [
+                ([3], [2], 0),
+                ([3, 4], [2, 3], 1),
+                ([5], [4], 1),
+                ([6], [5], 1),
+            ]
+            assert output.sampled_token_ids == [[7], [4]]
+        else:
+            assert seen_inputs == [([3, 4], [2], 0), ([5, 6], [4], 0)]
+            assert output.sampled_token_ids == [[7]]
         state = runner._request_states["r"]
         assert state.token_ids == [1, 2, 3, 4, 5, 6, 7]
         assert state.generated_tokens == 3
