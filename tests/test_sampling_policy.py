@@ -358,6 +358,20 @@ class TestSamplingPolicyMatrix:
             assert not allows(params)
             assert allows(params, allow_logprobs=True) is eligible
 
+    @pytest.mark.parametrize("options", [{"min_tokens": 1}, {"logit_bias": {1: 2.0}}])
+    def test_controls_require_synchronous_opt_in_and_no_grammar(self, options):
+        controlled = _sp(temperature=0.0, **options)
+        plain = _sp(temperature=0.0)
+        constrained = _sp(
+            temperature=0.0,
+            structured_outputs=StructuredOutputsParams(choice=["yes"]),
+            **options,
+        )
+        for allows in (params_allow_native_greedy, params_allow_native_random):
+            assert not allows([controlled, plain])
+            assert allows([controlled, plain], allow_controls=True)
+            assert not allows([constrained, plain], allow_controls=True)
+
     def test_length_mismatch_raises_only_without_a_pending_row(self) -> None:
         """The min-tokens reduction short-circuits before zip-strict can
         validate a trailing extra length — the pre-policy gate behavior."""

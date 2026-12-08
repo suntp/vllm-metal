@@ -135,6 +135,24 @@ def any_min_tokens_pending(
     )
 
 
+def _allows_logit_controls(
+    sampling_params_list: Sequence[SamplingParams],
+    output_lengths: Sequence[int] | None,
+    allow_controls: bool,
+) -> bool:
+    if output_lengths is None:
+        output_lengths = [0] * len(sampling_params_list)
+    # The Torch min-tokens processor can restore a stop token when a grammar
+    # leaves no alternative. Keep that composition on the existing path.
+    return not any(
+        (not allow_controls or has_structured_outputs(params))
+        and (min_tokens_pending(params, output_length) or has_logit_bias(params))
+        for params, output_length in zip(
+            sampling_params_list, output_lengths, strict=True
+        )
+    )
+
+
 def params_allow_native_greedy(
     sampling_params_list: Sequence[SamplingParams],
     output_lengths: Sequence[int] | None = None,
@@ -142,21 +160,23 @@ def params_allow_native_greedy(
     allow_constraints: bool = False,
     allow_penalties: bool = False,
     allow_logprobs: bool = False,
+    allow_controls: bool = False,
 ) -> bool:
     """Whether MLX argmax matches *sampling_params_list* exactly.
 
-    Greedy temperature with no candidate filters (top-k/top-p), logit bias
-    or pending min-tokens mask. Synchronous callers can opt into score
-    gathering and history processors. ``None`` counts every row as having
-    generated nothing.
+    Greedy temperature with no candidate filters (top-k/top-p).
+    Synchronous callers can opt into score gathering, history processors,
+    logit bias and the pending min-tokens mask. ``None`` counts every row as
+    having generated nothing.
     """
-    return not any_min_tokens_pending(sampling_params_list, output_lengths) and all(
+    return _allows_logit_controls(
+        sampling_params_list, output_lengths, allow_controls
+    ) and all(
         is_greedy_temperature(params)
         and params.top_k <= 0
         and params.top_p == 1.0
         and _allows_sample_logprobs(params, allow_logprobs)
         and _allows_history_processors(params, allow_constraints, allow_penalties)
-        and not has_logit_bias(params)
         for params in sampling_params_list
     )
 
@@ -169,6 +189,7 @@ def params_allow_native_random(
     allow_constraints: bool = False,
     allow_penalties: bool = False,
     allow_logprobs: bool = False,
+    allow_controls: bool = False,
 ) -> bool:
     """Whether the native MLX sampler supports *sampling_params_list*.
 
@@ -176,18 +197,19 @@ def params_allow_native_random(
     mask is built per row, so rows may mix greedy (temperature 0) with
     random sampling and differ in top-k/top-p/min-p. Seeded rows need
     ``allow_seed`` (their keys are derived from the seed and output
-    position). Requests with structured outputs or ``logit_bias`` stay on
-    the torch path. Synchronous callers can opt into score gathering and
-    history processors. An empty batch has no rows to draw for.
+    position). Requests with structured outputs stay on the torch path.
+    Synchronous callers can opt into score gathering, history processors,
+    logit bias and the pending min-tokens mask. An empty batch has no rows.
     """
     if not sampling_params_list:
         return False
-    return not any_min_tokens_pending(sampling_params_list, output_lengths) and all(
+    return _allows_logit_controls(
+        sampling_params_list, output_lengths, allow_controls
+    ) and all(
         (allow_seed or params.seed is None)
         and _allows_sample_logprobs(params, allow_logprobs)
         and not has_structured_outputs(params)
         and _allows_history_processors(params, allow_constraints, allow_penalties)
-        and not has_logit_bias(params)
         for params in sampling_params_list
     )
 

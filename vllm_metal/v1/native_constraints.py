@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Allowed-token and bad-word masks for the MLX sampler."""
+"""Token masks and sparse logit bias for the MLX sampler."""
 
 from collections.abc import Sequence
 
@@ -7,6 +7,7 @@ import mlx.core as mx
 from vllm.sampling_params import SamplingParams
 
 from vllm_metal.v1.sampling.ops.bad_words import matching_bad_word_token_ids
+from vllm_metal.v1.sampling_policy import min_tokens_pending
 
 
 def apply_native_constraints(
@@ -14,7 +15,7 @@ def apply_native_constraints(
     params: Sequence[SamplingParams],
     output_token_ids: Sequence[list[int]],
 ) -> mx.array | None:
-    """Build a device mask over real vocabulary columns, without reading logits.
+    """Mask disallowed tokens, including stops before the minimum length.
 
     Return None when the constraints leave a row without candidates, have
     out-of-vocabulary indices, or require unresolved output history. The
@@ -30,6 +31,8 @@ def apply_native_constraints(
         if bad_words and -1 in output_ids:
             return None
         banned = set(matching_bad_word_token_ids(bad_words or [], output_ids))
+        if min_tokens_pending(sp, len(output_ids)):
+            banned.update(sp.all_stop_token_ids)
         if banned and (min(banned) < 0 or max(banned) >= vocab_size):
             return None
         allowed = sp.allowed_token_ids
@@ -56,3 +59,26 @@ def apply_native_constraints(
     if banned_ids:
         blocked[mx.array(banned_rows), mx.array(banned_ids)] = True
     return mx.where(blocked, -mx.inf, logits)
+
+
+def apply_native_logit_bias(
+    logits: mx.array, params: Sequence[SamplingParams]
+) -> mx.array | None:
+    """Add finite per-token biases in FP32 without changing masked logits."""
+    vocab_size = logits.shape[-1]
+    max_bias = mx.finfo(mx.float32).max
+    rows: list[int] = []
+    token_ids: list[int] = []
+    biases: list[float] = []
+    for row, sp in enumerate(params):
+        for token_id, bias in (sp.logit_bias or {}).items():
+            if not (0 <= token_id < vocab_size and -max_bias <= bias <= max_bias):
+                return None
+            rows.append(row)
+            token_ids.append(token_id)
+            biases.append(bias)
+
+    if not biases:
+        return logits
+    indices = (mx.array(rows, dtype=mx.int32), mx.array(token_ids, dtype=mx.int32))
+    return logits.astype(mx.float32).at[indices].add(mx.array(biases, dtype=mx.float32))
