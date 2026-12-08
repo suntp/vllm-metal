@@ -207,6 +207,12 @@ int main(int argc, char** argv) {
     check_trace();
     return 0;
   }
+  if (argc > 1 && std::string(argv[1]) == "prefill-block-bound") {
+    int q, sequences, bq;
+    while (std::cin >> q >> sequences >> bq)
+      std::cout << prefill_q_block_bound(q, sequences, bq) << '\n';
+    return 0;
+  }
   if (argc > 1 && std::string(argv[1]) == "kv-splits") {
     int q, sequences, heads, ordinary, cores, tiles, cap;
     while (std::cin >> q >> sequences >> heads
@@ -256,6 +262,41 @@ int main(int argc, char** argv) {
 def test_nax_trace_retains_first_events_and_resets(nax_policy_binary):
     result = subprocess.run([str(nax_policy_binary), "trace"], capture_output=True)
     assert result.returncode == 0, result.stderr.decode()
+
+
+@pytest.mark.parametrize("bq", [8, 16, 32, 64])
+def test_prefill_block_bound_drops_only_an_empty_trailing_block(nax_policy_binary, bq):
+    # Include internal holes in the shader's varlen index space.
+    layouts = [(), (0, 0)] + [
+        (1,) * decode + suffix
+        for decode in (0, 1, bq - 1, bq, bq + 1)
+        for suffix in (
+            (bq - 1,),
+            (bq,),
+            (bq + 1,),
+            (bq + 1, bq - 1, bq),
+            (bq, 0, 1, bq - 1),
+            (bq - 1, bq + 1, 0),
+        )
+    ]
+    bounds = subprocess.run(
+        [str(nax_policy_binary), "prefill-block-bound"],
+        input="".join(f"{sum(qs)} {len(qs)} {bq}\n" for qs in layouts),
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.split()
+    for qs, bound in zip(layouts, map(int, bounds), strict=True):
+        cu = list(accumulate(qs, initial=0))
+        # Enumerate live blocks in shader indices, including padded gaps.
+        live = [
+            cu[seq] // bq + seq + row // bq
+            for seq, q in enumerate(qs)
+            for row in range(0, q, bq)
+        ]
+        q = cu[-1]
+        assert max(live, default=-1) < bound, qs
+        assert bound == q // bq + len(qs) - int(q > 0 and q % bq == 0), qs
 
 
 def _nax_work_loop(q, prefix, heads, bq, split):

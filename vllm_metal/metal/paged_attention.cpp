@@ -297,7 +297,8 @@ static NaxAttentionPlan make_nax_attention_plan(
     Dtype dtype, int total_q_tokens, int head_size, int num_seqs,
     int block_size, int q_block_offset, bool use_sinks, bool split_full,
     kernels::NaxConfig cfg) {
-  int total_q_blocks = total_q_tokens / cfg.BQ + num_seqs;
+  const int total_q_blocks =
+      kernels::prefill_q_block_bound(total_q_tokens, num_seqs, cfg.BQ);
   if (q_block_offset < 0 || q_block_offset > total_q_blocks) {
     throw std::invalid_argument(
         "dispatch_paged_attention_nax: q_block_offset (" +
@@ -482,7 +483,8 @@ static TiledAttentionPlan make_tiled_attention_plan(
     Dtype dtype, int total_q_tokens, int head_size, int num_seqs,
     int block_size, int q_block_offset, kernels::TileConfig cfg,
     int t_size, bool use_sinks, bool use_mm_prefix) {
-  int total_q_blocks = total_q_tokens / cfg.BQ + num_seqs;
+  const int total_q_blocks =
+      kernels::prefill_q_block_bound(total_q_tokens, num_seqs, cfg.BQ);
   if (q_block_offset < 0 || q_block_offset > total_q_blocks) {
     throw std::invalid_argument(
         "dispatch_paged_attention_tiled: q_block_offset (" +

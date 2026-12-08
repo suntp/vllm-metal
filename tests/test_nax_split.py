@@ -202,7 +202,8 @@ def test_grouped_kv_split_preserves_causal_rows(
     nax_prefill, grouped_kv_geometry, mixed, kv0, kv1, bound
 ):
     ops = nax_prefill
-    q0, q1 = (1 if mixed else 17), 33
+    # Both totals are divisible by BQ16, with a partial partitioned Q tile.
+    q0, q1 = (1 if mixed else 17), 31
     inputs = _cached_batch_inputs((q0, q1), (kv0, kv1), *grouped_kv_geometry, mixed)
     # Fix the selector's inputs so both geometries exercise a split on every
     # NAX-capable test machine.
@@ -243,6 +244,7 @@ def test_grouped_kv_split_preserves_causal_rows(
         assert event["q"] == q
         assert event["q_block_offset"] == event["decode_rows"] == int(mixed)
         assert event["prefill_rows"] == q - int(mixed)
+        assert event["gridy"] == (q - 1) // event["BQ"] + 2 - int(mixed)
     _assert_close(output, reference, mx.bfloat16)
     if mixed:
         assert mx.array_equal(output[:1], reference[:1]).item()
@@ -300,11 +302,11 @@ def test_native_hint_does_not_change_outputs(head_size):
 
     ops = get_ops()
     inputs = _mixed_inputs(
-        [1], prefill_kv=257, geometry=(8, 2, head_size, 16), dtype=mx.float16
+        [1], prefill_kv=256, geometry=(8, 2, head_size, 16), dtype=mx.float16
     )
     inputs.update(
-        query=mx.random.normal((257, 8, head_size)).astype(mx.float16),
-        cu_seqlens_q=mx.array([0, 1, 257], mx.int32),
+        query=mx.random.normal((256, 8, head_size)).astype(mx.float16),
+        cu_seqlens_q=mx.array([0, 1, 256], mx.int32),
     )
     nax = ops.nax_supported() and ops.nax_ready()
     previous = ops._set_paged_dispatch_diagnostics(True)
@@ -322,6 +324,8 @@ def test_native_hint_does_not_change_outputs(head_size):
     expected = [int(head_size < 512), 0, 1] if nax else [-1, -1, -1]
     assert pipelines == expected
     if nax:
+        # The one-row sequence needs its own group even when total Q is aligned.
+        assert [event["gridy"] for event in trace["events"]] == [5, 5, 5]
         assert [event["gridz"] for event in trace["events"]] == [
             1,
             1,
@@ -365,15 +369,15 @@ def test_native_prefill_hint_only_applies_after_decode_separation(
         [decode_kv], prefill_kv=256, geometry=(8, 2, head_size, 16), dtype=mx.float16
     )
     inputs.update(
-        query=mx.random.normal((decode_rows + 256, 8, head_size)).astype(mx.float16),
-        cu_seqlens_q=mx.array([0, decode_rows, decode_rows + 256], mx.int32),
+        query=mx.random.normal((decode_rows + 255, 8, head_size)).astype(mx.float16),
+        cu_seqlens_q=mx.array([0, decode_rows, decode_rows + 255], mx.int32),
         num_decode_tokens=decode_rows,
         nax_split_hint=0,
     )
     if decode_rows > 1:
         inputs.update(
             cu_seqlens_q=mx.array(
-                [*range(decode_rows + 1), decode_rows + 256], mx.int32
+                [*range(decode_rows + 1), decode_rows + 255], mx.int32
             ),
             block_tables=inputs["block_tables"][mx.array([0] * decode_rows + [1])],
             seq_lens=mx.array(
@@ -406,13 +410,20 @@ def test_native_prefill_hint_only_applies_after_decode_separation(
             gqa_disabled=True,
         )
         mx.eval(decode)
-    actual = _mixed_call(inputs, nax_prefill_split_hint=1)
+    ops._start_nax_prefill_dispatch_trace()
+    try:
+        actual = _mixed_call(inputs, nax_prefill_split_hint=1)
+    finally:
+        trace = ops._take_nax_prefill_dispatch_trace()
     assert ops.last_paged_dispatch() == (
         "mixed_nax_prefill_decode" if separated else "nax_prefill"
     )
     assert ops.last_nax_split_pipeline() == int(separated)
     assert ops.last_nax_heads_per_threadgroup() == 1
     if separated:
+        (event,) = trace["events"]
+        assert event["gridy"] == 4 and event["q_block_offset"] == 1
+        assert event["prefill_rows"] == 255
         assert mx.array_equal(actual[:1], decode).item()
         assert mx.array_equal(actual[1:], whole[1:]).item()
         # Omitted and explicit -1 hints retain the whole-batch choice.
@@ -450,7 +461,7 @@ def test_nax_trace_reports_executed_layout(grouped_prefill_inputs):
         assert event["HEADS_PER_TG"] == width and event["threads"] == width * 32
         assert (event["gridx"], event["gridy"], event["BQ"]) == (
             heads // width,
-            query_tokens // 16 + 1,
+            (query_tokens + 15) // 16,
             16,
         )
         assert event["max_seq_len"] == inputs["max_seq_len"]
