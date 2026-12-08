@@ -1908,10 +1908,22 @@ class MetalModelRunner:
                     and all(pr.prompt_len is None for pr in prefill_reqs)
                     and self._drafter is None
                 )
-                if (
-                    (intermediate_only or skip_logits)
-                    and self._intermediate_forward_supported
-                    and not needs_prompt_logprob_rows
+                tp_model = (
+                    self._model_adapter.tensor_parallel_model(self._forward_model)
+                    if not self._is_tp_output_rank
+                    else None
+                )
+                # Only the output rank consumes logits. A sharded head still
+                # needs both ranks to participate in the vocabulary gather.
+                skip_replicated_head = (
+                    tp_model is not None and not tp_model.vocabulary_is_sharded
+                )
+                if self._intermediate_forward_supported and (
+                    skip_replicated_head
+                    or (
+                        (intermediate_only or skip_logits)
+                        and not needs_prompt_logprob_rows
+                    )
                 ):
                     intermediate_hidden = self._model_adapter.intermediate_forward(
                         self._forward_model, input_ids, cache=offset_caches
@@ -1942,8 +1954,7 @@ class MetalModelRunner:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
         elif intermediate_hidden is not None:
-            # Intermediate-only prefill: the KV/GDN cache writes are the real
-            # output; the hidden states force them through the lazy graph.
+            # Force backbone collectives and KV/GDN writes even without logits.
             self._submit_paged_forward_outputs(intermediate_hidden)
         elif pp_send_handle is not None:
             # Non-last pipeline stage: no logits, just push the hidden state to
@@ -2496,8 +2507,7 @@ class MetalModelRunner:
             if not self._prompt_logprobs_tracker.wants(prefill.req_id):
                 continue
             if not self._is_tp_output_rank:
-                # Keep the full-head projection decision identical on both ranks
-                # without copying or scoring the vocabulary on the follower.
+                # Retire tracked prompt scores on the follower when the prompt ends.
                 window = prompt_logprobs_window(
                     prefill.start_pos,
                     len(prefill.token_ids),

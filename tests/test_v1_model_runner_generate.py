@@ -3038,6 +3038,49 @@ class TestStartPagedForwardSelectiveLogits:
         assert captured["all_rows_consumed"] is prompt_logprobs
         assert captured["logits_indices"] == logits_indices
 
+    @pytest.mark.parametrize(
+        ("rank", "vocabulary_is_sharded", "projects_logits"),
+        [(0, False, True), (1, False, False), (1, True, True)],
+        ids=["output-rank", "replicated-follower", "sharded-follower"],
+    )
+    def test_tp_projects_logits_only_on_ranks_that_need_the_head(
+        self, monkeypatch, rank: int, vocabulary_is_sharded: bool, projects_logits: bool
+    ) -> None:
+        hidden = mx.zeros((1, 3, 4))
+        backbone = Mock(return_value=hidden)
+        model = SimpleNamespace(model=backbone)
+        runner = self._make_runner(
+            model=model, tp=TensorParallelGroup(None, rank, 2, (0, 1))
+        )
+        monkeypatch.setattr(
+            runner._model_adapter,
+            "_tp_model",
+            SimpleNamespace(model=model, vocabulary_is_sharded=vocabulary_is_sharded),
+        )
+        runner._prompt_logprobs_tracker.register("r0", 1)
+        submit = Mock(wraps=runner._submit_paged_forward_outputs)
+        monkeypatch.setattr(runner, "_submit_paged_forward_outputs", submit)
+
+        captured = self._run(
+            runner,
+            monkeypatch,
+            [self._make_prefill("r0", [1, 2, 3])],
+            num_logits_rows=3,
+        )
+
+        state = runner._execute_model_state
+        assert state is not None and not state.intermediate_only
+        submit.assert_called_once()
+        (evaluated,) = submit.call_args.args
+        if projects_logits:
+            backbone.assert_not_called()
+            assert captured["logits_indices"] is None
+            assert state.logits is not None and evaluated is state.logits
+        else:
+            backbone.assert_called_once()
+            assert "logits_indices" not in captured
+            assert state.logits is None and evaluated is hidden
+
     @pytest.mark.parametrize("lora_id", [7, None], ids=["adapter", "base_model"])
     def test_keeps_every_row_when_the_step_routes_an_adapter(
         self, monkeypatch, lora_id: int | None
