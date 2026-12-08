@@ -53,6 +53,7 @@ from vllm_metal.v1.sampling_policy import (
     params_allow_native_greedy,
     params_allow_native_random,
     returns_logits,
+    uses_processed_scores,
 )
 
 if TYPE_CHECKING:
@@ -323,7 +324,7 @@ class SamplingBatch:
         )
 
     @classmethod
-    def native_sample_tokens(
+    def native_sample(
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
@@ -333,8 +334,9 @@ class SamplingBatch:
         output_lengths: Sequence[int],
         allow_seed: bool = False,
         allow_logprobs: bool = False,
-    ) -> mx.array:
-        """Build the lazy native token graph for an eligible batch.
+        return_processed_logits: bool = False,
+    ) -> _NativeSample:
+        """Build the lazy native sample for an eligible batch.
 
         ``output_lengths`` holds the tokens already generated per row. With
         ``allow_seed`` each seeded row draws from :func:`native_sampling_key`
@@ -346,14 +348,15 @@ class SamplingBatch:
         LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
-        With ``allow_logprobs`` the caller also gathers output scores from
-        the returned token graph. Raises when neither native path admits the
-        batch.
+        With ``return_processed_logits`` the result also carries the logits
+        after temperature and candidate filters, from the same draw.
+        Raises when neither native path admits the batch.
         """
         if params_allow_native_greedy(
             sampling_params_list, output_lengths, allow_logprobs=allow_logprobs
         ):
-            return mlx_greedy_tokens(logits_2d)
+            processed = logits_2d if return_processed_logits else None
+            return _NativeSample(mlx_greedy_tokens(logits_2d), processed)
         random_eligible = params_allow_native_random(
             sampling_params_list,
             output_lengths,
@@ -366,7 +369,8 @@ class SamplingBatch:
                 sampling_params_list,
                 output_lengths,
                 next_native_rng_key,
-            ).token_ids
+                return_processed_logits=return_processed_logits,
+            )
         key_state = "live" if next_native_rng_key is not None else "absent"
         raise RuntimeError(
             "Deferred sampling requires a native-greedy or native-random "
@@ -990,7 +994,7 @@ def sample_from_logits(
             )
         if native_logits is not None:
             mode = sampler.logprobs_mode if wants_scores else None
-            processed = mode is not None and mode.startswith("processed_")
+            processed = uses_processed_scores(mode)
             if native_greedy:
                 sample = _NativeSample(mlx_greedy_tokens(native_logits), native_logits)
             else:

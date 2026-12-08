@@ -854,13 +854,13 @@ class TestV1SamplingBatch:
         keys = iter([mx.random.key(seed) for seed in range(64)])
         sampled = {
             int(
-                SamplingBatch.native_sample_tokens(
+                SamplingBatch.native_sample(
                     logits,
                     params,
                     vocab_size=len(probs),
                     next_native_rng_key=lambda: next(keys),
                     output_lengths=[0],
-                ).item()
+                ).token_ids.item()
             )
             for _ in range(64)
         }

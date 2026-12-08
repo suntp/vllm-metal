@@ -64,7 +64,7 @@ class RunnerCapabilities:
     is_pooling: bool
     pp_active: bool
     hybrid_without_lazy_gdn: bool
-    spec_decode_configured: bool
+    spec_decode_always_active: bool
     uniproc_executor: bool
 
     def block_reason(self) -> str | None:
@@ -79,7 +79,7 @@ class RunnerCapabilities:
                 self.hybrid_without_lazy_gdn,
                 "hybrid model without lazy GDN kernels",
             ),
-            (self.spec_decode_configured, "speculative decode"),
+            (self.spec_decode_always_active, "speculative decode"),
             # Positive check: the pipeline's pending-step state assumes the
             # in-process uniproc executor's single-threaded output ordering;
             # mp/ray/custom executors do not share that contract.
@@ -99,7 +99,7 @@ class SchedulerStepShape:
     has_prefill_phase_requests: bool
     has_preempted_requests: bool
     has_encoder_inputs: bool
-    has_spec_tokens: bool
+    has_spec_work: bool
     has_structured_output: bool
     has_mm_decode: bool
     # Decode-phase membership of this step: the pipeline cross-checks it
@@ -114,7 +114,7 @@ class SchedulerStepShape:
             (self.has_prefill_phase_requests, "prefill-phase requests"),
             (self.has_preempted_requests, "preempted requests"),
             (self.has_encoder_inputs, "encoder inputs scheduled"),
-            (self.has_spec_tokens, "speculative decode"),
+            (self.has_spec_work, "speculative decode"),
             (self.has_structured_output, "structured output"),
             (self.has_mm_decode, "multimodal decode state"),
         )
@@ -135,8 +135,8 @@ class SamplingShape:
         """First sampling fact that rules the pipeline out, or ``None``.
 
         Either native mode (greedy argmax or eligible random sampling with
-        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable. Raw sample
-        scores can be gathered on the same lazy graph. Prompt logprobs are
+        ``VLLM_METAL_NATIVE_SAMPLING``) keeps the step deferrable. Sample scores
+        can be gathered on the same lazy graph. Prompt logprobs are
         gathered on the completing prefill step before decode
         rows enter ``decode_req_ids``, so they never reach this gate.
         """

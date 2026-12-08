@@ -146,11 +146,11 @@ from vllm_metal.v1.sampling_batch import (
     sample_prefill_tokens,
 )
 from vllm_metal.v1.sampling_policy import (
-    is_raw_logprobs_mode,
     needs_sample_logprobs,
     params_allow_native_greedy,
     params_allow_native_random,
     returns_logits,
+    uses_processed_scores,
 )
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -1989,6 +1989,26 @@ class MetalModelRunner:
 
         adapter = self._multimodal_adapter
         mm_forward_forced = self._mm_forward_forced(adapter)
+        spec = self.vllm_config.speculative_config
+        dynamic_ngram = (
+            self._spec_decode_controller.async_ngram
+            and self._drafter is not None
+            and spec is not None
+            and bool(spec.num_speculative_tokens_per_batch_size)
+        )
+        if dynamic_ngram:
+            # K controls the next proposal. Even when it is zero, this step
+            # may own unresolved slots from the last proposal, or need the
+            # proposer's finished-request cleanup.
+            has_spec_work = bool(
+                scheduler_output.num_spec_tokens_to_schedule
+                or scheduler_output.scheduled_spec_decode_tokens
+                or scheduler_output.finished_req_ids
+            )
+        else:
+            has_spec_work = bool(
+                self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
+            )
         capabilities = RunnerCapabilities(
             pipeline_enabled=envs.VLLM_METAL_DECODE_PIPELINE,
             use_async_scheduling=self.use_async_scheduling,
@@ -2000,10 +2020,8 @@ class MetalModelRunner:
                 and self.hybrid_runtime_plan.family.label == "gdn"
                 and not envs.VLLM_METAL_GDN_LAZY_KERNELS
             ),
-            spec_decode_configured=(
-                self.vllm_config.speculative_config is not None
-                or self._drafter is not None
-            ),
+            spec_decode_always_active=(spec is not None or self._drafter is not None)
+            and not dynamic_ngram,
             uniproc_executor=(
                 self.vllm_config.parallel_config.distributed_executor_backend == "uni"
             ),
@@ -2015,14 +2033,12 @@ class MetalModelRunner:
             has_prefill_phase_requests=has_prefill_phase,
             has_preempted_requests=bool(scheduler_output.preempted_req_ids),
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
-            has_spec_tokens=bool(
-                self._spec_decode_controller.active_spec_decode_tokens(scheduler_output)
-            ),
+            has_spec_work=has_spec_work,
             has_structured_output=scheduler_output.has_structured_output_requests,
             has_mm_decode=has_mm_decode or mm_forward_forced,
             decode_req_ids=tuple(decode_req_ids),
         )
-        allow_logprobs = is_raw_logprobs_mode(self.model_config.logprobs_mode)
+        allow_logprobs = not dynamic_ngram
         sampling = SamplingShape(
             native_greedy=(
                 not states_missing
@@ -2032,6 +2048,7 @@ class MetalModelRunner:
             ),
             native_random=(
                 self._native_sampling_enabled
+                and not dynamic_ngram
                 and not states_missing
                 and params_allow_native_random(
                     decode_params,
@@ -3501,6 +3518,7 @@ class MetalModelRunner:
         """
         if (
             self._spec_decode_controller.async_ngram
+            and not self._decode_pipeline.step_eligible
             and envs.VLLM_METAL_DECODE_PIPELINE
             and (
                 self._execute_model_state is not None
@@ -3611,7 +3629,8 @@ class MetalModelRunner:
         if scored_rows:
             # Match synchronous sampling when scores exclude padded LM-head columns.
             logits_2d = logits_2d[..., : self._vocab_size]
-        tokens = SamplingBatch.native_sample_tokens(
+        processed = bool(scored_rows) and uses_processed_scores(mode)
+        sample = SamplingBatch.native_sample(
             logits_2d,
             params,
             vocab_size=self._vocab_size,
@@ -3620,13 +3639,16 @@ class MetalModelRunner:
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             allow_seed=True,
-            allow_logprobs=is_raw_logprobs_mode(mode),
+            allow_logprobs=True,
+            return_processed_logits=processed,
         )
+        tokens = sample.token_ids
         # Queue scores from this draw before preparing the next forward.
         # Only the sampled IDs feed that forward's input.
         scores = None
         if scored_rows:
-            score_logits = logits_2d
+            score_logits = sample.processed_logits if processed else logits_2d
+            assert score_logits is not None
             score_tokens = tokens
             if len(scored_rows) != len(params):
                 rows = mx.array(scored_rows, dtype=mx.int32)
