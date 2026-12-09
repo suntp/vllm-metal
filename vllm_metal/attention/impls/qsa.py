@@ -13,6 +13,7 @@ from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 
 
 def _positions(start: int, end: int) -> mx.array:
@@ -161,9 +162,19 @@ class QSAPagedAttentionWrapper(nn.Module):
                     )
                 )
             if selection is not None:
-                parts.append(
-                    dispatch_qsa_attention(
-                        q[:, :, dense:],
+                sparse_queries = q[:, :, dense:]
+                sparse = try_grouped_qsa_prefill(
+                    sparse_queries,
+                    k,
+                    v,
+                    selection.selected_blocks,
+                    selection.query_ends,
+                    scale=inner.scale,
+                    block_size=ratio,
+                )
+                if sparse is None:
+                    sparse = dispatch_qsa_attention(
+                        sparse_queries,
                         k,
                         v,
                         selection.selected_blocks,
@@ -176,7 +187,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                         mask_factory=lambda: indexer.build_mask(selection),
                         allow_sparse_decode=True,
                     )
-                )
+                parts.append(sparse)
             output = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
         output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
         return inner.o_proj(output * mx.sigmoid(gate))
