@@ -3,6 +3,7 @@
 
 import json
 from collections import deque
+from itertools import pairwise
 
 import pytest
 import torch
@@ -144,7 +145,7 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
         assert ready_at_admission == [8, 8]
         assert chunks == {"b": [1024] * 8, "c": [1024] * 8}
         for steps in chunk_steps.values():
-            assert steps == list(range(steps[0], steps[0] + 16, 2))
+            assert [b - a for a, b in pairwise(steps)] == [1, 2, 1, 2, 1, 2, 1]
     else:
         # The first stream has finished before B finishes its prefill. Stock
         # scheduling can start C alongside B without delaying any decode.
@@ -208,9 +209,10 @@ def test_prefill_chunk_stays_bounded_when_decode_has_no_work(tmp_path, adaptive)
     _add(scheduler, "decode", 8192, max_tokens=1)
     scheduler.schedule()
     _add(scheduler, "next", 8192)
+    _add(scheduler, "waiting", 8192)
 
     # The first request has its last token in flight. Its decode reservation
-    # cannot grow the next request's prefill chunk.
+    # cannot grow the next request's chunk or start a second prompt.
     assert scheduler.schedule().num_scheduled_tokens == {"next": 1024}
 
 
@@ -221,7 +223,8 @@ def test_failed_decode_only_step_restores_prefill_capacity(tmp_path, monkeypatch
     _add(scheduler, "prefill", 8192)
     _add(scheduler, "waiting", 8192)
     scheduler._decode_only_steps = 8
-    assert scheduler.schedule().num_scheduled_tokens["prefill"] == 1024
+    for _ in range(2):
+        assert scheduler.schedule().num_scheduled_tokens["prefill"] == 1024
     assert scheduler.prefill_capacity_bound
 
     def fail(scheduler, *, throttle_prefills=False):

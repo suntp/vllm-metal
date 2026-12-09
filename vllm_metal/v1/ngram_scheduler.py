@@ -71,11 +71,13 @@ class InterleavedNgramScheduler(AsyncScheduler):
         ):
             return _StepLimits(self.max_num_scheduled_tokens, active, head_start=True)
 
-        # Allow one decode-only step between chunks of this prompt. Leave
-        # explicit upstream prefill cadence in charge when configured.
+        # Each mixed chunk already advances decode. Add a decode-only step
+        # after every two full chunks, leaving explicit upstream cadence in
+        # charge when configured.
         if (
             prompt.is_prefill_chunk
             and self._prefill_to_defer == prompt.request_id
+            and prompt.num_computed_tokens % (2 * _PREFILL_CHUNK_TOKENS) == 0
             and decodes_with_work
             and self.local_prefill_interval == 1
         ):
