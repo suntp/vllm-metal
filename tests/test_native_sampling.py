@@ -718,12 +718,15 @@ class TestNativeConstraints:
         params = [SamplingParams(logit_bias=bias)]
         assert apply_native_logit_bias(mx.array([[1.0]]), params) is None
 
-    def test_min_tokens_masks_all_stops_only_before_boundary(self):
+    @pytest.mark.parametrize("padded", [False, True])
+    def test_min_tokens_masks_all_stops_only_before_boundary(self, padded):
         controlled = SamplingParams(min_tokens=2, stop_token_ids=[1])
         controlled.all_stop_token_ids.add(3)  # Model EOS.
         params = [controlled, controlled, SamplingParams()]
         raw = [[1.0, 2.0, 3.0, 4.0]] * 3
-        logits = mx.array(raw, dtype=mx.bfloat16)
+        storage_rows = [row + [99.0] for row in raw] if padded else raw
+        storage = mx.array(storage_rows, dtype=mx.bfloat16)
+        logits = storage[:, :4]
 
         masked = apply_native_constraints(logits, params, [[0], [0, 2], []])
 
@@ -733,7 +736,9 @@ class TestNativeConstraints:
             raw[1],
             raw[2],
         ]
+        assert masked.dtype == logits.dtype
         assert logits.tolist() == raw
+        assert storage.tolist() == storage_rows
 
     def test_min_tokens_detects_exhausted_allowlist(self):
         params = SamplingParams(allowed_token_ids=[1], min_tokens=1, stop_token_ids=[1])

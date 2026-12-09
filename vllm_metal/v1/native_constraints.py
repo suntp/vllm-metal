@@ -48,16 +48,11 @@ def apply_native_constraints(
     for row, (sp, output_ids, length) in enumerate(
         zip(params, histories, lengths, strict=True)
     ):
-        bad_words = sp.bad_words_token_ids
-        if bad_words and (output_ids is None or -1 in output_ids):
-            return None
-        banned = (
-            set(matching_bad_word_token_ids(bad_words or [], output_ids))
-            if output_ids is not None
-            else set()
-        )
-        if min_tokens_pending(sp, length):
-            banned.update(sp.all_stop_token_ids)
+        banned = sp.all_stop_token_ids if min_tokens_pending(sp, length) else set()
+        if bad_words := sp.bad_words_token_ids:
+            if output_ids is None or -1 in output_ids:
+                return None
+            banned = banned.union(matching_bad_word_token_ids(bad_words, output_ids))
         allowed = sp.allowed_token_ids
         if not native_token_mask_is_valid(allowed, banned, vocab_size):
             return None
@@ -66,15 +61,19 @@ def apply_native_constraints(
             allowed_ids.extend(allowed)
         banned_rows.extend([row] * len(banned))
         banned_ids.extend(banned)
-    if not allowed_ids and not banned_ids:
-        return logits
+    if not allowed_ids:
+        if not banned_ids:
+            return logits
+        # A separate array handle keeps the original logits available for raw scores.
+        masked = logits[:]
+        masked[mx.array(banned_rows), mx.array(banned_ids)] = -mx.inf
+        return masked
 
     blocked = mx.broadcast_to(
         mx.array([bool(sp.allowed_token_ids) for sp in params])[:, None],
         logits.shape,
     )
-    if allowed_ids:
-        blocked[mx.array(allowed_rows), mx.array(allowed_ids)] = False
+    blocked[mx.array(allowed_rows), mx.array(allowed_ids)] = False
     if banned_ids:
         blocked[mx.array(banned_rows), mx.array(banned_ids)] = True
     return mx.where(blocked, -mx.inf, logits)
