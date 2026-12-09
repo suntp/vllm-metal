@@ -68,6 +68,10 @@ unsupported; leave `--video-pruning-rate` unset.
 For Qwen4 reasoning and automatic tool calls in Chat Completions, pass
 `--reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`
 to `vllm serve`. Set `reasoning_effort` to `none` in the request to disable thinking.
+To continue a final assistant message, set `continue_final_message: true` and
+`add_generation_prompt: false`. With thinking enabled, a final assistant
+message with `reasoning` and `content: null` continues inside the thinking block.
+Use `content: ""` to finish thinking and start the answer.
 
 Gemma 4 keeps its text path exactly as on the text-only table (mlx_lm model,
 selective logits, intermediate forward); only `vision_tower` and `embed_vision`

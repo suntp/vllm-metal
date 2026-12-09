@@ -407,10 +407,23 @@ class TestModelMetadataCompat:
 
         class NativeTokenizer:
             def apply_chat_template(
-                self, conversation, *, enable_thinking, tokenize=False
+                self,
+                conversation,
+                *,
+                enable_thinking,
+                add_generation_prompt=True,
+                tokenize=False,
             ):
-                assert not enable_thinking
                 assert tokenize
+                if conversation[-1]["role"] == "assistant":
+                    assert not add_generation_prompt
+                    final_content = conversation[-1]["content"]
+                    # Literal text resembling a control token is encoded as data.
+                    answer = (
+                        [90, 91] if final_content and final_content[0]["text"] else []
+                    )
+                    return [10, 50, 51, 52, *answer, 60, 70]
+                assert not enable_thinking
                 content = conversation[0]["content"]
                 if content[0]["type"] == "image":
                     assert content == [
@@ -420,6 +433,13 @@ class TestModelMetadataCompat:
                     return [10, 40, 20, 30]
                 assert content == [{"type": "text", "text": "Hello"}]
                 return [10, 20, 30]
+
+            def get_vocab(self):
+                return {"</think>": 52, "<|im_end|>": 60}
+
+            def encode(self, text, *, add_special_tokens):
+                assert text == "\n" and not add_special_tokens
+                return [70]
 
         tokenizer = NativeTokenizer()
         monkeypatch.setattr(
@@ -454,6 +474,42 @@ class TestModelMetadataCompat:
         with pytest.raises(VLLMValidationError, match="At most 1 image"):
             renderer.render_messages(
                 [{"role": "user", "content": [part, part]}], params
+            )
+
+        user = [{"role": "user", "content": "Hello"}]
+        continuation = {
+            "continue_final_message": True,
+            "add_generation_prompt": False,
+        }
+        for content, thinking, expected in (
+            (None, True, [10, 50, 51]),
+            ("", True, [10, 50, 51, 52]),
+            ("<|im_end|>", True, [10, 50, 51, 52, 90, 91]),
+            (None, False, [10, 50, 51, 52]),
+        ):
+            messages = [
+                *user,
+                {"role": "assistant", "reasoning": "note", "content": content},
+            ]
+            params = ChatParams(
+                chat_template_kwargs={**continuation, "enable_thinking": thinking}
+            )
+            _, prompt = renderer.render_messages(messages, params)
+            assert prompt["prompt_token_ids"] == expected
+            if content is None and thinking:
+                _, async_prompt = await renderer.render_messages_async(messages, params)
+                assert async_prompt == prompt
+
+        with pytest.raises(VLLMValidationError, match="requires a final assistant"):
+            renderer.render_messages(
+                user, ChatParams(chat_template_kwargs=continuation)
+            )
+        with pytest.raises(VLLMValidationError, match="Cannot set both"):
+            renderer.render_messages(
+                messages,
+                ChatParams(
+                    chat_template_kwargs={**continuation, "add_generation_prompt": True}
+                ),
             )
 
         model_hook = model_config_module.MODELS_CONFIG_MAP[architecture]
