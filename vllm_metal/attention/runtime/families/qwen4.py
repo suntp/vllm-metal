@@ -32,7 +32,7 @@ _PLE_FAMILY = StateFamilySpec(
     wrapper_cls=PLEPagedWrapper,
     is_state_module=is_qwen4_ple,
     mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
-    supported_cache_modes=("none",),
+    supported_cache_modes=("none", "align"),
     layer_name="ple",
 )
 
