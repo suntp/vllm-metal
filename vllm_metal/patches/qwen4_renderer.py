@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from vllm.exceptions import VLLMValidationError
@@ -24,6 +25,47 @@ if TYPE_CHECKING:
     from vllm.renderers.params import ChatParams
 
 
+def _continue_reasoning(
+    message: ConversationMessage, options: Mapping[str, object]
+) -> bool:
+    content = message.get("content")
+    # An explicit empty string is an answer prefix. Null content with
+    # reasoning continues inside the thinking block.
+    return (
+        (content is None or content == [])
+        and bool(message.get("reasoning_content") or message.get("reasoning"))
+        and not message.get("tool_calls")
+        and options.get("enable_thinking") is not False
+        and options.get("reasoning_effort") != "off"
+    )
+
+
+def _open_assistant_turn(
+    tokens: list[int], tokenizer: TokenizerLike, *, continue_reasoning: bool
+) -> list[int]:
+    # Keep the native encoder's distinction between literal text and control
+    # tokens. Only remove the controls that close the final assistant turn.
+    vocab = tokenizer.get_vocab()
+    newline = tokenizer.encode("\n", add_special_tokens=False)
+    end = len(tokens)
+    if newline and tokens[-len(newline) :] == newline:
+        end -= len(newline)
+    if end == 0 or tokens[end - 1] != vocab.get("<|im_end|>"):
+        raise VLLMValidationError(
+            "Qwen4 native chat encoding did not end with an assistant turn terminator.",
+            parameter="continue_final_message",
+        )
+    end -= 1
+    if continue_reasoning:
+        if end == 0 or tokens[end - 1] != vocab.get("</think>"):
+            raise VLLMValidationError(
+                "Qwen4 native chat encoding did not end with a reasoning block.",
+                parameter="continue_final_message",
+            )
+        end -= 1
+    return tokens[:end]
+
+
 class Qwen4Renderer(BaseRenderer[TokenizerLike]):
     def __init__(self, config: VllmConfig, tokenizer: TokenizerLike | None) -> None:
         super().__init__(config, tokenizer)
@@ -36,7 +78,8 @@ class Qwen4Renderer(BaseRenderer[TokenizerLike]):
         mm_data: MultiModalDataDict | None,
         mm_uuids: MultiModalUUIDDict | None,
     ) -> DictPrompt:
-        apply_chat_template = self.get_tokenizer().apply_chat_template
+        tokenizer = self.get_tokenizer()
+        apply_chat_template = tokenizer.apply_chat_template
         if not supports_kw(
             apply_chat_template, "enable_thinking", allow_var_kwargs=False
         ):
@@ -50,15 +93,27 @@ class Qwen4Renderer(BaseRenderer[TokenizerLike]):
             raise VLLMValidationError(
                 "Qwen4 uses native chat encoding.", parameter="chat_template"
             )
-        if kwargs.pop("continue_final_message", False):
-            raise VLLMValidationError(
-                "Qwen4 cannot continue a final message.",
-                parameter="continue_final_message",
-            )
+        continuing = bool(kwargs.pop("continue_final_message", False))
+        if continuing:
+            if kwargs.get("add_generation_prompt"):
+                raise VLLMValidationError(
+                    "Cannot set both `continue_final_message` and "
+                    "`add_generation_prompt` to True.",
+                    parameter="continue_final_message",
+                )
+            if not conversation or conversation[-1]["role"] != "assistant":
+                raise VLLMValidationError(
+                    "Qwen4 continuation requires a final assistant message.",
+                    parameter="continue_final_message",
+                )
+            kwargs["add_generation_prompt"] = False
         if "thinking" in kwargs:
             kwargs["enable_thinking"] = kwargs.pop("thinking")
         if kwargs.get("reasoning_effort") == "none":
             kwargs["reasoning_effort"] = "off"
+        continue_reasoning = continuing and _continue_reasoning(
+            conversation[-1], kwargs
+        )
         kwargs = {
             key: value
             for key, value in kwargs.items()
@@ -66,6 +121,17 @@ class Qwen4Renderer(BaseRenderer[TokenizerLike]):
         }
         kwargs["tokenize"] = True
         prompt = parse_dec_only_prompt(apply_chat_template(conversation, **kwargs))
+        if continuing:
+            if "prompt_token_ids" not in prompt:
+                raise VLLMValidationError(
+                    "Qwen4 continuation requires native prompt token IDs.",
+                    parameter="continue_final_message",
+                )
+            prompt["prompt_token_ids"] = _open_assistant_turn(
+                prompt["prompt_token_ids"],
+                tokenizer,
+                continue_reasoning=continue_reasoning,
+            )
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
