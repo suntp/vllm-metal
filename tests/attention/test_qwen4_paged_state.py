@@ -18,6 +18,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpModel,
 )
+from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
 from mlx_vlm.models.qwen4_moe.config import TextConfig
 from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -33,6 +34,7 @@ from vllm_metal.attention.context import (
     set_context,
 )
 from vllm_metal.attention.impls import qsa
+from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qwen4_prefill import (
     _project_narrow_prefill,
     install_qwen4_prefill,
@@ -280,6 +282,22 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
             group for group in state_groups if blocks[group] == released[group]
         )
     assert reused_state_groups == set(state_groups)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_grouped_qsa_prefill_keeps_the_causal_tail_and_head_mapping() -> None:
+    queries = mx.random.normal((1, 8, 3, 256), dtype=mx.bfloat16)
+    keys = mx.random.normal((1, 2, 15, 256), dtype=mx.bfloat16)
+    values = mx.random.normal(keys.shape, dtype=mx.bfloat16)
+    blocks = mx.array([[[0, -1, -1], [1, 0, -1], [2, 0, 1]]], dtype=mx.int32)
+    ends = mx.array([[6, 11, 15]], dtype=mx.int32)
+    kwargs = {"scale": 256**-0.5, "block_size": 4}
+    expected = qsa_sparse_attention(queries, keys, values, blocks, ends, **kwargs)
+    actual = try_grouped_qsa_prefill(queries, keys, values, blocks, ends, **kwargs)
+    assert actual is not None
+    np.testing.assert_array_equal(
+        actual.astype(mx.float32), expected.astype(mx.float32)
+    )
 
 
 @pytest.mark.parametrize("with_image", [False, True])
