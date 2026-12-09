@@ -317,6 +317,9 @@ each mixed step schedules up to 1,024 prompt tokens alongside the decode
 rows and lets a final chunk absorb up to 64 extra prompt tokens. With vLLM's
 default prefill cadence, one decode-only step may run at 2,048-token prompt
 boundaries before the next chunk, while another request can still generate.
+For prompts of at least 8,192 tokens with two or more decodes and K=0 for
+that decode batch, the first 8,192 tokens use the 3,072-, 4,096- and
+5,120-token boundaries for those decode-only steps.
 Decode and prefill both count against the configured step budget. A lone
 prompt keeps the normal budget.
 

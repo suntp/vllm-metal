@@ -144,8 +144,8 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
     if first_max == 64:
         assert ready_at_admission == [8, 8]
         assert chunks == {"b": [1024] * 8, "c": [1024] * 8}
-        for steps in chunk_steps.values():
-            assert [b - a for a, b in pairwise(steps)] == [1, 2, 1, 2, 1, 2, 1]
+        assert [b - a for a, b in pairwise(chunk_steps["b"])] == [1, 2, 1, 2, 1, 2, 1]
+        assert [b - a for a, b in pairwise(chunk_steps["c"])] == [1, 1, 2, 2, 2, 1, 1]
     else:
         # The first stream has finished before B finishes its prefill. Stock
         # scheduling can start C alongside B without delaying any decode.
@@ -214,6 +214,25 @@ def test_prefill_chunk_stays_bounded_when_decode_has_no_work(tmp_path, adaptive)
     # The first request has its last token in flight. Its decode reservation
     # cannot grow the next request's chunk or start a second prompt.
     assert scheduler.schedule().num_scheduled_tokens == {"next": 1024}
+
+
+@pytest.mark.parametrize(("prompt_tokens", "k2"), [(7168, 0), (8192, 1)])
+def test_medium_prefill_or_drafting_batch_keeps_regular_cadence(
+    tmp_path, prompt_tokens, k2
+):
+    scheduler = _scheduler(tmp_path, k2=k2)
+    for name in ("a", "b"):
+        _add(scheduler, name, 2048, max_tokens=64)
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 2048, "b": 2048}
+    _add(scheduler, "prompt", prompt_tokens)
+    scheduler._decode_only_steps = 8
+    chunks = prompt_tokens // 1024
+    offsets = [
+        i
+        for i in range(chunks + (chunks - 1) // 2)
+        if scheduler.schedule().num_scheduled_tokens.get("prompt")
+    ]
+    assert [b - a for a, b in pairwise(offsets)] == [1, 2, 1, 2, 1, 2, 1][: chunks - 1]
 
 
 def test_failed_decode_only_step_restores_prefill_capacity(tmp_path, monkeypatch):

@@ -9,6 +9,7 @@ from vllm.v1.request import Request, RequestStatus
 
 _LONG_PROMPT = 4096
 _PREFILL_CHUNK_TOKENS = 1024
+_TARGETED_PREFILL_CHUNKS = 8
 _TAIL_TOKENS = 64
 _EARLY_TOKENS = 8
 
@@ -71,13 +72,26 @@ class InterleavedNgramScheduler(AsyncScheduler):
         ):
             return _StepLimits(self.max_num_scheduled_tokens, active, head_start=True)
 
-        # Each mixed chunk already advances decode. Add a decode-only step
-        # after every two full chunks, leaving explicit upstream cadence in
-        # charge when configured.
+        # Keep the same three decode opportunities in the first eight chunks
+        # of a long prompt, but move them to the middle for K=0 decode batches.
+        # The later chunks can still cause a pause even when preceded by an
+        # extra decode. Use the regular cadence outside that range.
+        chunk, unaligned = divmod(prompt.num_computed_tokens, _PREFILL_CHUNK_TOKENS)
+        gap_boundary = chunk % 2 == 0
+        if (
+            len(decoding) > 1
+            and widths[len(decoding)] == 0
+            and prompt.num_prompt_tokens
+            >= _TARGETED_PREFILL_CHUNKS * _PREFILL_CHUNK_TOKENS
+            and chunk < _TARGETED_PREFILL_CHUNKS
+        ):
+            gap_boundary = 3 <= chunk <= 5
+
         if (
             prompt.is_prefill_chunk
             and self._prefill_to_defer == prompt.request_id
-            and prompt.num_computed_tokens % (2 * _PREFILL_CHUNK_TOKENS) == 0
+            and not unaligned
+            and gap_boundary
             and decodes_with_work
             and self.local_prefill_interval == 1
         ):
