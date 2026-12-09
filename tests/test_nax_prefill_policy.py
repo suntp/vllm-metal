@@ -227,10 +227,10 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc > 1 && std::string(argv[1]) == "kv-splits") {
-    int q, bq64, bq16, heads, ordinary, cores, tiles, cap;
-    while (std::cin >> q >> bq64 >> bq16 >> heads
+    int q, seqs, bq64, bq16, heads, ordinary, cores, tiles, cap;
+    while (std::cin >> q >> seqs >> bq64 >> bq16 >> heads
                     >> ordinary >> cores >> tiles >> cap)
-      std::cout << nax_kv_splits(q, {bq64, bq16}, heads,
+      std::cout << nax_kv_splits(q, seqs, {bq64, bq16}, heads,
                                  ordinary, cores, tiles, cap) << '\n';
     return 0;
   }
@@ -329,9 +329,9 @@ def _nax_work_loop(q, prefix, heads, bq, split):
 def test_nax_kv_splits_respect_cap_and_keep_the_smallest_efficient_count(
     nax_policy_binary,
 ):
-    short = (16, 1, 1, 24, 0, 20, 1021)
+    short = (16, 1, 1, 1, 24, 0, 20, 1021)
     cases = [(*short, cap) for cap in (1, 2, 3, 4, 8)]
-    cases += [(256, 4, 16, 24, 0, 40, 1024, 8)]
+    cases += [(256, 1, 4, 16, 24, 0, 40, 1024, 8)]
     result = subprocess.run(
         [str(nax_policy_binary), "kv-splits"],
         input="".join(" ".join(map(str, case)) + "\n" for case in cases),
@@ -348,7 +348,7 @@ def test_nax_kv_splits_scale_producer_budget_with_cores(
 ):
     result = subprocess.run(
         [str(nax_policy_binary), "kv-splits"],
-        input=f"64 1 4 24 0 {cores} 1024 8\n",
+        input=f"64 1 1 4 24 0 {cores} 1024 8\n",
         capture_output=True,
         check=True,
         text=True,
@@ -372,12 +372,31 @@ def test_nax_kv_splits_use_each_sequence_q_blocks(
     for lengths in qs:
         work, _ = nax_tile_work_views(list(accumulate(lengths, initial=0)), [32768] * 2)
         inputs.append(
-            f"{sum(lengths)} {work.query_blocks} {work.grouped_query_blocks}"
+            f"{sum(lengths)} {len(lengths)} {work.query_blocks} {work.grouped_query_blocks}"
             f" 24 1 {cores} 1024 8\n"
         )
     result = subprocess.run(
         [str(nax_policy_binary), "kv-splits"],
         input="".join(inputs),
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert list(map(int, result.stdout.split())) == expected
+
+
+@pytest.mark.parametrize(("cores", "expected"), [(20, [3, 3, 2]), (40, [5, 5, 4])])
+def test_nax_kv_splits_keep_short_ragged_scans_parallel(
+    nax_policy_binary, cores, expected
+):
+    # The exact counts keep the existing 8K route, then save one partition at 32K.
+    cases = [(0, 0, 246), (2, 4, 246), (2, 4, 1006)]
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input="".join(
+            f"34 2 {bq64} {bq16} 24 1 {cores} {tiles} 8\n"
+            for bq64, bq16, tiles in cases
+        ),
         capture_output=True,
         check=True,
         text=True,

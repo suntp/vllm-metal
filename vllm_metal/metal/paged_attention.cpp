@@ -1284,18 +1284,11 @@ static bool dispatch_grouped_nax_split_kv(
   const bool ordinary_baseline = cfg.HEADS_PER_TG == 1;
   if (ordinary_baseline) cfg = kernels::grouped_nax_config(ratio, 2);
 
-  auto q_blocks = m.nax_prefill_q_blocks;
-  if (q_blocks.grouped == 0) {
-    // Preserve the batch estimate for native callers without host Q counts.
-    const int prefill_seqs = m.query_sequences - (mixed ? m.num_decode_requests : 0);
-    q_blocks = {
-        std::max(1 + (prefill_rows - 1) / kernels::kNaxBQ, prefill_seqs),
-        std::max(1 + (prefill_rows - 1) / kernels::kNaxGroupedBQ, prefill_seqs)};
-  }
+  const int prefill_seqs = m.query_sequences - (mixed ? m.num_decode_requests : 0);
   constexpr int tile = kernels::kNaxKvTile;
   const int kv_tiles = 1 + (prefill_kv - 1) / tile;
   const int partitions = kernels::nax_kv_splits(
-      prefill_rows, q_blocks, m.num_heads,
+      prefill_rows, prefill_seqs, m.nax_prefill_q_blocks, m.num_heads,
       ordinary_baseline, cores, kv_tiles, cap);
   if (partitions == 1) return false;
   // The selector admits only spans that realize exactly the chosen count.
