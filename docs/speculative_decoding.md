@@ -320,6 +320,12 @@ boundaries before the next chunk, while another request can still generate.
 For prompts of at least 8,192 tokens with two or more decodes and K=0 for
 that decode batch, the first 8,192 tokens use the 3,072-, 4,096- and
 5,120-token boundaries for those decode-only steps.
+When at least two streams are decoding at K=0 and the next two uncached
+prompts both have at least 8,192 tokens, the scheduler can share one
+1,024-token mixed step between them, with up to 512 prompt tokens per row.
+Queued K=0 outputs count toward the eight-token head start. Sharing the
+step reduces separate forwards before the later prompt starts streaming,
+while the earlier of the paired prompts may receive its first token later.
 Decode and prefill both count against the configured step budget. A lone
 prompt keeps the normal budget.
 

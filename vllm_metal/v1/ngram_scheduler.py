@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Limit long prefill work when dense N-gram requests are streaming."""
 
+from itertools import islice
 from typing import NamedTuple
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -10,6 +11,7 @@ from vllm.v1.request import Request, RequestStatus
 _LONG_PROMPT = 4096
 _PREFILL_CHUNK_TOKENS = 1024
 _TARGETED_PREFILL_CHUNKS = 8
+_PAIRED_PREFILL_MIN_TOKENS = 8192
 _TAIL_TOKENS = 64
 _EARLY_TOKENS = 8
 
@@ -23,6 +25,18 @@ class _StepLimits(NamedTuple):
     defer_prefill: bool = False
 
 
+def _decode_token_budget(decoding: list[Request]) -> int:
+    return sum(
+        max(
+            1,
+            request.num_tokens_with_spec
+            + request.num_output_placeholders
+            - request.num_computed_tokens,
+        )
+        for request in decoding
+    )
+
+
 class InterleavedNgramScheduler(AsyncScheduler):
     """Give new streams a bounded head start, then share each step with decode."""
 
@@ -33,14 +47,93 @@ class InterleavedNgramScheduler(AsyncScheduler):
     _decode_only_steps = 0
     _prefill_to_defer: str | None = None
 
+    def _paired_prefill_limits(self) -> _StepLimits | None:
+        continuing = self.running[-1].is_prefill_chunk
+        if continuing:
+            if not self.running[-2].is_prefill_chunk:
+                return None
+            prompts = self.running[-2:]
+            decoding = self.running[:-2]
+        else:
+            decoding = self.running
+            prompts = list(islice(self.waiting, 2))
+            if len(prompts) != 2 or any(
+                request.status != RequestStatus.WAITING for request in prompts
+            ):
+                return None
+
+        decoders = len(decoding)
+        slots = decoders + 2
+        widths = self.dynamic_sd_lookup
+        if (
+            not decoding
+            or slots > self.max_num_active_reqs
+            or widths is None
+            or widths[slots] != 0
+            # Admission may fit only one new prompt, and queued decode output
+            # counts toward the head start only when draft width is zero.
+            or (not continuing and any(widths[decoders:slots]))
+            or any(request.is_prefill_chunk for request in decoding)
+            or any(
+                request.num_prompt_tokens < _PAIRED_PREFILL_MIN_TOKENS
+                or request.num_preemptions
+                or request.resumable
+                for request in prompts
+            )
+        ):
+            return None
+
+        # The queued step guarantees one sampled token. A preceding batch
+        # with a different K can still have unverified draft placeholders.
+        ready = [
+            request.num_output_tokens + min(1, request.num_output_placeholders)
+            for request in decoding
+            if request.num_output_tokens + request.num_output_placeholders
+            < request.max_tokens
+        ]
+        if not ready:
+            return None
+        if (
+            not continuing
+            and self._decode_only_steps < _EARLY_TOKENS
+            and min(ready) < _EARLY_TOKENS
+        ):
+            return _StepLimits(self.max_num_scheduled_tokens, decoders, head_start=True)
+
+        # Both prefills advance in the same forward. Cap each row so a spare
+        # decode slot cannot turn into a larger prefill or admit a third prompt.
+        reserve = _decode_token_budget(decoding)
+        chunk = min(
+            _PREFILL_CHUNK_TOKENS // 2,
+            (self.max_num_scheduled_tokens - reserve) // 2,
+        )
+        if chunk <= 0:
+            return None
+        return _StepLimits(
+            2 * chunk + reserve, slots, head_start=False, prefill_tokens=chunk
+        )
+
     def _mixed_limits(self) -> _StepLimits | None:
         if not self.running or self.max_num_scheduled_tokens < _LONG_PROMPT:
             return None
 
         active = len(self.running)
+        if (
+            active >= 2
+            and self.local_prefill_interval == 1
+            and (len(self.waiting) >= 2 or self.running[-2].is_prefill_chunk)
+        ):
+            paired = self._paired_prefill_limits()
+            if paired is not None:
+                return paired
+
         if self.running[-1].is_prefill_chunk:
             prompt = self.running[-1]
             decoding = self.running[:-1]
+        elif active > 1 and self.running[-2].is_prefill_chunk:
+            # The later member of a pair can enter decode first.
+            prompt = self.running[-2]
+            decoding = [*self.running[:-2], self.running[-1]]
         elif self.waiting and active < self.max_num_active_reqs:
             prompt = self.waiting.peek_request()
             if prompt.status != RequestStatus.WAITING:
@@ -106,15 +199,7 @@ class InterleavedNgramScheduler(AsyncScheduler):
 
         # Include outstanding async placeholders and verification slots in
         # the budget. Finish a small remainder in the same forward.
-        decode_tokens = sum(
-            max(
-                1,
-                r.num_tokens_with_spec
-                + r.num_output_placeholders
-                - r.num_computed_tokens,
-            )
-            for r in decoding
-        )
+        decode_tokens = _decode_token_budget(decoding)
         remaining = prompt.num_prompt_tokens - prompt.num_computed_tokens
         if remaining <= 0:
             return None

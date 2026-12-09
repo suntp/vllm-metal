@@ -17,7 +17,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.tiny_configs import TINY_QWEN3_CONFIG
@@ -32,7 +32,10 @@ def interleave(monkeypatch):
 
 
 def _scheduler(tmp_path, *, k2=0, k3=0, **options):
-    model = dict(TINY_QWEN3_CONFIG, max_position_embeddings=9216)
+    model = dict(
+        TINY_QWEN3_CONFIG,
+        max_position_embeddings=max(9216, options.get("max_model_len", 9216)),
+    )
     (tmp_path / "config.json").write_text(json.dumps(model))
     options = {"max_model_len": 9216, "enable_prefix_caching": False, **options}
     reset_config()
@@ -214,6 +217,110 @@ def test_prefill_chunk_stays_bounded_when_decode_has_no_work(tmp_path, adaptive)
     # The first request has its last token in flight. Its decode reservation
     # cannot grow the next request's chunk or start a second prompt.
     assert scheduler.schedule().num_scheduled_tokens == {"next": 1024}
+
+
+@pytest.mark.parametrize(
+    ("k3", "second_prompt", "paired"),
+    [
+        pytest.param(0, 8192, True, id="paired"),
+        pytest.param(1, 8192, False, id="drafting"),
+        pytest.param(0, 7168, False, id="short"),
+    ],
+)
+def test_pair_long_prefills_only_when_both_are_eligible(
+    tmp_path, k3, second_prompt, paired
+):
+    scheduler = _scheduler(tmp_path, k3=k3)
+    for name in ("a", "b"):
+        _add(scheduler, name, 2048)
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 2048, "b": 2048}
+    _add(scheduler, "c", 8192)
+    _add(scheduler, "d", second_prompt)
+    scheduler._decode_only_steps = 8
+    if paired:
+        expected = {"a": 1, "b": 1, "c": 512, "d": 512}
+        assert scheduler.schedule().num_scheduled_tokens == expected
+        assert scheduler.schedule().num_scheduled_tokens == expected
+        scheduler.finish_requests("c", RequestStatus.FINISHED_ABORTED)
+        assert scheduler.schedule().num_scheduled_tokens.get("d") == 1024
+    else:
+        assert scheduler.schedule().num_scheduled_tokens == {
+            "a": 1,
+            "b": 1,
+            "c": 8190 if k3 else 1024,
+        }
+    assert scheduler.max_num_scheduled_tokens == 8192
+    assert scheduler.max_num_active_reqs == 4
+    assert scheduler.scheduler_config.long_prefill_token_threshold == 0
+
+
+def test_paired_head_start_uses_queued_k0_output(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    for name in ("a", "b"):
+        _add(scheduler, name, 2048)
+    initial = scheduler.schedule()
+    _add(scheduler, "c", 8192)
+    _add(scheduler, "d", 8192)
+    output = ModelRunnerOutput(req_ids=["a", "b"], sampled_token_ids=[[23], [23]])
+    pair = {"a": 1, "b": 1, "c": 512, "d": 512}
+    last = initial
+    for _ in range(7):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"a": 1, "b": 1}
+        scheduler.update_from_output(last, output)
+        last = step
+    assert [scheduler.requests[name].num_output_tokens for name in ("a", "b")] == [7, 7]
+    assert scheduler.schedule().num_scheduled_tokens == pair
+
+
+def test_paired_head_start_does_not_credit_unverified_drafts(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    for name in ("a", "b"):
+        _add(scheduler, name, 2048)
+    scheduler.schedule()
+    for request in scheduler.running:
+        request.append_output_token_ids([23] * 5)
+        request.num_output_placeholders = 3
+    _add(scheduler, "c", 8192)
+    _add(scheduler, "d", 8192)
+    assert scheduler._mixed_limits().head_start
+
+
+def test_pair_reverts_to_single_cap_when_later_prompt_finishes_first(tmp_path):
+    scheduler = _scheduler(tmp_path, max_model_len=12288)
+
+    def commit(step):
+        rows = list(step.num_scheduled_tokens)
+        scheduler.update_from_output(
+            step,
+            ModelRunnerOutput(
+                req_ids=rows,
+                sampled_token_ids=[
+                    [] if scheduler.requests[name].is_prefill_chunk else [23]
+                    for name in rows
+                ],
+            ),
+        )
+
+    for name in ("a", "b"):
+        _add(scheduler, name, 2048, max_tokens=128)
+    commit(scheduler.schedule())
+    _add(scheduler, "c", 11264)
+    _add(scheduler, "d", 8192)
+    scheduler._decode_only_steps = 8
+    for _ in range(16):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"a": 1, "b": 1, "c": 512, "d": 512}
+        commit(step)
+
+    assert scheduler.requests["c"].is_prefill_chunk
+    assert not scheduler.requests["d"].is_prefill_chunk
+    assert scheduler.schedule().num_scheduled_tokens == {
+        "a": 1,
+        "b": 1,
+        "c": 1024,
+        "d": 1,
+    }
 
 
 @pytest.mark.parametrize(("prompt_tokens", "k2"), [(7168, 0), (8192, 1)])
