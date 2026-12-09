@@ -28,6 +28,8 @@ class InterleavedNgramScheduler(AsyncScheduler):
 
     max_num_active_reqs: int
     max_num_scheduled_tokens: int
+    adaptive_long_prefill_threshold: bool
+    prefill_capacity_bound: bool
     _decode_only_steps = 0
     _prefill_to_defer: str | None = None
 
