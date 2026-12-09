@@ -456,25 +456,22 @@ class TestModelMetadataCompat:
                 [{"role": "user", "content": [part, part]}], params
             )
 
-        cache_config = CacheConfig(enable_prefix_caching=True)
-        vllm_config = SimpleNamespace(
-            model_config=config,
-            cache_config=cache_config,
-            speculative_config=None,
-        )
         model_hook = model_config_module.MODELS_CONFIG_MAP[architecture]
-        model_hook.verify_and_update_config(vllm_config)
-        assert not cache_config.enable_prefix_caching
-
-        config.multimodal_config.language_model_only = True
-        cache_config.enable_prefix_caching = True
-        model_hook.verify_and_update_config(vllm_config)
-        assert cache_config.enable_prefix_caching
-
         monkeypatch.setattr(config.hf_text_config, "indexer_compress_ratio", 4)
-        cache_config.prefix_match_unit = 1
-        with pytest.raises(ValueError, match="QSA compression ratio"):
+        for language_model_only in (False, True):
+            config.multimodal_config.language_model_only = language_model_only
+            cache_config = CacheConfig(enable_prefix_caching=True)
+            vllm_config = SimpleNamespace(
+                model_config=config,
+                cache_config=cache_config,
+                speculative_config=None,
+            )
             model_hook.verify_and_update_config(vllm_config)
+            assert cache_config.enable_prefix_caching
+
+            cache_config.prefix_match_unit = 1
+            with pytest.raises(ValueError, match="QSA compression ratio"):
+                model_hook.verify_and_update_config(vllm_config)
 
     @pytest.fixture
     def qwen4_chat_parser(self, registry):

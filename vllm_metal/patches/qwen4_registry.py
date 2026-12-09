@@ -6,14 +6,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from transformers import Qwen4ExpConfig
-from vllm.logger import init_logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
 
 QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
-logger = init_logger(__name__)
 
 
 def is_qwen4_moe(config: object) -> bool:
@@ -43,14 +41,6 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
         if not cache_config.enable_prefix_caching:
             return
         model_config = vllm_config.model_config
-        mm_config = model_config.multimodal_config
-        if mm_config is not None and not mm_config.language_model_only:
-            logger.info(
-                "Disabling prefix caching for Qwen4 with multimodal inputs. "
-                "Use --language-model-only for text prefix caching."
-            )
-            cache_config.enable_prefix_caching = False
-            return
         # The raw index ring belongs to the current request. A cached prefix
         # can restore only whole groups from the paged compressed index.
         unit = cache_config.prefix_match_unit

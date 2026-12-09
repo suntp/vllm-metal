@@ -120,11 +120,16 @@ Supported speculative decoding methods are `ngram`, `draft_model`, `dflash` and
 
 ## Qwen4 Prefix Caching
 
-Serve Qwen4 with `--language-model-only --enable-prefix-caching` to reuse
-text prompt prefixes. This uses chunked prefill and aligned checkpoints for GDN and PLE
-and reuses the QSA KV and compressed index pages at the same boundary.
+Prefix caching is enabled by default for Qwen4 text, image, and video prompts.
+Use `--no-enable-prefix-caching` to disable it.
+Chunked prefill restores aligned GDN and PLE checkpoints and reuses the QSA KV
+and compressed index pages at the same boundary. vLLM includes media identity
+and placeholder offsets in the cache keys. A request can reuse the common
+prefix through the last retained aligned checkpoint before a changed image or
+video. The default retention policy keeps the replay checkpoint and detected
+shared-prefix junctions.
+Use a new media UUID when the content changes.
 If set, `--prefix-match-unit` must be a multiple of the QSA compression ratio.
-Prefix caching is disabled when serving Qwen4 with multimodal inputs.
 
 ## KV Cache Memory Settings
 
