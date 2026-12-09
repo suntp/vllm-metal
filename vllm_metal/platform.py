@@ -14,6 +14,7 @@ import vllm_metal.envs as envs
 from vllm_metal.config import (
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
+    INTERLEAVED_NGRAM_SCHEDULER,
     QWEN_MTP_DRAFTER_KEY,
     get_config,
     non_affine_quantization_paths,
@@ -977,13 +978,27 @@ class MetalPlatform(Platform):
             speculative_config is not None
             and backend == "mlx"
             and scheduler_config.async_scheduling
-            and not cls._supports_async_ngram(vllm_config)
         ):
-            scheduler_config.async_scheduling = False
-            logger.warning(
-                "This speculative decoding configuration on Metal requires "
-                "synchronous scheduling; disabled async_scheduling."
-            )
+            if not cls._supports_async_ngram(vllm_config):
+                scheduler_config.async_scheduling = False
+                logger.warning(
+                    "This speculative decoding configuration on Metal requires "
+                    "synchronous scheduling; disabled async_scheduling."
+                )
+            elif (
+                envs.VLLM_METAL_NGRAM_INTERLEAVE
+                and scheduler_config.enable_chunked_prefill
+                and not vllm_config.cache_config.enable_prefix_caching
+                and scheduler_config.policy == "fcfs"
+                and not scheduler_config.long_prefill_token_threshold
+                and any(
+                    width == 0
+                    for _, _, width in (
+                        speculative_config.num_speculative_tokens_per_batch_size or ()
+                    )
+                )
+            ):
+                scheduler_config.scheduler_cls = INTERLEAVED_NGRAM_SCHEDULER
 
         # Pipeline parallelism relays each sampled token to the first stage via the
         # scheduler's CachedRequestData.new_token_ids — the first stage has no
@@ -1214,7 +1229,8 @@ class MetalPlatform(Platform):
             )
             and model.runner_type == "generate"
             and vllm_config.parallel_config.distributed_executor_backend == "uni"
-            and vllm_config.scheduler_config.scheduler_cls is None
+            and vllm_config.scheduler_config.scheduler_cls
+            in (None, INTERLEAVED_NGRAM_SCHEDULER)
             and vllm_config.kv_transfer_config is None
         )
 

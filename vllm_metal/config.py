@@ -7,6 +7,9 @@ from typing import Any, Literal, cast
 
 import vllm_metal.envs as envs
 
+# Use the qualified name so loading platform config does not import the scheduler.
+INTERLEAVED_NGRAM_SCHEDULER = "vllm_metal.v1.ngram_scheduler.InterleavedNgramScheduler"
+
 # Per-runner DSpark weight conversion, selected through additional_config.
 DSPARK_DRAFT_QUANTIZATION_KEY = "dspark_draft_quantization"
 DSPARK_DRAFT_QUANTIZATION_Q4 = "q4"

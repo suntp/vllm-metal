@@ -295,6 +295,46 @@ sampling. The runner backfills pending tokens before drafting resumes.
     --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":3}'
 ```
 
+### Interleaving long prefills
+
+Set `VLLM_METAL_NGRAM_INTERLEAVE=1` at server startup to reduce long pauses
+between streamed tokens when a new prompt competes with active decodes.
+This option is off by default. It uses vLLM's custom scheduler interface
+for async dense N-gram with first-come-first-served scheduling, chunked
+prefill, dynamic K, prefix caching disabled and no explicit long-prefill cap.
+
+```bash
+VLLM_METAL_NGRAM_INTERLEAVE=1 vllm serve Qwen/Qwen3-4B \
+  --async-scheduling --no-enable-prefix-caching \
+  --max-num-batched-tokens 8192 --max-num-seqs 4 \
+  --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":3,"num_speculative_tokens_per_batch_size":[[1,1,3],[2,4,0]]}'
+```
+
+When the mixed batch would select K=0 and the new prompt and scheduling
+budget are each at least 4,096 tokens, active streams can get up to eight
+decode-only steps to deliver their first eight tokens. Once prefill starts,
+each mixed step schedules up to 1,024 prompt tokens alongside the decode
+rows and lets a final chunk absorb up to 64 extra prompt tokens. With vLLM's
+default prefill cadence, one decode-only step may run at 2,048-token prompt
+boundaries before the next chunk, while another request can still generate.
+For prompts of at least 8,192 tokens with two or more decodes and K=0 for
+that decode batch, the first 8,192 tokens use the 3,072-, 4,096- and
+5,120-token boundaries for those decode-only steps.
+When at least two streams are decoding at K=0 and the next two uncached
+prompts both have at least 8,192 tokens, the scheduler can share one
+1,024-token mixed step between them, with up to 512 prompt tokens per row.
+Queued K=0 outputs count toward the eight-token head start. Sharing the
+step reduces separate forwards before the later prompt starts streaming,
+while the earlier of the paired prompts may receive its first token later.
+Decode and prefill both count against the configured step budget. A lone
+prompt keeps the normal budget.
+
+Extra forwards can reduce throughput or delay later requests. Compare time
+to the first eight tokens, the longest gap between streamed tokens and total
+request time together. A shorter time to first token can raise reported TPOT
+even if the completion time stays constant. Different chunk boundaries can
+also change greedy choices when logits are nearly tied.
+
 ## Benchmarking
 
 The [DFlash guide](dflash.md) covers its experimental serving restrictions and
