@@ -52,6 +52,15 @@ def non_affine_quantization_paths(quantization: Mapping[str, Any]) -> tuple[str,
     return tuple(paths)
 
 
+@dataclass(frozen=True)
+class PleOffloadOptions:
+    mode: Literal["auto", "on", "off"] = "auto"
+    cache_rows: int = 0
+    store_dir: str | None = None
+    # External views retain their cache setting unless explicitly overridden.
+    cache_rows_explicit: bool = False
+
+
 @dataclass
 class MetalConfig:
     """Configuration for vLLM Metal plugin."""
@@ -63,8 +72,7 @@ class MetalConfig:
     v_quant: str = "q3_0"  # Value quantization type: q2_0, q3_0, q4_0, q5_0 (Lloyd-Max)
     # >0 streams MoE experts from the checkpoint through a cache of this size.
     moe_expert_cache_bytes: int = 0
-    # None disables PLE offloading; 0 uses mmap without a row cache.
-    ple_offload_cache_rows: int | None = None
+    ple_offload: PleOffloadOptions = PleOffloadOptions()
 
     def __post_init__(self) -> None:
         if self.multimodal_mode not in VALID_MULTIMODAL_MODES:
@@ -116,18 +124,29 @@ class MetalConfig:
         self.moe_expert_cache_bytes = int(cache_gb * 2**30)
 
     def apply_ple_offload(self, additional_config: Any) -> None:
-        """Read ``{"ple_offload": {"cache_rows": <int>}}`` from --additional-config."""
+        """Read PLE storage options from --additional-config."""
         if (
             not isinstance(additional_config, dict)
             or "ple_offload" not in additional_config
         ):
             return
         options = additional_config["ple_offload"]
-        example = '--additional-config \'{"ple_offload": {"cache_rows": 65536}}\''
-        if not isinstance(options, dict) or set(options) - {"cache_rows"}:
+        example = '--additional-config \'{"ple_offload": {"mode": "auto", "cache_rows": 65536}}\''
+        if not isinstance(options, dict) or set(options) - {
+            "mode",
+            "cache_rows",
+            "store_dir",
+        }:
             raise ValueError(
-                "ple_offload must be a dict with only the optional key cache_rows, "
+                "ple_offload must be a dict with only the optional keys "
+                "mode, cache_rows, store_dir, "
                 f"e.g. {example}"
+            )
+        mode = options.get("mode", "on")
+        if mode not in ("auto", "on", "off"):
+            raise ValueError(
+                "ple_offload.mode must be 'auto', 'on', or 'off', "
+                f"got {mode!r}, e.g. {example}"
             )
         cache_rows = options.get("cache_rows", 0)
         if (
@@ -139,7 +158,25 @@ class MetalConfig:
                 "ple_offload.cache_rows must be a non-negative integer, "
                 f"got {cache_rows!r}, e.g. {example}"
             )
-        self.ple_offload_cache_rows = cache_rows
+        store_dir = options.get("store_dir")
+        if "store_dir" in options:
+            if not isinstance(store_dir, str) or not store_dir.strip():
+                raise ValueError(
+                    "ple_offload.store_dir must be a non-empty string path, "
+                    f"got {store_dir!r}, e.g. {example}"
+                )
+            if mode == "off":
+                raise ValueError(
+                    "ple_offload.store_dir cannot be used with mode 'off', "
+                    f"e.g. {example}"
+                )
+            mode = "on"
+        self.ple_offload = PleOffloadOptions(
+            mode=mode,
+            cache_rows=cache_rows,
+            store_dir=store_dir,
+            cache_rows_explicit="cache_rows" in options,
+        )
 
     @classmethod
     def from_env(cls) -> "MetalConfig":

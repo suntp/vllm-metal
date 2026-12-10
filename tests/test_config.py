@@ -6,8 +6,14 @@ import pytest
 import vllm_metal.envs as envs
 from vllm_metal.config import (
     MetalConfig,
+    PleOffloadOptions,
     get_config,
     reset_config,
+)
+from vllm_metal.v1.ple_offload import (
+    PleCheckpointFacts,
+    PleOffloadDecision,
+    decide_ple_offload,
 )
 
 
@@ -65,19 +71,39 @@ class TestMetalConfig:
         assert config.v_quant == "q3_0"
 
     @pytest.mark.parametrize("additional_config", [None, {}, {"turboquant": True}])
-    def test_ple_offload_is_disabled_without_option(self, additional_config):
+    def test_ple_offload_defaults_to_auto_without_option(self, additional_config):
         config = MetalConfig.from_env()
         config.apply_ple_offload(additional_config)
-        assert config.ple_offload_cache_rows is None
+        assert config.ple_offload == PleOffloadOptions(mode="auto")
 
     @pytest.mark.parametrize(
-        ("options", "cache_rows"),
-        [({}, 0), ({"cache_rows": 0}, 0), ({"cache_rows": 65536}, 65536)],
+        ("options", "expected"),
+        [
+            ({}, PleOffloadOptions(mode="on")),
+            ({"mode": "auto"}, PleOffloadOptions(mode="auto")),
+            ({"mode": "on"}, PleOffloadOptions(mode="on")),
+            ({"mode": "off"}, PleOffloadOptions(mode="off")),
+            (
+                {"cache_rows": 0},
+                PleOffloadOptions(mode="on", cache_rows=0, cache_rows_explicit=True),
+            ),
+            (
+                {"cache_rows": 65536},
+                PleOffloadOptions(
+                    mode="on", cache_rows=65536, cache_rows_explicit=True
+                ),
+            ),
+            (
+                {"store_dir": "~/ple", "mode": "auto"},
+                PleOffloadOptions(mode="on", store_dir="~/ple"),
+            ),
+            ({"store_dir": "./ple"}, PleOffloadOptions(mode="on", store_dir="./ple")),
+        ],
     )
-    def test_ple_offload_enables_requested_row_cache(self, options, cache_rows):
+    def test_ple_offload_parses_options(self, options, expected):
         config = MetalConfig.from_env()
         config.apply_ple_offload({"ple_offload": options})
-        assert config.ple_offload_cache_rows == cache_rows
+        assert config.ple_offload == expected
 
     @pytest.mark.parametrize(
         "options",
@@ -97,6 +123,31 @@ class TestMetalConfig:
         ):
             MetalConfig.from_env().apply_ple_offload(
                 {"ple_offload": {"cache_rows": cache_rows}}
+            )
+
+    @pytest.mark.parametrize("mode", [None, True, 0, "AUTO", "enabled", [], {}])
+    def test_ple_offload_rejects_invalid_mode(self, mode):
+        with pytest.raises(
+            ValueError, match="ple_offload.mode must be.*--additional-config"
+        ):
+            MetalConfig.from_env().apply_ple_offload({"ple_offload": {"mode": mode}})
+
+    @pytest.mark.parametrize("store_dir", [None, "", "  ", False, 1, [], {}])
+    def test_ple_offload_rejects_invalid_store_dir(self, store_dir):
+        with pytest.raises(
+            ValueError, match="ple_offload.store_dir must be.*--additional-config"
+        ):
+            MetalConfig.from_env().apply_ple_offload(
+                {"ple_offload": {"store_dir": store_dir}}
+            )
+
+    def test_ple_offload_rejects_store_when_off(self):
+        with pytest.raises(
+            ValueError,
+            match="store_dir cannot be used with mode 'off'.*--additional-config",
+        ):
+            MetalConfig.from_env().apply_ple_offload(
+                {"ple_offload": {"mode": "off", "store_dir": "/ssd/ple"}}
             )
 
     @pytest.mark.parametrize("mode", ["text-only-compat", "vlm"])
@@ -133,3 +184,55 @@ class TestMetalConfig:
             assert get_config().multimodal_mode == "text-only"
         finally:
             reset_config()
+
+
+class TestPleOffloadDecision:
+    @pytest.mark.parametrize(
+        ("resident_bytes", "action"),
+        [(89, "unchanged"), (90, "unchanged"), (91, "offload")],
+    )
+    def test_auto_requires_strict_memory_overflow(self, resident_bytes, action):
+        decision = decide_ple_offload(
+            PleOffloadOptions(),
+            PleCheckpointFacts(kind="quantized", resident_bytes=resident_bytes),
+            working_set_bytes=100,
+        )
+        assert decision == PleOffloadDecision(
+            action, 0 if action == "offload" else None
+        )
+
+    @pytest.mark.parametrize(
+        ("mode", "kind", "action"),
+        [
+            ("on", "quantized", "offload"),
+            ("off", "quantized", "unchanged"),
+            *[(mode, "float", "native_float") for mode in ("auto", "on", "off")],
+            *[(mode, "none", "unchanged") for mode in ("auto", "on", "off")],
+        ],
+    )
+    def test_explicit_modes_and_native_storage(self, mode, kind, action):
+        decision = decide_ple_offload(
+            PleOffloadOptions(mode=mode, cache_rows=7),
+            PleCheckpointFacts(kind=kind, resident_bytes=100),
+            working_set_bytes=1000 if mode == "on" else 1,
+        )
+        assert decision == PleOffloadDecision(
+            action, 7 if action == "offload" else None
+        )
+
+    @pytest.mark.parametrize("mode", ["auto", "on", "off"])
+    @pytest.mark.parametrize("cache_rows", [None, 0, 7])
+    def test_external_view_preserves_storage_and_only_explicitly_overrides_cache(
+        self, mode, cache_rows
+    ):
+        config = MetalConfig.from_env()
+        options = {"mode": mode}
+        if cache_rows is not None:
+            options["cache_rows"] = cache_rows
+        config.apply_ple_offload({"ple_offload": options})
+        decision = decide_ple_offload(
+            config.ple_offload,
+            PleCheckpointFacts(external_storage={"manifest": "existing.json"}),
+            working_set_bytes=1,
+        )
+        assert decision == PleOffloadDecision("external", cache_rows)
