@@ -1887,7 +1887,15 @@ class MetalModelRunner:
         finally:
             clear_context()
 
-        # Submit to GPU — returns immediately, GPU runs in background.
+        try:
+            self._prefetch_ple_chunks(prefill_reqs)
+        except Exception:
+            logger.warning(
+                "PLE gather-ahead failed; using synchronous reads", exc_info=True
+            )
+
+        # Submit to GPU; async_eval can block waiting for scheduler capacity.
+        # Start gather-ahead first so its reads overlap that GPU work.
         if has_pooling_work:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
@@ -1907,8 +1915,6 @@ class MetalModelRunner:
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
             self._submit_paged_forward_outputs(*forward_outputs)
-
-        self._prefetch_ple_chunks(prefill_reqs)
 
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
@@ -1931,10 +1937,11 @@ class MetalModelRunner:
         )
 
     def _prefetch_ple_chunks(self, prefill_reqs: list[PrefillRequest]) -> None:
-        """Gather predicted prompt rows after submitting this step to the GPU."""
+        """Gather predicted prompt rows before submitting this step to the GPU."""
         runtime = self._paged_attention_runtime
         if (
             not prefill_reqs
+            or self._is_pooling
             or not isinstance(runtime, HybridPagedAttentionRuntime)
             or (self.pp is not None and self.pp.size > 1)
             or (self.tp is not None and self.tp.size > 1)
@@ -1943,8 +1950,13 @@ class MetalModelRunner:
         prefetchers = getattr(runtime, "ple_prefetchers", ())
         if not prefetchers:
             return
+        # Assume FCFS with the full budget: the first continuing request's
+        # prediction covers smaller chunks; other scheduled work may reduce it.
+        budget_left = self.scheduler_config.max_num_batched_tokens
         chunks = []
         for pr in prefill_reqs:
+            if budget_left <= 0:
+                break
             if self._is_mm_request(pr.req_id):
                 continue
             state = self._request_states[pr.req_id]
@@ -1954,9 +1966,11 @@ class MetalModelRunner:
                 pr.start_pos,
                 len(pr.token_ids),
                 runtime.ngram_context_len,
+                budget=budget_left,
             )
             if chunk is not None:
                 chunks.append(chunk)
+                budget_left -= len(chunk[0])
         if chunks:
             for wrapper in prefetchers:
                 wrapper.prefetch(chunks)

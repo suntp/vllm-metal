@@ -4,13 +4,18 @@
 import numpy as np
 
 
-def next_prefill_chunk(token_ids, prompt_len, start, scheduled, context_len):
-    """Predict one request's next prompt slice and its unpadded history tail."""
+def next_prefill_chunk(token_ids, prompt_len, start, scheduled, context_len, *, budget):
+    """Predict up to budget next prompt tokens and their unpadded history tail."""
     end = start + scheduled
-    if scheduled <= 0 or end >= prompt_len or len(token_ids) < prompt_len:
+    if (
+        scheduled <= 0
+        or budget <= 0
+        or end >= prompt_len
+        or len(token_ids) < prompt_len
+    ):
         return None
     return (
-        token_ids[end : min(end + scheduled, prompt_len)],
+        token_ids[end : min(end + budget, prompt_len)],
         token_ids[max(0, end - context_len) : end],
     )
 

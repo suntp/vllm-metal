@@ -18,19 +18,27 @@ _LENGTHS = [(1, 1, 1, 1), (5, 1, 1, 1), (3, 7)]
 
 
 @pytest.mark.parametrize(
-    "start, scheduled, width, expected",
+    "start, scheduled, width, budget, expected",
     [
-        (0, 1, 2, ([1], [0])),
-        (1, 3, 2, ([4, 5, 6], [2, 3])),
-        (3, 3, 2, ([6], [4, 5])),
-        (3, 4, 2, None),
-        (0, 0, 2, None),
-        (0, 2, 0, ([2, 3], [])),
+        (0, 1, 2, 1, ([1], [0])),
+        (0, 1, 2, 4, ([1, 2, 3, 4], [0])),
+        (1, 3, 2, 3, ([4, 5, 6], [2, 3])),
+        (1, 3, 2, 1, ([4], [2, 3])),
+        (3, 3, 2, 4, ([6], [4, 5])),
+        (3, 4, 2, 4, None),
+        (0, 0, 2, 4, None),
+        (0, 2, 2, 0, None),
+        (0, 2, 0, 2, ([2, 3], [])),
     ],
 )
-def test_next_chunk_uses_prompt_boundary_and_history(start, scheduled, width, expected):
-    assert next_prefill_chunk(list(range(9)), 7, start, scheduled, width) == expected
-    assert next_prefill_chunk([0], 7, start, scheduled, width) is None
+def test_next_chunk_uses_budget_prompt_boundary_and_history(
+    start, scheduled, width, budget, expected
+):
+    assert (
+        next_prefill_chunk(list(range(9)), 7, start, scheduled, width, budget=budget)
+        == expected
+    )
+    assert next_prefill_chunk([0], 7, start, scheduled, width, budget=budget) is None
 
 
 def _inputs(lengths, width, seed=0):

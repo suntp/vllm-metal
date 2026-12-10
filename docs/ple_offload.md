@@ -61,14 +61,17 @@ and convolution run once over the packed batch. Host tokens are read once per la
 
 ### Gather-ahead
 
-After submitting each forward, gather-ahead predicts each continuing prompt's next
-chunk using its current token budget and history. A lazy `ple-prefetch` worker stages
-at most two batches of unique packed rows while the GPU runs the current chunk.
+After graph construction, gather-ahead starts before GPU submission so background
+reads overlap GPU work even when `async_eval` blocks waiting for scheduler capacity.
+FCFS prediction shares `max_num_batched_tokens` across continuing prompts in step
+order, taking `min(remaining_prompt_tokens, budget_left)` and skipping zero allocations.
+The first prediction covers smaller chunks; other scheduler work may reduce allocations.
+A lazy `ple-prefetch` worker stages at most two batches of unique packed rows.
 Lookups reuse overlapping rows even if scheduling changes, wait for overlapping
 pending reads, and read only missing rows synchronously. Failed jobs fall back to
 synchronous reads; close drains the worker. Read statistics include speculative reads
 once, and consumed staged rows count as hits. Startup logs `PLE gather-ahead active`.
-Decode-only steps, final chunks, multimodal requests and PP/TP skip gather-ahead.
+Decode-only steps, final chunks, pooling, multimodal requests and PP/TP skip gather-ahead.
 Hashing stays on the engine thread; no extra within-layer GPU submission is added.
 
 On a Metal host, run `pytest tests/test_ple_batched.py` for CPU packing/hash checks,
