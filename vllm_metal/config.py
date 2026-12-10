@@ -56,7 +56,6 @@ def non_affine_quantization_paths(quantization: Mapping[str, Any]) -> tuple[str,
 class PleOffloadOptions:
     mode: Literal["auto", "on", "off"] = "auto"
     cache_rows: int = 0
-    store_dir: str | None = None
     # External views retain their cache setting unless explicitly overridden.
     cache_rows_explicit: bool = False
     io: Literal["parallel", "mmap"] = "parallel"
@@ -133,79 +132,44 @@ class MetalConfig:
         ):
             return
         options = additional_config["ple_offload"]
-        example = (
-            '--additional-config \'{"ple_offload": {"mode": "auto", '
-            '"cache_rows": 65536, "io": "parallel", "io_threads": 32}}\''
-        )
-        if not isinstance(options, dict) or set(options) - {
-            "mode",
-            "cache_rows",
-            "store_dir",
-            "io",
-            "io_threads",
-        }:
+        example = '--additional-config \'{"ple_offload": {"mode": "auto"}}\''
+        allowed = {"mode", "cache_rows", "io", "io_threads"}
+        if not isinstance(options, dict) or options.keys() - allowed:
             raise ValueError(
-                "ple_offload must be a dict with only the optional keys "
-                "mode, cache_rows, store_dir, io, io_threads, "
-                f"e.g. {example}"
+                f"ple_offload must be a dict with only {sorted(allowed)}, e.g. {example}"
             )
         # Reader tuning alone must not force an otherwise resident table to SSD.
         default_mode = (
             "auto" if options and not (options.keys() - {"io", "io_threads"}) else "on"
         )
-        mode = options.get("mode", default_mode)
-        if mode not in ("auto", "on", "off"):
-            raise ValueError(
-                "ple_offload.mode must be 'auto', 'on', or 'off', "
-                f"got {mode!r}, e.g. {example}"
-            )
-        cache_rows = options.get("cache_rows", 0)
-        if (
-            isinstance(cache_rows, bool)
-            or not isinstance(cache_rows, int)
-            or cache_rows < 0
-        ):
-            raise ValueError(
-                "ple_offload.cache_rows must be a non-negative integer, "
-                f"got {cache_rows!r}, e.g. {example}"
-            )
-        io = options.get("io", "parallel")
-        if io not in ("parallel", "mmap"):
-            raise ValueError(
-                "ple_offload.io must be 'parallel' or 'mmap', "
-                f"got {io!r}, e.g. {example}"
-            )
-        io_threads = options.get("io_threads", 32)
-        if (
-            isinstance(io_threads, bool)
-            or not isinstance(io_threads, int)
-            or not 1 <= io_threads <= 256
-        ):
-            raise ValueError(
-                "ple_offload.io_threads must be a positive integer at most 256, "
-                f"got {io_threads!r}, e.g. {example}"
-            )
-        store_dir = options.get("store_dir")
-        if "store_dir" in options:
-            if not isinstance(store_dir, str) or not store_dir.strip():
-                raise ValueError(
-                    "ple_offload.store_dir must be a non-empty string path, "
-                    f"got {store_dir!r}, e.g. {example}"
-                )
-            if mode == "off":
-                raise ValueError(
-                    "ple_offload.store_dir cannot be used with mode 'off', "
-                    f"e.g. {example}"
-                )
-            mode = "on"
-        self.ple_offload = PleOffloadOptions(
-            mode=mode,
-            cache_rows=cache_rows,
-            store_dir=store_dir,
+        parsed = PleOffloadOptions(
             cache_rows_explicit="cache_rows" in options,
-            io=io,
-            io_threads=io_threads,
+            **{"mode": default_mode, **options},
         )
+        for name, choices in (
+            ("mode", ("auto", "on", "off")),
+            ("io", ("parallel", "mmap")),
+        ):
+            value = getattr(parsed, name)
+            if value not in choices:
+                raise ValueError(
+                    f"ple_offload.{name} must be one of {choices}, got {value!r}, e.g. {example}"
+                )
+        for name, minimum, maximum, requirement in (
+            ("cache_rows", 0, None, "a non-negative integer"),
+            ("io_threads", 1, 256, "a positive integer at most 256"),
+        ):
+            value = getattr(parsed, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < minimum
+                or (maximum is not None and value > maximum)
+            ):
+                raise ValueError(
+                    f"ple_offload.{name} must be {requirement}, got {value!r}, e.g. {example}"
+                )
+        self.ple_offload = parsed
 
     @classmethod
     def from_env(cls) -> "MetalConfig":

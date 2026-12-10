@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Parallel row I/O for mlx-vlm PLE tables, following oMLX's SSD reader design.
-
-Only requesting ParallelPleReader imports mlx-vlm; planning and pread helpers
-remain usable without MLX or a Metal device.
-"""
+"""Parallel PLE row I/O; MLX imports are deferred until reader installation."""
 
 from __future__ import annotations
 
@@ -12,6 +8,8 @@ import os
 import weakref
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import suppress
+from functools import partial
 from threading import Lock
 from typing import Any
 
@@ -45,14 +43,10 @@ def plan_row_runs(
     first |= (index - starts) % max_rows == 0
     starts = np.flatnonzero(first)
     stops = np.append(starts[1:], unique.size)
+    offsets = base_offset + unique[starts] * row_bytes
+    lengths = (unique[stops - 1] - unique[starts] + 1) * row_bytes
     runs = list(
-        zip(
-            starts.tolist(),
-            stops.tolist(),
-            (base_offset + unique[starts] * row_bytes).tolist(),
-            ((unique[stops - 1] - unique[starts] + 1) * row_bytes).tolist(),
-            strict=True,
-        )
+        zip(*(a.tolist() for a in (starts, stops, offsets, lengths)), strict=True)
     )
     return unique, inverse, runs
 
@@ -69,18 +63,15 @@ def read_row_runs(
     if out is None:
         out = np.empty((unique.size, row_bytes), dtype=np.uint8)
     for low, high, offset, length in runs:
-        data = os.pread(fd, length, offset)
-        if len(data) < length:
-            parts = [data]
-            received = len(data)
-            while received < length:
-                part = os.pread(fd, length - received, offset + received)
-                if not part:
-                    raise EOFError("Truncated PLE row read")
-                parts.append(part)
-                received += len(part)
-            data = b"".join(parts)
-        block = np.frombuffer(data, dtype=np.uint8).reshape(-1, row_bytes)
+        parts = []
+        while length:
+            part = os.pread(fd, length, offset)
+            if not part:
+                raise EOFError("Truncated PLE row read")
+            parts.append(part)
+            offset += len(part)
+            length -= len(part)
+        block = np.frombuffer(b"".join(parts), dtype=np.uint8).reshape(-1, row_bytes)
         out[low:high] = block[unique[low:high] - unique[low]]
     return out
 
@@ -94,15 +85,11 @@ class _MappedFile:
             os.close(self.fd)
             raise
         self.seen = bytearray((len(self.mapping) + mmap.PAGESIZE - 1) // mmap.PAGESIZE)
-        try:
+        with suppress(AttributeError, OSError):
             self.mapping.madvise(mmap.MADV_RANDOM)
-        except (AttributeError, OSError):
-            pass
 
 
 class _MappedRows:
-    """Replace only indexed miss gathers, retaining the original memmap."""
-
     def __init__(
         self, source: np.memmap, file: _MappedFile, state: _ReaderState
     ) -> None:
@@ -135,7 +122,43 @@ class _MappedRows:
         ):
             # Preserve scalar access and numpy's negative-index/error semantics.
             return self.source[rows]
-        return self.state.gather(self, rows)
+        state = self.state
+        seen = np.frombuffer(self.file.seen, dtype=np.uint8)
+        assert self.view is not None
+        if state.small:
+            copied = self.view[rows]
+            seen[self.pages(rows)] = 1
+            return copied
+        unique, inverse = np.unique(rows, return_inverse=True)
+        pages = self.pages(unique)
+        warm = seen[pages].all(axis=1)
+        copied = np.empty((unique.size, self.shape[1]), dtype=self.dtype)
+        copied[warm] = self.view[unique[warm]]
+        if not warm.all():
+            cold, _, runs = plan_row_runs(unique[~warm], self.offset, self.row_bytes)
+            packed = np.empty((cold.size, self.row_bytes), dtype=np.uint8)
+            if state.pool is None:
+                state.pool = ThreadPoolExecutor(
+                    max_workers=state.io_threads, thread_name_prefix="ple-io"
+                )
+            read = partial(
+                read_row_runs, self.file.fd, cold, self.row_bytes, out=packed
+            )
+            group_size = (len(runs) + state.io_threads - 1) // state.io_threads
+            futures = []
+            try:
+                for start in range(0, len(runs), group_size):
+                    futures.append(
+                        state.pool.submit(read, runs[start : start + group_size])
+                    )
+                for future in futures:
+                    future.result()
+            finally:
+                # Drain even failed/partially submitted batches before close.
+                wait(futures)
+            copied[~warm] = packed.view(self.dtype)
+        seen[pages] = 1
+        return copied[inverse]
 
 
 class _ReaderState:
@@ -182,62 +205,14 @@ class _ReaderState:
             pages = spans[0] if len(spans) == 1 else np.concatenate(spans)
             seen = np.frombuffer(file.seen, dtype=np.uint8)
             unseen = pages[seen[pages] == 0]
-            if not unseen.size:
-                continue
             for page in np.unique(unseen).tolist():
                 offset = page * mmap.PAGESIZE
-                try:
+                with suppress(AttributeError, OSError):
                     file.mapping.madvise(
                         mmap.MADV_WILLNEED,
                         offset,
                         min(mmap.PAGESIZE, len(file.mapping) - offset),
                     )
-                except (AttributeError, OSError):
-                    pass
-
-    def gather(self, region: _MappedRows, rows: np.ndarray) -> np.ndarray:
-        seen = np.frombuffer(region.file.seen, dtype=np.uint8)
-        assert region.view is not None
-        if self.small:
-            copied = region.view[rows]
-            seen[region.pages(rows)] = 1
-            return copied
-        unique, inverse = np.unique(rows, return_inverse=True)
-        pages = region.pages(unique)
-        warm = seen[pages].all(axis=1)
-        copied = np.empty((unique.size, region.shape[1]), dtype=region.dtype)
-        copied[warm] = region.view[unique[warm]]
-        if not warm.all():
-            cold, _, runs = plan_row_runs(
-                unique[~warm], region.offset, region.row_bytes
-            )
-            packed = np.empty((cold.size, region.row_bytes), dtype=np.uint8)
-            if self.pool is None:
-                self.pool = ThreadPoolExecutor(
-                    max_workers=self.io_threads, thread_name_prefix="ple-io"
-                )
-            group_size = (len(runs) + self.io_threads - 1) // self.io_threads
-            futures = []
-            try:
-                for start in range(0, len(runs), group_size):
-                    futures.append(
-                        self.pool.submit(
-                            read_row_runs,
-                            region.file.fd,
-                            cold,
-                            region.row_bytes,
-                            runs[start : start + group_size],
-                            out=packed,
-                        )
-                    )
-                for future in futures:
-                    future.result()
-            finally:
-                # Drain even failed/partially submitted batches before close.
-                wait(futures)
-            copied[~warm] = packed.view(region.dtype)
-        seen[pages] = 1
-        return copied[inverse]
 
     def close(self) -> None:
         if os.getpid() != self.pid:
@@ -271,18 +246,11 @@ def __getattr__(name: str) -> Any:
         def adopt(
             cls, embedding: QuantizedMMapNGramEmbedding, *, io_threads: int
         ) -> ParallelPleReader:
-            if (
-                isinstance(io_threads, bool)
-                or not isinstance(io_threads, int)
-                or not 1 <= io_threads <= 256
-            ):
-                raise ValueError("io_threads must be a positive integer at most 256")
             if isinstance(embedding, cls):
                 return embedding
             reader = cls.__new__(cls)
             reader.__dict__.update(embedding.__dict__)
-            reader._original_shards = embedding._shards
-            reader._original_interleaved = embedding._interleaved
+            reader._original_storage = embedding._shards, embedding._interleaved
             state = _ReaderState(io_threads)
             reader._io_state = state
             reader._finalizer = weakref.finalize(reader, state.close)
@@ -292,35 +260,26 @@ def __getattr__(name: str) -> Any:
                         embedding._interleaved, 0, embedding.row_count
                     )
                 else:
-                    reader._shards = [
-                        (
-                            start,
-                            end,
-                            {
-                                name: state.wrap(array, start, end)
-                                for name, array in arrays.items()
-                            },
-                        )
-                        for start, end, arrays in embedding._shards
-                    ]
+                    reader._shards = []
+                    for start, end, arrays in embedding._shards:
+                        wrapped = {
+                            name: state.wrap(array, start, end)
+                            for name, array in arrays.items()
+                        }
+                        reader._shards.append((start, end, wrapped))
             except BaseException:
                 reader.close()
                 raise
             return reader
 
         def _forget_io(self) -> None:
-            self._shards = self._original_shards
-            self._interleaved = self._original_interleaved
+            self._shards, self._interleaved = self._original_storage
             self._io_state = None
 
         def _read_rows(self, row_ids: np.ndarray) -> tuple[np.ndarray, ...]:
             state = self._io_state
-            if state is None:
-                return super()._read_rows(row_ids)
-            if os.getpid() != state.pid:
-                # Never acquire inherited locks, shut down a pool, or close its FDs.
-                self._finalizer.detach()
-                self._forget_io()
+            if state is None or os.getpid() != state.pid:
+                self.close()
                 return super()._read_rows(row_ids)
             with state.lock:
                 ids = np.asarray(row_ids, dtype=np.int64)
@@ -339,6 +298,7 @@ def __getattr__(name: str) -> Any:
             if state is None:
                 return
             if os.getpid() != state.pid:
+                # Never acquire inherited locks or release parent I/O resources.
                 self._finalizer.detach()
                 self._forget_io()
                 return

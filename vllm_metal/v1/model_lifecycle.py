@@ -435,9 +435,7 @@ class ModelLifecycle:
         is_gguf = gguf_source is not None
         metal_config = get_config()
         ple_options = metal_config.ple_offload
-        if (ple_options.mode == "on" or ple_options.store_dir is not None) and (
-            is_gguf or not use_mlx_vlm
-        ):
+        if ple_options.mode == "on" and (is_gguf or not use_mlx_vlm):
             raise NotImplementedError(
                 "PLE offloading (ple_offload) supports mlx-vlm checkpoints only, "
                 "not GGUF, mlx-lm, or AWQ models."
