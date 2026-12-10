@@ -50,6 +50,17 @@ logging a re-arm counter at INFO. Unavailable or failing `mincore` disables prob
 Dequantization, row caching and statistics match mlx-vlm, including external interleaved
 views. Close or fork restores the base reader; logs report the decision, layout, cache and reader.
 
+PLE batches all scheduled requests into one table lookup per layer and step. Quantized
+mmap tables (including the parallel reader) use NumPy int64 n-gram hashing, with hash
+constants cached per wrapper; resident tables keep hashing on MLX without an added
+host sync. Each request supplies its own EOS-padded token history and convolution
+state prefix, preventing cross-request leakage through either operation. Projections
+and convolution run once over the packed batch. Host tokens are read once per layer.
+
+On a Metal host, run `pytest tests/test_ple_batched.py` for CPU packing/hash checks,
+native-layer output, saved-state and exact embedding-row parity across resident,
+mmap and parallel tables. These short synthetic inputs are correctness diagnostics.
+
 For example, force offload with a decoded-row cache and 16 I/O threads:
 
 ```bash
