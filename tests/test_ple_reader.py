@@ -18,6 +18,19 @@ from vllm_metal.v1.ple_reader import plan_row_runs, read_row_runs
 
 
 @pytest.fixture
+def mmap_advice(monkeypatch):
+    advice = []
+
+    class RecordingMMap(mmap.mmap):
+        def madvise(self, option, *args):
+            advice.append((option, *args))
+            return super().madvise(option, *args)
+
+    monkeypatch.setattr(ple_reader.mmap, "mmap", RecordingMMap)
+    return advice
+
+
+@pytest.fixture
 def mapped_rows(tmp_path):
     state = ple_reader._ReaderState(io_threads=2)
 
@@ -80,17 +93,10 @@ def test_plan_scatter_short_reads_and_eof(
 @pytest.mark.parametrize("threshold", [0, 10000])
 @pytest.mark.parametrize("count, width", [(3, mmap.PAGESIZE + 3), (640, 7)])
 def test_unseen_pages_and_warm_gathers(
-    mapped_rows, monkeypatch, threshold, count, width
+    mapped_rows, mmap_advice, monkeypatch, threshold, count, width
 ):
     state, create = mapped_rows
-    advice = []
-
-    class RecordingMMap(mmap.mmap):
-        def madvise(self, option, *args):
-            advice.append((option, *args))
-            return super().madvise(option, *args)
-
-    monkeypatch.setattr(ple_reader.mmap, "mmap", RecordingMMap)
+    advice = mmap_advice
     monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
     read = Mock(wraps=os.pread)
     monkeypatch.setattr(ple_reader.os, "pread", read)
@@ -116,6 +122,54 @@ def test_unseen_pages_and_warm_gathers(
         assert_array_equal(region[rows], values[rows])
         assert all(region.file.seen)
         assert bool(read.call_count) == (bool(cold_pages) and threshold == 0)
+
+
+@pytest.mark.parametrize("threshold", [0, 10000])
+@pytest.mark.parametrize("resident", [False, True, None])
+def test_evicted_pages_rearm_prefetch_with_bounded_probes(
+    mapped_rows, mmap_advice, monkeypatch, threshold, resident
+):
+    state, create = mapped_rows
+    probe = Mock(return_value=resident)
+    clock = Mock(return_value=0)
+    read = Mock(wraps=os.pread)
+    monkeypatch.setattr(ple_reader, "_MINCORE", None if resident is None else object())
+    monkeypatch.setattr(ple_reader, "_pages_resident", probe)
+    monkeypatch.setattr(ple_reader.time, "monotonic", clock)
+    monkeypatch.setattr(ple_reader.os, "pread", read)
+    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
+    values = np.arange(32 * mmap.PAGESIZE, dtype=np.uint8).reshape(32, -1)
+    region, rows = create(values), np.arange(32)
+    state.prepare(rows)
+    assert_array_equal(region[rows], values)
+    for now, probes in [(0, 1), (0.5, 1), (1, 2)]:
+        clock.return_value = now
+        mmap_advice.clear()
+        read.reset_mock()
+        state.prepare(rows)
+        assert_array_equal(region[rows], values)
+        rearmed = resident is False and now != 0.5
+        assert bool(mmap_advice) == (rearmed and threshold != 0)
+        assert bool(read.call_count) == (rearmed and threshold == 0)
+        assert probe.call_count == (0 if resident is None else probes)
+        assert region.file.rearm_count == (probes if resident is False else 0)
+    if resident is not None:
+        address, pages = probe.call_args.args
+        assert address == region.view.ctypes.data - region.offset
+        assert len(pages) <= 8 and (pages[0], pages[-1]) == (0, 32)
+
+
+@pytest.mark.parametrize("error", [None, AttributeError, OSError])
+def test_mincore_errors_disable_probing(monkeypatch, error):
+    monkeypatch.setattr(
+        ple_reader.ctypes, "CDLL", Mock(side_effect=error or AttributeError)
+    )
+    assert ple_reader._load_mincore() is None
+    monkeypatch.setattr(
+        ple_reader, "_MINCORE", Mock(return_value=-1, side_effect=error)
+    )
+    assert ple_reader._pages_resident(0, np.array([0]))
+    assert ple_reader._MINCORE is None
 
 
 def test_prepare_touches_only_relevant_regions(mapped_rows, monkeypatch):

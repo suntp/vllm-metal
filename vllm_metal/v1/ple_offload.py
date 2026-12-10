@@ -20,13 +20,15 @@ from vllm_metal.config import PleOffloadOptions
 
 logger = init_logger(__name__)
 
-# Match mlx-vlm's wired_limit warning threshold.
-PLE_WORKING_SET_FRACTION = 0.9
 _PLE_MARKER = ".ple.ple_embedding.ngram_embedding.shards."
 _PLE_TABLE_RE = re.compile(
     r"\.ple\.ple_embedding\.ngram_embedding\.(?:shards\.|(?:shard_\d+\.)?weight$)"
 )
 _PLE_DTYPE_BYTES = {"U32": 4, "BF16": 2, "U8": 1}
+# Match ExpertStore's stacked and per-expert projection/component layouts.
+_EXPERT_RE = re.compile(
+    r"\.(?:switch_mlp|experts\.\d+)\.(?:gate_proj|up_proj|down_proj)\.(?:weight|scales|biases|bias)$"
+)
 
 
 @dataclass(frozen=True)
@@ -35,12 +37,76 @@ class PleCheckpointFacts:
     resident_bytes: int = 0
     ple_bytes: int = 0
     external_storage: dict[str, Any] | None = None
+    expert_bytes: int = 0
+    text_config: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class PleAutoBudget:
+    working_set_bytes: int
+    memory_fraction: float
+    resident_bytes: int
+    expert_bytes: int
+    expert_resident_bytes: int
+    request_kv_bytes: int
+    kv_reserve_bytes: int
+
+    @property
+    def budget_bytes(self) -> int:
+        return int(self.memory_fraction * self.working_set_bytes)
+
+    @property
+    def weights_bytes(self) -> int:
+        return self.resident_bytes - self.expert_bytes + self.expert_resident_bytes
+
+    @property
+    def offload(self) -> bool:
+        return self.weights_bytes + self.kv_reserve_bytes > self.budget_bytes
+
+
+def ple_auto_budget(
+    facts: PleCheckpointFacts,
+    working_set_bytes: int,
+    *,
+    memory_fraction: float = 0.9,
+    max_model_len: int = 0,
+    moe_expert_cache_bytes: int = 0,
+) -> PleAutoBudget:
+    """Reserve full-length 16-bit K/V plus max(10% working set, 1 GiB).
+
+    K/V = 4 * kv_layers * KV heads * head dim * max_model_len. kv_layers counts
+    layer_types entries other than "linear_attention", or num_hidden_layers if absent.
+    The floor covers fixed-size linear/GDN state and prompt workspace; without
+    text cache geometry it is the entire reserve.
+    """
+    config = facts.text_config or {}
+    head_dim = config.get("head_dim") or config.get("hidden_size", 0) // max(
+        config.get("num_attention_heads", 1), 1
+    )
+    layer_types = config.get("layer_types")
+    kv_layers = (
+        sum(layer_type != "linear_attention" for layer_type in layer_types)
+        if layer_types is not None
+        else config.get("num_hidden_layers", 0)
+    )
+    kv_heads = config.get("num_key_value_heads", config.get("num_attention_heads", 0))
+    request_kv = 4 * kv_layers * kv_heads * head_dim * max_model_len
+    experts = facts.expert_bytes
+    return PleAutoBudget(
+        working_set_bytes,
+        memory_fraction,
+        facts.resident_bytes,
+        experts,
+        min(experts, moe_expert_cache_bytes) if moe_expert_cache_bytes > 0 else experts,
+        request_kv,
+        request_kv + max(int(0.1 * working_set_bytes), 1 << 30),
+    )
 
 
 def decide_ple_offload(
     options: PleOffloadOptions,
     facts: PleCheckpointFacts,
-    working_set_bytes: int,
+    budget: PleAutoBudget,
 ) -> Literal["unchanged", "native_float", "external", "offload"]:
     """Choose storage without I/O; external views always retain their manifest."""
     if facts.external_storage:
@@ -49,10 +115,7 @@ def decide_ple_offload(
         return "native_float"
     if facts.kind == "none" or options.mode == "off":
         return "unchanged"
-    if (
-        options.mode == "on"
-        or facts.resident_bytes > PLE_WORKING_SET_FRACTION * working_set_bytes
-    ):
+    if options.mode == "on" or budget.offload:
         return "offload"
     return "unchanged"
 
@@ -104,33 +167,51 @@ def inspect_ple_checkpoint(model_path: Path) -> PleCheckpointFacts:
         kind="float" if float_ple else "quantized",
         resident_bytes=sum(sizes.values()),
         ple_bytes=sum(sizes[key] for key in ple_tensors),
+        expert_bytes=sum(size for key, size in sizes.items() if _EXPERT_RE.search(key)),
+        text_config=config.get("text_config"),
     )
 
 
 @contextmanager
 def ple_offload_config(
-    model_path: Path, options: PleOffloadOptions
+    model_path: Path,
+    options: PleOffloadOptions,
+    *,
+    working_set_bytes: int,
+    facts: PleCheckpointFacts | None = None,
+    memory_fraction: float = 0.9,
+    max_model_len: int = 0,
+    moe_expert_cache_bytes: int = 0,
 ) -> Iterator[Path | None]:
     """Override config only while mlx-vlm constructs the mmap-backed PLE table."""
     model_path = model_path.resolve()
-    facts = inspect_ple_checkpoint(model_path)
-    working_set = 0
-    auto_quantized = options.mode == "auto" and facts.kind == "quantized"
-    if auto_quantized:
-        import mlx.core as mx
-
-        working_set = mx.device_info()["max_recommended_working_set_size"]
-    action = decide_ple_offload(options, facts, working_set)
-    if auto_quantized:
+    facts = facts if facts is not None else inspect_ple_checkpoint(model_path)
+    budget = ple_auto_budget(
+        facts,
+        working_set_bytes,
+        memory_fraction=memory_fraction,
+        max_model_len=max_model_len,
+        moe_expert_cache_bytes=moe_expert_cache_bytes,
+    )
+    action = decide_ple_offload(options, facts, budget)
+    if options.mode == "auto" and facts.kind == "quantized":
         logger.info(
-            "PLE auto: %s; resident=%.3f GiB, PLE=%.3f GiB, working-set=%.3f GiB, "
-            "threshold=%.2f (%.3f GiB)",
+            "PLE auto: %s; working-set=%.3f GiB, fraction=%.3f, budget=%.3f GiB, "
+            "resident=%.3f GiB, PLE=%.3f GiB, experts=%.3f GiB, "
+            "expert-cache-cap=%.3f GiB, expert-resident=%.3f GiB, weights=%.3f GiB, "
+            "request-KV=%.3f GiB, KV-reserve=%.3f GiB",
             "offload enabled" if action == "offload" else "load resident",
+            working_set_bytes / 2**30,
+            memory_fraction,
+            budget.budget_bytes / 2**30,
             facts.resident_bytes / 2**30,
             facts.ple_bytes / 2**30,
-            working_set / 2**30,
-            PLE_WORKING_SET_FRACTION,
-            PLE_WORKING_SET_FRACTION * working_set / 2**30,
+            facts.expert_bytes / 2**30,
+            moe_expert_cache_bytes / 2**30,
+            budget.expert_resident_bytes / 2**30,
+            budget.weights_bytes / 2**30,
+            budget.request_kv_bytes / 2**30,
+            budget.kv_reserve_bytes / 2**30,
         )
     if action == "native_float":
         if options.mode == "off":

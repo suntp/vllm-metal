@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import logging
 import mmap
 import os
+import sys
+import time
 import weakref
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -16,7 +20,48 @@ from typing import Any
 import numpy as np
 
 SMALL_GATHER_ROWS = 64
+# Bound warm-gather overhead to eight syscalls per mapping per second.
+RESIDENCY_PROBE_INTERVAL = 1.0
+RESIDENCY_PROBE_PAGES = 8
 RowRun = tuple[int, int, int, int]
+logger = logging.getLogger(__name__)
+
+
+def _load_mincore() -> Any:
+    try:
+        if sys.platform not in {"darwin", "linux"}:
+            return None
+        mincore = ctypes.CDLL(None).mincore
+        mincore.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_ubyte),
+        ]
+        mincore.restype = ctypes.c_int
+        return mincore
+    except Exception:
+        return None
+
+
+_MINCORE = _load_mincore()
+
+
+def _pages_resident(address: int, pages: np.ndarray) -> bool:
+    """Disable optional probing on any libc error; never change row reads."""
+    global _MINCORE
+    if _MINCORE is None:
+        return True
+    try:
+        vec = (ctypes.c_ubyte * 1)()
+        for page in pages:
+            if _MINCORE(address + int(page) * mmap.PAGESIZE, mmap.PAGESIZE, vec):
+                _MINCORE = None
+                return True
+            if not vec[0] & 1:
+                return False
+    except Exception:
+        _MINCORE = None
+    return True
 
 
 def plan_row_runs(
@@ -85,8 +130,31 @@ class _MappedFile:
             os.close(self.fd)
             raise
         self.seen = bytearray((len(self.mapping) + mmap.PAGESIZE - 1) // mmap.PAGESIZE)
+        # Keep only the address, so no exported buffer prevents close().
+        self.address = np.frombuffer(self.mapping, dtype=np.uint8, count=1).ctypes.data
+        self.next_probe = 0.0
+        self.rearm_count = 0
         with suppress(AttributeError, OSError):
             self.mapping.madvise(mmap.MADV_RANDOM)
+
+    def rearm_if_evicted(self, pages: np.ndarray) -> None:
+        if _MINCORE is None:
+            return
+        now = time.monotonic()
+        if now < self.next_probe:
+            return
+        seen = np.frombuffer(self.seen, dtype=np.uint8)
+        if not seen[pages].all():
+            return
+        self.next_probe = now + RESIDENCY_PROBE_INTERVAL
+        pages = pages.ravel()
+        samples = np.linspace(
+            0, pages.size - 1, min(pages.size, RESIDENCY_PROBE_PAGES), dtype=int
+        )
+        if not _pages_resident(self.address, np.unique(pages[samples])):
+            seen[:] = 0
+            self.rearm_count += 1
+            logger.info("PLE re-armed: fd=%d, count=%d", self.fd, self.rearm_count)
 
 
 class _MappedRows:
@@ -131,6 +199,7 @@ class _MappedRows:
             return copied
         unique, inverse = np.unique(rows, return_inverse=True)
         pages = self.pages(unique)
+        self.file.rearm_if_evicted(pages)
         warm = seen[pages].all(axis=1)
         copied = np.empty((unique.size, self.shape[1]), dtype=self.dtype)
         copied[warm] = self.view[unique[warm]]
@@ -204,6 +273,7 @@ class _ReaderState:
         for file, spans in needed.items():
             pages = spans[0] if len(spans) == 1 else np.concatenate(spans)
             seen = np.frombuffer(file.seen, dtype=np.uint8)
+            file.rearm_if_evicted(pages)
             unseen = pages[seen[pages] == 0]
             for page in np.unique(unseen).tolist():
                 offset = page * mmap.PAGESIZE

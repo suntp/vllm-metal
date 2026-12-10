@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for vLLM Metal configuration."""
 
+import json
+import struct
 from dataclasses import replace
 
 import pytest
@@ -15,7 +17,85 @@ from vllm_metal.config import (
 from vllm_metal.v1.ple_offload import (
     PleCheckpointFacts,
     decide_ple_offload,
+    inspect_ple_checkpoint,
+    ple_auto_budget,
 )
+
+
+@pytest.mark.parametrize(
+    "working_set, fraction, cap, length, reserve, offload, kv_layers",
+    [
+        (24.960, 0.9, 0, 32768, 4.996, True, 40),
+        (36, 0.9, 0, 32768, 6.1, True, 40),
+        (48, 0.9, 0, 32768, 7.3, False, 40),
+        (96, 0.9, 0, 32768, 12.1, False, 40),
+        (48, 0.7, 0, 32768, 7.3, True, 40),
+        (36, 0.9, 4, 32768, 6.1, False, 40),
+        (36, 0.9, 40, 32768, 6.1, True, 40),
+        (48, 0.9, 0, 131072, 14.8, True, 40),
+        (8, 0.9, 0, 0, 1, True, 40),
+        pytest.param(48, 0.9, 0, 131072, 7.3, False, 10, id="hybrid-attention"),
+    ],
+)
+def test_ple_auto_budget_preserves_request_room(
+    working_set, fraction, cap, length, reserve, offload, kv_layers
+):
+    gib = 1 << 30
+    facts = PleCheckpointFacts(
+        kind="quantized",
+        resident_bytes=int(32.322 * gib),
+        expert_bytes=20 * gib,
+        text_config={
+            "num_hidden_layers": 40,
+            "num_key_value_heads": 2,
+            "num_attention_heads": 32,
+            "hidden_size": 8192,
+        },
+    )
+    if kv_layers != 40:
+        facts.text_config["layer_types"] = ["full_attention"] * kv_layers + [
+            "linear_attention"
+        ] * (40 - kv_layers)
+    budget = ple_auto_budget(
+        facts,
+        int(working_set * gib),
+        memory_fraction=fraction,
+        max_model_len=length,
+        moe_expert_cache_bytes=cap * gib,
+    )
+    removed = {0: 0, 4: 16, 40: 0}[cap] * gib
+    assert budget.weights_bytes == facts.resident_bytes - removed
+    assert budget.request_kv_bytes == 2048 * kv_layers * length
+    assert budget.kv_reserve_bytes / gib == pytest.approx(reserve)
+    assert budget.offload is offload
+
+
+@pytest.mark.parametrize("layout", ["switch_mlp", "experts.0"])
+def test_ple_expert_accounting_reads_only_headers(tmp_path, layout):
+    sizes = {
+        "ple.ple_embedding.ngram_embedding.shards.0.weight": 32,
+        f"mlp.{layout}.gate_proj.weight": 64,
+        f"mlp.{layout}.up_proj.scales": 8,
+        f"mlp.{layout}.down_proj.biases": 8,
+        f"mlp.{layout}.down_proj.bias": 4,
+        "mlp.shared_expert.up_proj.weight": 16,
+        "mlp.gate.weight": 128,
+        f"mtp.mlp.{layout}.gate_proj.weight": 256,
+    }
+    header, offset = {}, 0
+    for name, size in sizes.items():
+        header[f"model.layers.0.{name}"] = {
+            "dtype": "U32",
+            "shape": [size // 4],
+            "data_offsets": [offset, offset + size],
+        }
+        offset += size
+    encoded = json.dumps(header).encode()
+    (tmp_path / "model.safetensors").write_bytes(
+        struct.pack("<Q", len(encoded)) + encoded
+    )
+    facts = inspect_ple_checkpoint(tmp_path)
+    assert (facts.ple_bytes, facts.expert_bytes, facts.resident_bytes) == (32, 84, 260)
 
 
 class TestMetalConfig:
@@ -86,7 +166,7 @@ class TestMetalConfig:
         ],
     )
     @pytest.mark.parametrize(
-        "resident, auto_action", [(89, "unchanged"), (90, "unchanged"), (91, "offload")]
+        "resident, auto_action", [(79, "unchanged"), (80, "unchanged"), (81, "offload")]
     )
     def test_ple_options(self, options, expected, mode, resident, auto_action):
         expected = PleOffloadOptions(*expected)
@@ -104,8 +184,9 @@ class TestMetalConfig:
             ("float", "native_float"),
             ("none", "unchanged"),
         ):
-            facts = PleCheckpointFacts(kind=kind, resident_bytes=resident)
-            assert decide_ple_offload(config.ple_offload, facts, 100) == action
+            facts = PleCheckpointFacts(kind=kind, resident_bytes=resident << 30)
+            budget = ple_auto_budget(facts, 100 << 30)
+            assert decide_ple_offload(config.ple_offload, facts, budget) == action
 
     @pytest.mark.parametrize(
         "options, field",
