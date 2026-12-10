@@ -11,9 +11,23 @@ Configure with `--additional-config '{"ple_offload": {...}}'`.
 | `io` | `parallel` | Parallel reader below, or `mmap` for mlx-vlm's original reader. |
 | `io_threads` | `32` | I/O pool limit per table, an integer from 1 through 256. |
 
-Auto reads safetensors headers and offloads when resident bytes exceed
-`0.9 * mx.device_info()["max_recommended_working_set_size"]`. This includes PLE
-weights, scales and biases, excluding dropped `mtp.*` tensors. Non-PLE models are unchanged.
+Auto reads safetensors headers and offloads when `weights + kv_reserve > budget`:
+
+- `budget = resolved_gpu_memory_utilization * max_recommended_working_set_size`,
+  matching the KV allocator's ceiling (fraction defaults to 0.9 when unavailable).
+- `weights` includes PLE weights, scales and biases, excluding dropped `mtp.*` tensors.
+  When expert offload is enabled, routed experts become `min(expert_bytes, cache_bytes)`;
+  shared experts and routers stay resident. The existing mlx-vlm/MoE offload restriction remains.
+- `kv_reserve = request_kv + max(0.10 * working_set, 1 GiB)`.
+  `request_kv = 4 * kv_layers * num_key_value_heads * head_dim * max_model_len`
+  estimates full-length 16-bit K/V. `kv_layers` counts entries in `layer_types` other
+  than `linear_attention`, falling back to `num_hidden_layers` when absent. Head dimension
+  falls back to `hidden_size / num_attention_heads`; absent geometry uses only the floor.
+  The extra room covers fixed-size linear/GDN state and prompt workspace.
+
+One INFO line starts `PLE auto: offload enabled` or `PLE auto: load resident` and reports
+working-set, fraction, budget, resident, PLE, experts, expert-cache-cap, expert-resident,
+weights, request-KV and KV-reserve (byte quantities in GiB). Non-PLE models are unchanged.
 Temporary `safetensors_ranges` manifests reference checkpoint bytes without copying;
 the config override and manifest are removed after construction or failure.
 
@@ -30,6 +44,9 @@ Following [oMLX's Qwen4 PLE reader](https://github.com/jundot/omlx/blob/main/oml
 each file uses a read-only mmap with `MADV_RANDOM` and a seen-page bitmap.
 Small gathers advise only unseen pages with `MADV_WILLNEED`; large gathers
 coalesce cold rows into `os.pread` runs in a lazy thread pool. Warm pages use mmap.
+Fully seen gathers use `mincore` on up to eight evenly spaced pages including endpoints,
+once per mapping per minute. Eviction clears the bitmap and restores prefetch immediately,
+logging a re-arm counter at INFO. Unavailable or failing `mincore` disables probing silently.
 Dequantization, row caching and statistics match mlx-vlm, including external interleaved
 views. Close or fork restores the base reader; logs report the decision, layout, cache and reader.
 
@@ -41,7 +58,7 @@ vllm serve <checkpoint> --trust-remote-code \
 ```
 
 Explicit offload supports only mlx-vlm; `auto` and `off` leave other loaders unchanged.
-The heuristic excludes KV cache and runtime memory. First-touch reads may be slower;
-the OS can evict seen pages, and row caching uses additional memory.
+The reserve is an estimate; KV admission still uses the runtime allocator. First-touch
+reads may be slower; probes can miss eviction, and row caching uses additional memory.
 As in resident loading, mlx-vlm drops pre-sharded `ngram_embedding.weight_scale`,
 which is `1.0` in oQ4e.

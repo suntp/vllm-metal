@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import mlx.core as mx
 import torch
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import get_model_path as mlx_vlm_model_path
@@ -31,6 +32,7 @@ from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
 from vllm_metal.quant.awq_loader import AWQQuantLoader
 from vllm_metal.tensor_bridge import TORCH_TO_MLX_DTYPE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
+from vllm_metal.v1 import ple_offload
 from vllm_metal.v1.cache_policy import uses_metal_offloading
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
 from vllm_metal.v1.mlx_lm_paths import (
@@ -38,7 +40,6 @@ from vllm_metal.v1.mlx_lm_paths import (
 )
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import ModelAdapter
-from vllm_metal.v1.ple_offload import log_ple_offload, ple_offload_config
 from vllm_metal.v1.ple_reader import install_parallel_ple_readers
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
@@ -485,9 +486,26 @@ class ModelLifecycle:
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
             model_path = mlx_vlm_model_path(model_name, revision=revision)
-            with ple_offload_config(model_path, ple_options) as ple_manifest:
+            ple_facts = ple_offload.inspect_ple_checkpoint(model_path)
+            with ple_offload.ple_offload_config(
+                model_path,
+                ple_options,
+                facts=ple_facts,
+                working_set_bytes=(
+                    mx.device_info()["max_recommended_working_set_size"]
+                    if ple_options.mode == "auto" and ple_facts.kind == "quantized"
+                    else 0
+                ),
+                memory_fraction=getattr(
+                    self._runner.vllm_config.cache_config,
+                    "resolved_gpu_memory_utilization",
+                    0.9,
+                ),
+                max_model_len=model_config.max_model_len,
+                moe_expert_cache_bytes=expert_cache_bytes,
+            ) as ple_manifest:
                 model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
-                log_ple_offload(model, ple_manifest)
+                ple_offload.log_ple_offload(model, ple_manifest)
                 if ple_options.io == "parallel":
                     count = install_parallel_ple_readers(
                         model, io_threads=ple_options.io_threads

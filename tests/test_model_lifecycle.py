@@ -75,6 +75,7 @@ def _runner_model_config(**overrides: object) -> object:
         "is_hybrid": False,
         "architecture": "Qwen3NextForCausalLM",
         "model_impl": "vllm",
+        "max_model_len": 2048,
         "registry": ModelRegistry,
     }
     values.update(overrides)
@@ -256,7 +257,7 @@ class TestPLEOffload:
         indirect=True,
     )
     @pytest.mark.parametrize(
-        "policy", [("auto", 90), ("auto", 1000), ("on", 1000), ("off", 90)]
+        "policy", [("auto", 90), ("auto", 2 << 30), ("on", 2 << 30), ("off", 90)]
     )
     @pytest.mark.parametrize("indexed", [False, True])
     @pytest.mark.parametrize("reader", [("parallel", 0), ("mmap", 7)])
@@ -378,7 +379,7 @@ class TestPLEOffload:
         )
         with (
             pytest.raises(RuntimeError, match="failed load"),
-            ple_offload_config(path, options) as actual,
+            ple_offload_config(path, options, working_set_bytes=0) as actual,
         ):
             assert actual == manifest and mlx_vlm_utils.load_config(path) == expected
             if cache_rows is None:
