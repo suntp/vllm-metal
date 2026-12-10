@@ -261,14 +261,21 @@ class TestPLEOffload:
     )
     @pytest.mark.parametrize("indexed", [False, True])
     @pytest.mark.parametrize(
-        "reader", [("parallel", 0, True), ("parallel", 0, False), ("mmap", 7, True)]
+        "reader",
+        [
+            ("parallel", 0, True, True),
+            ("parallel", 0, False, True),
+            ("parallel", 0, True, False),
+            ("parallel", 0, False, False),
+            ("mmap", 7, True, True),
+        ],
     )
     @pytest.mark.parametrize("fail_load", [False, True])
     def test_load_cleanup(
         self, monkeypatch, checkpoint, policy, indexed, reader, fail_load
     ):
         mode, working_set = policy
-        io, cache_rows, prefetch = reader
+        io, cache_rows, prefetch, windowed_lookup = reader
         path, config, dtype = checkpoint
         index = path / "model.safetensors.index.json"
         contents = index.read_bytes()
@@ -290,6 +297,7 @@ class TestPLEOffload:
             "io_threads": 7,
             "cache_rows": cache_rows,
             "prefetch": prefetch,
+            "windowed_lookup": windowed_lookup,
         }
         get_config().apply_ple_offload({"ple_offload": options})
         lifecycle, _ = _make_lifecycle(
@@ -298,9 +306,16 @@ class TestPLEOffload:
             )
         )
         install, log = Mock(return_value=2 if offloaded else 0), Mock()
+        windowed = Mock(return_value=2 if dtype is None and not offloaded else 0)
+        lifecycle_log = Mock()
+        calls = Mock()
+        calls.attach_mock(install, "reader")
+        calls.attach_mock(windowed, "resident")
         device = Mock(return_value={"max_recommended_working_set_size": working_set})
         build = Mock(wraps=ple_storage.build_quantized_ple_manifest)
         monkeypatch.setattr(model_lifecycle, "install_parallel_ple_readers", install)
+        monkeypatch.setattr(model_lifecycle, "install_windowed_ple_lookup", windowed)
+        monkeypatch.setattr(model_lifecycle, "logger", lifecycle_log)
         monkeypatch.setattr(ple_offload_module, "logger", log)
         monkeypatch.setattr(ple_storage, "build_quantized_ple_manifest", build)
         monkeypatch.setattr(mx, "device_info", device)
@@ -351,6 +366,26 @@ class TestPLEOffload:
             []
             if fail_load or io == "mmap"
             else [call(model, io_threads=7, prefetch=prefetch)]
+        )
+        assert calls.mock_calls == (
+            []
+            if fail_load
+            else (
+                []
+                if io == "mmap"
+                else [call.reader(model, io_threads=7, prefetch=prefetch)]
+            )
+            + ([call.resident(model)] if windowed_lookup else [])
+        )
+        resident_logs = [
+            entry
+            for entry in lifecycle_log.info.call_args_list
+            if entry.args[0].startswith("PLE resident:")
+        ]
+        assert resident_logs == (
+            [call("PLE resident: windowed lookup for %d table(s)", 2)]
+            if not fail_load and windowed_lookup and windowed.return_value
+            else []
         )
         assert build.call_count == offloaded
         assert device.call_count == (mode == "auto" and dtype is None)

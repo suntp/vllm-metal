@@ -61,6 +61,7 @@ class PleOffloadOptions:
     io: Literal["parallel", "mmap"] = "parallel"
     io_threads: int = 32
     prefetch: bool = True
+    windowed_lookup: bool = True
 
 
 @dataclass
@@ -134,25 +135,37 @@ class MetalConfig:
             return
         options = additional_config["ple_offload"]
         example = '--additional-config \'{"ple_offload": {"mode": "auto"}}\''
-        allowed = {"mode", "cache_rows", "io", "io_threads", "prefetch"}
+        allowed = {
+            "mode",
+            "cache_rows",
+            "io",
+            "io_threads",
+            "prefetch",
+            "windowed_lookup",
+        }
         if not isinstance(options, dict) or options.keys() - allowed:
             raise ValueError(
                 f"ple_offload must be a dict with only {sorted(allowed)}, e.g. {example}"
             )
-        # Reader tuning alone must not force an otherwise resident table to SSD.
+        # Lookup/reader tuning alone must not force a resident table to SSD.
         default_mode = (
             "auto"
-            if options and not (options.keys() - {"io", "io_threads", "prefetch"})
+            if options
+            and not (
+                options.keys() - {"io", "io_threads", "prefetch", "windowed_lookup"}
+            )
             else "on"
         )
         parsed = PleOffloadOptions(
             cache_rows_explicit="cache_rows" in options,
             **{"mode": default_mode, **options},
         )
-        if not isinstance(parsed.prefetch, bool):
-            raise ValueError(
-                f"ple_offload.prefetch must be a boolean, got {parsed.prefetch!r}, e.g. {example}"
-            )
+        for name in ("prefetch", "windowed_lookup"):
+            value = getattr(parsed, name)
+            if not isinstance(value, bool):
+                raise ValueError(
+                    f"ple_offload.{name} must be a boolean, got {value!r}, e.g. {example}"
+                )
         for name, choices in (
             ("mode", ("auto", "on", "off")),
             ("io", ("parallel", "mmap")),
