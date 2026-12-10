@@ -5132,12 +5132,25 @@ class TestIntermediateBodyOnlyForward:
             captured["body_input_ids"] = input_ids.tolist()
             return hidden
 
-        runner = make_stub_runner(model=SimpleNamespace(model=body))
+        runner = make_stub_runner(
+            model=SimpleNamespace(model=body),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=2),
+        )
         runner.num_layers = 0
         runner._paged_block_size = 4
 
         def unexpected_target_forward(*args, **kwargs):
             raise AssertionError("intermediate-only step must not run lm_head")
+
+        runtime = Mock(spec=HybridPagedAttentionRuntime)
+        runtime.slotless_kv_groups = frozenset()
+        runtime.ngram_context_len = 2
+        wrapper = Mock()
+        runtime.ple_prefetchers = [wrapper]
+        runner._paged_attention_runtime = runtime
+        runner._request_states["r0"] = mr.RequestState(
+            token_ids=[5, 6, 7, 8, 9], prompt_len=5, sampling_params=SamplingParams()
+        )
 
         def record_submit(*outputs):
             captured["submitted"] = outputs
@@ -5165,6 +5178,114 @@ class TestIntermediateBodyOnlyForward:
         assert state.target_hidden_states is None
         assert state.intermediate_only is True
         assert state.cu_seqlens == [0, 2]
+        wrapper.prefetch.assert_called_once_with([([7, 8], [5, 6])])
+
+    @pytest.mark.parametrize("prefetch_fails", [False, True])
+    def test_gather_ahead_precedes_submit_even_if_prefetch_fails(
+        self, monkeypatch, prefetch_fails
+    ):
+        runner = make_stub_runner(model=SimpleNamespace(model=_body_stub))
+        runner.num_layers = 0
+        runner._paged_block_size = 4
+        calls = Mock()
+        calls.attach_mock(Mock(wraps=clear_context), "clear_context")
+        if prefetch_fails:
+            calls.prefetch.side_effect = OSError("prefetch failed")
+        monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
+        monkeypatch.setattr(mr, "clear_context", calls.clear_context)
+        monkeypatch.setattr(runner, "_prefetch_ple_chunks", calls.prefetch)
+        monkeypatch.setattr(runner, "_submit_paged_forward_outputs", calls.submit)
+
+        runner._start_paged_forward(
+            mr._ExecutionBatch(),
+            prefill_reqs=[self._intermediate_prefill_request()],
+            decode_reqs=[],
+            scheduler_output=self._make_scheduler_output(),
+        )
+
+        assert [call[0] for call in calls.mock_calls] == [
+            "clear_context",
+            "prefetch",
+            "submit",
+        ]
+        assert runner._execute_model_state is not None
+
+    @pytest.mark.parametrize(
+        "budget, requests, predicted_lengths",
+        [
+            (4, [(0, 4, 9)], [4]),
+            (4, [(0, 2, 9)], [4]),
+            (4, [(0, 2, 3), (0, 2, 9)], [1, 3]),
+            (4, [(0, 2, 9), (0, 2, 9)], [4, 0]),
+            (2048, [(6078, 66, 6144), (0, 1982, 6144)], [0, 2048]),
+            (2048, [(1982, 2047, 6144)], [2048]),
+        ],
+    )
+    def test_gather_ahead_shares_next_step_budget_in_request_order(
+        self, budget, requests, predicted_lengths
+    ):
+        wrapper = Mock()
+        runtime = Mock(spec=HybridPagedAttentionRuntime)
+        runtime.ple_prefetchers = [wrapper]
+        runtime.ngram_context_len = 2
+        runner = make_stub_runner(
+            _paged_attention_runtime=runtime,
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=budget),
+        )
+        prefill_reqs, expected = [], []
+        for i, ((start, scheduled, prompt_len), predicted) in enumerate(
+            zip(requests, predicted_lengths, strict=True)
+        ):
+            req_id = f"r{i}"
+            tokens = list(range(i * 10000, i * 10000 + prompt_len))
+            runner._request_states[req_id] = mr.RequestState(
+                token_ids=tokens,
+                prompt_len=prompt_len,
+                sampling_params=SamplingParams(),
+            )
+            end = start + scheduled
+            prefill_reqs.append(
+                self._intermediate_prefill_request(req_id, start)._replace(
+                    token_ids=tokens[start:end]
+                )
+            )
+            if predicted:
+                expected.append((tokens[end : end + predicted], tokens[end - 2 : end]))
+
+        runner._prefetch_ple_chunks(prefill_reqs)
+
+        wrapper.prefetch.assert_called_once_with(expected)
+        chunks = wrapper.prefetch.call_args.args[0]
+        assert sum(len(tokens) for tokens, _ in chunks) <= budget
+
+    @pytest.mark.parametrize(
+        "skip", ["decode", "last", "pooling", "mm", "pp", "tp", "no_ple", "nonhybrid"]
+    )
+    def test_gather_ahead_skips_ineligible_steps(self, skip):
+        wrapper = Mock()
+        runtime = Mock(spec=HybridPagedAttentionRuntime)
+        runtime.ple_prefetchers = [] if skip == "no_ple" else [wrapper]
+        runtime.ngram_context_len = 2
+        runner = make_stub_runner(
+            _paged_attention_runtime=runtime,
+            _is_pooling=skip == "pooling",
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=2),
+        )
+        runner._request_states["r0"] = mr.RequestState(
+            token_ids=[5, 6, 7],
+            prompt_len=2 if skip == "last" else 3,
+            sampling_params=SamplingParams(),
+        )
+        if skip in {"pp", "tp"}:
+            setattr(runner, skip, SimpleNamespace(size=2))
+        if skip == "mm":
+            runner.encoder_cache = SimpleNamespace(mm_features={"r0": [object()]})
+        if skip == "nonhybrid":
+            runner._paged_attention_runtime = SimpleNamespace(ple_prefetchers=[wrapper])
+        runner._prefetch_ple_chunks(
+            [] if skip == "decode" else [self._intermediate_prefill_request()]
+        )
+        wrapper.prefetch.assert_not_called()
 
     @pytest.mark.parametrize("case", ["final_prefill", "with_decode", "drafter"])
     def test_non_intermediate_only_steps_run_full_forward(

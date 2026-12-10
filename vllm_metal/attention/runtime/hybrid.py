@@ -26,6 +26,7 @@ from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
+from vllm_metal.attention.impls.ple import PLEPagedWrapper
 from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
 from vllm_metal.attention.impls.qwen4_prefill import install_qwen4_prefill
 from vllm_metal.attention.impls.sdpa import is_sdpa
@@ -69,6 +70,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._state_manager: AlignStateManager | None = None
         self._scheduler_group_indices: tuple[int, ...] = ()
         self._group_block_sizes: tuple[int, ...] = ()
+        self.ple_prefetchers: list[PLEPagedWrapper] = []
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         """Use the upstream allocation for both KV and recurrent state."""
@@ -168,6 +170,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     def patch_state_layers(self, model: nn.Module) -> int:
         """Bind state modules independently of their attention siblings."""
         patched = 0
+        self.ple_prefetchers.clear()
         for index, (component, cache) in enumerate(
             zip(self._hybrid_plan.state_components, self._state_caches, strict=True)
         ):
@@ -180,8 +183,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             patched += self._patch_state_component(model, component, cache, attr_names)
         return patched
 
-    @staticmethod
     def _patch_state_component(
+        self,
         model: nn.Module,
         component: StateComponentPlan,
         state_cache: PagedStateCache,
@@ -193,14 +196,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             cache_idx = component.layer_indices.index(layer_idx)
             if isinstance(module, family.wrapper_cls):
                 module.rebind_state_cache(state_cache, cache_idx=cache_idx)
-                return module
-            if family.is_state_module(module):
-                return family.wrapper_cls(module, layer_idx, cache_idx, state_cache)
-            raise RuntimeError(
-                f"Hybrid patch_model: layer {layer_idx}.{family.layer_name} "
-                f"is planned as state but {type(module).__name__} is not a "
-                f"{family.label!r} state module."
-            )
+            elif family.is_state_module(module):
+                module = family.wrapper_cls(module, layer_idx, cache_idx, state_cache)
+            else:
+                raise RuntimeError(
+                    f"Hybrid patch_model: layer {layer_idx}.{family.layer_name} "
+                    f"is planned as state but {type(module).__name__} is not a "
+                    f"{family.label!r} state module."
+                )
+            if isinstance(module, PLEPagedWrapper) and module.prefetch_enabled:
+                self.ple_prefetchers.append(module)
+            return module
 
         patched = walk_and_wrap(
             model,
