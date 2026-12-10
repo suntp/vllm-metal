@@ -1,0 +1,47 @@
+# PLE SSD Offloading
+
+Qwen4 (`qwen4_exp` in mlx-vlm) can read PLE rows from SSD, keeping other weights resident.
+
+Configure with `--additional-config '{"ple_offload": {...}}'`.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `mode` | `auto` when absent | `auto` uses the threshold below; `on` always offloads quantized PLE; `off` keeps it resident. Empty options or `cache_rows` without a mode imply `on`; reader-only options retain `auto`. |
+| `cache_rows` | `0` | Non-negative integer; decoded-row LRU capacity per layer. Zero disables it; an explicit value overrides an external view's cache. |
+| `io` | `parallel` | Parallel reader below, or `mmap` for mlx-vlm's original reader. |
+| `io_threads` | `32` | I/O pool limit per table, an integer from 1 through 256. |
+
+Auto reads safetensors headers and offloads when resident bytes exceed
+`0.9 * mx.device_info()["max_recommended_working_set_size"]`. This includes PLE
+weights, scales and biases, excluding dropped `mtp.*` tensors. Non-PLE models are unchanged.
+Temporary `safetensors_ranges` manifests reference checkpoint bytes without copying;
+the config override and manifest are removed after construction or failure.
+
+## Float tables and external views
+
+All modes preserve mlx-vlm's native mmap for float PLE (BF16/F16/F32 without
+companion scales); `off` logs a warning. Existing `text_config.ple_storage` views
+retain their `safetensors_ranges` or `interleaved_q4` manifest in every mode,
+including `off`. Their `cache_rows` stays unchanged unless explicitly overridden.
+
+## Parallel reader
+
+Following [oMLX's Qwen4 PLE reader](https://github.com/jundot/omlx/blob/main/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py),
+each file uses a read-only mmap with `MADV_RANDOM` and a seen-page bitmap.
+Small gathers advise only unseen pages with `MADV_WILLNEED`; large gathers
+coalesce cold rows into `os.pread` runs in a lazy thread pool. Warm pages use mmap.
+Dequantization, row caching and statistics match mlx-vlm, including external interleaved
+views. Close or fork restores the base reader; logs report the decision, layout, cache and reader.
+
+For example, force offload with a decoded-row cache and 16 I/O threads:
+
+```bash
+vllm serve <checkpoint> --trust-remote-code \
+  --additional-config '{"ple_offload": {"mode": "on", "cache_rows": 65536, "io_threads": 16}}'
+```
+
+Explicit offload supports only mlx-vlm; `auto` and `off` leave other loaders unchanged.
+The heuristic excludes KV cache and runtime memory. First-touch reads may be slower;
+the OS can evict seen pages, and row caching uses additional memory.
+As in resident loading, mlx-vlm drops pre-sharded `ngram_embedding.weight_scale`,
+which is `1.0` in oQ4e.

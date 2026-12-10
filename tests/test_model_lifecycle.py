@@ -4,35 +4,41 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_vlm.utils as mlx_vlm_utils
 import pytest
 import torch
 from mlx_lm.models.nemotron_h import Model as NemotronHModel
 from mlx_lm.models.nemotron_h import ModelArgs as NemotronHModelArgs
+from mlx_vlm.models.qwen4_exp import ple_storage
 from vllm.model_executor.models import ModelRegistry
 
 import vllm_metal.envs as envs
 from tests.stub_runner import NEMOTRON_H_TINY_ARGS, make_stub_runner
+from tests.test_ple_reader import build_ple_checkpoint
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
-from vllm_metal.config import reset_config
+from vllm_metal.config import MetalConfig, PleOffloadOptions, get_config, reset_config
 from vllm_metal.distributed.pipeline import PipelineGroup
 from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
 from vllm_metal.multimodal.gemma4 import Gemma4MultimodalAdapter, Gemma4VisionSidecar
 from vllm_metal.multimodal.qwen3_vl import Qwen3VLMultimodalAdapter
 from vllm_metal.v1 import model_adapter as model_adapter_module
 from vllm_metal.v1 import model_lifecycle
+from vllm_metal.v1 import ple_offload as ple_offload_module
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPAssistantLoader
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.model_lifecycle import GenerationLoadRequest, ModelLifecycle
+from vllm_metal.v1.ple_offload import inspect_ple_checkpoint, ple_offload_config
 
 _TEXT_MODEL_ARGS = {
     "vocab_size": 32000,
@@ -229,6 +235,193 @@ def _make_lifecycle(
     return lifecycle, runner
 
 
+class TestPLEOffload:
+    @pytest.fixture
+    def checkpoint(self, tmp_path, request):
+        dtype, naming = getattr(request, "param", (None, "shards."))
+        config = build_ple_checkpoint(tmp_path, dtype, naming)
+        config_path = tmp_path / "config.json"
+        original = mlx_vlm_utils.load_config
+        yield tmp_path, config, dtype
+        assert mlx_vlm_utils.load_config is original
+        assert json.loads(config_path.read_text()) == config
+
+    @pytest.mark.parametrize(
+        "checkpoint",
+        [
+            (dtype, naming)
+            for dtype in (None, "bfloat16", "float16", "float32", "none")
+            for naming in (("shards.",) if dtype is None else ("shards.", "shard_", ""))
+        ],
+        indirect=True,
+    )
+    @pytest.mark.parametrize(
+        "policy", [("auto", 90), ("auto", 1000), ("on", 1000), ("off", 90)]
+    )
+    @pytest.mark.parametrize("indexed", [False, True])
+    @pytest.mark.parametrize("reader", [("parallel", 0), ("mmap", 7)])
+    @pytest.mark.parametrize("fail_load", [False, True])
+    def test_load_cleanup(
+        self, monkeypatch, checkpoint, policy, indexed, reader, fail_load
+    ):
+        mode, working_set = policy
+        io, cache_rows = reader
+        path, config, dtype = checkpoint
+        index = path / "model.safetensors.index.json"
+        contents = index.read_bytes()
+        if not indexed:
+            index.unlink()
+        facts = inspect_ple_checkpoint(path)
+        index.write_bytes(contents)
+        assert facts.kind == (
+            "quantized" if dtype is None else "none" if dtype == "none" else "float"
+        )
+        if dtype is None:
+            assert (facts.ple_bytes, facts.resident_bytes) == (120, 126)
+        offloaded = dtype is None and (
+            mode == "on" or mode == "auto" and working_set == 90
+        )
+        options = {"mode": mode, "io": io, "io_threads": 7, "cache_rows": cache_rows}
+        get_config().apply_ple_offload({"ple_offload": options})
+        lifecycle, _ = _make_lifecycle(
+            model_config=_runner_model_config(
+                hf_config=SimpleNamespace(model_type="qwen4_moe")
+            )
+        )
+        install, log = Mock(return_value=2 if offloaded else 0), Mock()
+        device = Mock(return_value={"max_recommended_working_set_size": working_set})
+        build = Mock(wraps=ple_storage.build_quantized_ple_manifest)
+        monkeypatch.setattr(model_lifecycle, "install_parallel_ple_readers", install)
+        monkeypatch.setattr(ple_offload_module, "logger", log)
+        monkeypatch.setattr(ple_storage, "build_quantized_ple_manifest", build)
+        monkeypatch.setattr(mx, "device_info", device)
+        other = path / "other"
+        other.mkdir()
+        (other / "config.json").write_text(json.dumps(config))
+        manifest, table, model = None, None, Mock()
+        expected_rows = None
+        original = mlx_vlm_utils.load_config
+
+        def load_model(model_path, *, lazy):
+            nonlocal manifest, table, expected_rows
+            assert model_path == path
+            loaded = mlx_vlm_utils.load_config(path)
+            assert mlx_vlm_utils.load_config(other) == config
+            expected = copy.deepcopy(config)
+            if offloaded:
+                storage = loaded["text_config"]["ple_storage"]
+                manifest = Path(storage["manifest"])
+                assert manifest.is_absolute() and manifest.is_file()
+                assert storage["cache_rows"] == cache_rows
+                expected["text_config"]["ple_storage"] = storage
+                for key in ("quantization", "quantization_config"):
+                    for name in list(expected[key]):
+                        if ple_storage.PLE_MARKER in name:
+                            del expected[key][name]
+                table = ple_storage.QuantizedMMapNGramEmbedding(manifest)
+                expected_rows = table(mx.array([0, 3])).tolist()
+                model.language_model.layers = [
+                    Mock(ple=Mock(ple_embedding=Mock(ngram_embedding=table)))
+                ] * 2
+            else:
+                assert mlx_vlm_utils.load_config is original
+            assert loaded == expected
+            if fail_load:
+                raise RuntimeError("failed load")
+            return model
+
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", load_model)
+        with (
+            pytest.raises(RuntimeError, match="failed load")
+            if fail_load
+            else contextlib.nullcontext()
+        ):
+            assert lifecycle._load_generation_model(str(path), is_vlm=False) is model
+            assert lifecycle.checkpoint_dir == path
+        assert install.call_args_list == (
+            [] if fail_load or io == "mmap" else [call(model, io_threads=7)]
+        )
+        assert build.call_count == offloaded
+        assert device.call_count == (mode == "auto" and dtype is None)
+        if offloaded:
+            assert not manifest.parent.exists()
+            assert table.cache_rows == cache_rows
+            assert table(mx.array([0, 3])).tolist() == expected_rows
+        if facts.kind == "float":
+            message = log.warning if mode == "off" else log.info
+            assert "offloads float PLE natively" in message.call_args.args[0]
+        elif dtype == "none":
+            assert not log.method_calls
+
+    @pytest.mark.parametrize(
+        "builder", ["build_quantized_ple_manifest", "materialize_interleaved_ple_store"]
+    )
+    @pytest.mark.parametrize("mode", ["auto", "on", "off"])
+    @pytest.mark.parametrize("cache_rows", [None, 0, 7])
+    def test_external_view_and_cache_override(
+        self, monkeypatch, checkpoint, builder, mode, cache_rows
+    ):
+        path, config, _ = checkpoint
+        manifest = path / "external.json"
+        getattr(ple_storage, builder)(path, manifest, cache_rows=13)
+        storage = {"manifest": manifest.name, "cache_rows": 13}
+        config["text_config"]["ple_storage"] = storage
+        (path / "config.json").write_text(json.dumps(config))
+        original, contents = mlx_vlm_utils.load_config, manifest.read_bytes()
+        build = Mock(side_effect=AssertionError("External view rebuilt"))
+        monkeypatch.setattr(ple_storage, "build_quantized_ple_manifest", build)
+        monkeypatch.setattr(ple_storage, "materialize_interleaved_ple_store", build)
+        options = PleOffloadOptions(mode, cache_rows or 0, cache_rows is not None)
+        expected = original(path)
+        expected["text_config"]["ple_storage"]["cache_rows"] = (
+            13 if cache_rows is None else cache_rows
+        )
+        with (
+            pytest.raises(RuntimeError, match="failed load"),
+            ple_offload_config(path, options) as actual,
+        ):
+            assert actual == manifest and mlx_vlm_utils.load_config(path) == expected
+            if cache_rows is None:
+                assert mlx_vlm_utils.load_config is original
+            raise RuntimeError("failed load")
+        assert manifest.read_bytes() == contents
+
+    @pytest.mark.parametrize("backend", ["mlx-lm", "gguf", "awq", "tp"])
+    @pytest.mark.parametrize("mode", ["auto", "off", "on"])
+    def test_other_loaders_reject_only_explicit_offload(
+        self, monkeypatch, backend, mode
+    ):
+        model_config = _runner_model_config(
+            quantization="awq" if backend == "awq" else None
+        )
+        if backend == "gguf":
+            model_config.hf_config = SimpleNamespace(model_type="qwen4_moe")
+        lifecycle, runner = _make_lifecycle(model_config=model_config)
+        if backend == "tp":
+            runner.tp = TensorParallelGroup(None, 0, 2, (0, 1))
+        get_config().apply_ple_offload({"ple_offload": {"mode": mode}})
+        gguf = SimpleNamespace(weights_path="stub.gguf") if backend == "gguf" else None
+        awq = object() if backend == "awq" else None
+        for owner, method, value in (
+            (model_lifecycle.GGUFLoadSource, "from_model_config", gguf),
+            (model_lifecycle.AWQQuantLoader, "for_model", awq),
+        ):
+            monkeypatch.setattr(owner, method, Mock(return_value=value))
+        loader = Mock(return_value=object())
+        for kind in ("mlx_lm", "gguf", "awq"):
+            monkeypatch.setattr(lifecycle, f"_load_{kind}_text_model", loader)
+        if mode == "on":
+            with pytest.raises(
+                NotImplementedError, match="PLE offloading.*mlx-vlm checkpoints only"
+            ):
+                lifecycle._load_generation_model("stub", is_vlm=False)
+            loader.assert_not_called()
+        else:
+            actual = lifecycle._load_generation_model("stub", is_vlm=False)
+            assert actual is loader.return_value
+            loader.assert_called_once()
+
+
 class TestModelLifecycle:
     def test_cache_dimensions_come_from_nested_language_config(self):
         lifecycle, _ = _make_lifecycle()
@@ -281,7 +474,7 @@ class TestModelLifecycle:
             monkeypatch.setattr(
                 model_lifecycle,
                 "get_config",
-                lambda: SimpleNamespace(moe_expert_cache_bytes=4096),
+                lambda: MetalConfig(mlx_device="gpu", moe_expert_cache_bytes=4096),
             )
             install_experts = Mock(return_value=object())
             monkeypatch.setattr(model_lifecycle.ExpertStore, "install", install_experts)
@@ -596,8 +789,9 @@ class TestModelLifecycle:
         monkeypatch.setattr(
             model_lifecycle,
             "get_config",
-            lambda: SimpleNamespace(
-                moe_expert_cache_bytes=1 if backend == "offload" else 0
+            lambda: MetalConfig(
+                mlx_device="gpu",
+                moe_expert_cache_bytes=1 if backend == "offload" else 0,
             ),
         )
         with pytest.raises(NotImplementedError, match="Metal TP requires lazy"):

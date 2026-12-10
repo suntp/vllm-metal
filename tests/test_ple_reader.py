@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: Apache-2.0
+"""PLE row I/O and parity with mlx-vlm's cache and dequantization contract."""
+
+import gc
+import json
+import mmap
+import os
+import weakref
+from dataclasses import replace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+from numpy.testing import assert_array_equal
+
+from vllm_metal.v1 import ple_reader
+from vllm_metal.v1.ple_reader import plan_row_runs, read_row_runs
+
+
+@pytest.fixture
+def mapped_rows(tmp_path):
+    state = ple_reader._ReaderState(io_threads=2)
+
+    def create(values, offset=7):
+        path = tmp_path / "rows"
+        path.write_bytes(b"\0" * offset + values.tobytes())
+        source = np.memmap(
+            path, mode="r", dtype=values.dtype, offset=offset, shape=values.shape
+        )
+        return state.wrap(source, 0, len(values))
+
+    yield state, create
+    state.close()
+
+
+@pytest.mark.parametrize("read_mode", ["full", "short", "truncated"])
+@pytest.mark.parametrize(
+    "rows, gap, cap, expected",
+    [
+        ([9, 3, 0, 3, 6], 8, 256, [(0, 4, 7, 40)]),
+        ([9, 3, 0, 3, 6], 7, 256, [(i, i + 1, 7 + i * 12, 4) for i in range(4)]),
+        (
+            [10, 1, 2, 0, 10, 12, 11],
+            0,
+            2,
+            [(0, 2, 7, 8), (2, 3, 15, 4), (3, 5, 47, 8), (5, 6, 55, 4)],
+        ),
+        ([], 0, 2, []),
+    ],
+)
+def test_plan_scatter_short_reads_and_eof(
+    tmp_path, monkeypatch, rows, gap, cap, expected, read_mode
+):
+    unique, inverse, runs = plan_row_runs(rows, 7, 4, max_gap=gap, max_rows=cap)
+    assert runs == expected
+    assert_array_equal(unique[inverse], rows)
+    values = np.arange(64, dtype=np.uint8).reshape(16, 4)
+    path = tmp_path / "rows"
+    path.write_bytes(
+        b"padding" + values.tobytes()[: 17 if read_mode == "truncated" else 64]
+    )
+    pread = os.pread
+    if read_mode == "short":
+        monkeypatch.setattr(
+            ple_reader.os,
+            "pread",
+            lambda fd, size, offset: pread(fd, min(size, 3), offset),
+        )
+    with path.open("rb") as stream:
+        if read_mode == "truncated" and rows:
+            with pytest.raises(EOFError, match="Truncated PLE"):
+                read_row_runs(stream.fileno(), unique, 4, runs)
+        else:
+            assert_array_equal(
+                read_row_runs(stream.fileno(), unique, 4, runs)[inverse],
+                values[rows],
+            )
+
+
+@pytest.mark.parametrize("threshold", [0, 10000])
+@pytest.mark.parametrize("count, width", [(3, mmap.PAGESIZE + 3), (640, 7)])
+def test_unseen_pages_and_warm_gathers(
+    mapped_rows, monkeypatch, threshold, count, width
+):
+    state, create = mapped_rows
+    advice = []
+
+    class RecordingMMap(mmap.mmap):
+        def madvise(self, option, *args):
+            advice.append((option, *args))
+            return super().madvise(option, *args)
+
+    monkeypatch.setattr(ple_reader.mmap, "mmap", RecordingMMap)
+    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
+    read = Mock(wraps=os.pread)
+    monkeypatch.setattr(ple_reader.os, "pread", read)
+    values = np.arange(count * width, dtype=np.uint16).reshape(count, width)
+    region = create(values, mmap.PAGESIZE - 7)
+    state.wrap(region.source, 0, count)
+    rows = np.concatenate((np.arange(count)[::-1], [2, 0, 2]))
+    assert advice == [(mmap.MADV_RANDOM,)]
+    for cold_pages in (list(range(len(region.file.seen))), [], [1]):
+        advice.clear()
+        read.reset_mock()
+        for page in cold_pages:
+            region.file.seen[page] = 0
+        before = bytes(region.file.seen)
+        state.prepare(rows)
+        expected = []
+        if threshold:
+            for page in cold_pages:
+                offset = page * mmap.PAGESIZE
+                length = min(mmap.PAGESIZE, len(region.file.mapping) - offset)
+                expected.append((mmap.MADV_WILLNEED, offset, length))
+        assert advice == expected and bytes(region.file.seen) == before
+        assert_array_equal(region[rows], values[rows])
+        assert all(region.file.seen)
+        assert bool(read.call_count) == (bool(cold_pages) and threshold == 0)
+
+
+def test_prepare_touches_only_relevant_regions(mapped_rows, monkeypatch):
+    state, create = mapped_rows
+    source = create(np.zeros((3, 16), dtype=np.uint8)).source
+    regions = [
+        (i, state.wrap(source, i * 3, (i + 1) * 3))
+        for i in reversed(range(8))
+        for _ in range(3)
+    ]
+    for _, region in regions:
+        monkeypatch.setattr(region, "pages", Mock(wraps=region.pages))
+    state.prepare(np.array([23, 9, 1, 9]))
+    for shard, region in regions:
+        expected = {0: [1], 3: [0], 7: [2]}.get(shard)
+        assert region.pages.call_count == (expected is not None)
+        if expected is not None:
+            assert_array_equal(np.unique(region.pages.call_args.args[0]), expected)
+
+
+def build_ple_checkpoint(path, dtype=None, naming="shards.", rows=2, width=32):
+    import mlx.core as mx
+
+    rng = np.random.default_rng(5)
+    prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding"
+    quant = {"bits": 4, "group_size": 32, "mode": "affine"}
+    overrides = {"language_model.model.layers.0.mlp": {"bits": 8}}
+    weights = {
+        "embed_tokens.weight": mx.ones((1, 1)),
+        "mtp.embed_tokens.weight": mx.ones((100, 100)),
+        prefix + ".weight_scale": mx.ones((1,), dtype=mx.bfloat16),
+    }
+    for shard in range(0 if dtype == "none" else 3 if naming else 1):
+        name = f"{prefix}.{naming}{shard}" if naming else prefix
+        scales, biases = mx.array(
+            rng.random((2, rows, width // 32), dtype=np.float32)
+        ).astype(mx.bfloat16)
+        tensors = {
+            "weight": mx.array(
+                rng.integers(0, 2**32, (rows, width // 8), dtype=np.uint32)
+            ),
+            "scales": scales,
+            "biases": biases,
+        }
+        if dtype:
+            tensors = {"weight": mx.ones((rows, width), dtype=getattr(mx, dtype))}
+        weights.update({f"{name}.{key}": value for key, value in tensors.items()})
+        overrides[name] = quant
+    weight_map = {name: f"model-{i % 2}.safetensors" for i, name in enumerate(weights)}
+    for file in set(weight_map.values()):
+        mx.save_safetensors(
+            str(path / file),
+            {k: v for k, v in weights.items() if weight_map[k] == file},
+        )
+    (path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    config = {
+        "model_type": "qwen4_exp",
+        "text_config": {"ple_embed_dim": width, "ngram_size": 2, "heads_per_ngram": 1},
+        "quantization": quant | overrides,
+        "quantization_config": quant | overrides,
+    }
+    (path / "config.json").write_text(json.dumps(config))
+    return config
+
+
+@pytest.fixture(
+    params=["build_quantized_ple_manifest", "materialize_interleaved_ple_store"]
+)
+def table_manifest(tmp_path, request):
+    from mlx_vlm.models.qwen4_exp import ple_storage
+
+    build_ple_checkpoint(tmp_path, rows=97, width=256)
+    path = tmp_path / "ple.json"
+    getattr(ple_storage, request.param)(tmp_path, path)
+    return path
+
+
+def assert_same_rows(base, reader, ids):
+    actual_rows, expected_rows = reader._read_rows(ids), base._read_rows(ids)
+    for actual, expected in zip(actual_rows, expected_rows, strict=True):
+        assert actual.dtype == expected.dtype
+        assert_array_equal(actual, expected)
+    expected_stats = replace(base.stats, elapsed_seconds=0)
+    assert replace(reader.stats, elapsed_seconds=0) == expected_stats
+
+
+@pytest.fixture
+def readers(table_manifest):
+    import mlx.nn as nn
+    from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
+
+    states = []
+
+    def create(cache_rows=0):
+        base, original = [
+            QuantizedMMapNGramEmbedding(table_manifest, cache_rows=cache_rows)
+            for _ in range(2)
+        ]
+        assert_same_rows(base, original, [9, 2, 9, 100])
+        table_manifest.unlink()
+        model = nn.Module()
+        model.layers = [nn.Module(), nn.Module()]
+        for layer in model.layers:
+            layer.ple = nn.Module()
+            layer.ple.ngram_embedding = original
+        assert ple_reader.install_parallel_ple_readers(model, io_threads=3) == 2
+        assert ple_reader.install_parallel_ple_readers(model, io_threads=3) == 0
+        states.extend(layer.ple.ngram_embedding._io_state for layer in model.layers)
+        return base, model.layers[0].ple.ngram_embedding
+
+    yield create
+    for state in states:
+        state.close()
+
+
+@pytest.mark.parametrize("threshold", [0, 10000])
+@pytest.mark.parametrize("cache_rows", [0, 5])
+def test_bit_exact_gathers_cache_and_dequantization(
+    readers, monkeypatch, threshold, cache_rows
+):
+    import mlx.core as mx
+
+    base, reader = readers(cache_rows)
+    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
+    large = np.random.default_rng(3).permutation(base.row_count)[:130]
+    small = np.array([200, 3, 98, 3, 0, 200])
+    for ids in (small, large, large, large[::-1], large[:0]):
+        assert_same_rows(base, reader, ids)
+        shaped = mx.array(np.tile(ids, (2, 1)))
+        actual, expected = reader(shaped), base(shaped)
+        assert actual.dtype == expected.dtype and actual.shape == expected.shape
+        assert_array_equal(
+            np.asarray(actual.view(mx.uint16)), np.asarray(expected.view(mx.uint16))
+        )
+        assert_same_rows(base, reader, ids)
+    for ids, error in [
+        ([[1, 2]], ValueError),
+        ([base.row_count], IndexError),
+        ([-base.row_count - 1], IndexError),
+    ]:
+        with pytest.raises(error):
+            reader._read_rows(ids)
+    for ids in ([-1], [base.row_count]):
+        with pytest.raises(IndexError):
+            reader(ids)
+    if base._interleaved is not None:
+        assert_same_rows(base, reader, [-1, 0, -1])
+
+
+@pytest.mark.parametrize("release", ["close", "fork", "finalizer"])
+def test_resource_release_and_base_fallback(readers, monkeypatch, release):
+    base, reader = readers()
+    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", 0)
+    ids = np.arange(base.row_count)
+    assert_same_rows(base, reader, ids)
+    state = reader._io_state
+    files = list(state.files.values())
+    shutdown = Mock(wraps=state.pool.shutdown)
+    monkeypatch.setattr(state.pool, "shutdown", shutdown)
+    monkeypatch.setattr(
+        ple_reader.os, "pread", Mock(side_effect=AssertionError("unexpected pread"))
+    )
+    assert_same_rows(base, reader, ids[::-1])
+    with monkeypatch.context() as patch:
+        if release == "fork":
+            patch.setattr(ple_reader.os, "getpid", lambda: state.pid + 1)
+            assert_same_rows(base, reader, [2, 99, 201])
+        if release == "finalizer":
+            reference = weakref.ref(reader)
+            del reader
+            gc.collect()
+            assert reference() is None
+        else:
+            reader.close()
+            reader.close()
+            assert_same_rows(base, reader, ids)
+        assert shutdown.call_count == (release != "fork")
+        for file in files:
+            assert file.mapping.closed == (release != "fork")
+            if release == "fork":
+                os.fstat(file.fd)
+            else:
+                with pytest.raises(OSError):
+                    os.fstat(file.fd)
