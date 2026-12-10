@@ -11,7 +11,7 @@ Configure PLE storage through `--additional-config '{"ple_offload": {...}}'`.
 
 | Mode | Quantized PLE without a prebuilt external view |
 |------|---------------------------------------------|
-| `auto` (default when `ple_offload` is absent) | Offload when estimated resident weights exceed 90% of the device's recommended working set. Otherwise load resident. |
+| `auto` (default when `ple_offload` is absent or contains only reader options) | Offload when estimated resident weights exceed 90% of the device's recommended working set. Otherwise load resident. |
 | `on` | Offload regardless of model size. An empty object (`"ple_offload": {}`) also selects `on`. |
 | `off` | Load quantized PLE resident. |
 
@@ -42,6 +42,10 @@ to create an external view; it has no automatic offload mode. vllm-metal adds
 the automatic decision and scoped config override without modifying the
 checkpoint. Supported quantization layouts follow the installed mlx-vlm
 version.
+
+For pre-sharded quantized PLE, mlx-vlm drops the checkpoint tensor
+`ngram_embedding.weight_scale`, matching its resident path. This tensor is
+`1.0` in the oQ4e checkpoint.
 
 Prebuilt external views with `text_config.ple_storage` always use their
 existing storage in every mode, including `off`. Their cache size is preserved
@@ -82,6 +86,45 @@ subsequent requests. The explicit row cache consumes additional memory.
 After loading, one info line reports the number of quantized mmap PLE layers,
 layout (`safetensors_ranges` or `interleaved_q4`), cache rows and PLE bytes on
 SSD.
+
+## Parallel SSD reader
+
+Quantized offloaded tables default to vllm-metal's parallel reader. It adopts
+the already constructed mlx-vlm table, including prebuilt external views and
+the `store_dir` interleaved layout, without reopening the manifest. The row
+cache, lookup accounting and dequantization retain mlx-vlm's behavior.
+
+| Option | Default | Behavior |
+|--------|---------|----------|
+| `io` | `"parallel"` | `"parallel"` uses the reader below; `"mmap"` keeps mlx-vlm's original numpy memmap gathers. |
+| `io_threads` | `32` | Positive integer, at most `256`, limiting the lazily created parallel I/O pool per table. |
+
+Both options are allowed with every mode and do not imply `on`. Supplying
+only reader options retains `auto`; they have no effect when no quantized
+table is offloaded. For example, `{"ple_offload": {"io_threads": 16}}` tunes
+automatic offloading, while `{"ple_offload": {"mode": "on", "io": "mmap"}}`
+forces offloading with the original reader. The load log reports the parallel
+reader's thread count and number of tables when installed.
+
+Each backing file has one read-only mmap with `MADV_RANDOM`, numpy views of
+its tensor regions, and a bytearray recording pages touched by this reader.
+For decode-sized gathers (at most 64 unique cache misses), the reader issues
+`MADV_WILLNEED` only for covering pages not yet seen, deduplicated per file,
+before gathering rows with numpy and marking their pages seen. For larger
+prefill-sized gathers, rows whose pages have already been seen use mmap
+directly. Other rows are sorted and coalesced into
+`pread` runs, allowing gaps of up to 64 KiB and at most 256 selected rows per
+run. Contiguous groups of runs execute in a thread pool, then their pages
+are marked seen. Interleaved stores read one record per row and split the
+packed weight, scales and biases as mlx-vlm does.
+
+This follows the SSD I/O design of
+[oMLX's Qwen4 PLE reader](https://github.com/jundot/omlx/blob/main/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py).
+The seen-page bitmap records past reads; it does not guarantee that those
+pages remain in the OS cache. This port intentionally omits scheduler-bound
+gather-ahead/prefetch, host-side hashing, custom Metal shard-gather kernels for
+resident tables, mincore-based eviction re-arming, and MoE expert-offload
+coupled residency. It makes no scheduler or resident-table changes.
 
 ## Examples
 

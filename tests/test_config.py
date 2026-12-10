@@ -98,6 +98,14 @@ class TestMetalConfig:
                 PleOffloadOptions(mode="on", store_dir="~/ple"),
             ),
             ({"store_dir": "./ple"}, PleOffloadOptions(mode="on", store_dir="./ple")),
+            ({"io": "mmap"}, PleOffloadOptions(io="mmap")),
+            ({"io": "parallel"}, PleOffloadOptions()),
+            ({"io_threads": 1}, PleOffloadOptions(io_threads=1)),
+            ({"io_threads": 256}, PleOffloadOptions(io_threads=256)),
+            (
+                {"io": "mmap", "io_threads": 16},
+                PleOffloadOptions(io="mmap", io_threads=16),
+            ),
         ],
     )
     def test_ple_offload_parses_options(self, options, expected):
@@ -131,6 +139,34 @@ class TestMetalConfig:
             ValueError, match="ple_offload.mode must be.*--additional-config"
         ):
             MetalConfig.from_env().apply_ple_offload({"ple_offload": {"mode": mode}})
+
+    @pytest.mark.parametrize("mode", ["auto", "on", "off"])
+    @pytest.mark.parametrize("io", ["parallel", "mmap"])
+    def test_ple_reader_options_preserve_explicit_mode(self, mode, io):
+        config = MetalConfig.from_env()
+        config.apply_ple_offload(
+            {"ple_offload": {"mode": mode, "io": io, "io_threads": 7}}
+        )
+        assert config.ple_offload == PleOffloadOptions(mode=mode, io=io, io_threads=7)
+
+    @pytest.mark.parametrize("io", [None, True, 0, "pread", "PARALLEL", [], {}])
+    def test_ple_offload_rejects_invalid_reader(self, io):
+        with pytest.raises(
+            ValueError, match="ple_offload.io must be.*--additional-config"
+        ):
+            MetalConfig.from_env().apply_ple_offload({"ple_offload": {"io": io}})
+
+    @pytest.mark.parametrize(
+        "io_threads", [0, -1, 257, True, False, 1.5, "32", None, [], {}]
+    )
+    def test_ple_offload_rejects_invalid_io_threads(self, io_threads):
+        with pytest.raises(
+            ValueError,
+            match="ple_offload.io_threads must be a positive integer at most 256.*--additional-config",
+        ):
+            MetalConfig.from_env().apply_ple_offload(
+                {"ple_offload": {"io_threads": io_threads}}
+            )
 
     @pytest.mark.parametrize("store_dir", [None, "", "  ", False, 1, [], {}])
     def test_ple_offload_rejects_invalid_store_dir(self, store_dir):

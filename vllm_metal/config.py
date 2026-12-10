@@ -59,6 +59,8 @@ class PleOffloadOptions:
     store_dir: str | None = None
     # External views retain their cache setting unless explicitly overridden.
     cache_rows_explicit: bool = False
+    io: Literal["parallel", "mmap"] = "parallel"
+    io_threads: int = 32
 
 
 @dataclass
@@ -131,18 +133,27 @@ class MetalConfig:
         ):
             return
         options = additional_config["ple_offload"]
-        example = '--additional-config \'{"ple_offload": {"mode": "auto", "cache_rows": 65536}}\''
+        example = (
+            '--additional-config \'{"ple_offload": {"mode": "auto", '
+            '"cache_rows": 65536, "io": "parallel", "io_threads": 32}}\''
+        )
         if not isinstance(options, dict) or set(options) - {
             "mode",
             "cache_rows",
             "store_dir",
+            "io",
+            "io_threads",
         }:
             raise ValueError(
                 "ple_offload must be a dict with only the optional keys "
-                "mode, cache_rows, store_dir, "
+                "mode, cache_rows, store_dir, io, io_threads, "
                 f"e.g. {example}"
             )
-        mode = options.get("mode", "on")
+        # Reader tuning alone must not force an otherwise resident table to SSD.
+        default_mode = (
+            "auto" if options and not (options.keys() - {"io", "io_threads"}) else "on"
+        )
+        mode = options.get("mode", default_mode)
         if mode not in ("auto", "on", "off"):
             raise ValueError(
                 "ple_offload.mode must be 'auto', 'on', or 'off', "
@@ -157,6 +168,22 @@ class MetalConfig:
             raise ValueError(
                 "ple_offload.cache_rows must be a non-negative integer, "
                 f"got {cache_rows!r}, e.g. {example}"
+            )
+        io = options.get("io", "parallel")
+        if io not in ("parallel", "mmap"):
+            raise ValueError(
+                "ple_offload.io must be 'parallel' or 'mmap', "
+                f"got {io!r}, e.g. {example}"
+            )
+        io_threads = options.get("io_threads", 32)
+        if (
+            isinstance(io_threads, bool)
+            or not isinstance(io_threads, int)
+            or not 1 <= io_threads <= 256
+        ):
+            raise ValueError(
+                "ple_offload.io_threads must be a positive integer at most 256, "
+                f"got {io_threads!r}, e.g. {example}"
             )
         store_dir = options.get("store_dir")
         if "store_dir" in options:
@@ -176,6 +203,8 @@ class MetalConfig:
             cache_rows=cache_rows,
             store_dir=store_dir,
             cache_rows_explicit="cache_rows" in options,
+            io=io,
+            io_threads=io_threads,
         )
 
     @classmethod

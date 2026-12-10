@@ -298,6 +298,44 @@ class TestPLEOffload:
         )
         return tmp_path
 
+    @pytest.mark.parametrize("io", ["parallel", "mmap"])
+    @pytest.mark.parametrize("storage_kind", ["temporary", "external", "interleaved"])
+    def test_parallel_reader_hook_applies_to_all_quantized_storage(
+        self, monkeypatch, checkpoint, io, storage_kind
+    ):
+        from mlx_vlm.models.qwen4_exp.ple_storage import (
+            build_quantized_ple_manifest,
+        )
+
+        options = {"mode": "on", "io": io, "io_threads": 7}
+        if storage_kind == "external":
+            manifest = checkpoint / "external.json"
+            build_quantized_ple_manifest(checkpoint, manifest)
+            config_path = checkpoint / "config.json"
+            config = json.loads(config_path.read_text())
+            config["text_config"]["ple_storage"] = {"manifest": manifest.name}
+            config_path.write_text(json.dumps(config))
+            options["mode"] = "off"
+        elif storage_kind == "interleaved":
+            options["store_dir"] = str(checkpoint / "store")
+        get_config().apply_ple_offload({"ple_offload": options})
+        lifecycle, _ = _make_lifecycle(
+            model_config=_runner_model_config(
+                hf_config=SimpleNamespace(model_type="qwen4_moe")
+            )
+        )
+        model = nn.Module()
+        monkeypatch.setattr(
+            model_lifecycle, "mlx_vlm_load_model", Mock(return_value=model)
+        )
+        install = Mock(return_value=2)
+        monkeypatch.setattr(model_lifecycle, "install_parallel_ple_readers", install)
+        assert lifecycle._load_generation_model(str(checkpoint), is_vlm=False) is model
+        if io == "parallel":
+            install.assert_called_once_with(model, io_threads=7)
+        else:
+            install.assert_not_called()
+
     @pytest.mark.parametrize("cache_rows", [0, 7])
     @pytest.mark.parametrize("fail_load", [False, True])
     def test_loading_uses_temporary_manifest_and_restores_config(
