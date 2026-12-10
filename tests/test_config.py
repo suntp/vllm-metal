@@ -165,6 +165,28 @@ class TestMetalConfig:
             ({"prefetch": False}, ("auto", 0, False, "parallel", 32, False)),
             ({"prefetch": True}, ("auto", 0, False, "parallel", 32, True)),
             ({"io": "mmap", "io_threads": 16}, ("auto", 0, False, "mmap", 16)),
+            ({"windowed_lookup": True}, ("auto", 0, False, "parallel", 32, True, True)),
+            (
+                {"windowed_lookup": False},
+                ("auto", 0, False, "parallel", 32, True, False),
+            ),
+            (
+                {"io": "mmap", "io_threads": 16, "windowed_lookup": False},
+                ("auto", 0, False, "mmap", 16, True, False),
+            ),
+            (
+                {
+                    "io": "mmap",
+                    "io_threads": 16,
+                    "prefetch": False,
+                    "windowed_lookup": False,
+                },
+                ("auto", 0, False, "mmap", 16, False, False),
+            ),
+            (
+                {"cache_rows": 0, "windowed_lookup": False},
+                ("on", 0, True, "parallel", 32, True, False),
+            ),
         ],
     )
     @pytest.mark.parametrize(
@@ -202,6 +224,7 @@ class TestMetalConfig:
                 "io": [None, True, 0, "pread", "PARALLEL", [], {}],
                 "io_threads": [0, -1, 257, True, False, 1.5, "32", None, [], {}],
                 "prefetch": [0, 1, "true", "false", None, [], {}],
+                "windowed_lookup": [0, 1, 0.0, "false", None, [], {}],
             }.items()
             for value in values
         ],

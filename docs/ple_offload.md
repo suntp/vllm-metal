@@ -6,11 +6,12 @@ Configure with `--additional-config '{"ple_offload": {...}}'`.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `mode` | `auto` when absent | `auto` uses the threshold below; `on` always offloads quantized PLE; `off` keeps it resident. Empty options or `cache_rows` without a mode imply `on`; reader-only options retain `auto`. |
+| `mode` | `auto` when absent | `auto` uses the threshold below; `on` always offloads quantized PLE; `off` keeps it resident. Empty options or `cache_rows` without a mode imply `on`; lookup/reader tuning alone retains `auto`. |
 | `cache_rows` | `0` | Non-negative integer; decoded-row LRU capacity per layer. Zero disables it; an explicit value overrides an external view's cache. |
 | `io` | `parallel` | Parallel reader below, or `mmap` for mlx-vlm's original reader. |
 | `io_threads` | `32` | I/O pool limit per table, an integer from 1 through 256. |
 | `prefetch` | `true` | Gather the predicted next prefill chunk on a host worker; only offloaded quantized tables with `io=parallel` participate. |
+| `windowed_lookup` | `true` | Enable GPU windowed lookup for supported resident sharded PLE tables. Boolean; does not force SSD offload. |
 
 Auto reads safetensors headers and offloads when `weights + kv_reserve > budget`:
 
@@ -38,6 +39,24 @@ All modes preserve mlx-vlm's native mmap for float PLE (BF16/F16/F32 without
 companion scales); `off` logs a warning. Existing `text_config.ple_storage` views
 retain their `safetensors_ranges` or `interleaved_q4` manifest in every mode,
 including `off`. Their `cache_rows` stays unchanged unless explicitly overridden.
+
+## Resident windowed lookup
+
+Resident sharded tables use one Metal gather per n-gram head, followed by one
+dequantization for affine weights. Head ranges and aliasing shard views are bound
+once after loading weights; lookups do not evaluate or copy indices to the host.
+The n-gram hash guarantees each column stays within its validated head range.
+The kernels rely on that contract and do not validate arbitrary row IDs.
+
+Uniform affine `QuantizedEmbedding` shards and BF16/F16/F32 `Embedding` shards
+are supported, with at most nine shards per head window. Other layouts (including
+uint8/FP8), single-shard tables, empty or mismatched inputs, and CPU execution keep
+mlx-vlm's original lookup. SSD readers are unchanged. An INFO line reports the
+number of converted resident tables.
+
+Disable the optimization with
+`--additional-config '{"ple_offload": {"windowed_lookup": false}}'`.
+This option alone retains automatic storage selection.
 
 ## Parallel reader
 

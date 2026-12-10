@@ -41,6 +41,7 @@ from vllm_metal.v1.mlx_lm_paths import (
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import ModelAdapter
 from vllm_metal.v1.ple_reader import install_parallel_ple_readers
+from vllm_metal.v1.ple_resident import install_windowed_ple_lookup
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -522,6 +523,12 @@ class ModelLifecycle:
                             logger.info(
                                 "PLE gather-ahead active: staging next prefill chunk rows"
                             )
+                if ple_options.windowed_lookup:
+                    count = install_windowed_ple_lookup(model)
+                    if count:
+                        logger.info(
+                            "PLE resident: windowed lookup for %d table(s)", count
+                        )
             self.checkpoint_dir = model_path
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)
