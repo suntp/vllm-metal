@@ -260,13 +260,15 @@ class TestPLEOffload:
         "policy", [("auto", 90), ("auto", 2 << 30), ("on", 2 << 30), ("off", 90)]
     )
     @pytest.mark.parametrize("indexed", [False, True])
-    @pytest.mark.parametrize("reader", [("parallel", 0), ("mmap", 7)])
+    @pytest.mark.parametrize(
+        "reader", [("parallel", 0, True), ("parallel", 0, False), ("mmap", 7, True)]
+    )
     @pytest.mark.parametrize("fail_load", [False, True])
     def test_load_cleanup(
         self, monkeypatch, checkpoint, policy, indexed, reader, fail_load
     ):
         mode, working_set = policy
-        io, cache_rows = reader
+        io, cache_rows, prefetch = reader
         path, config, dtype = checkpoint
         index = path / "model.safetensors.index.json"
         contents = index.read_bytes()
@@ -282,7 +284,13 @@ class TestPLEOffload:
         offloaded = dtype is None and (
             mode == "on" or mode == "auto" and working_set == 90
         )
-        options = {"mode": mode, "io": io, "io_threads": 7, "cache_rows": cache_rows}
+        options = {
+            "mode": mode,
+            "io": io,
+            "io_threads": 7,
+            "cache_rows": cache_rows,
+            "prefetch": prefetch,
+        }
         get_config().apply_ple_offload({"ple_offload": options})
         lifecycle, _ = _make_lifecycle(
             model_config=_runner_model_config(
@@ -340,7 +348,9 @@ class TestPLEOffload:
             assert lifecycle._load_generation_model(str(path), is_vlm=False) is model
             assert lifecycle.checkpoint_dir == path
         assert install.call_args_list == (
-            [] if fail_load or io == "mmap" else [call(model, io_threads=7)]
+            []
+            if fail_load or io == "mmap"
+            else [call(model, io_threads=7, prefetch=prefetch)]
         )
         assert build.call_count == offloaded
         assert device.call_count == (mode == "auto" and dtype is None)

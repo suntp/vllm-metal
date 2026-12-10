@@ -10,6 +10,7 @@ Configure with `--additional-config '{"ple_offload": {...}}'`.
 | `cache_rows` | `0` | Non-negative integer; decoded-row LRU capacity per layer. Zero disables it; an explicit value overrides an external view's cache. |
 | `io` | `parallel` | Parallel reader below, or `mmap` for mlx-vlm's original reader. |
 | `io_threads` | `32` | I/O pool limit per table, an integer from 1 through 256. |
+| `prefetch` | `true` | Gather the predicted next prefill chunk on a host worker; only offloaded quantized tables with `io=parallel` participate. |
 
 Auto reads safetensors headers and offloads when `weights + kv_reserve > budget`:
 
@@ -47,8 +48,9 @@ coalesce cold rows into `os.pread` runs in a lazy thread pool. Warm pages use mm
 Fully seen gathers use `mincore` on up to eight evenly spaced pages including endpoints,
 once per mapping per minute. Eviction clears the bitmap and restores prefetch immediately,
 logging a re-arm counter at INFO. Unavailable or failing `mincore` disables probing silently.
-Dequantization, row caching and statistics match mlx-vlm, including external interleaved
-views. Close or fork restores the base reader; logs report the decision, layout, cache and reader.
+Synchronous reads retain mlx-vlm's dequantization, row caching and statistics, including
+external interleaved views. Close or fork restores the base reader; logs report the
+decision, layout, cache and reader.
 
 PLE batches all scheduled requests into one table lookup per layer and step. Quantized
 mmap tables (including the parallel reader) use NumPy int64 n-gram hashing, with hash
@@ -56,6 +58,18 @@ constants cached per wrapper; resident tables keep hashing on MLX without an add
 host sync. Each request supplies its own EOS-padded token history and convolution
 state prefix, preventing cross-request leakage through either operation. Projections
 and convolution run once over the packed batch. Host tokens are read once per layer.
+
+### Gather-ahead
+
+After submitting each forward, gather-ahead predicts each continuing prompt's next
+chunk using its current token budget and history. A lazy `ple-prefetch` worker stages
+at most two batches of unique packed rows while the GPU runs the current chunk.
+Lookups reuse overlapping rows even if scheduling changes, wait for overlapping
+pending reads, and read only missing rows synchronously. Failed jobs fall back to
+synchronous reads; close drains the worker. Read statistics include speculative reads
+once, and consumed staged rows count as hits. Startup logs `PLE gather-ahead active`.
+Decode-only steps, final chunks, multimodal requests and PP/TP skip gather-ahead.
+Hashing stays on the engine thread; no extra within-layer GPU submission is added.
 
 On a Metal host, run `pytest tests/test_ple_batched.py` for CPU packing/hash checks,
 native-layer output, saved-state and exact embedding-row parity across resident,

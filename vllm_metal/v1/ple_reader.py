@@ -11,8 +11,9 @@ import sys
 import time
 import weakref
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import partial
 from threading import Lock
 from typing import Any
@@ -231,11 +232,16 @@ class _MappedRows:
 
 
 class _ReaderState:
-    def __init__(self, io_threads: int) -> None:
+    def __init__(self, io_threads: int, prefetch: bool = True) -> None:
         self.pid = os.getpid()
         self.io_threads = io_threads
         self.lock = Lock()
         self.pool: ThreadPoolExecutor | None = None
+        self.prefetch_enabled = prefetch
+        self.prefetch_lock = Lock()
+        self.prefetch_pool: ThreadPoolExecutor | None = None
+        self.stages: list[_StagedRows] = []
+        self.closed = False
         self.files: dict[str, _MappedFile] = {}
         self.region_groups: list[tuple[int, int, list[_MappedRows]]] = []
         self.region_starts = np.empty(0, dtype=np.int64)
@@ -284,9 +290,21 @@ class _ReaderState:
                         min(mmap.PAGESIZE, len(file.mapping) - offset),
                     )
 
+    def close_prefetch(self) -> None:
+        # Workers only acquire lock, never prefetch_lock.
+        with self.prefetch_lock:
+            self.closed = True
+            for stage in self.stages:
+                stage.future.cancel()
+            if self.prefetch_pool is not None:
+                self.prefetch_pool.shutdown(wait=True, cancel_futures=True)
+                self.prefetch_pool = None
+            self.stages.clear()
+
     def close(self) -> None:
         if os.getpid() != self.pid:
             return
+        self.close_prefetch()
         with self.lock:
             if self.pool is not None:
                 self.pool.shutdown(wait=True)
@@ -304,24 +322,34 @@ class _ReaderState:
             self.files.clear()
 
 
+@dataclass
+class _StagedRows:
+    ids: np.ndarray
+    future: Future[tuple[np.ndarray, ...] | None] = field(init=False)
+
+
 def __getattr__(name: str) -> Any:
     if name != "ParallelPleReader":
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
 
     class ParallelPleReader(QuantizedMMapNGramEmbedding):
-        """Reuse mlx-vlm's cache, accounting and dequantization unchanged."""
+        """Stage packed rows while retaining mlx-vlm's reads and dequantization."""
 
         @classmethod
         def adopt(
-            cls, embedding: QuantizedMMapNGramEmbedding, *, io_threads: int
+            cls,
+            embedding: QuantizedMMapNGramEmbedding,
+            *,
+            io_threads: int,
+            prefetch: bool = True,
         ) -> ParallelPleReader:
             if isinstance(embedding, cls):
                 return embedding
             reader = cls.__new__(cls)
             reader.__dict__.update(embedding.__dict__)
             reader._original_storage = embedding._shards, embedding._interleaved
-            state = _ReaderState(io_threads)
+            state = _ReaderState(io_threads, prefetch)
             reader._io_state = state
             reader._finalizer = weakref.finalize(reader, state.close)
             try:
@@ -346,11 +374,63 @@ def __getattr__(name: str) -> Any:
             self._shards, self._interleaved = self._original_storage
             self._io_state = None
 
-        def _read_rows(self, row_ids: np.ndarray) -> tuple[np.ndarray, ...]:
+        @property
+        def prefetch_enabled(self) -> bool:
+            state = self._io_state
+            return (
+                state is not None
+                and os.getpid() == state.pid
+                and state.prefetch_enabled
+                and not state.closed
+            )
+
+        @staticmethod
+        def _prefetch_rows(
+            reader: ParallelPleReader,
+            stage_ref: weakref.ReferenceType[_StagedRows],
+        ) -> tuple[np.ndarray, ...] | None:
+            stage = stage_ref()
+            if stage is not None:
+                return ParallelPleReader._read_rows_sync(reader, stage.ids)
+            return None
+
+        def prefetch(self, row_ids: np.ndarray) -> None:
+            state = self._io_state
+            if state is not None and os.getpid() != state.pid:
+                self.close()
+                return
+            if not self.prefetch_enabled:
+                return
+            ids = np.unique(np.asarray(row_ids, dtype=np.int64))
+            if not ids.size:
+                return
+            with state.prefetch_lock:
+                if state.closed:
+                    return
+                if state.prefetch_pool is None:
+                    state.prefetch_pool = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="ple-prefetch"
+                    )
+                while len(state.stages) >= 2:
+                    # Keep a running read available to overlapping lookups;
+                    # evict the oldest completed or still-queued batch.
+                    for index, old in enumerate(state.stages):
+                        if old.future.cancel() or old.future.done():
+                            state.stages.pop(index)
+                            break
+                stage = _StagedRows(ids)
+                # Cancelled work items must not retain large batches or keep the
+                # reader alive until its finalizer runs on the worker itself.
+                stage.future = state.prefetch_pool.submit(
+                    self._prefetch_rows, weakref.proxy(self), weakref.ref(stage)
+                )
+                state.stages.append(stage)
+
+        def _read_rows_sync(self, row_ids: np.ndarray) -> tuple[np.ndarray, ...]:
             state = self._io_state
             if state is None or os.getpid() != state.pid:
                 self.close()
-                return super()._read_rows(row_ids)
+                return QuantizedMMapNGramEmbedding._read_rows(self, row_ids)
             with state.lock:
                 ids = np.asarray(row_ids, dtype=np.int64)
                 if self._io_state is not None and ids.ndim == 1:
@@ -361,7 +441,54 @@ def __getattr__(name: str) -> Any:
                             dtype=np.int64,
                         )
                     state.prepare(missing)
-                return super()._read_rows(ids)
+                return QuantizedMMapNGramEmbedding._read_rows(self, ids)
+
+        def _read_rows(self, row_ids: np.ndarray) -> tuple[np.ndarray, ...]:
+            state = self._io_state
+            if state is None or os.getpid() != state.pid:
+                return self._read_rows_sync(row_ids)
+            ids = np.asarray(row_ids, dtype=np.int64)
+            if ids.ndim != 1 or not ids.size:
+                return self._read_rows_sync(ids)
+            with state.prefetch_lock:
+                stages, state.stages = state.stages, []
+            if not stages:
+                return self._read_rows_sync(ids)
+            found = np.zeros(ids.size, dtype=bool)
+            result = None
+            for stage in stages:
+                positions = np.searchsorted(stage.ids, ids)
+                positions = np.minimum(positions, stage.ids.size - 1)
+                hits = (stage.ids[positions] == ids) & ~found
+                if not hits.any():
+                    stage.future.cancel()
+                    continue
+                # Neither lock may be held while a worker needs state.lock.
+                try:
+                    columns = stage.future.result()
+                except Exception:
+                    logger.debug(
+                        "PLE prefetch failed; reading synchronously", exc_info=True
+                    )
+                    continue
+                assert columns is not None
+                if result is None:
+                    result = tuple(
+                        np.empty((ids.size, column.shape[1]), dtype=column.dtype)
+                        for column in columns
+                    )
+                for out, column in zip(result, columns, strict=True):
+                    out[hits] = column[positions[hits]]
+                found |= hits
+            if result is None:
+                return self._read_rows_sync(ids)
+            with state.lock:
+                self._hits += int(found.sum())
+            if not found.all():
+                columns = self._read_rows_sync(ids[~found])
+                for out, column in zip(result, columns, strict=True):
+                    out[~found] = column
+            return result
 
         def close(self) -> None:
             state = self._io_state
@@ -370,8 +497,10 @@ def __getattr__(name: str) -> Any:
             if os.getpid() != state.pid:
                 # Never acquire inherited locks or release parent I/O resources.
                 self._finalizer.detach()
+                state.stages = []
                 self._forget_io()
                 return
+            state.close_prefetch()
             with state.lock:
                 self._forget_io()
             self._finalizer()
@@ -380,7 +509,9 @@ def __getattr__(name: str) -> Any:
     return ParallelPleReader
 
 
-def install_parallel_ple_readers(model: Any, *, io_threads: int) -> int:
+def install_parallel_ple_readers(
+    model: Any, *, io_threads: int, prefetch: bool = True
+) -> int:
     """Replace quantized mmap tables in an MLX module tree, including views."""
     import mlx.nn as nn
     from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
@@ -394,6 +525,8 @@ def install_parallel_ple_readers(model: Any, *, io_threads: int) -> int:
         if isinstance(embedding, QuantizedMMapNGramEmbedding) and not isinstance(
             embedding, reader_type
         ):
-            module.ngram_embedding = reader_type.adopt(embedding, io_threads=io_threads)
+            module.ngram_embedding = reader_type.adopt(
+                embedding, io_threads=io_threads, prefetch=prefetch
+            )
             count += 1
     return count

@@ -5139,6 +5139,22 @@ class TestIntermediateBodyOnlyForward:
         def unexpected_target_forward(*args, **kwargs):
             raise AssertionError("intermediate-only step must not run lm_head")
 
+        runtime = Mock(spec=HybridPagedAttentionRuntime)
+        runtime.slotless_kv_groups = frozenset()
+        runtime.ngram_context_len = 2
+        wrapper = Mock()
+        runtime.ple_prefetchers = [wrapper]
+        runner._paged_attention_runtime = runtime
+        runner._request_states["r0"] = mr.RequestState(
+            token_ids=[5, 6, 7, 8, 9], prompt_len=5, sampling_params=SamplingParams()
+        )
+
+        def prefetch(chunks):
+            assert captured["submitted"]
+            assert chunks == [([7, 8], [5, 6])]
+
+        wrapper.prefetch.side_effect = prefetch
+
         def record_submit(*outputs):
             captured["submitted"] = outputs
 
@@ -5165,6 +5181,32 @@ class TestIntermediateBodyOnlyForward:
         assert state.target_hidden_states is None
         assert state.intermediate_only is True
         assert state.cu_seqlens == [0, 2]
+        wrapper.prefetch.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "skip", ["decode", "last", "mm", "pp", "tp", "no_ple", "nonhybrid"]
+    )
+    def test_gather_ahead_skips_ineligible_steps(self, skip):
+        wrapper = Mock()
+        runtime = Mock(spec=HybridPagedAttentionRuntime)
+        runtime.ple_prefetchers = [] if skip == "no_ple" else [wrapper]
+        runtime.ngram_context_len = 2
+        runner = make_stub_runner(_paged_attention_runtime=runtime)
+        runner._request_states["r0"] = mr.RequestState(
+            token_ids=[5, 6, 7],
+            prompt_len=2 if skip == "last" else 3,
+            sampling_params=SamplingParams(),
+        )
+        if skip in {"pp", "tp"}:
+            setattr(runner, skip, SimpleNamespace(size=2))
+        if skip == "mm":
+            runner.encoder_cache = SimpleNamespace(mm_features={"r0": [object()]})
+        if skip == "nonhybrid":
+            runner._paged_attention_runtime = SimpleNamespace(ple_prefetchers=[wrapper])
+        runner._prefetch_ple_chunks(
+            [] if skip == "decode" else [self._intermediate_prefill_request()]
+        )
+        wrapper.prefetch.assert_not_called()
 
     @pytest.mark.parametrize("case", ["final_prefill", "with_decode", "drafter"])
     def test_non_intermediate_only_steps_run_full_forward(

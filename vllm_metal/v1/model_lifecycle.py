@@ -508,7 +508,9 @@ class ModelLifecycle:
                 ple_offload.log_ple_offload(model, ple_manifest)
                 if ple_options.io == "parallel":
                     count = install_parallel_ple_readers(
-                        model, io_threads=ple_options.io_threads
+                        model,
+                        io_threads=ple_options.io_threads,
+                        prefetch=ple_options.prefetch,
                     )
                     if count:
                         logger.info(
@@ -516,6 +518,10 @@ class ModelLifecycle:
                             ple_options.io_threads,
                             count,
                         )
+                        if ple_options.prefetch:
+                            logger.info(
+                                "PLE gather-ahead active: staging next prefill chunk rows"
+                            )
             self.checkpoint_dir = model_path
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)

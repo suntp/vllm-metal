@@ -13,7 +13,7 @@ from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import get_context
-from vllm_metal.attention.impls.ple_batch import ngram_ids, pack_with_prefixes
+from vllm_metal.attention.impls.ple_batch import pack_with_prefixes, packed_ngram_ids
 
 
 def is_qwen4_ple(module: nn.Module) -> bool:
@@ -40,6 +40,49 @@ class PLEPagedWrapper(nn.Module):
     ) -> None:
         object.__setattr__(self, "_state_cache", state_cache)
         object.__setattr__(self, "_cache_idx", cache_idx)
+
+    @property
+    def prefetch_enabled(self) -> bool:
+        table = self._inner.ple_embedding.ngram_embedding
+        return callable(getattr(table, "prefetch", None)) and getattr(
+            table, "prefetch_enabled", False
+        )
+
+    def _hash_ids(self, tokens, history, boundaries, *, xp):
+        embedding = self._inner.ple_embedding
+        params = (
+            embedding.layer_multipliers,
+            embedding.ngram_heads_vocab_sizes,
+            embedding.ngram_heads_offsets,
+        )
+        if xp is np:
+            if self._host_hash_params is None:
+                object.__setattr__(
+                    self, "_host_hash_params", tuple(np.asarray(p) for p in params)
+                )
+            params = self._host_hash_params
+        return packed_ngram_ids(
+            tokens,
+            history,
+            boundaries,
+            params,
+            embedding.eos_token_id,
+            embedding.heads_per_ngram,
+            embedding.context_len,
+            xp=xp,
+        )
+
+    def prefetch(self, chunks: list[tuple[list[int], list[int]]]) -> None:
+        if not self.prefetch_enabled or not chunks:
+            return
+        tokens = np.array(
+            [[token for ids, _ in chunks for token in ids]], dtype=np.int64
+        )
+        history = [tail for _, tail in chunks]
+        boundaries = np.cumsum([0, *(len(ids) for ids, _ in chunks)]).tolist()
+        self._inner.ple_embedding.ngram_embedding.prefetch(
+            self._hash_ids(tokens, history, boundaries, xp=np)
+        )
 
     def __call__(
         self,
@@ -76,34 +119,14 @@ class PLEPagedWrapper(nn.Module):
         table = embedding.ngram_embedding
         if any(len(tokens) > embedding.context_len for tokens in history):
             raise RuntimeError("Paged PLE n-gram context exceeds the history window")
-        params = (
-            embedding.layer_multipliers,
-            embedding.ngram_heads_vocab_sizes,
-            embedding.ngram_heads_offsets,
-        )
         xp = np if isinstance(table, QuantizedMMapNGramEmbedding) else mx
         if xp is np:
-            if self._host_hash_params is None:
-                object.__setattr__(
-                    self, "_host_hash_params", tuple(np.asarray(p) for p in params)
-                )
-            params = self._host_hash_params
             tokens = np.asarray(input_ids).astype(np.int64, copy=False)
         else:
             tokens = input_ids.astype(mx.int64)
-        prefixes = xp.array(
-            [
-                [embedding.eos_token_id] * (embedding.context_len - len(tail)) + tail
-                for tail in history
-            ],
-            dtype=xp.int64,
-        )
         # Every selected token has a full context prefix, so no hash window
         # reaches another request, even without an intervening EOS.
-        packed, positions = pack_with_prefixes(tokens, prefixes, boundaries, xp=xp)
-        hashed = ngram_ids(
-            packed, *params, embedding.eos_token_id, embedding.heads_per_ngram, xp=xp
-        )[:, positions]
+        hashed = self._hash_ids(tokens, history, boundaries, xp=xp)
         embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
         keys = inner.norm_key(inner.key_proj(embeddings)).reshape(
             *hidden_states.shape[:-1], inner.hc_count, inner.hidden_size

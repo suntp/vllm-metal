@@ -65,6 +65,7 @@ from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
+from vllm_metal.attention.impls.ple_batch import next_prefill_chunk
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
@@ -1907,6 +1908,8 @@ class MetalModelRunner:
                 forward_outputs.append(target_hidden_states)
             self._submit_paged_forward_outputs(*forward_outputs)
 
+        self._prefetch_ple_chunks(prefill_reqs)
+
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
         # describes the tensor the head actually produced.
@@ -1926,6 +1929,37 @@ class MetalModelRunner:
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
         )
+
+    def _prefetch_ple_chunks(self, prefill_reqs: list[PrefillRequest]) -> None:
+        """Gather predicted prompt rows after submitting this step to the GPU."""
+        runtime = self._paged_attention_runtime
+        if (
+            not prefill_reqs
+            or not isinstance(runtime, HybridPagedAttentionRuntime)
+            or (self.pp is not None and self.pp.size > 1)
+            or (self.tp is not None and self.tp.size > 1)
+        ):
+            return
+        prefetchers = getattr(runtime, "ple_prefetchers", ())
+        if not prefetchers:
+            return
+        chunks = []
+        for pr in prefill_reqs:
+            if self._is_mm_request(pr.req_id):
+                continue
+            state = self._request_states[pr.req_id]
+            chunk = next_prefill_chunk(
+                state.token_ids,
+                state.prompt_len,
+                pr.start_pos,
+                len(pr.token_ids),
+                runtime.ngram_context_len,
+            )
+            if chunk is not None:
+                chunks.append(chunk)
+        if chunks:
+            for wrapper in prefetchers:
+                wrapper.prefetch(chunks)
 
     def _prepare_ngram_context(
         self,

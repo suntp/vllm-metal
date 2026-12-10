@@ -60,6 +60,7 @@ class PleOffloadOptions:
     cache_rows_explicit: bool = False
     io: Literal["parallel", "mmap"] = "parallel"
     io_threads: int = 32
+    prefetch: bool = True
 
 
 @dataclass
@@ -133,19 +134,25 @@ class MetalConfig:
             return
         options = additional_config["ple_offload"]
         example = '--additional-config \'{"ple_offload": {"mode": "auto"}}\''
-        allowed = {"mode", "cache_rows", "io", "io_threads"}
+        allowed = {"mode", "cache_rows", "io", "io_threads", "prefetch"}
         if not isinstance(options, dict) or options.keys() - allowed:
             raise ValueError(
                 f"ple_offload must be a dict with only {sorted(allowed)}, e.g. {example}"
             )
         # Reader tuning alone must not force an otherwise resident table to SSD.
         default_mode = (
-            "auto" if options and not (options.keys() - {"io", "io_threads"}) else "on"
+            "auto"
+            if options and not (options.keys() - {"io", "io_threads", "prefetch"})
+            else "on"
         )
         parsed = PleOffloadOptions(
             cache_rows_explicit="cache_rows" in options,
             **{"mode": default_mode, **options},
         )
+        if not isinstance(parsed.prefetch, bool):
+            raise ValueError(
+                f"ple_offload.prefetch must be a boolean, got {parsed.prefetch!r}, e.g. {example}"
+            )
         for name, choices in (
             ("mode", ("auto", "on", "off")),
             ("io", ("parallel", "mmap")),

@@ -4,6 +4,26 @@
 import numpy as np
 
 
+def next_prefill_chunk(token_ids, prompt_len, start, scheduled, context_len):
+    """Predict one request's next prompt slice and its unpadded history tail."""
+    end = start + scheduled
+    if scheduled <= 0 or end >= prompt_len or len(token_ids) < prompt_len:
+        return None
+    return (
+        token_ids[end : min(end + scheduled, prompt_len)],
+        token_ids[max(0, end - context_len) : end],
+    )
+
+
+def packed_ngram_ids(tokens, history, boundaries, params, eos, heads, width, *, xp=np):
+    """Hash request-local tokens with the same EOS padding on every path."""
+    prefixes = xp.array(
+        [[eos] * (width - len(tail)) + tail for tail in history], dtype=xp.int64
+    )
+    packed, positions = pack_with_prefixes(tokens, prefixes, boundaries, xp=xp)
+    return ngram_ids(packed, *params, eos, heads, xp=xp)[:, positions]
+
+
 def pack_with_prefixes(values, prefixes, boundaries, *, xp=np):
     """Prepend each request's history and return its scheduled-token positions."""
     parts, positions = [], []

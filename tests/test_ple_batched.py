@@ -7,9 +7,30 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from vllm_metal.attention.impls.ple_batch import ngram_ids, pack_with_prefixes
+from vllm_metal.attention.impls.ple_batch import (
+    next_prefill_chunk,
+    ngram_ids,
+    pack_with_prefixes,
+    packed_ngram_ids,
+)
 
 _LENGTHS = [(1, 1, 1, 1), (5, 1, 1, 1), (3, 7)]
+
+
+@pytest.mark.parametrize(
+    "start, scheduled, width, expected",
+    [
+        (0, 1, 2, ([1], [0])),
+        (1, 3, 2, ([4, 5, 6], [2, 3])),
+        (3, 3, 2, ([6], [4, 5])),
+        (3, 4, 2, None),
+        (0, 0, 2, None),
+        (0, 2, 0, ([2, 3], [])),
+    ],
+)
+def test_next_chunk_uses_prompt_boundary_and_history(start, scheduled, width, expected):
+    assert next_prefill_chunk(list(range(9)), 7, start, scheduled, width) == expected
+    assert next_prefill_chunk([0], 7, start, scheduled, width) is None
 
 
 def _inputs(lengths, width, seed=0):
@@ -46,15 +67,16 @@ def _scalar_hash(tokens, multipliers, sizes, offsets, heads):
 def test_packed_hash_matches_isolated_requests_and_scalar_eos_rules(
     lengths, ngram_size, heads, seed
 ):
-    tokens, _, prefixes, boundaries = _inputs(lengths, ngram_size - 1, seed)
+    tokens, history, prefixes, boundaries = _inputs(lengths, ngram_size - 1, seed)
     multipliers = np.random.default_rng(seed).integers(
         1, ((1 << 63) - 1) // 64, ngram_size, dtype=np.int64
     )
     sizes = np.arange((ngram_size - 1) * heads, dtype=np.int64) + 19
     offsets = np.cumsum(sizes) - sizes
     params = multipliers, sizes, offsets
-    packed, positions = pack_with_prefixes(tokens, prefixes, boundaries)
-    actual = ngram_ids(packed, *params, 2, heads)[:, positions]
+    actual = packed_ngram_ids(
+        tokens, history, boundaries, params, 2, heads, ngram_size - 1
+    )
     isolated, expected = [], []
     for r, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
         ext = np.concatenate((prefixes[r : r + 1], tokens[:, start:end]), axis=1)
@@ -191,6 +213,22 @@ def test_batched_layer_matches_native_requests(
         monkeypatch.setattr(table, "_read_rows", read_rows)
         monkeypatch.setattr(mx, "dequantize", dequantize)
     try:
+        chunks = [
+            (tokens[0, start:end].tolist(), tail)
+            for start, end, tail in zip(
+                boundaries[:-1], boundaries[1:], history, strict=True
+            )
+        ]
+        wrapper.prefetch(chunks)
+        assert wrapper.prefetch_enabled == (storage == "parallel")
+        if storage == "parallel":
+            assert_array_equal(table._io_state.stages[0].ids, np.unique(expected_ids))
+            table._io_state.stages[0].future.result(timeout=5)
+            monkeypatch.setattr(
+                table,
+                "_read_rows_sync",
+                Mock(side_effect=AssertionError("staged rows reread")),
+            )
         actual = wrapper(hidden, inputs, None, mask)
         conv.assert_called_once()
         assert len(calls) == 1

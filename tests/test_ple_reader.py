@@ -6,7 +6,10 @@ import json
 import mmap
 import os
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
+from threading import enumerate as enumerate_threads
 from unittest.mock import Mock
 
 import numpy as np
@@ -266,7 +269,7 @@ def readers(table_manifest):
 
     states = []
 
-    def create(cache_rows=0):
+    def create(cache_rows=0, *, prefetch=True):
         base, original = [
             QuantizedMMapNGramEmbedding(table_manifest, cache_rows=cache_rows)
             for _ in range(2)
@@ -278,7 +281,12 @@ def readers(table_manifest):
         for layer in model.layers:
             layer.ple = nn.Module()
             layer.ple.ngram_embedding = original
-        assert ple_reader.install_parallel_ple_readers(model, io_threads=3) == 2
+        assert (
+            ple_reader.install_parallel_ple_readers(
+                model, io_threads=3, prefetch=prefetch
+            )
+            == 2
+        )
         assert ple_reader.install_parallel_ple_readers(model, io_threads=3) == 0
         states.extend(layer.ple.ngram_embedding._io_state for layer in model.layers)
         return base, model.layers[0].ple.ngram_embedding
@@ -320,6 +328,129 @@ def test_bit_exact_gathers_cache_and_dequantization(
             reader(ids)
     if base._interleaved is not None:
         assert_same_rows(base, reader, [-1, 0, -1])
+
+
+@pytest.mark.parametrize("cache_rows", [0, 5])
+@pytest.mark.parametrize(
+    "ids, misses",
+    [([200, 0, 98, 0], []), ([200, 101, 0, 101], [101, 101]), ([8, 7], [8, 7])],
+)
+def test_staged_rows_are_exact_and_only_misses_are_read(
+    readers, monkeypatch, cache_rows, ids, misses
+):
+    base, reader = readers(cache_rows)
+    staged_ids = [0, 98, 200, 0]
+    before = reader.stats
+    reader.prefetch(np.array(staged_ids))
+    reader._io_state.stages[0].future.result(timeout=5)
+    after = reader.stats
+    assert after.cache_misses - before.cache_misses == 3
+    sync = Mock(wraps=reader._read_rows_sync)
+    monkeypatch.setattr(reader, "_read_rows_sync", sync)
+    for actual, expected in zip(
+        reader._read_rows(ids), base._read_rows(ids), strict=True
+    ):
+        assert actual.dtype == expected.dtype
+        assert_array_equal(actual, expected)
+    assert sync.call_count == bool(misses)
+    if misses:
+        assert_array_equal(sync.call_args.args[0], misses)
+    assert reader.stats.cache_misses - after.cache_misses == len(misses)
+    assert reader.stats.bytes_read - after.bytes_read == (
+        (after.bytes_read - before.bytes_read) // 3 * len(misses)
+    )
+    assert not reader._io_state.stages
+
+
+def test_failed_prefetch_falls_back_to_sync(readers, monkeypatch):
+    base, reader = readers()
+    fail = Mock(side_effect=OSError("prefetch failed"))
+    monkeypatch.setattr(reader, "_prefetch_rows", fail)
+    reader.prefetch(np.array([0, 98]))
+    assert_same_rows(base, reader, [0, 98])
+    fail.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["lookup", "close"])
+def test_pending_prefetch_is_nonblocking_bounded_and_drained(
+    readers, monkeypatch, action
+):
+    base, reader = readers()
+    state = reader._io_state
+    entered, release = Event(), Event()
+    prepare = state.prepare
+
+    def blocked(ids):
+        entered.set()
+        assert release.wait(5)
+        prepare(ids)
+
+    monkeypatch.setattr(state, "prepare", blocked)
+    reader.prefetch(np.array([0, 98]))
+    assert entered.wait(5)
+    first = state.stages[0].future
+    try:
+        if action == "close":
+            for row in [1, 2, 3]:
+                reader.prefetch(np.array([row]))
+                assert len(state.stages) <= 2
+                assert state.stages[0].future is first
+        else:
+            reader.prefetch(np.array([5]))
+        with ThreadPoolExecutor(max_workers=1) as callers:
+            operation = (
+                reader.close
+                if action == "close"
+                else lambda: reader._read_rows([98, 0, 5, 6])
+            )
+            future = callers.submit(operation)
+            release.set()
+            result = future.result(timeout=5)
+            if action == "lookup":
+                for actual, expected in zip(
+                    result, base._read_rows([98, 0, 5, 6]), strict=True
+                ):
+                    assert_array_equal(actual, expected)
+                # Four fixture rows + 3 staged + 1 miss.
+                assert reader.stats.cache_misses == 8
+    finally:
+        release.set()
+        reader.close()
+    reader.close()
+    assert first.done() and not state.stages
+    assert not any(t.name.startswith("ple-prefetch") for t in enumerate_threads())
+
+
+@pytest.mark.parametrize("action", ["disabled", "fork", "finalizer"])
+def test_prefetch_disabled_and_resource_fallback(readers, monkeypatch, action):
+    base, reader = readers(prefetch=action != "disabled")
+    state = reader._io_state
+    reader.prefetch(np.array([0, 98]))
+    if action == "disabled":
+        assert state.prefetch_pool is None and not state.stages
+        assert_same_rows(base, reader, [0, 98])
+        return
+    state.stages[0].future.result(timeout=5)
+    if action == "fork":
+        with monkeypatch.context() as patch:
+            patch.setattr(ple_reader.os, "getpid", lambda: state.pid + 1)
+            patch.setattr(state, "lock", None)
+            patch.setattr(state, "prefetch_lock", None)
+            shutdown = Mock(side_effect=AssertionError("inherited executor touched"))
+            patch.setattr(state.prefetch_pool, "shutdown", shutdown)
+            reader.prefetch(np.array([1]))
+            assert not state.stages and not reader.prefetch_enabled
+            for actual, expected in zip(
+                reader._read_rows([0, 99]), base._read_rows([0, 99]), strict=True
+            ):
+                assert_array_equal(actual, expected)
+            shutdown.assert_not_called()
+    else:
+        reference = weakref.ref(reader)
+        del reader
+        gc.collect()
+        assert reference() is None and not state.stages
+        assert not any(t.name.startswith("ple-prefetch") for t in enumerate_threads())
 
 
 @pytest.mark.parametrize("release", ["close", "fork", "finalizer"])

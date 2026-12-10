@@ -162,6 +162,8 @@ class TestMetalConfig:
             ({"io": "parallel"}, ("auto", 0, False, "parallel", 32)),
             ({"io_threads": 1}, ("auto", 0, False, "parallel", 1)),
             ({"io_threads": 256}, ("auto", 0, False, "parallel", 256)),
+            ({"prefetch": False}, ("auto", 0, False, "parallel", 32, False)),
+            ({"prefetch": True}, ("auto", 0, False, "parallel", 32, True)),
             ({"io": "mmap", "io_threads": 16}, ("auto", 0, False, "mmap", 16)),
         ],
     )
@@ -199,6 +201,7 @@ class TestMetalConfig:
                 "cache_rows": [-1, True, False, 1.5, "2", None, [], {}],
                 "io": [None, True, 0, "pread", "PARALLEL", [], {}],
                 "io_threads": [0, -1, 257, True, False, 1.5, "32", None, [], {}],
+                "prefetch": [0, 1, "true", "false", None, [], {}],
             }.items()
             for value in values
         ],
