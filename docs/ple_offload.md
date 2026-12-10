@@ -45,7 +45,7 @@ each file uses a read-only mmap with `MADV_RANDOM` and a seen-page bitmap.
 Small gathers advise only unseen pages with `MADV_WILLNEED`; large gathers
 coalesce cold rows into `os.pread` runs in a lazy thread pool. Warm pages use mmap.
 Fully seen gathers use `mincore` on up to eight evenly spaced pages including endpoints,
-once per mapping per second. Eviction clears the bitmap and restores prefetch immediately,
+once per mapping per minute. Eviction clears the bitmap and restores prefetch immediately,
 logging a re-arm counter at INFO. Unavailable or failing `mincore` disables probing silently.
 Dequantization, row caching and statistics match mlx-vlm, including external interleaved
 views. Close or fork restores the base reader; logs report the decision, layout, cache and reader.

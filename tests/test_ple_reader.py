@@ -142,13 +142,14 @@ def test_evicted_pages_rearm_prefetch_with_bounded_probes(
     region, rows = create(values), np.arange(32)
     state.prepare(rows)
     assert_array_equal(region[rows], values)
-    for now, probes in [(0, 1), (0.5, 1), (1, 2)]:
+    interval = ple_reader.RESIDENCY_PROBE_INTERVAL
+    for now, probes in [(0, 1), (interval / 2, 1), (interval, 2)]:
         clock.return_value = now
         mmap_advice.clear()
         read.reset_mock()
         state.prepare(rows)
         assert_array_equal(region[rows], values)
-        rearmed = resident is False and now != 0.5
+        rearmed = resident is False and now != interval / 2
         assert bool(mmap_advice) == (rearmed and threshold != 0)
         assert bool(read.call_count) == (rearmed and threshold == 0)
         assert probe.call_count == (0 if resident is None else probes)

@@ -20,8 +20,8 @@ from typing import Any
 import numpy as np
 
 SMALL_GATHER_ROWS = 64
-# Bound warm-gather overhead to eight syscalls per mapping per second.
-RESIDENCY_PROBE_INTERVAL = 1.0
+# Bound warm-gather overhead to eight syscalls per mapping per minute.
+RESIDENCY_PROBE_INTERVAL = 60.0
 RESIDENCY_PROBE_PAGES = 8
 RowRun = tuple[int, int, int, int]
 logger = logging.getLogger(__name__)
