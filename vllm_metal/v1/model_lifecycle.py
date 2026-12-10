@@ -38,6 +38,7 @@ from vllm_metal.v1.mlx_lm_paths import (
 )
 from vllm_metal.v1.mm import EncoderCache
 from vllm_metal.v1.model_adapter import ModelAdapter
+from vllm_metal.v1.ple_offload import ple_offload_config
 from vllm_metal.v1.pooling.backends.decoder.factory import (
     build_decoder_pooling_backend,
 )
@@ -431,6 +432,13 @@ class ModelLifecycle:
                 self._runner.vllm_config.load_config,
             )
         is_gguf = gguf_source is not None
+        metal_config = get_config()
+        ple_cache_rows = metal_config.ple_offload_cache_rows
+        if ple_cache_rows is not None and (is_gguf or not use_mlx_vlm):
+            raise NotImplementedError(
+                "PLE offloading (ple_offload) supports mlx-vlm checkpoints only, "
+                "not GGUF, mlx-lm, or AWQ models."
+            )
         revision = model_config.revision
         awq_loader = (
             None
@@ -443,7 +451,7 @@ class ModelLifecycle:
             )
         )
 
-        expert_cache_bytes = get_config().moe_expert_cache_bytes
+        expert_cache_bytes = metal_config.moe_expert_cache_bytes
         tp = self._runner.tp
         if (
             tp is not None
@@ -476,7 +484,8 @@ class ModelLifecycle:
         elif use_mlx_vlm:
             load_label = "MLX-VLM model"
             model_path = mlx_vlm_model_path(model_name, revision=revision)
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
+            with ple_offload_config(model_path, ple_cache_rows):
+                model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
             self.checkpoint_dir = model_path
             ensure_lfm2_vl_torch_outputs(
                 getattr(model_config.hf_config, "model_type", None)

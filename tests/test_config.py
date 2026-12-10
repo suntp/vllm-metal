@@ -64,6 +64,41 @@ class TestMetalConfig:
         assert config.k_quant == "q8_0"
         assert config.v_quant == "q3_0"
 
+    @pytest.mark.parametrize("additional_config", [None, {}, {"turboquant": True}])
+    def test_ple_offload_is_disabled_without_option(self, additional_config):
+        config = MetalConfig.from_env()
+        config.apply_ple_offload(additional_config)
+        assert config.ple_offload_cache_rows is None
+
+    @pytest.mark.parametrize(
+        ("options", "cache_rows"),
+        [({}, 0), ({"cache_rows": 0}, 0), ({"cache_rows": 65536}, 65536)],
+    )
+    def test_ple_offload_enables_requested_row_cache(self, options, cache_rows):
+        config = MetalConfig.from_env()
+        config.apply_ple_offload({"ple_offload": options})
+        assert config.ple_offload_cache_rows == cache_rows
+
+    @pytest.mark.parametrize(
+        "options",
+        [None, True, 0, "offload", [], {"cache_gb": 1}, {"cache_rows": 0, "extra": 1}],
+    )
+    def test_ple_offload_rejects_invalid_options(self, options):
+        with pytest.raises(
+            ValueError, match="ple_offload must be a dict.*--additional-config"
+        ):
+            MetalConfig.from_env().apply_ple_offload({"ple_offload": options})
+
+    @pytest.mark.parametrize("cache_rows", [-1, True, False, 1.5, "2", None, []])
+    def test_ple_offload_rejects_invalid_row_cache(self, cache_rows):
+        with pytest.raises(
+            ValueError,
+            match="ple_offload.cache_rows must be a non-negative integer.*--additional-config",
+        ):
+            MetalConfig.from_env().apply_ple_offload(
+                {"ple_offload": {"cache_rows": cache_rows}}
+            )
+
     @pytest.mark.parametrize("mode", ["text-only-compat", "vlm"])
     def test_invalid_multimodal_mode_rejected(self, mode: str) -> None:
         with pytest.raises(ValueError, match="Invalid VLLM_METAL_MULTIMODAL_MODE"):

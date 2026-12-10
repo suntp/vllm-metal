@@ -645,6 +645,7 @@ class MetalPlatform(Platform):
             )
 
         config.apply_moe_expert_offload(add)
+        config.apply_ple_offload(add)
 
         logger.debug("Metal config: %s", config)
 

@@ -63,6 +63,8 @@ class MetalConfig:
     v_quant: str = "q3_0"  # Value quantization type: q2_0, q3_0, q4_0, q5_0 (Lloyd-Max)
     # >0 streams MoE experts from the checkpoint through a cache of this size.
     moe_expert_cache_bytes: int = 0
+    # None disables PLE offloading; 0 uses mmap without a row cache.
+    ple_offload_cache_rows: int | None = None
 
     def __post_init__(self) -> None:
         if self.multimodal_mode not in VALID_MULTIMODAL_MODES:
@@ -112,6 +114,32 @@ class MetalConfig:
                 f"moe_expert_offload.cache_gb must be positive, got {cache_gb!r}"
             )
         self.moe_expert_cache_bytes = int(cache_gb * 2**30)
+
+    def apply_ple_offload(self, additional_config: Any) -> None:
+        """Read ``{"ple_offload": {"cache_rows": <int>}}`` from --additional-config."""
+        if (
+            not isinstance(additional_config, dict)
+            or "ple_offload" not in additional_config
+        ):
+            return
+        options = additional_config["ple_offload"]
+        example = '--additional-config \'{"ple_offload": {"cache_rows": 65536}}\''
+        if not isinstance(options, dict) or set(options) - {"cache_rows"}:
+            raise ValueError(
+                "ple_offload must be a dict with only the optional key cache_rows, "
+                f"e.g. {example}"
+            )
+        cache_rows = options.get("cache_rows", 0)
+        if (
+            isinstance(cache_rows, bool)
+            or not isinstance(cache_rows, int)
+            or cache_rows < 0
+        ):
+            raise ValueError(
+                "ple_offload.cache_rows must be a non-negative integer, "
+                f"got {cache_rows!r}, e.g. {example}"
+            )
+        self.ple_offload_cache_rows = cache_rows
 
     @classmethod
     def from_env(cls) -> "MetalConfig":
