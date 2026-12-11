@@ -110,12 +110,11 @@ class QSAPagedAttentionWrapper(nn.Module):
             and dtype == x.dtype
         )
 
-    def _prepare_batched_index(self, ctx: PagedAttentionContext, x: mx.array):
+    def _prepare_batched_index(
+        self, ctx: PagedAttentionContext, x: mx.array
+    ) -> tuple[list[mx.array], mx.array | None] | None:
         """Under the pure four-row text route, finish all index writes before reading."""
-        if not (
-            envs.VLLM_METAL_EXPERIMENT_QSA_BATCH_INDEX
-            and envs.VLLM_METAL_QSA_PAGED_INDEX
-        ):
+        if not (envs.VLLM_METAL_QSA_BATCH_INDEX and envs.VLLM_METAL_QSA_PAGED_INDEX):
             return None
         indexer = self._inner.indexer
         if (indexer.n_heads, indexer.head_dim) != (4, 128):
@@ -156,10 +155,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         scores = score_paged_index_batch(
             mx.concatenate(rotated, axis=0), *bank, [complete] * 4
         )
-        if not envs.VLLM_METAL_EXPERIMENT_QSA_BATCH_TOPK:
-            return queries, scores
-        selected = _index_topk(scores, indexer.block_topk)
-        return queries, selected
+        return queries, _index_topk(scores, indexer.block_topk)
 
     def _forward_paired_decode(
         self, ctx: PagedAttentionContext, x: mx.array
@@ -296,44 +292,45 @@ class QSAPagedAttentionWrapper(nn.Module):
             query_ends = mx.arange(past + dense + 1, end + 1, dtype=mx.int32)[None]
             scores = None
             precomputed = batch_index[1] if batch_index is not None else None
-            if precomputed is not None and precomputed.dtype == mx.int32:
+            if precomputed is not None:
                 selection = _make_selection(
                     precomputed[row : row + 1], query_ends, query_ends // ratio, end
                 )
-            elif precomputed is not None:
-                scores = precomputed[row : row + 1]
-            elif (
-                decode
-                and envs.VLLM_METAL_QSA_PAGED_INDEX
-                and ctx.num_decode_requests >= 2
-                and ctx.num_decode_tokens == ctx.num_decode_requests == len(ctx.offsets)
-                and ctx.segment_positions is None
-                and complete > indexer.block_topk
-                and index_query.shape == (1, 4, 128)
-                and index_query.dtype == mx.bfloat16
-                and mx.default_device() == mx.gpu
-            ):
-                bank = pool.compressed_keys.index_prefix_view(
-                    compressed_table, complete
-                )
-                if bank is not None:
-                    query = indexer.q_layernorm(index_query).transpose(1, 0, 2)[None]
-                    query = indexer._apply_rope(query, positions)
-                    scores = score_paged_index(query, *bank, complete)
-            if selection is not None:
-                pass
-            elif scores is None:
-                keys = pool.compressed_keys.read_prefix(compressed_table, complete)
-                selection = _select_blocks(
-                    indexer,
-                    index_query[dense:],
-                    keys,
-                    positions[..., dense:],
-                    query_ends,
-                    key_len=end,
-                )
             else:
-                selection = _pick_blocks(indexer, scores, query_ends, key_len=end)
+                if (
+                    decode
+                    and envs.VLLM_METAL_QSA_PAGED_INDEX
+                    and ctx.num_decode_requests >= 2
+                    and ctx.num_decode_tokens
+                    == ctx.num_decode_requests
+                    == len(ctx.offsets)
+                    and ctx.segment_positions is None
+                    and complete > indexer.block_topk
+                    and index_query.shape == (1, 4, 128)
+                    and index_query.dtype == mx.bfloat16
+                    and mx.default_device() == mx.gpu
+                ):
+                    bank = pool.compressed_keys.index_prefix_view(
+                        compressed_table, complete
+                    )
+                    if bank is not None:
+                        query = indexer.q_layernorm(index_query).transpose(1, 0, 2)[
+                            None
+                        ]
+                        query = indexer._apply_rope(query, positions)
+                        scores = score_paged_index(query, *bank, complete)
+                if scores is None:
+                    keys = pool.compressed_keys.read_prefix(compressed_table, complete)
+                    selection = _select_blocks(
+                        indexer,
+                        index_query[dense:],
+                        keys,
+                        positions[..., dense:],
+                        query_ends,
+                        key_len=end,
+                    )
+                else:
+                    selection = _pick_blocks(indexer, scores, query_ends, key_len=end)
 
         if selection is not None and decode:
             # Every block picked for the single query is valid. Read just those

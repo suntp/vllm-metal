@@ -2,6 +2,7 @@
 import mlx.core as mx
 import pytest
 
+from vllm_metal import envs
 from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index,
     score_paged_index_batch,
@@ -34,3 +35,11 @@ def test_batched_index_preserves_scores_and_ordered_topk(zero_scores):
         assert mx.all(batched[i, :, length:] == -mx.inf).item()
         expected = mx.argpartition(independent, kth=-512)[..., -512:]
         assert mx.array_equal(chosen[i : i + 1], expected).item()
+
+
+def test_batched_index_defaults_on_with_rollback(monkeypatch):
+    key = "VLLM_METAL_QSA_BATCH_INDEX"
+    monkeypatch.delenv(key, raising=False)
+    assert envs.environment_variables[key]() is True
+    monkeypatch.setenv(key, "0")
+    assert envs.environment_variables[key]() is False
