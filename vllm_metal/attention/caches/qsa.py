@@ -169,6 +169,31 @@ class QSAPageView:
         ids = mx.array([p - first for p in pages], dtype=mx.int32)
         return keys, ids, strides[0], strides[1]
 
+    def index_batch_prefix_view(
+        self, tables: list[list[int]], length: int
+    ) -> tuple[mx.array, mx.array, int, int] | None:
+        shape, strides, dtype = self.layout
+        if (
+            len(shape) != 3
+            or shape[-1] != 128
+            or strides[-1] != 1
+            or dtype != mx.bfloat16
+        ):
+            return None
+        page_count = (length + self._rows_per_page - 1) // self._rows_per_page
+        pages = [t[:page_count] for t in tables]
+        if not page_count or any(len(t) != page_count for t in pages):
+            return None
+        first, last = min(map(min, pages)), max(map(max, pages))
+        if first < 0 or last >= shape[0]:
+            return None
+        return (
+            self.read_bank(first, last + 1),
+            mx.array([[page - first for page in t] for t in pages], dtype=mx.int32),
+            strides[0],
+            strides[1],
+        )
+
     def _slot_ids(self, table: list[int], positions: mx.array) -> mx.array:
         page_size = self._rows_per_page
         pages = mx.array(table, dtype=mx.int32)

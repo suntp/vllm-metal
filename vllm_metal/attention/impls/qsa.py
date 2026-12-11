@@ -16,7 +16,10 @@ from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
-from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
+from vllm_metal.attention.impls.qsa_paged_scores import (
+    score_paged_index,
+    score_paged_index_batch,
+)
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 
 
@@ -107,12 +110,71 @@ class QSAPagedAttentionWrapper(nn.Module):
             and dtype == x.dtype
         )
 
+    def _prepare_batched_index(self, ctx: PagedAttentionContext, x: mx.array):
+        """Under the pure four-row text route, finish all index writes before reading."""
+        if not (
+            envs.VLLM_METAL_EXPERIMENT_QSA_BATCH_INDEX
+            and envs.VLLM_METAL_QSA_PAGED_INDEX
+        ):
+            return None
+        indexer = self._inner.indexer
+        if (indexer.n_heads, indexer.head_dim) != (4, 128):
+            return None
+        ends = [past + 1 for past in ctx.offsets]
+        complete = ends[0] // indexer.compress_ratio
+        if any(end // indexer.compress_ratio != complete for end in ends):
+            return None
+        groups = ctx.kv_groups
+        assert groups is not None
+        pool = self._layer_cache
+        group = groups[pool.compressed_keys.group_index]
+        raw = groups[pool.raw_keys.group_index]
+        queries = [
+            self._update_indexer(
+                x[:, row : row + 1],
+                past,
+                raw.block_tables[row],
+                group.block_tables[row],
+                None,
+            )
+            for row, past in enumerate(ctx.offsets)
+        ]
+        if any(q.dtype != mx.bfloat16 or q.shape != (1, 4, 128) for q in queries):
+            return queries, None
+        bank = pool.compressed_keys.index_batch_prefix_view(
+            group.block_tables, complete
+        )
+        if bank is None:
+            return queries, None
+        rotated = [
+            indexer._apply_rope(
+                indexer.q_layernorm(q).transpose(1, 0, 2)[None],
+                _positions(past, past + 1),
+            )
+            for q, past in zip(queries, ctx.offsets, strict=True)
+        ]
+        scores = score_paged_index_batch(
+            mx.concatenate(rotated, axis=0), *bank, [complete] * 4
+        )
+        if not envs.VLLM_METAL_EXPERIMENT_QSA_BATCH_TOPK:
+            return queries, scores
+        selected = _index_topk(scores, indexer.block_topk)
+        return queries, selected
+
     def _forward_paired_decode(
         self, ctx: PagedAttentionContext, x: mx.array
     ) -> mx.array:
         deferred: list[_SparseDecodeRow] = []
+        batch_index = self._prepare_batched_index(ctx, x)
         for row, past in enumerate(ctx.offsets):
-            self._forward_row(x[:, row : row + 1], ctx, row, past, deferred=deferred)
+            self._forward_row(
+                x[:, row : row + 1],
+                ctx,
+                row,
+                past,
+                deferred=deferred,
+                batch_index=batch_index,
+            )
         assert len(deferred) == 4
         kv = self._layer_cache.kv
         shape, _, _ = kv.layout
@@ -175,6 +237,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         past: int,
         *,
         deferred: list[_SparseDecodeRow] | None = None,
+        batch_index: tuple[list[mx.array], mx.array | None] | None = None,
     ) -> mx.array | None:
         inner: Qwen4ExpAttention = self._inner
         pool: QSAPagedLayerCache = self._layer_cache
@@ -199,8 +262,10 @@ class QSAPagedAttentionWrapper(nn.Module):
                     "Paged QSA requires M-RoPE compression group positions"
                 )
             group_positions = ctx.qsa_group_positions[row]
-        index_query = self._update_indexer(
-            x, past, raw_table, compressed_table, group_positions
+        index_query = (
+            self._update_indexer(x, past, raw_table, compressed_table, group_positions)
+            if batch_index is None
+            else batch_index[0][row]
         )
 
         q, k, v, gate, _ = inner._prepare_projected_qkv(
@@ -230,7 +295,14 @@ class QSAPagedAttentionWrapper(nn.Module):
         if dense < length:
             query_ends = mx.arange(past + dense + 1, end + 1, dtype=mx.int32)[None]
             scores = None
-            if (
+            precomputed = batch_index[1] if batch_index is not None else None
+            if precomputed is not None and precomputed.dtype == mx.int32:
+                selection = _make_selection(
+                    precomputed[row : row + 1], query_ends, query_ends // ratio, end
+                )
+            elif precomputed is not None:
+                scores = precomputed[row : row + 1]
+            elif (
                 decode
                 and envs.VLLM_METAL_QSA_PAGED_INDEX
                 and ctx.num_decode_requests >= 2
@@ -248,7 +320,9 @@ class QSAPagedAttentionWrapper(nn.Module):
                     query = indexer.q_layernorm(index_query).transpose(1, 0, 2)[None]
                     query = indexer._apply_rope(query, positions)
                     scores = score_paged_index(query, *bank, complete)
-            if scores is None:
+            if selection is not None:
+                pass
+            elif scores is None:
                 keys = pool.compressed_keys.read_prefix(compressed_table, complete)
                 selection = _select_blocks(
                     indexer,
@@ -379,8 +453,15 @@ def _pick_blocks(indexer, scores, query_ends, *, key_len):
     complete_counts = query_ends // indexer.compress_ratio
     valid = mx.arange(scores.shape[-1], dtype=mx.int32) < complete_counts[..., None]
     scores = mx.where(valid, scores, -mx.inf)
-    topk = indexer.block_topk
-    selected = mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32)
+    selected = _index_topk(scores, indexer.block_topk)
+    return _make_selection(selected, query_ends, complete_counts, key_len)
+
+
+def _index_topk(scores, topk):
+    return mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32)
+
+
+def _make_selection(selected, query_ends, complete_counts, key_len):
     return SimpleNamespace(
         selected_blocks=mx.where(selected < complete_counts[..., None], selected, -1),
         query_ends=query_ends,
