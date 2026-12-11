@@ -12,8 +12,19 @@ import mlx.core as mx
 
 import vllm_metal.envs as envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
-from vllm_metal.metal import _read_v2_metal_source
+from vllm_metal.metal import _read_v2_metal_source, get_ops
 
+_RECURRENT_PREFILL_INPUTS = [
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "state_in",
+    "cu_seqlens",
+    "slot_mapping",
+    "num_requests",
+]
 _GDN_CONV1D_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_decode.metal")
 _GDN_CONV1D_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_prefill.metal")
 _GDN_RECURRENT_DECODE_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_decode.metal")
@@ -78,6 +89,7 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     cu_seqlens: list[int]
     compute_dtype: mx.Dtype | None = None
     defer_state_scatter: bool = False
+    qwen4_prefill: bool = False
 
 
 class GDNLazyKernels:
@@ -165,17 +177,7 @@ class GDNLazyKernels:
             if recurrent_prefill_kernel is not None
             else self._make_kernel(
                 "gdn_recurrent_prefill_v2",
-                [
-                    "q",
-                    "k",
-                    "v",
-                    "g",
-                    "beta",
-                    "state_in",
-                    "cu_seqlens",
-                    "slot_mapping",
-                    "num_requests",
-                ],
+                _RECURRENT_PREFILL_INPUTS,
                 ["y", "state_out"],
                 _GDN_RECURRENT_PREFILL_V2_SOURCE,
             )
@@ -534,6 +536,18 @@ class GDNLazyKernels:
         )
         return y_out
 
+    @classmethod
+    @cache
+    def _qwen4_pipelined_kernel(cls) -> Any | None:
+        if not get_ops().nax_supported():
+            return None
+        return cls._make_kernel(
+            "qwen4_gdn_pipelined_prefill",
+            _RECURRENT_PREFILL_INPUTS,
+            ["y", "state_out"],
+            _read_v2_metal_source("qwen4_gdn_pipelined.metal"),
+        )
+
     def try_recurrent_prefill(
         self,
         request: GDNRecurrentPrefillRequest,
@@ -575,6 +589,26 @@ class GDNLazyKernels:
         kernel_dtype = request.compute_dtype or request.output_dtype
         state_dtype = state_in.dtype
 
+        pipeline = None
+        if (
+            request.qwen4_prefill
+            and num_requests == 1
+            and 2048 <= total_tokens <= 8192
+            and (n_hk, n_hv, d_k, d_v) == (16, 32, 128, 128)
+            and state_dtype == kernel_dtype == request.g.dtype == mx.float32
+            and request.q.dtype == request.k.dtype == request.v.dtype
+            and request.v.dtype
+            == request.beta.dtype
+            == request.output_dtype
+            == mx.bfloat16
+            and not envs.VLLM_METAL_DISABLE_NAX
+        ):
+            pipeline = self._qwen4_pipelined_kernel()
+        # The pipeline widens its BF16 operands inside the kernel. The
+        # packed and generic kernels read inputs in their computation dtype.
+        if pipeline is not None:
+            kernel_dtype = request.output_dtype
+
         kernel_inputs = [
             request.q.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
             request.k.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
@@ -599,7 +633,12 @@ class GDNLazyKernels:
             ("Hv", n_hv),
             ("Packed", use_packed_prefill),
         ]
-        if use_packed_prefill:
+        kernel = self._recurrent_prefill_kernel
+        if pipeline is not None:
+            kernel = pipeline
+            grid = (128 * (d_v // 16), n_hv, 1)
+            threadgroup = (128, 1, 1)
+        elif use_packed_prefill:
             grid = (
                 _RECURRENT_SIMDGROUP_WIDTH,
                 d_v // _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP,
@@ -617,7 +656,7 @@ class GDNLazyKernels:
                 _RECURRENT_PREFILL_THREADGROUP_DV,
                 1,
             )
-        y_out, state_updates = self._recurrent_prefill_kernel(
+        y_out, state_updates = kernel(
             inputs=kernel_inputs,
             template=template,
             grid=grid,
