@@ -14,6 +14,10 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.gated_delta import compute_g
+from mlx_vlm.models.qwen4_exp.language import (
+    Qwen4ExpGatedDeltaNet,
+    Qwen4ExpRMSNormGated,
+)
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
@@ -31,6 +35,7 @@ from vllm_metal.metal import get_ops
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
 _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8
+_QWEN4_MIN_FUSED_PREFILL_TOKENS = 64
 
 
 def is_linear_attention(module: nn.Module) -> bool:
@@ -160,13 +165,41 @@ class GDNPagedAttentionWrapper(nn.Module):
                 "verify spans for rollback."
             )
         mixed_qkv, z, a, b = self._project_inputs(state)
-        conv_packed = self._run_conv(mixed_qkv, state)
-        q, k, v = self._split_and_normalize(conv_packed, state)
+        fused_qkv = self._try_qwen4_prefill_prework(mixed_qkv, state)
+        if fused_qkv is None:
+            conv_packed = self._run_conv(mixed_qkv, state)
+            q, k, v = self._split_and_normalize(conv_packed, state)
+        else:
+            q, k, v = fused_qkv
         g, beta = self._compute_gates(a, b, state)
         y_flat = self._run_recurrent(q, k, v, g, beta, state)
         if state.is_spec_verify:
             self._stash_spec_verify(state, mixed_qkv, q, k, v, g, beta)
-        return self._project_output(y_flat, z, state)
+        return self._project_output(
+            y_flat, z, state, fused_prefill=fused_qkv is not None
+        )
+
+    def _try_qwen4_prefill_prework(
+        self, mixed_qkv: mx.array, state: _GDNForwardState
+    ) -> tuple[mx.array, mx.array, mx.array] | None:
+        if (
+            state.is_spec_verify
+            or not self._should_try_conv_prefill_containing_lazy(state)
+            or type(self._inner) is not Qwen4ExpGatedDeltaNet
+            or type(self._inner.norm) is not Qwen4ExpRMSNormGated
+            or mixed_qkv.dtype != state.x.dtype
+            or state.total_tokens - state.cu_seqlens[state.num_decode_requests]
+            < _QWEN4_MIN_FUSED_PREFILL_TOKENS
+        ):
+            return None
+        return self._gdn_lazy.try_qwen4_prefill_prework(
+            mixed_qkv,
+            self._inner,
+            self._gdn_state_cache,
+            self._gdn_cache_idx,
+            state.slot_ids,
+            state.cu_seqlens,
+        )
 
     def _stash_spec_verify(
         self,
@@ -524,13 +557,21 @@ class GDNPagedAttentionWrapper(nn.Module):
         return y_flat.astype(state.x.dtype)
 
     def _project_output(
-        self, y_flat: mx.array, z: mx.array, state: _GDNForwardState
+        self,
+        y_flat: mx.array,
+        z: mx.array,
+        state: _GDNForwardState,
+        *,
+        fused_prefill: bool = False,
     ) -> mx.array:
         # === Step 6: Output norm + projection ===
         inner = self._inner
         out = y_flat.reshape(1, state.total_tokens, inner.num_v_heads, inner.head_v_dim)
-        out = inner.norm(out, z)
-        out = inner.out_proj(out.reshape(1, state.total_tokens, -1))
+        if fused_prefill:
+            out = self._gdn_lazy.qwen4_prefill_norm_gate(out, z, inner.norm)
+        else:
+            out = inner.norm(out, z).reshape(1, state.total_tokens, -1)
+        out = inner.out_proj(out)
         # mlx-lm shards out_proj in place; its __call__ owns the reduction
         # that the paged path bypasses (unlike SDPA's ShardedToAllLinear).
         group = getattr(inner, "sharding_group", None)

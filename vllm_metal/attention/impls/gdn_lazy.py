@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from threading import Lock
 from typing import Any, ClassVar
 
@@ -17,6 +18,7 @@ _GDN_CONV1D_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_decode.metal")
 _GDN_CONV1D_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_conv1d_silu_prefill.metal")
 _GDN_RECURRENT_DECODE_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_decode.metal")
 _GDN_RECURRENT_PREFILL_V2_SOURCE = _read_v2_metal_source("gdn_recurrent_prefill.metal")
+_QWEN4_PREFILL_HEAD_DIM = 128
 _RECURRENT_SIMDGROUP_WIDTH = 32
 _RECURRENT_MAX_KEY_HEAD_DIM = 256
 _RECURRENT_PREFILL_THREADGROUP_DV = 4
@@ -358,6 +360,104 @@ class GDNLazyKernels:
         )
         state_cache.set_pending_conv_state(cache_idx, slot_ids, conv_state_updates)
         return conv_out.reshape(1, total_tokens, conv_dim)
+
+    @classmethod
+    @cache
+    def _qwen4_prefill_kernels(cls) -> tuple[Any, Any]:
+        prework = cls._make_kernel(
+            "qwen4_gdn_prefill_conv_l2",
+            [
+                "input",
+                "conv_state_in",
+                "weights",
+                "cu_seqlens",
+                "slot_mapping",
+                "num_requests",
+            ],
+            ["q_out", "k_out", "v_out", "conv_state_out"],
+            _read_v2_metal_source("qwen4_gdn_prefill_conv_l2.metal"),
+        )
+        norm_gate = cls._make_kernel(
+            "qwen4_gdn_prefill_norm_gate",
+            ["y", "z", "weight", "eps"],
+            ["out"],
+            _read_v2_metal_source("qwen4_gdn_prefill_norm_gate.metal"),
+        )
+        return prework, norm_gate
+
+    def try_qwen4_prefill_prework(
+        self,
+        mixed_qkv: mx.array,
+        inner: Any,
+        state_cache: PagedStateCache,
+        cache_idx: int,
+        slot_ids: list[int],
+        cu_seqlens: list[int],
+    ) -> tuple[mx.array, mx.array, mx.array] | None:
+        """Fuse Qwen4's four-tap causal convolution, SiLU, and Q/K L2 norm."""
+        dtype = mixed_qkv.dtype
+        heads_k = inner.num_k_heads
+        heads_v = inner.num_v_heads
+        head_dim = _QWEN4_PREFILL_HEAD_DIM
+        heads = 2 * heads_k + heads_v
+        conv_dim = heads * head_dim
+        total_tokens = mixed_qkv.shape[1]
+        weight = inner.conv1d.weight
+        if not (
+            self._enabled
+            and dtype in (mx.bfloat16, mx.float16)
+            and dtype == state_cache.dtype == weight.dtype == inner.norm.weight.dtype
+            and inner.head_k_dim == inner.head_v_dim == head_dim
+            and inner.conv_kernel_size == 4
+            and inner.norm.activation == "sigmoid"
+            and inner.norm.weight.shape == (head_dim,)
+            and weight.shape == (conv_dim, 4, 1)
+            and getattr(inner.conv1d, "bias", None) is None
+            and mixed_qkv.shape == (1, total_tokens, conv_dim)
+            and state_cache.conv_states[cache_idx].shape[1:] == (3, conv_dim)
+        ):
+            return None
+        kernel, norm_gate = self._qwen4_prefill_kernels()
+        if kernel is None or norm_gate is None:
+            return None
+
+        state_cache.apply_pending_conv_state(cache_idx)
+        q, k, v, conv_updates = kernel(
+            inputs=[
+                mixed_qkv,
+                state_cache.conv_states[cache_idx],
+                weight,
+                mx.array(cu_seqlens, dtype=mx.int32),
+                mx.array(slot_ids, dtype=mx.int32),
+                len(slot_ids),
+            ],
+            template=[("T", dtype), ("HK", heads_k), ("HV", heads_v)],
+            grid=(32 * heads, total_tokens, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[
+                (1, total_tokens, heads_k, head_dim),
+                (1, total_tokens, heads_k, head_dim),
+                (1, total_tokens, heads_v, head_dim),
+                (len(slot_ids), 3, conv_dim),
+            ],
+            output_dtypes=[dtype] * 4,
+        )
+        state_cache.set_pending_conv_state(cache_idx, slot_ids, conv_updates)
+        return q, k, v
+
+    def qwen4_prefill_norm_gate(self, y: mx.array, z: mx.array, norm: Any) -> mx.array:
+        """Apply Qwen4 RMSNorm and its FP32 sigmoid gate in one launch."""
+        _, kernel = self._qwen4_prefill_kernels()
+        _, tokens, heads, dim = y.shape
+        (out,) = kernel(
+            inputs=[y, z, norm.weight, mx.array(norm.eps, dtype=mx.float32)],
+            template=[("T", y.dtype), ("HV", heads)],
+            grid=(32 * heads, tokens, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, tokens, heads * dim)],
+            output_dtypes=[y.dtype],
+        )
+        return out
 
     def try_recurrent_decode(
         self,

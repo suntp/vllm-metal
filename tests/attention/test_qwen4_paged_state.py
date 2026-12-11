@@ -16,6 +16,7 @@ from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.language import (
     QSAKVCache,
     Qwen4ExpDecoderLayer,
+    Qwen4ExpGatedDeltaNet,
     Qwen4ExpModel,
 )
 from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
@@ -24,7 +25,11 @@ from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.request import Request
 
-from tests.stub_runner import initialize_hybrid_runtime, make_stub_runner
+from tests.stub_runner import (
+    initialize_hybrid_runtime,
+    make_state_cache,
+    make_stub_runner,
+)
 from vllm_metal.attention.caches.qsa import QSAMRoPE
 from vllm_metal.attention.context import (
     PagedAttentionContext,
@@ -34,6 +39,7 @@ from vllm_metal.attention.context import (
     set_context,
 )
 from vllm_metal.attention.impls import qsa
+from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qwen4_prefill import (
     _project_narrow_prefill,
@@ -282,6 +288,85 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
             group for group in state_groups if blocks[group] == released[group]
         )
     assert reused_state_groups == set(state_groups)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+def test_qwen4_fused_gdn_prefill_preserves_packed_rows_and_conv_tails(
+    dtype: mx.Dtype,
+) -> None:
+    mx.random.seed(19)
+    inner = Qwen4ExpGatedDeltaNet(
+        replace(
+            _tiny_qwen4_config(),
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_value_heads=2,
+            output_gate_type="sigmoid",
+        )
+    )
+    inner.set_dtype(dtype)
+    inner.norm.weight = mx.random.normal(inner.norm.weight.shape).astype(dtype)
+    caches = [
+        make_state_cache(
+            num_layers=1,
+            max_seqs=5,
+            conv_kernel_dim=4,
+            conv_dim=inner.conv_dim,
+            num_v_heads=inner.num_v_heads,
+            value_head_dim=128,
+            key_head_dim=128,
+            dtype=dtype,
+        )
+        for _ in range(2)
+    ]
+    # A one-token decode and a two-token prefill tail must each read and
+    # preserve part of their own nonzero convolution history.
+    slots = [4, 1, 3]
+    history = mx.random.normal((3, 3, inner.conv_dim)).astype(dtype)
+    for cache in caches:
+        # A previous step left compact rows in a different request order.
+        cache.set_pending_conv_state(0, [3, 4, 1], history)
+    reference, candidate = [GDNPagedAttentionWrapper(inner, 0, 0, c) for c in caches]
+    tokens = mx.random.normal((1, 67, inner.hidden_size)).astype(dtype)
+    set_context(
+        PagedAttentionContext(
+            slot_mapping=[],
+            offsets=[0, 0, 0],
+            state_slot_mapping=slots,
+            cu_seqlens=[0, 1, 65, 67],
+            num_decode_requests=1,
+            num_decode_tokens=1,
+        )
+    )
+    try:
+        with patch.object(
+            reference._gdn_lazy, "try_qwen4_prefill_prework", return_value=None
+        ):
+            expected = reference(tokens)
+        with patch.object(
+            candidate._gdn_lazy,
+            "qwen4_prefill_norm_gate",
+            wraps=candidate._gdn_lazy.qwen4_prefill_norm_gate,
+        ) as gate:
+            actual = candidate(tokens)
+            gate.assert_called_once()
+        expected_tail, actual_tail = [c.pending_conv_state(0, slots) for c in caches]
+        assert expected_tail is not None and actual_tail is not None
+        np.testing.assert_array_equal(
+            actual_tail.astype(mx.float32), expected_tail.astype(mx.float32)
+        )
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), expected.astype(mx.float32)
+        )
+        for cache in caches:
+            cache.apply_pending_recurrent_state(0)
+        reference_state, candidate_state = (c.recurrent_states[0] for c in caches)
+        assert candidate_state.dtype == reference_state.dtype == mx.float32
+        np.testing.assert_array_equal(candidate_state, reference_state)
+    finally:
+        clear_context()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
