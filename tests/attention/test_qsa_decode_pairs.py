@@ -2,6 +2,7 @@
 import mlx.core as mx
 import pytest
 
+from vllm_metal import envs
 from vllm_metal.attention.impls import qsa_decode_pairs
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 
@@ -66,3 +67,11 @@ def test_pair_probe_caches_compiled_pipeline_rejection(monkeypatch):
         assert calls == 1
     finally:
         probe.cache_clear()
+
+
+def test_paired_attention_defaults_on_with_explicit_rollback(monkeypatch):
+    key = "VLLM_METAL_QSA_PAIRED_ATTN"
+    monkeypatch.delenv(key, raising=False)
+    assert envs.environment_variables[key]() is True
+    monkeypatch.setenv(key, "0")
+    assert envs.environment_variables[key]() is False

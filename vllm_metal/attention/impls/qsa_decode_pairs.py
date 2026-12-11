@@ -25,7 +25,7 @@ const uint index_width = indices_shape[1];
 const uint table_width = pages_shape[1];
 const uint page_size = bank_shape[1];
 const uint count = uint(metal::clamp(lengths[request], 0, int(index_width)));
-const uint partitions = count > 1024 ? 128 : 64;
+constexpr uint partitions = MAX_PARTS;
 const uint per_group = partitions / GROUPS;
 
 threadgroup float maximums[2][MAX_PARTS];
@@ -134,16 +134,24 @@ def _paired_kernel():
 def _paired_pipeline_ready() -> bool:
     """Check the compiled threadgroup and the installed SDPA's rounding once."""
     q = mx.random.normal((4, 16, 1, 256), key=mx.random.key(17)).astype(mx.bfloat16)
-    bank = mx.random.normal((32, 16, 2, 512), key=mx.random.key(23)).astype(mx.bfloat16)
-    tables = mx.broadcast_to(mx.arange(32, dtype=mx.int32), (4, 32))
-    positions = mx.broadcast_to(mx.arange(2051, dtype=mx.int32) % 512, (4, 2051))
+    page_size, pages = 16, 144
+    bank = mx.random.normal((pages, page_size, 2, 512), key=mx.random.key(23)).astype(
+        mx.bfloat16
+    )
+    ids = mx.arange(pages, dtype=mx.int32)
+    tables = mx.stack([(ids * 7 + 11 * row) % pages for row in range(4)])
+    positions = mx.broadcast_to(
+        (mx.arange(2051, dtype=mx.int32) * 29) % (pages * page_size),
+        (4, 2051),
+    )
     lengths = [2048, 2049, 2050, 2051]
     try:
         out = _launch(q, bank, positions, lengths, tables, 0.0625)
         refs = []
         for i, n in enumerate(lengths):
             idx = positions[i, :n]
-            packed = bank[idx // 16, idx % 16].transpose(1, 0, 2)[None]
+            packed = bank[tables[i, idx // page_size], idx % page_size]
+            packed = packed.transpose(1, 0, 2)[None]
             k, v = mx.split(packed, 2, axis=-1)
             refs.append(
                 mx.fast.scaled_dot_product_attention(q[i : i + 1], k, v, scale=0.0625)
@@ -175,8 +183,8 @@ def run_paged_head_pairs(q, bank, positions, lengths, tables, scale):
         or positions.shape != (4, max(lengths))
     ):
         return None
-    blocks = mx.config.get("MLX_SDPA_BLOCKS", 0)
-    if blocks > 0 and (blocks + 31) // 32 != 4:
+    # Do not cache a capability result obtained using a non-stock split policy.
+    if mx.config.get("MLX_SDPA_BLOCKS", 0) > 0:
         return None
     if not _paired_pipeline_ready():
         return None

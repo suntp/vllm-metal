@@ -167,7 +167,7 @@ if TYPE_CHECKING:
     VLLM_METAL_MM_PREFIX_PATH: str | None = None
     VLLM_METAL_MODELSCOPE_CACHE: str | None = None
     VLLM_METAL_QSA_PAGED_INDEX: bool = True
-    VLLM_METAL_EXPERIMENT_QSA_PAIRED_ATTN: bool = False
+    VLLM_METAL_QSA_PAIRED_ATTN: bool = True
     VLLM_METAL_GDN_LAZY_KERNELS: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_NGRAM_INTERLEAVE: bool = False
@@ -211,12 +211,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Custom cache directory for ModelScope downloads (None if unset).
     "VLLM_METAL_MODELSCOPE_CACHE": lambda: os.getenv("VLLM_METAL_MODELSCOPE_CACHE"),
+    "VLLM_METAL_QSA_PAIRED_ATTN": _bool("VLLM_METAL_QSA_PAIRED_ATTN", True),
+    "VLLM_METAL_QSA_PAGED_INDEX": _bool("VLLM_METAL_QSA_PAGED_INDEX", True),
     # Enable lazy GDN kernels by default.
     # Set to "0" to force the eager conv / C++ recurrent fallback path.
-    "VLLM_METAL_EXPERIMENT_QSA_PAIRED_ATTN": _bool(
-        "VLLM_METAL_EXPERIMENT_QSA_PAIRED_ATTN", False
-    ),
-    "VLLM_METAL_QSA_PAGED_INDEX": _bool("VLLM_METAL_QSA_PAGED_INDEX", True),
     "VLLM_METAL_GDN_LAZY_KERNELS": _bool("VLLM_METAL_GDN_LAZY_KERNELS", True),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
     # native samples (including seeded requests) defer the sync one step so the

@@ -82,7 +82,7 @@ class QSAPagedAttentionWrapper(nn.Module):
 
     def _pairs_enabled(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
         if not (
-            envs.VLLM_METAL_EXPERIMENT_QSA_PAIRED_ATTN
+            envs.VLLM_METAL_QSA_PAIRED_ATTN
             and mx.default_device() == mx.gpu
             and x.dtype == mx.bfloat16
             and ctx.verify_window_q == 1
