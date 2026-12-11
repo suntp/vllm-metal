@@ -62,17 +62,32 @@ def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
         num_decode_requests=2,
         num_decode_tokens=2,
     )
-    assert hc._mixed_hc_eligible(ctx, hidden, tokens)
-    assert not hc._mixed_hc_eligible(
+    assert hc._prefill_hc_eligible(ctx, hidden, tokens)
+    assert not hc._prefill_hc_eligible(
         replace(ctx, num_decode_requests=0), hidden, tokens
     )
-    assert not hc._mixed_hc_eligible(replace(ctx, verify_window_q=2), hidden, tokens)
-    assert not hc._mixed_hc_eligible(
+    assert not hc._prefill_hc_eligible(replace(ctx, verify_window_q=2), hidden, tokens)
+    assert not hc._prefill_hc_eligible(
         replace(ctx, all_rows_consumed=True), hidden, tokens
     )
-    assert not hc._mixed_hc_eligible(replace(ctx, segment_positions=[]), hidden, tokens)
+    assert not hc._prefill_hc_eligible(
+        replace(ctx, segment_positions=[]), hidden, tokens
+    )
+    pure = replace(
+        ctx,
+        offsets=[0],
+        cu_seqlens=[0, 2050],
+        num_decode_requests=0,
+        num_decode_tokens=0,
+    )
+    monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "0")
+    assert not hc._prefill_hc_eligible(pure, hidden, tokens)
+    assert hc._prefill_hc_eligible(ctx, hidden, tokens)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "0")
-    assert not hc._mixed_hc_eligible(ctx, hidden, tokens)
+    assert not hc._prefill_hc_eligible(ctx, hidden, tokens)
+    assert hc._prefill_hc_eligible(pure, hidden, tokens)
+    assert not hc._prefill_hc_eligible(replace(pure, cu_seqlens=[]), hidden, tokens)
 
 
 @pytest.mark.parametrize(
