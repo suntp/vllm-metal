@@ -509,6 +509,28 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(monkeypatch):
+    from vllm_metal.attention.impls.qsa_prefill_scores import try_qsa_nax_index_scores
+    from vllm_metal.metal import get_ops
+
+    if not mx.metal.is_available() or not get_ops().nax_supported():
+        pytest.skip("QSA index scoring requires tensor units")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    q = mx.random.randint(-3, 4, (1, 4, 67, 128), key=mx.random.key(39))
+    k = mx.random.randint(-3, 4, (101, 128), key=mx.random.key(48))
+    q, k = q.astype(mx.bfloat16), k.astype(mx.bfloat16)
+    dots = q.astype(mx.float32) @ k.astype(mx.float32).T
+    expected = mx.maximum(dots, 0).sum(axis=1)
+    visible = (mx.arange(67) + 259) // 4
+    expected = mx.where(mx.arange(101) < visible[:, None], expected, -mx.inf)
+    with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+        assert try_qsa_nax_index_scores(q, k, offset=258, block_size=4) is None
+    with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+        got = try_qsa_nax_index_scores(q, k, offset=258, block_size=4)
+    assert got is not None
+    np.testing.assert_array_equal(got, expected)
+
+
 def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
     from vllm_metal.attention.caches.qsa import QSAPageView
     from vllm_metal.attention.caches.storage import CacheViews
