@@ -43,3 +43,72 @@ def test_batched_index_defaults_on_with_rollback(monkeypatch):
     assert envs.environment_variables[key]() is True
     monkeypatch.setenv(key, "0")
     assert envs.environment_variables[key]() is False
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+@pytest.mark.parametrize("completed_row", [0, 3])
+def test_batched_index_reads_the_key_completed_by_this_step(completed_row):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_metal.attention.caches.qsa import QSAPageView
+    from vllm_metal.attention.caches.storage import CacheViews
+    from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
+    from vllm_metal.tensor_bridge import torch_to_mlx
+
+    # All rows have 516 complete keys. Only one row appends key 515 this step.
+    length, page_size = 516, 16
+    per_request = (length + page_size - 1) // page_size
+    storage = torch.ones((4 * per_request, page_size, 128), dtype=torch.bfloat16)
+    tables = [
+        list(range(i * per_request, (i + 1) * per_request))[::-1] for i in range(4)
+    ]
+    page, row = divmod(length - 1, page_size)
+    for table in tables:
+        storage[table[page], row].zero_()
+    pages = QSAPageView.__new__(QSAPageView)
+    pages._views = CacheViews(
+        SimpleNamespace(region_offsets=[0], buffers=[torch_to_mlx(storage)]), [storage]
+    )
+    pages._rows_per_page = page_size
+    pages.group_index = 0
+    offsets = list(range(length * 4 - 1, length * 4 + 3))
+    offsets[0], offsets[completed_row] = offsets[completed_row], offsets[0]
+    q = mx.ones((1, 4, 128), dtype=mx.bfloat16)
+    new_key = mx.full((1, 128), 2, dtype=mx.bfloat16)
+
+    def append(x, past, raw_table, table, positions):
+        if (past + 1) % 4 == 0:
+            pages.write(table, length - 1, new_key)
+        return q
+
+    indexer = SimpleNamespace(
+        n_heads=4,
+        head_dim=128,
+        compress_ratio=4,
+        block_topk=512,
+        q_layernorm=lambda x: x,
+        _apply_rope=lambda x, pos: x,
+    )
+    wrapper = SimpleNamespace(
+        _inner=SimpleNamespace(indexer=indexer),
+        _layer_cache=SimpleNamespace(compressed_keys=pages, raw_keys=pages),
+        _update_indexer=append,
+    )
+    ctx = SimpleNamespace(
+        offsets=offsets, kv_groups=[SimpleNamespace(block_tables=tables)]
+    )
+    _, picked = QSAPagedAttentionWrapper._prepare_batched_index(
+        wrapper, ctx, mx.zeros((1, 4, 1), dtype=mx.bfloat16)
+    )
+    # No eval between the append and Top-K: the batch view must keep the
+    # latest storage dependency, even when the completed row is last.
+    mx.eval(picked)
+    for i, table in enumerate(tables):
+        score = score_paged_index(
+            q.transpose(1, 0, 2)[None], *pages.index_prefix_view(table, length), length
+        )
+        expected = mx.argpartition(score, kth=-512)[..., -512:]
+        assert mx.array_equal(picked[i : i + 1], expected).item()
+        assert mx.any(picked[i] == length - 1).item() == (i == completed_row)
