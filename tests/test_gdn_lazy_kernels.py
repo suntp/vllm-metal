@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -1084,6 +1085,56 @@ class TestLazyRecurrentDecode:
 
 
 class TestLazyRecurrentPrefill:
+    def test_qwen4_pipeline_only_uses_a_single_prefill_slot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Broadcast views exercise the production shapes without allocating a prompt.
+        with mx.stream(mx.cpu):
+            q = mx.broadcast_to(mx.array(0, mx.bfloat16), (1, 2048, 16, 128))
+            v = mx.broadcast_to(mx.array(0, mx.bfloat16), (1, 2048, 32, 128))
+            g = mx.broadcast_to(mx.array(1, mx.float32), (1, 2048, 32))
+            cache = _make_state_cache(
+                max_seqs=3, num_v_heads=32, value_head_dim=128, key_head_dim=128
+            )
+            request = GDNRecurrentPrefillRequest(
+                q=q,
+                k=q,
+                v=v,
+                g=g,
+                beta=g.astype(mx.bfloat16),
+                state_cache=cache,
+                cache_idx=0,
+                slot_ids=[2],
+                cu_seqlens=[0, 2048],
+                output_dtype=mx.bfloat16,
+                compute_dtype=mx.float32,
+                defer_state_scatter=True,
+                qwen4_prefill=True,
+            )
+            state = cache.recurrent_states[0]
+            pipeline = _RecordingStateKernel(
+                v[0], state[:1], state_input_index=5, slot_mapping_index=7
+            )
+            packed = _ConstantKernel(v[0], state[:2])
+            unused = _RaisingKernel()
+            kernels = GDNLazyKernels(
+                enabled=True,
+                conv_kernel=unused,
+                conv_prefill_kernel=unused,
+                recurrent_decode_kernel=unused,
+                recurrent_prefill_kernel=packed,
+            )
+            monkeypatch.setattr(kernels, "_qwen4_pipelined_kernel", lambda: pipeline)
+            assert kernels.try_recurrent_prefill(request) is not None
+            assert pipeline.grid == (1024, 32, 1)
+            assert pipeline.slot_mapping is not None
+            assert pipeline.slot_mapping.tolist() == [2]
+            assert cache.pending_recurrent_state(0, [2]) is pipeline.outputs[1]
+            cache.clear_pending_recurrent_state(0)
+            ragged = replace(request, slot_ids=[2, 1], cu_seqlens=[0, 1, 2048])
+            assert kernels.try_recurrent_prefill(ragged) is not None
+            assert packed.grid == (32, 16, 64)
+
     def test_updates_only_active_prefill_slots(self) -> None:
         # Arrange
         fake_kernel = _ConstantKernel(
