@@ -43,7 +43,7 @@ def _planner(
     worker.vllm_config = SimpleNamespace(
         cache_config=worker.cache_config,
         kv_transfer_config=kv_transfer_config,
-        model_config=SimpleNamespace(max_model_len=max_model_len),
+        model_config=SimpleNamespace(max_model_len=max_model_len, is_hybrid=False),
     )
     worker.get_cache_block_size_bytes = MagicMock(return_value=_PER_BLOCK)
     return WorkerCachePlanner(worker)
@@ -81,6 +81,32 @@ def _chunk_bytes(blocks_per_chunk: int = 1) -> int:
 
     align = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     return -(-_PER_BLOCK * blocks_per_chunk // align) * align
+
+
+def test_hybrid_pool_counts_boundary_groups_and_preserves_prefill_floor():
+    from vllm.v1.kv_offload.config import OffloadingCacheConfig, OffloadingGroupConfig
+
+    from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, hybrid_pool_bytes
+
+    connector = _offload("MetalOffloadingConnector")
+    connector.kv_connector_extra_config = {AUTO_POOL_KEY: True}
+    planner = _planner(connector, max_model_len=32768)
+    config = planner._worker.vllm_config
+    config.model_config.is_hybrid = True
+    config.cache_config.kv_cache_memory_bytes = 1 << 30
+    config.scheduler_config = SimpleNamespace(max_num_batched_tokens=2048)
+    normalized = SimpleNamespace(
+        worker_kv_bytes_per_block=1 << 20,
+        cache=OffloadingCacheConfig(tokens_per_hash=544, blocks_per_chunk=1),
+        groups=tuple(
+            OffloadingGroupConfig(544, (f"layer{i}",), i, None if i < 2 else 1)
+            for i in range(51)
+        ),
+    )
+    planner._hybrid_offload_geometry = (normalized, None)
+    assert hybrid_pool_bytes(config, normalized) == 2 * (2 * 61 + 49) * (1 << 20)
+    # The 128 MiB quarter-cap is below the 204 MiB prefill floor.
+    assert planner._resolve_kv_offload_pool(512 << 20, _PER_BLOCK) == 204 << 20
 
 
 @pytest.fixture(autouse=True)

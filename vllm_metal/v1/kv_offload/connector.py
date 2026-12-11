@@ -9,19 +9,26 @@ is inherited. No mlx import here: the scheduler process loads this module.
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    get_offloading_group_ids,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    HiddenStateCacheSpec,
     KVCacheConfig,
-    MLAAttentionSpec,
+    MambaSpec,
+    iter_layer_specs,
 )
 
+from vllm_metal.v1.kv_offload.fs_tier import HYBRID_LAYOUT_KEY, layout_signature
 from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
 
 if TYPE_CHECKING:
@@ -29,26 +36,25 @@ if TYPE_CHECKING:
 
 
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
-    groups = kv_cache_config.kv_cache_groups
-    if len(groups) != 1:
-        got = f"{len(groups)} groups"
-    elif any(name.startswith("draft_layers.") for name in groups[0].layer_names):
-        # Draft-model spec decode registers its KV in the same group.
-        got = "a draft model's KV; drop --speculative-config"
-    elif isinstance(groups[0].kv_cache_spec, MLAAttentionSpec) and (
-        type(groups[0].kv_cache_spec) is not MLAAttentionSpec
-    ):
-        # Subclasses such as HiddenStateCacheSpec do not hold attention KV.
-        got = type(groups[0].kv_cache_spec).__name__
-    elif isinstance(groups[0].kv_cache_spec, FullAttentionSpec):
-        # MLAAttentionSpec is a FullAttentionSpec: one latent row per token.
-        return
-    else:
-        got = type(groups[0].kv_cache_spec).__name__
-    raise NotImplementedError(
-        "KV offloading on Metal supports a single full-attention KV cache "
-        f"group; got {got}"
-    )
+    pages, blocks = set(), set()
+    for group_id in get_offloading_group_ids(kv_cache_config):
+        group = kv_cache_config.kv_cache_groups[group_id]
+        if any(name.startswith("draft_layers.") for name in group.layer_names):
+            raise NotImplementedError("Cannot offload draft KV (--speculative-config)")
+        blocks.add(group.kv_cache_spec.block_size)
+        for spec in iter_layer_specs(group.kv_cache_spec):
+            if isinstance(spec, MambaSpec):
+                if spec.mamba_cache_mode != "align":
+                    raise NotImplementedError("Mamba requires mamba_cache_mode='align'")
+            elif not isinstance(spec, FullAttentionSpec) or isinstance(
+                spec, HiddenStateCacheSpec
+            ):
+                raise NotImplementedError(f"Metal cannot offload {type(spec).__name__}")
+            pages.add(spec.page_size_bytes)
+            blocks.add(spec.block_size)
+    for values, field in ((pages, "page_size_bytes"), (blocks, "block_size")):
+        if len(values) != 1:
+            raise NotImplementedError(f"Require uniform {field}; got {sorted(values)}")
 
 
 class MetalOffloadingConnector(OffloadingConnector):
@@ -66,6 +72,12 @@ class MetalOffloadingConnector(OffloadingConnector):
         # The worker builds the connector before it allocates the KV cache.
         if role == KVConnectorRole.WORKER:
             validate_metal_support(kv_cache_config)
+            if vllm_config.model_config.is_hybrid:
+                # Scheduler specs lose per-layer state dtypes when flattened.
+                vllm_config.kv_transfer_config.kv_connector_extra_config[
+                    HYBRID_LAYOUT_KEY
+                ] = layout_signature(kv_cache_config)
+        self._before_gather: Callable[[Sequence[int]], None] | None = None
         super().__init__(vllm_config, role, kv_cache_config)
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
@@ -89,8 +101,11 @@ class MetalOffloadingConnector(OffloadingConnector):
                 "MetalOffloadingConnector requires MetalTieringOffloadingSpec "
                 f"(got {type(spec).__name__}); check kv_connector_extra_config"
             )
-        spec.bind_storage(kv_caches)
+        spec.bind_storage(kv_caches, before_gather=self._before_gather)
         self.connector_worker.register_kv_caches(kv_caches.tensors)
+
+    def set_before_gather(self, callback: Callable[[Sequence[int]], None]) -> None:
+        self._before_gather = callback
 
     def release_host_pool(self) -> None:
         """Free the host pool for sleep mode.

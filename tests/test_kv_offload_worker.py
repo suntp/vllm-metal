@@ -17,8 +17,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    LookupResult,
+    ReqContext,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 from tests.kv_offload_helpers import (
     device_ptrs,
@@ -82,6 +88,35 @@ def test_roundtrip_dtypes(dtype: torch.dtype) -> None:
 
 def test_roundtrip_turboquant() -> None:
     _roundtrip(make_turboquant_storage(), [1, 6], [2, 0])
+
+
+def test_group_roundtrip_flushes_state_and_preserves_chunk_order():
+    storage = make_storage()
+    flush = MagicMock(
+        side_effect=lambda ids: storage.zero_blocks([i for i in ids if i == 5])
+    )
+    worker = make_worker(storage, blocks_per_chunk=2, before_gather=flush)
+    worker.kv_caches.group_data_refs *= 2  # Hybrid groups alias the same pages.
+    randomize(storage)
+    expected = snapshot_blocks(storage, [5, 6, 1, 3])
+    for page in expected:
+        page[0] = 0
+    blocks = [1, 3, 5, 6]
+    ptrs = resolve_device_pointers(
+        GPULoadStoreSpec(blocks, group_sizes=[2, 2], block_indices=[1, 3]),
+        worker.kv_caches,
+    )
+    try:
+        assert worker.submit_store(1, ptrs, CPULoadStoreSpec([3, 0, 2, 1]))
+        zero_blocks(storage, blocks)
+        assert worker.submit_load(2, CPULoadStoreSpec([2, 1, 3, 0]), ptrs)
+        for actual, page in zip(
+            snapshot_blocks(storage, blocks), expected, strict=True
+        ):
+            np.testing.assert_array_equal(actual, page)
+        assert [call.args[0] for call in flush.call_args_list] == [[1, 3], [5, 6]]
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("blocks_per_chunk", [1, 2])
@@ -317,11 +352,11 @@ def test_block_id_bounds_are_exact() -> None:
     assert worker.submit_store(1, device_ptrs(worker, [n - 1]), CPULoadStoreSpec([3]))
 
 
-def test_multi_group_device_pointers_raise() -> None:
+def test_unregistered_device_pointer_groups_raise() -> None:
     worker = make_worker(make_storage())
     ptrs = device_ptrs(worker, [1, 2])
     two_groups = replace(ptrs, group_block_counts=(2, 0), block_indices=(0, 0))
-    with pytest.raises(ValueError, match="single KV cache group"):
+    with pytest.raises(ValueError, match="registered KV groups"):
         worker.submit_store(1, two_groups, CPULoadStoreSpec([0, 1]))
 
 

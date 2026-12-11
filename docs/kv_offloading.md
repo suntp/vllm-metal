@@ -18,6 +18,22 @@ vllm serve Qwen/Qwen3-8B \
     [{"type": "fs", "root_dir": "/path/to/kv-store", "max_size_gib": 50}]}}'
 ```
 
+### Hybrid models (Qwen4)
+
+Requires prefix caching, `mamba_cache_mode=align`, executor `uni`, TP=1,
+and no DFlash/DSpark. Hybrid loads force `sync_load_budget_bytes=0` (vLLM #72696)
+and `kv_load_failure_policy="fail"`; explicit `"recompute"` is refused.
+The automatic pool defaults to two prefixes across offloaded groups (one chunk per
+Mamba group), with a minimum of one prefill step, including when budget-capped.
+
+```bash
+vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
+  --distributed-executor-backend uni --tensor-parallel-size 1 \
+  --kv-offloading-size 8 \
+  --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":
+    [{"type":"fs","root_dir":"/path/to/kv-store"}]}}'
+```
+
 ## Options
 
 | Flag | Description |
@@ -70,11 +86,10 @@ The pool takes memory only as chunks are stored. Level 1 sleep frees it (see
 
 ## Limits
 
-Only uniform full-attention models are supported (GQA, MHA, MQA, and MLA),
-for example Qwen3 dense models or MiniCPM3. Refused at startup:
+Supports full-attention models (GQA, MHA, MQA, MLA) and hybrids meeting the
+requirements above, with uniform page and block sizes. Refused at startup:
 
-- Sliding-window models, and models whose KV cache splits into more than one
-  group (hybrid models).
+- Prefix-cacheable sliding-window groups and non-align Mamba state.
 - Draft-model speculative decoding.
 - Pooling and speech-to-text models.
 - Pipeline and data parallelism, and any executor other than `uni`.

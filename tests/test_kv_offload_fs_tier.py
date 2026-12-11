@@ -6,11 +6,13 @@ import os
 import stat
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 from vllm.v1.kv_offload.base import LookupResult, ReqContext
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -206,6 +208,13 @@ def test_layout_signature_discriminates_turboquant(
 
     config(True)
     assert fs_tier.layout_signature() == tq
+
+
+def test_hybrid_signature_tracks_state_dtype(hybrid_kv_config):
+    original = fs_tier.layout_signature(hybrid_kv_config)
+    group = hybrid_kv_config.kv_cache_groups[1]
+    group.kv_cache_spec = replace(group.kv_cache_spec, dtypes=(torch.float16,))
+    assert original != fs_tier.layout_signature(hybrid_kv_config)
 
 
 def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:

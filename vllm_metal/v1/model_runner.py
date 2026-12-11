@@ -1052,28 +1052,37 @@ class MetalModelRunner:
         self._cache_policy.initialize_kv_cache(kv_cache_config)
 
     def register_kv_connector_caches(self) -> None:
-        """Hand the runtime's KV storage to the KV connector, and build its driver.
-
-        Called by the worker after ``initialize_kv_cache`` when a KV connector
-        is configured. Only the SDPA and MLA runtimes' ``KVCacheStorage`` is
-        registered. Hybrid caches have no layout the connector can address.
-        """
+        """Register runtime storage, flushing hybrid state before store gathers."""
         from vllm_metal.attention.runtime.mla import MLAPagedAttentionRuntime
         from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 
         runtime = self._paged_attention_runtime
         storage = None
-        if isinstance(runtime, (SDPAPagedAttentionRuntime, MLAPagedAttentionRuntime)):
+        if isinstance(
+            runtime,
+            (
+                SDPAPagedAttentionRuntime,
+                MLAPagedAttentionRuntime,
+                HybridPagedAttentionRuntime,
+            ),
+        ):
             try:
                 storage = runtime.storage
             except RuntimeError:
                 storage = None
         if storage is None:
             raise NotImplementedError(
-                "KV offloading on Metal requires the SDPA or MLA paged attention "
+                "KV offloading on Metal requires the SDPA, MLA or hybrid paged attention "
                 "runtime with storage bound from the KV cache config; "
                 f"{type(runtime).__name__} provides none."
             )
+        if isinstance(runtime, HybridPagedAttentionRuntime):
+            connector = self._offloading_connector()
+            if connector is None:
+                raise NotImplementedError(
+                    "Hybrid KV offloading requires MetalOffloadingConnector"
+                )
+            connector.set_before_gather(runtime.state_manager.apply_pending_states)
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
         self._kv_connector_driver = ActiveKVConnector(

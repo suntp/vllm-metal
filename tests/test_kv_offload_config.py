@@ -8,11 +8,12 @@ connector/spec lookups to the Metal classes.
 """
 
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AuxOutputConfig, CacheConfig
+from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig
 
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
@@ -318,12 +319,14 @@ def test_lmcache_backend_rejected() -> None:
         MetalPlatform.check_and_update_config(vllm_config)
 
 
-def test_validate_metal_support_guards() -> None:
-    """Only a single full-attention group reaches the offload path."""
+def test_validate_metal_support_guards(hybrid_kv_config) -> None:
+    """Only supported prefix-cacheable groups reach the offload path."""
     import torch
     from vllm.v1.kv_cache_interface import (
         FullAttentionSpec,
         HiddenStateCacheSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
         MLAAttentionSpec,
         SlidingWindowSpec,
     )
@@ -339,12 +342,9 @@ def test_validate_metal_support_guards() -> None:
     full = FullAttentionSpec(**dims)
 
     def check(spec, layer_names=("layer0",)):
-        group = SimpleNamespace(kv_cache_spec=spec, layer_names=layer_names)
-        validate_metal_support(SimpleNamespace(kv_cache_groups=[group]))
+        group = KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=spec)
+        validate_metal_support(KVCacheConfig(8, [], [group]))
 
-    with pytest.raises(NotImplementedError, match="2 groups"):
-        group = SimpleNamespace(kv_cache_spec=full, layer_names=("layer0",))
-        validate_metal_support(SimpleNamespace(kv_cache_groups=[group, group]))
     with pytest.raises(NotImplementedError, match="SlidingWindowSpec"):
         check(SlidingWindowSpec(**dims, sliding_window=128))
     # MLA keeps one latent head per token and offloads like full attention.
@@ -357,6 +357,17 @@ def test_validate_metal_support_guards() -> None:
         check(full, ("layer0", "draft_layers.0.self_attn"))
 
     check(full)  # no raise
+    validate_metal_support(hybrid_kv_config)
+    group = hybrid_kv_config.kv_cache_groups[1]
+    original = group.kv_cache_spec
+    for changes, match in (
+        ({"page_size_padded": 2_228_224}, "page_size_bytes"),
+        ({"block_size": 1088}, "block_size"),
+        ({"mamba_cache_mode": "none"}, "mamba_cache_mode='align'"),
+    ):
+        group.kv_cache_spec = replace(original, **changes)
+        with pytest.raises(NotImplementedError, match=match):
+            validate_metal_support(hybrid_kv_config)
 
 
 def test_secondary_tier_gate_is_idempotent() -> None:
@@ -429,15 +440,34 @@ def test_pooling_rejected_at_config_time() -> None:
         MetalPlatform.check_and_update_config(vllm_config)
 
 
-@pytest.mark.parametrize("use_mla", [False, True])
-def test_hybrid_rejected_at_config_time(use_mla: bool) -> None:
-    """Hybrids fail before the weights load: Qwen3.5 (use_mla=False), and Ling
-    and Kimi Linear (use_mla=True), which the old use_mla check refused here."""
-    vllm_config = _base_config(kv_offloading_size=1.0)
-    vllm_config.model_config.use_mla = use_mla
-    vllm_config.model_config.is_hybrid = True
-    with pytest.raises(NotImplementedError, match="single full-attention KV cache"):
-        configure_kv_offloading(vllm_config)
+@pytest.mark.parametrize(
+    "section,field,value,match",
+    [
+        ("cache", "enable_prefix_caching", True, None),
+        ("cache", "enable_prefix_caching", False, "enable-prefix-caching"),
+        ("cache", "mamba_cache_mode", "none", "mamba_cache_mode='align'"),
+        ("parallel", "tensor_parallel_size", 2, "tensor_parallel_size=1"),
+        ("parallel", "distributed_executor_backend", "mp", "uni"),
+        ("kv_transfer", "kv_load_failure_policy", "recompute", "recompute"),
+    ],
+)
+def test_hybrid_gate_and_load_policy(section, field, value, match):
+    config = _base_config(
+        kv_offloading_size=1.0, enable_prefix_caching=True, mamba_cache_mode="align"
+    )
+    config.model_config.is_hybrid = True
+    config.parallel_config.distributed_executor_backend = "uni"
+    transfer = config.kv_transfer_config = KVTransferConfig(
+        kv_connector_extra_config={"sync_load_budget_bytes": 1024}
+    )
+    setattr(getattr(config, f"{section}_config"), field, value)
+    if match:
+        with pytest.raises((NotImplementedError, ValueError), match=match):
+            configure_kv_offloading(config)
+    else:
+        configure_kv_offloading(config)
+        assert transfer.kv_connector_extra_config["sync_load_budget_bytes"] == 0
+        assert transfer.kv_load_failure_policy == "fail"
 
 
 def test_mla_accepted_at_config_time() -> None:

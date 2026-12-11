@@ -309,8 +309,8 @@ def test_tiering_spec_builds_manager_through_upstream(tmp_path) -> None:
     [
         (1, 16 * 4097, True, False, 4097),
         (2, 32 * 2049, False, True, 2049),
-        # One token short of 4097 chunks: only whole chunks count.
-        (1, 16 * 4097 - 1, True, False, None),
+        # Include the partial final chunk.
+        (1, 16 * 4097 - 1, True, False, 4097),
     ],
 )
 def test_pool_under_one_request_warns(
