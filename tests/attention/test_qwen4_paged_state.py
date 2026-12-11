@@ -139,6 +139,152 @@ def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
         clear_context()
 
 
+def test_qwen4_final_moe_crops_only_the_marked_layer(monkeypatch) -> None:
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
+
+    from vllm_metal.attention.impls.qwen4_prefill import _FinalPrefillMoE
+
+    model = Qwen4ExpModel(_tiny_qwen4_config())
+    model.eval()
+    model.set_dtype(mx.bfloat16)
+    first, last = model.layers
+    original = last.mlp
+    install_qwen4_prefill(model)
+    assert type(last.mlp) is Qwen4ExpSparseMoeBlock
+    # Exercise installation with checkpoint metadata, keeping the toy weights.
+    with monkeypatch.context() as metadata:
+        metadata.setattr(original, "num_experts", 256)
+        metadata.setattr(original, "top_k", 8)
+        metadata.setattr(last.attn_hyper_connection, "hidden_size", 2048)
+        install_qwen4_prefill(model)
+        install_qwen4_prefill(model)
+    assert last.mlp is original and type(last.mlp) is _FinalPrefillMoE
+    assert (
+        type(first.mlp) is Qwen4ExpSparseMoeBlock
+        and last.self_attn._sampled_prefill_tail
+    )
+    x = mx.broadcast_to(mx.arange(8, dtype=mx.bfloat16).reshape(1, 8, 1), (1, 8, 32))
+    ctx = PagedAttentionContext(slot_mapping=[], offsets=[0], cu_seqlens=[0, 8])
+    set_context(ctx)
+    try:
+        stock = Qwen4ExpSparseMoeBlock.__call__
+        with patch.object(
+            Qwen4ExpSparseMoeBlock, "__call__", autospec=True, side_effect=stock
+        ) as call:
+            full = last.mlp(x)
+            ctx.qwen4_final_tail_rows = 4
+            tail = last.mlp(x)
+        assert [c.args[1].shape[1] for c in call.call_args_list] == [8, 4]
+        np.testing.assert_array_equal(
+            call.call_args.args[1].view(mx.uint16), x[:, -4:].view(mx.uint16)
+        )
+        assert tail.shape == full.shape
+        np.testing.assert_array_equal(tail[:, :-4].astype(mx.float32), 0)
+        np.testing.assert_array_equal(
+            tail[:, -4:].view(mx.uint16), full[:, -4:].view(mx.uint16)
+        )
+    finally:
+        clear_context()
+
+
+def test_qwen4_final_qsa_tail_preserves_partial_compression_and_kv() -> None:
+    mx.random.seed(71)
+    config = _tiny_qwen4_config()
+    plan = build_hybrid_runtime_plan(
+        asdict(config), config.num_hidden_layers, (torch.bfloat16, torch.float32)
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
+    cache_config = initialize_hybrid_runtime(
+        runtime, 32, block_size=16, head_dim=config.head_dim
+    )
+    manager = KVCacheManager(
+        cache_config,
+        max_model_len=4096,
+        scheduler_block_size=4096,
+        hash_block_size=4096,
+        enable_caching=False,
+    )
+    model = Qwen4ExpModel(config)
+    model.eval()
+    model.set_dtype(mx.bfloat16)
+    runtime.patch_model(model)
+    attention = model.layers[-1].self_attn
+    bank = attention._layer_cache
+    hidden = mx.random.normal(
+        (1, 25, config.hidden_size), key=mx.random.key(71)
+    ).astype(mx.bfloat16)
+
+    def run(request_id: str, tail_rows: int, marked: bool):
+        object.__setattr__(attention._inner, "_sampled_prefill_tail", marked)
+        block_sizes = runtime.kv_group_block_sizes()
+        request = Request(
+            request_id, list(range(25)), SamplingParams(max_tokens=1), None
+        )
+        snapshots = []
+        with patch.object(
+            qsa, "try_grouped_qsa_prefill", wraps=qsa.try_grouped_qsa_prefill
+        ) as sparse:
+            # Each chunk ends inside a compression group. Both the carried key
+            # from position 12 and the new unfinished group must survive.
+            for past, end in ((0, 13), (13, 25)):
+                request.num_computed_tokens = past
+                assert manager.allocate_slots(request, end - past) is not None
+                ids = manager.get_block_ids(request_id)
+                tables = [ids[i] for i in runtime.kv_scheduler_group_indices()]
+                prepare_grouped(
+                    [],
+                    [(tables, end - past, past)],
+                    block_sizes,
+                    slotless_groups=runtime.slotless_kv_groups,
+                )
+                try:
+                    ctx = get_context()
+                    assert ctx is not None
+                    ctx.qwen4_final_tail_rows = tail_rows
+                    result = attention(hidden[:, past:end])
+                    assert result.shape == (1, end - past, config.hidden_size)
+                    writes = [result]
+                    runtime.extend_forward_eval_outputs(writes)
+                    mx.eval(*writes)
+                    raw = bank.raw_keys.read_prefix(
+                        tables[bank.raw_keys.group_index], end % 4
+                    )
+                    indexer = attention._inner.indexer
+                    projected = indexer.index_qk_proj(hidden[:, past:end]).reshape(
+                        end - past, indexer.n_heads + 1, indexer.head_dim
+                    )
+                    expected_raw = projected[-(end % 4) :, -1]
+                    np.testing.assert_array_equal(
+                        raw.view(mx.uint16),
+                        expected_raw.view(mx.uint16),
+                        err_msg="raw keys",
+                    )
+                    buffers = [result[:, -4:], raw]
+                    for cache, length in (
+                        (bank.kv, end),
+                        (bank.compressed_keys, end // 4),
+                    ):
+                        buffers.append(
+                            cache.read_prefix(tables[cache.group_index], length)
+                        )
+                    mx.eval(*buffers)
+                    snapshots.append([np.array(x.view(mx.uint16)) for x in buffers])
+                finally:
+                    clear_context()
+        return [call.args[0].shape[2] for call in sparse.call_args_list], snapshots
+
+    full_rows, expected = run("full", 0, True)
+    tail_rows, cropped = run("tail", 4, True)
+    unmarked_rows, _ = run("unmarked", 4, False)
+    assert full_rows == unmarked_rows == [5, 12]
+    assert tail_rows == [4, 4]
+    for left, right in zip(expected, cropped, strict=True):
+        for name, ref, got in zip(
+            ("last rows", "raw keys", "KV", "compressed keys"), left, right, strict=True
+        ):
+            np.testing.assert_array_equal(got, ref, err_msg=name)
+
+
 def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> None:
     mx.random.seed(0)
     config = _tiny_qwen4_config()

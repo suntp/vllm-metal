@@ -136,6 +136,9 @@ class PagedAttentionContext:
     # The caller reads (prompt logprobs) or routes (LoRA) every packed row's
     # output, so no fast path may reduce rows.
     all_rows_consumed: bool = False
+
+    # Last-layer rows needed for a terminal Qwen4 text prefill (zero means all).
+    qwen4_final_tail_rows: int = field(default=0, kw_only=True)
     # Kernel-format metadata memo, keyed by (KV group index, cache block
     # size).  The context lives for exactly one forward pass, so entries
     # never go stale; every layer of a group reuses the first layer's

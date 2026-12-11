@@ -304,9 +304,22 @@ class QSAPagedAttentionWrapper(nn.Module):
         dense = min(length, max(0, indexer.block_topk * ratio - past))
         if decode and complete <= indexer.block_topk:
             dense = length
+        # K/V and both index-cache writes above always cover the entire input.
+        # Earlier layers continue to consume every query. The final layer needs
+        # only the sampling tile; pad before o_proj to preserve its reduction.
+        tail_only = (
+            0 < ctx.qwen4_final_tail_rows <= length - dense
+            and getattr(inner, "_sampled_prefill_tail", False)
+            and not inner.training
+            and ctx.cu_seqlens == [0, length]
+            and x.dtype == mx.bfloat16
+        )
+        sparse_start = length - ctx.qwen4_final_tail_rows if tail_only else dense
         selection = None
-        if dense < length:
-            query_ends = mx.arange(past + dense + 1, end + 1, dtype=mx.int32)[None]
+        if sparse_start < length:
+            query_ends = mx.arange(past + sparse_start + 1, end + 1, dtype=mx.int32)[
+                None
+            ]
             scores = None
             precomputed = batch_index[1] if batch_index is not None else None
             if precomputed is not None:
@@ -340,13 +353,13 @@ class QSAPagedAttentionWrapper(nn.Module):
                     keys = pool.compressed_keys.read_prefix(compressed_table, complete)
                     selection = _select_blocks(
                         indexer,
-                        index_query[dense:],
+                        index_query[sparse_start:],
                         keys,
-                        positions[..., dense:],
+                        positions[..., sparse_start:],
                         query_ends,
                         key_len=end,
                         offset=(
-                            past + dense
+                            past + sparse_start
                             if not decode
                             and ctx.segment_positions is None
                             and ctx.verify_window_q == 1
@@ -378,7 +391,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             output = mx.fast.scaled_dot_product_attention(q, k, v, scale=inner.scale)
         else:
             parts = []
-            if dense:
+            if dense and not tail_only:
                 parts.append(
                     mx.fast.scaled_dot_product_attention(
                         q[:, :, :dense],
@@ -389,7 +402,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     )
                 )
             if selection is not None:
-                sparse_queries = q[:, :, dense:]
+                sparse_queries = q[:, :, sparse_start:]
                 sparse = try_grouped_qsa_prefill(
                     sparse_queries,
                     k,
@@ -416,6 +429,8 @@ class QSAPagedAttentionWrapper(nn.Module):
                     )
                 parts.append(sparse)
             output = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
+        if tail_only:
+            output = mx.pad(output, [(0, 0), (0, 0), (sparse_start, 0), (0, 0)])
         output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
         return inner.o_proj(output * mx.sigmoid(gate))
 
