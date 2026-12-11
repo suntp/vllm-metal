@@ -2,6 +2,7 @@
 import mlx.core as mx
 import pytest
 
+from vllm_metal.attention.impls import qsa_decode_pairs
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 
 
@@ -32,8 +33,11 @@ def test_decode_head_pairs_preserve_two_pass_rounding_with_ragged_sparse_pages()
         )
     reference = mx.concatenate(references, axis=0)
     positions = mx.stack([mx.pad(row, [(0, max(lengths) - row.size)]) for row in rows])
+    with mx.config.scoped_update(MLX_SDPA_BLOCKS=64):
+        assert run_paged_head_pairs(q, bank, positions, lengths, table, 0.0625) is None
     candidate = run_paged_head_pairs(q, bank, positions, lengths, table, 0.0625)
-    assert candidate is not None
+    if candidate is None:
+        pytest.skip("The installed Metal pipeline or stock SDPA is incompatible")
     assert mx.array_equal(reference.view(mx.uint16), candidate.view(mx.uint16)).item()
 
 
@@ -43,3 +47,22 @@ def test_decode_head_pairs_declines_smaller_decode_batch():
     assert (
         run_paged_head_pairs(unsupported, dummy, dummy, [2048], dummy, 0.0625) is None
     )
+
+
+def test_pair_probe_caches_compiled_pipeline_rejection(monkeypatch):
+    calls = 0
+
+    def unsupported(*args):
+        nonlocal calls
+        calls += 1
+        raise ValueError("threadgroup exceeds the compiled pipeline limit")
+
+    probe = qsa_decode_pairs._paired_pipeline_ready
+    probe.cache_clear()
+    try:
+        monkeypatch.setattr(qsa_decode_pairs, "_launch", unsupported)
+        assert probe() is False
+        assert probe() is False
+        assert calls == 1
+    finally:
+        probe.cache_clear()

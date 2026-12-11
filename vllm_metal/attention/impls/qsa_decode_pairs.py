@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 AND MIT
 """Fuse rounded QSA partials and share KV loads between adjacent Q heads."""
 
+import logging
 from functools import cache
 
 import mlx.core as mx
+
+logger = logging.getLogger(__name__)
 
 _SOURCE = r"""
 // Same BF16 partial rounding and reduction order; two Q heads reuse one KV load.
@@ -127,6 +130,35 @@ def _paired_kernel():
     )
 
 
+@cache
+def _paired_pipeline_ready() -> bool:
+    """Check the compiled threadgroup and the installed SDPA's rounding once."""
+    q = mx.random.normal((4, 16, 1, 256), key=mx.random.key(17)).astype(mx.bfloat16)
+    bank = mx.random.normal((32, 16, 2, 512), key=mx.random.key(23)).astype(mx.bfloat16)
+    tables = mx.broadcast_to(mx.arange(32, dtype=mx.int32), (4, 32))
+    positions = mx.broadcast_to(mx.arange(2051, dtype=mx.int32) % 512, (4, 2051))
+    lengths = [2048, 2049, 2050, 2051]
+    try:
+        out = _launch(q, bank, positions, lengths, tables, 0.0625)
+        refs = []
+        for i, n in enumerate(lengths):
+            idx = positions[i, :n]
+            packed = bank[idx // 16, idx % 16].transpose(1, 0, 2)[None]
+            k, v = mx.split(packed, 2, axis=-1)
+            refs.append(
+                mx.fast.scaled_dot_product_attention(q[i : i + 1], k, v, scale=0.0625)
+            )
+        valid = mx.array_equal(out, mx.concatenate(refs, axis=0)).item()
+    except (ValueError, RuntimeError) as exc:
+        logger.info("QSA paired decode unavailable for this Metal pipeline: %s", exc)
+        return False
+    if not valid:
+        logger.info(
+            "QSA paired decode disabled: the installed SDPA uses different rounding"
+        )
+    return bool(valid)
+
+
 def run_paged_head_pairs(q, bank, positions, lengths, tables, scale):
     """Only the validated four-row BF16 QSA geometry uses this specialization."""
     if (
@@ -143,6 +175,15 @@ def run_paged_head_pairs(q, bank, positions, lengths, tables, scale):
         or positions.shape != (4, max(lengths))
     ):
         return None
+    blocks = mx.config.get("MLX_SDPA_BLOCKS", 0)
+    if blocks > 0 and (blocks + 31) // 32 != 4:
+        return None
+    if not _paired_pipeline_ready():
+        return None
+    return _launch(q, bank, positions, lengths, tables, scale)
+
+
+def _launch(q, bank, positions, lengths, tables, scale):
     return _paired_kernel()(
         inputs=[
             mx.contiguous(q),
