@@ -559,7 +559,7 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
         )
         runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
         cache_config = initialize_hybrid_runtime(
-            runtime, 16, block_size=16, head_dim=256
+            runtime, 160, block_size=16, num_kv_heads=2, head_dim=256
         )
         manager = KVCacheManager(
             cache_config,
