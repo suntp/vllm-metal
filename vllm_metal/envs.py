@@ -189,12 +189,15 @@ if TYPE_CHECKING:
     VLLM_METAL_TP_INIT_TIMEOUT: int = 300
     VLLM_METAL_TP_RPC_BIND_IP: str | None = None
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
+    VLLM_METAL_PLE_ROW_CACHE_MB: int = 128
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
     "VLLM_METAL_BACKEND": _choice("VLLM_METAL_BACKEND", "mlx", ("mlx", "mps")),
     # MLX device type: "gpu" (default) or "cpu".
     "VLLM_MLX_DEVICE": _choice("VLLM_MLX_DEVICE", "gpu", MLX_DEVICES),
+    # Packed hot-row L1 per offloaded quantized PLE table (128 MiB; 0 disables it).
+    "VLLM_METAL_PLE_ROW_CACHE_MB": _int("VLLM_METAL_PLE_ROW_CACHE_MB", 128, minimum=0),
     # Multimodal serving mode:
     # - "auto": known-incompatible multimodal checkpoints fall back to the
     #   text-only compatibility path; Gemma 4 serves images through the

@@ -116,6 +116,10 @@ class TestMetalConfig:
 
         assert config.mlx_device == "gpu"
         assert config.multimodal_mode == "auto"
+        assert config.ple_offload == PleOffloadOptions()
+        assert config.ple_offload.mode == "auto"
+        assert config.ple_offload.row_cache_mb == 128
+        assert envs.VLLM_METAL_PLE_ROW_CACHE_MB == 128
 
     def test_custom_config_from_env(self, monkeypatch) -> None:
         """Test configuration from environment variables."""
@@ -162,6 +166,18 @@ class TestMetalConfig:
             ({"io": "parallel"}, ("auto", 0, False, "parallel", 32)),
             ({"io_threads": 1}, ("auto", 0, False, "parallel", 1)),
             ({"io_threads": 256}, ("auto", 0, False, "parallel", 256)),
+            (
+                {"row_cache_mb": 0},
+                ("auto", 0, False, "parallel", 32, True, True, 0),
+            ),
+            (
+                {"row_cache_mb": 128},
+                ("auto", 0, False, "parallel", 32, True, True, 128),
+            ),
+            (
+                {"row_cache_mb": 256},
+                ("auto", 0, False, "parallel", 32, True, True, 256),
+            ),
             ({"prefetch": False}, ("auto", 0, False, "parallel", 32, False)),
             ({"prefetch": True}, ("auto", 0, False, "parallel", 32, True)),
             ({"io": "mmap", "io_threads": 16}, ("auto", 0, False, "mmap", 16)),
@@ -180,8 +196,9 @@ class TestMetalConfig:
                     "io_threads": 16,
                     "prefetch": False,
                     "windowed_lookup": False,
+                    "row_cache_mb": 256,
                 },
-                ("auto", 0, False, "mmap", 16, False, False),
+                ("auto", 0, False, "mmap", 16, False, False, 256),
             ),
             (
                 {"cache_rows": 0, "windowed_lookup": False},
@@ -221,6 +238,7 @@ class TestMetalConfig:
             for key, values in {
                 "mode": [None, True, 0, "AUTO", "enabled", [], {}],
                 "cache_rows": [-1, True, False, 1.5, "2", None, [], {}],
+                "row_cache_mb": [-1, True, False, 1.5, "2", None, [], {}],
                 "io": [None, True, 0, "pread", "PARALLEL", [], {}],
                 "io_threads": [0, -1, 257, True, False, 1.5, "32", None, [], {}],
                 "prefetch": [0, 1, "true", "false", None, [], {}],
@@ -234,6 +252,23 @@ class TestMetalConfig:
             ValueError, match=rf"ple_offload{field} must be.*--additional-config"
         ):
             MetalConfig.from_env().apply_ple_offload({"ple_offload": options})
+
+    @pytest.mark.parametrize("value", ["-1", "true", "1.5", "", "256", "0"])
+    def test_ple_row_cache_environment_and_precedence(self, monkeypatch, value):
+        monkeypatch.setenv("VLLM_METAL_PLE_ROW_CACHE_MB", value)
+        if value not in {"0", "256"}:
+            with pytest.raises(ValueError, match="VLLM_METAL_PLE_ROW_CACHE_MB"):
+                MetalConfig.from_env()
+            return
+        config = MetalConfig.from_env()
+        assert config.ple_offload == PleOffloadOptions(row_cache_mb=int(value))
+        config.apply_ple_offload({"ple_offload": {"io_threads": 2}})
+        assert config.ple_offload == PleOffloadOptions(
+            io_threads=2, row_cache_mb=int(value)
+        )
+        for row_cache_mb in (0, 128):
+            config.apply_ple_offload({"ple_offload": {"row_cache_mb": row_cache_mb}})
+            assert config.ple_offload == PleOffloadOptions(row_cache_mb=row_cache_mb)
 
     @pytest.mark.parametrize("mode", ["text-only-compat", "vlm"])
     def test_invalid_multimodal_mode_rejected(self, mode: str) -> None:

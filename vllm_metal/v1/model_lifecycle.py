@@ -512,8 +512,14 @@ class ModelLifecycle:
                         model,
                         io_threads=ple_options.io_threads,
                         prefetch=ple_options.prefetch,
+                        row_cache_bytes=ple_options.row_cache_mb * 2**20,
                     )
                     if count:
+                        if ple_options.row_cache_mb:
+                            logger.info(
+                                "PLE row cache: %d MiB L1 per offloaded table",
+                                ple_options.row_cache_mb,
+                            )
                         logger.info(
                             "PLE reader: parallel pread (%d threads) for %d table(s)",
                             ple_options.io_threads,

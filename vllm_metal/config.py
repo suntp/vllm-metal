@@ -62,6 +62,7 @@ class PleOffloadOptions:
     io_threads: int = 32
     prefetch: bool = True
     windowed_lookup: bool = True
+    row_cache_mb: int = 128
 
 
 @dataclass
@@ -142,6 +143,7 @@ class MetalConfig:
             "io_threads",
             "prefetch",
             "windowed_lookup",
+            "row_cache_mb",
         }
         if not isinstance(options, dict) or options.keys() - allowed:
             raise ValueError(
@@ -152,13 +154,18 @@ class MetalConfig:
             "auto"
             if options
             and not (
-                options.keys() - {"io", "io_threads", "prefetch", "windowed_lookup"}
+                options.keys()
+                - {"io", "io_threads", "prefetch", "windowed_lookup", "row_cache_mb"}
             )
             else "on"
         )
         parsed = PleOffloadOptions(
             cache_rows_explicit="cache_rows" in options,
-            **{"mode": default_mode, **options},
+            **{
+                "mode": default_mode,
+                "row_cache_mb": envs.VLLM_METAL_PLE_ROW_CACHE_MB,
+                **options,
+            },
         )
         for name in ("prefetch", "windowed_lookup"):
             value = getattr(parsed, name)
@@ -177,6 +184,7 @@ class MetalConfig:
                 )
         for name, minimum, maximum, requirement in (
             ("cache_rows", 0, None, "a non-negative integer"),
+            ("row_cache_mb", 0, None, "a non-negative integer"),
             ("io_threads", 1, 256, "a positive integer at most 256"),
         ):
             value = getattr(parsed, name)
@@ -199,6 +207,9 @@ class MetalConfig:
         return cls(
             mlx_device=envs.VLLM_MLX_DEVICE,  # type: ignore[arg-type]
             multimodal_mode=envs.VLLM_METAL_MULTIMODAL_MODE,  # type: ignore[arg-type]
+            ple_offload=PleOffloadOptions(
+                row_cache_mb=envs.VLLM_METAL_PLE_ROW_CACHE_MB
+            ),
         )
 
 

@@ -28,6 +28,106 @@ RowRun = tuple[int, int, int, int]
 logger = logging.getLogger(__name__)
 
 
+class _RowCache:
+    """Bounded packed rows with vectorized, set-associative LRU replacement."""
+
+    def __init__(self, budget_bytes: int, row_bytes: int, ways: int = 8) -> None:
+        self.row_bytes = row_bytes
+        self.capacity_rows = budget_bytes // (row_bytes + 16) // ways * ways
+        sets = self.capacity_rows // ways
+        self.data = np.empty((sets, ways, row_bytes), dtype=np.uint8)
+        self.tags = np.full((sets, ways), -1, dtype=np.int64)
+        self.stamps = np.zeros((sets, ways), dtype=np.uint64)
+        self.lock = Lock()
+        self.clock = 0
+        self.counters = dict.fromkeys(
+            (
+                "decode_hits",
+                "decode_misses",
+                "prefill_hits",
+                "prefill_misses",
+                "inserts",
+                "evictions",
+            ),
+            0,
+        )
+
+    def _set_indices(self, ids: np.ndarray) -> np.ndarray:
+        # SplitMix64's finalizer mixes high bits too, including strided row IDs.
+        hashed = ids.astype(np.uint64)
+        hashed ^= hashed >> 30
+        hashed *= np.uint64(0xBF58476D1CE4E5B9)
+        hashed ^= hashed >> 27
+        hashed *= np.uint64(0x94D049BB133111EB)
+        hashed ^= hashed >> 31
+        return (hashed % len(self.tags)).astype(np.intp)
+
+    def _probe(self, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        sets = self._set_indices(ids)
+        return sets, (self.tags[sets] == ids[:, None]) & (ids[:, None] >= 0)
+
+    def contains(self, ids: np.ndarray) -> np.ndarray:
+        with self.lock:
+            if not self.capacity_rows:
+                return np.zeros(ids.size, dtype=bool)
+            return self._probe(ids)[1].any(axis=1)
+
+    def lookup(self, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return a mask and packed hits in input order; count requested rows."""
+        with self.lock:
+            if not self.capacity_rows:
+                return np.zeros(ids.size, dtype=bool), np.empty(
+                    (0, self.row_bytes), dtype=np.uint8
+                )
+            sets, matches = self._probe(ids)
+            hits = matches.any(axis=1)
+            slots = sets[hits], matches[hits].argmax(axis=1)
+            # Preserve input recency even when a hit occurs more than once.
+            np.maximum.at(self.stamps, slots, self.clock + np.flatnonzero(hits) + 1)
+            self.clock += ids.size
+            small = (
+                ids.size <= SMALL_GATHER_ROWS
+                or np.unique(ids).size <= SMALL_GATHER_ROWS
+            )
+            kind = "decode" if small else "prefill"
+            hit_count = int(hits.sum())
+            self.counters[f"{kind}_hits"] += hit_count
+            self.counters[f"{kind}_misses"] += ids.size - hit_count
+            return hits, self.data[slots]
+
+    def insert(self, ids: np.ndarray, packed: np.ndarray) -> None:
+        with self.lock:
+            if not self.capacity_rows or not ids.size:
+                return
+            sets, matches = self._probe(ids)
+            missing = np.flatnonzero(~matches.any(axis=1) & (ids >= 0))
+            # One new row per set avoids conflicting tag/data writes in a batch.
+            sets, first = np.unique(sets[missing], return_index=True)
+            selected = missing[first]
+            slots = sets, self.stamps[sets].argmin(axis=1)
+            self.counters["evictions"] += int((self.tags[slots] != -1).sum())
+            self.counters["inserts"] += selected.size
+            self.clock += 1
+            self.data[slots] = packed[selected]
+            self.tags[slots] = ids[selected]
+            self.stamps[slots] = self.clock
+
+    def stats(self) -> dict[str, int]:
+        with self.lock:
+            return self.counters | {
+                "resident_rows": self.counters["inserts"] - self.counters["evictions"],
+                "capacity_rows": self.capacity_rows,
+                "row_bytes": self.row_bytes,
+                "footprint_bytes": self.capacity_rows * (self.row_bytes + 16),
+            }
+
+
+def _pack_rows(columns: tuple[np.ndarray, ...]) -> np.ndarray:
+    return np.concatenate(
+        [np.ascontiguousarray(column).view(np.uint8) for column in columns], axis=1
+    )
+
+
 def _load_mincore() -> Any:
     try:
         if sys.platform not in {"darwin", "linux"}:
@@ -343,6 +443,7 @@ def __getattr__(name: str) -> Any:
             *,
             io_threads: int,
             prefetch: bool = True,
+            row_cache_bytes: int = 0,
         ) -> ParallelPleReader:
             if isinstance(embedding, cls):
                 return embedding
@@ -352,7 +453,26 @@ def __getattr__(name: str) -> Any:
             state = _ReaderState(io_threads, prefetch)
             reader._io_state = state
             reader._finalizer = weakref.finalize(reader, state.close)
+            reader._row_cache = None
+            reader._row_cache_layout = []
+            reader._row_cache_next_log = 0.0
+            reader._row_cache_last_stats = None
             try:
+                if row_cache_bytes:
+                    # Empty base reads expose the exact layout without any I/O.
+                    columns = QuantizedMMapNGramEmbedding._read_rows(
+                        reader, np.empty(0, dtype=np.int64)
+                    )
+                    offset = 0
+                    for column in columns:
+                        end = offset + column.shape[1] * column.dtype.itemsize
+                        reader._row_cache_layout.append(
+                            (slice(offset, end), column.dtype)
+                        )
+                        offset = end
+                    cache = _RowCache(row_cache_bytes, offset)
+                    if cache.capacity_rows:
+                        reader._row_cache = cache
                 if embedding._interleaved is not None:
                     reader._interleaved = state.wrap(
                         embedding._interleaved, 0, embedding.row_count
@@ -373,6 +493,41 @@ def __getattr__(name: str) -> Any:
         def _forget_io(self) -> None:
             self._shards, self._interleaved = self._original_storage
             self._io_state = None
+            self._row_cache = None
+
+        def _log_row_cache(self, *, force: bool = False) -> None:
+            cache = self._row_cache
+            if cache is None:
+                return
+            now = time.monotonic()
+            if not force and now < self._row_cache_next_log:
+                return
+            stats = cache.stats()
+            if not force and stats == self._row_cache_last_stats:
+                return
+            self._row_cache_next_log = now + 10.0
+            self._row_cache_last_stats = stats
+            logger.info(
+                "PLE row cache: capacity=%d rows (%.1f MiB, %d B/row) resident=%d "
+                "decode hit=%d miss=%d (%.1f%%) prefill hit=%d miss=%d (%.1f%%) "
+                "inserts=%d evictions=%d",
+                stats["capacity_rows"],
+                stats["footprint_bytes"] / 2**20,
+                stats["row_bytes"],
+                stats["resident_rows"],
+                stats["decode_hits"],
+                stats["decode_misses"],
+                100
+                * stats["decode_hits"]
+                / max(1, stats["decode_hits"] + stats["decode_misses"]),
+                stats["prefill_hits"],
+                stats["prefill_misses"],
+                100
+                * stats["prefill_hits"]
+                / max(1, stats["prefill_hits"] + stats["prefill_misses"]),
+                stats["inserts"],
+                stats["evictions"],
+            )
 
         @property
         def prefetch_enabled(self) -> bool:
@@ -402,6 +557,9 @@ def __getattr__(name: str) -> Any:
             if not self.prefetch_enabled:
                 return
             ids = np.unique(np.asarray(row_ids, dtype=np.int64))
+            cache = self._row_cache
+            if cache is not None:
+                ids = ids[~cache.contains(ids)]
             if not ids.size:
                 return
             with state.prefetch_lock:
@@ -450,9 +608,31 @@ def __getattr__(name: str) -> Any:
             ids = np.asarray(row_ids, dtype=np.int64)
             if ids.ndim != 1 or not ids.size:
                 return self._read_rows_sync(ids)
+            cache = self._row_cache
+            if cache is None or ids.min() < 0 or ids.max() >= self.row_count:
+                return self._read_rows_uncached(ids)
+            hits, packed_hits = cache.lookup(ids)
+            # Even an all-hit gather discards unused stages, without waiting.
+            missing = ids[~hits]
+            columns = self._read_rows_uncached(missing)
+            packed = packed_hits
+            if missing.size:
+                packed_misses = _pack_rows(columns)
+                cache.insert(missing, packed_misses)
+                packed = np.empty((ids.size, cache.row_bytes), dtype=np.uint8)
+                packed[hits] = packed_hits
+                packed[~hits] = packed_misses
+            self._log_row_cache()
+            return tuple(
+                np.ascontiguousarray(packed[:, span]).view(dtype)
+                for span, dtype in self._row_cache_layout
+            )
+
+        def _read_rows_uncached(self, ids: np.ndarray) -> tuple[np.ndarray, ...]:
+            state = self._io_state
             with state.prefetch_lock:
                 stages, state.stages = state.stages, []
-            if not stages:
+            if not stages and ids.size:
                 return self._read_rows_sync(ids)
             found = np.zeros(ids.size, dtype=bool)
             result = None
@@ -481,7 +661,7 @@ def __getattr__(name: str) -> Any:
                     out[hits] = column[positions[hits]]
                 found |= hits
             if result is None:
-                return self._read_rows_sync(ids)
+                return self._read_rows_sync(ids) if ids.size else ()
             with state.lock:
                 self._hits += int(found.sum())
             if not found.all():
@@ -501,6 +681,7 @@ def __getattr__(name: str) -> Any:
                 self._forget_io()
                 return
             state.close_prefetch()
+            self._log_row_cache(force=True)
             with state.lock:
                 self._forget_io()
             self._finalizer()
@@ -510,7 +691,7 @@ def __getattr__(name: str) -> Any:
 
 
 def install_parallel_ple_readers(
-    model: Any, *, io_threads: int, prefetch: bool = True
+    model: Any, *, io_threads: int, prefetch: bool = True, row_cache_bytes: int = 0
 ) -> int:
     """Replace quantized mmap tables in an MLX module tree, including views."""
     import mlx.nn as nn
@@ -526,7 +707,10 @@ def install_parallel_ple_readers(
             embedding, reader_type
         ):
             module.ngram_embedding = reader_type.adopt(
-                embedding, io_threads=io_threads, prefetch=prefetch
+                embedding,
+                io_threads=io_threads,
+                prefetch=prefetch,
+                row_cache_bytes=row_cache_bytes,
             )
             count += 1
     return count

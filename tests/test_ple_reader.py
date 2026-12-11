@@ -16,8 +16,51 @@ import numpy as np
 import pytest
 from numpy.testing import assert_array_equal
 
+from vllm_metal.config import PleOffloadOptions
 from vllm_metal.v1 import ple_reader
 from vllm_metal.v1.ple_reader import plan_row_runs, read_row_runs
+
+
+@pytest.mark.parametrize("budget, capacity", [(0, 0), (767, 0), (768, 8), (1631, 16)])
+def test_row_cache_budget(budget, capacity):
+    cache = ple_reader._RowCache(budget, 80)
+    stats = cache.stats()
+    assert stats["capacity_rows"] == capacity
+    assert stats["row_bytes"] == 80
+    assert stats["footprint_bytes"] == capacity * 96 <= budget
+    assert (
+        sum(a.nbytes for a in (cache.data, cache.tags, cache.stamps)) == capacity * 96
+    )
+    assert not cache.contains(np.array([0])).any()
+
+
+def test_row_cache_collisions_lru_and_gather_counters():
+    cache = ple_reader._RowCache(2 * (3 + 16), 3, ways=2)
+    rows = np.arange(65 * 3, dtype=np.uint8).reshape(65, 3)
+    cache.insert(np.array([1, 1, 2]), rows[[1, 1, 2]])
+    hits, packed = cache.lookup(np.array([1, 2, 1]))
+    assert_array_equal(hits, [True, False, True])
+    assert_array_equal(packed, rows[[1, 1]])
+    cache.insert(np.array([2]), rows[[2]])
+    before, stamps = cache.stats(), cache.stamps.copy()
+    assert_array_equal(cache.contains(np.array([1, 3])), [True, False])
+    cache.insert(np.array([1, 2]), rows[[1, 2]])
+    assert cache.stats() == before
+    assert_array_equal(cache.stamps, stamps)
+    # Duplicates do not turn a decode gather into a prefill gather.
+    cache.lookup(np.ones(65, dtype=np.int64))
+    cache.insert(np.array([3]), rows[[3]])
+    assert_array_equal(cache.contains(np.array([1, 2, 3])), [True, False, True])
+    hits, packed = cache.lookup(np.arange(65))
+    assert_array_equal(packed, rows[hits])
+    assert cache.stats() == before | {
+        "decode_hits": 67,
+        "decode_misses": 1,
+        "prefill_hits": 2,
+        "prefill_misses": 63,
+        "inserts": 3,
+        "evictions": 1,
+    }
 
 
 @pytest.fixture
@@ -194,12 +237,14 @@ def test_prepare_touches_only_relevant_regions(mapped_rows, monkeypatch):
             assert_array_equal(np.unique(region.pages.call_args.args[0]), expected)
 
 
-def build_ple_checkpoint(path, dtype=None, naming="shards.", rows=2, width=32):
+def build_ple_checkpoint(
+    path, dtype=None, naming="shards.", rows=2, width=32, mode="affine"
+):
     import mlx.core as mx
 
     rng = np.random.default_rng(5)
     prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding"
-    quant = {"bits": 4, "group_size": 32, "mode": "affine"}
+    quant = {"bits": 4, "group_size": 16 if mode == "nvfp4" else 32, "mode": mode}
     overrides = {"language_model.model.layers.0.mlp": {"bits": 8}}
     weights = {
         "embed_tokens.weight": mx.ones((1, 1)),
@@ -218,6 +263,11 @@ def build_ple_checkpoint(path, dtype=None, naming="shards.", rows=2, width=32):
             "scales": scales,
             "biases": biases,
         }
+        if mode == "nvfp4":
+            tensors["scales"] = mx.array(
+                rng.integers(0, 256, (rows, width // 16), dtype=np.uint8)
+            )
+            del tensors["biases"]
         if dtype:
             tensors = {"weight": mx.ones((rows, width), dtype=getattr(mx, dtype))}
         weights.update({f"{name}.{key}": value for key, value in tensors.items()})
@@ -242,14 +292,24 @@ def build_ple_checkpoint(path, dtype=None, naming="shards.", rows=2, width=32):
 
 
 @pytest.fixture(
-    params=["build_quantized_ple_manifest", "materialize_interleaved_ple_store"]
+    params=[
+        (builder, mode)
+        for builder in (
+            "build_quantized_ple_manifest",
+            "materialize_interleaved_ple_store",
+        )
+        for mode in ("affine", "nvfp4")
+    ]
 )
 def table_manifest(tmp_path, request):
     from mlx_vlm.models.qwen4_exp import ple_storage
 
-    build_ple_checkpoint(tmp_path, rows=97, width=256)
+    builder, mode = request.param
+    build_ple_checkpoint(
+        tmp_path, rows=97, width=32 if mode == "nvfp4" else 256, mode=mode
+    )
     path = tmp_path / "ple.json"
-    getattr(ple_storage, request.param)(tmp_path, path)
+    getattr(ple_storage, builder)(tmp_path, path)
     return path
 
 
@@ -269,7 +329,7 @@ def readers(table_manifest):
 
     states = []
 
-    def create(cache_rows=0, *, prefetch=True):
+    def create(cache_rows=0, *, prefetch=True, row_cache_bytes=0):
         base, original = [
             QuantizedMMapNGramEmbedding(table_manifest, cache_rows=cache_rows)
             for _ in range(2)
@@ -283,7 +343,7 @@ def readers(table_manifest):
             layer.ple.ngram_embedding = original
         assert (
             ple_reader.install_parallel_ple_readers(
-                model, io_threads=3, prefetch=prefetch
+                model, io_threads=3, prefetch=prefetch, row_cache_bytes=row_cache_bytes
             )
             == 2
         )
@@ -294,6 +354,152 @@ def readers(table_manifest):
     yield create
     for state in states:
         state.close()
+
+
+@pytest.mark.parametrize("row_cache_mb", [None, 0])
+def test_l1_default_budget_and_opt_out(readers, monkeypatch, row_cache_mb):
+    options = PleOffloadOptions()
+    if row_cache_mb is not None:
+        options = replace(options, row_cache_mb=row_cache_mb)
+    allocate = Mock(wraps=ple_reader._RowCache)
+    monkeypatch.setattr(ple_reader, "_RowCache", allocate)
+    base, reader = readers(row_cache_bytes=options.row_cache_mb << 20)
+    if row_cache_mb == 0:
+        assert reader._row_cache is None
+        allocate.assert_not_called()
+    else:
+        assert 127 << 20 < reader._row_cache.stats()["footprint_bytes"] <= 128 << 20
+    assert_same_rows(base, reader, [9, 2, 9, 100])
+
+
+@pytest.mark.parametrize("storage", ["resident", "bfloat16", "float16", "float32"])
+def test_l1_does_not_allocate_for_resident_or_float_tables(
+    tmp_path, monkeypatch, storage
+):
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_vlm.models.qwen4_exp.ple_storage import OffloadedNGramEmbedding
+
+    if storage == "resident":
+        table = nn.QuantizedEmbedding(8, 32, group_size=32, bits=4)
+    else:
+        weight = mx.zeros((8, 32), dtype=getattr(mx, storage))
+        path = tmp_path / "rows"
+        path.write_bytes(bytes(weight.nbytes))
+        tensor = {
+            "dtype": {"bfloat16": "BF16", "float16": "F16", "float32": "F32"}[storage],
+            "shape": list(weight.shape),
+            "data_offsets": [0, weight.nbytes],
+        }
+        table = OffloadedNGramEmbedding(weight, path, tensor, 0)
+    model = nn.Module()
+    model.ngram_embedding = table
+    allocate = Mock(side_effect=AssertionError("Unexpected L1 allocation"))
+    monkeypatch.setattr(ple_reader, "_RowCache", allocate)
+    assert (
+        ple_reader.install_parallel_ple_readers(
+            model, io_threads=1, row_cache_bytes=PleOffloadOptions().row_cache_mb << 20
+        )
+        == 0
+    )
+    assert model.ngram_embedding is table
+    assert getattr(table, "_row_cache", None) is None
+    allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [4, 130])
+@pytest.mark.parametrize("cache_rows", [0, 5])
+def test_l1_exact_misses_hits_and_filtered_prefetch(
+    readers, monkeypatch, count, cache_rows
+):
+    base, reader = readers(cache_rows, row_cache_bytes=1 << 20)
+    cache = reader._row_cache
+    # Distinct sets make the expected hits independent of batch collision policy.
+    _, rows = np.unique(
+        cache._set_indices(np.arange(base.row_count)), return_index=True
+    )
+    ids, new = np.r_[rows[:count][::-1], rows[0]], rows[count]
+    sync = Mock(wraps=reader._read_rows_sync)
+    monkeypatch.setattr(reader, "_read_rows_sync", sync)
+    for gather in (ids, ids[::-1]):
+        for actual, expected in zip(
+            reader._read_rows(gather), base._read_rows(gather), strict=True
+        ):
+            assert actual.dtype == expected.dtype
+            assert_array_equal(actual, expected)
+    sync.assert_called_once()
+    assert_array_equal(sync.call_args.args[0], ids)
+    kind = "decode" if count <= ple_reader.SMALL_GATHER_ROWS else "prefill"
+    assert cache.stats()[f"{kind}_hits"] == cache.stats()[f"{kind}_misses"] == len(ids)
+    reader.prefetch(ids)
+    assert not reader._io_state.stages
+    reader.prefetch(np.r_[ids, new, new])
+    stage = reader._io_state.stages[0]
+    assert_array_equal(stage.ids, [new])
+    stage.future.result(timeout=5)
+    before = reader.stats
+    sync.reset_mock()
+    partial = np.r_[new, ids, new]
+    for actual, expected in zip(
+        reader._read_rows(partial),
+        base._read_rows(partial),
+        strict=True,
+    ):
+        assert_array_equal(actual, expected)
+    sync.assert_not_called()
+    assert reader.stats.bytes_read == before.bytes_read
+    assert cache.stats()[f"{kind}_misses"] == len(ids) + 2
+    assert cache.stats()[f"{kind}_hits"] == len(ids) * 2
+    assert not reader._io_state.stages
+    data = weakref.ref(cache.data)
+    del cache
+    reader.close()
+    assert reader._row_cache is None and data() is None
+
+
+def test_l1_hits_discard_pending_stages_without_waiting(readers, monkeypatch):
+    base, reader = readers(row_cache_bytes=1 << 20)
+    reader._read_rows([0])
+    entered, release = Event(), Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(reader, "_prefetch_rows", blocked)
+    reader.prefetch(np.array([98]))
+    assert entered.wait(5)
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        future = callers.submit(reader._read_rows, [0, 0])
+        try:
+            for actual, expected in zip(
+                future.result(timeout=1), base._read_rows([0, 0]), strict=True
+            ):
+                assert_array_equal(actual, expected)
+            assert not reader._io_state.stages and not release.is_set()
+        finally:
+            release.set()
+            reader.close()
+
+
+def test_l1_logs_are_rate_limited_and_close_reports_totals(readers, monkeypatch):
+    _, reader = readers(row_cache_bytes=1 << 20)
+    clock, log = Mock(return_value=0), Mock()
+    monkeypatch.setattr(ple_reader.time, "monotonic", clock)
+    monkeypatch.setattr(ple_reader.logger, "info", log)
+    reader._read_rows([0])
+    reader._read_rows([0])
+    assert log.call_count == 1
+    clock.return_value = 10
+    reader._log_row_cache()
+    clock.return_value = 20
+    reader._log_row_cache()
+    assert log.call_count == 2
+    reader.close()
+    assert log.call_count == 3
+    assert (
+        "decode hit=1 miss=1 (50.0%)" in log.call_args.args[0] % log.call_args.args[1:]
+    )
 
 
 @pytest.mark.parametrize("threshold", [0, 10000])
@@ -423,7 +629,8 @@ def test_pending_prefetch_is_nonblocking_bounded_and_drained(
 
 @pytest.mark.parametrize("action", ["disabled", "fork", "finalizer"])
 def test_prefetch_disabled_and_resource_fallback(readers, monkeypatch, action):
-    base, reader = readers(prefetch=action != "disabled")
+    base, reader = readers(prefetch=action != "disabled", row_cache_bytes=1 << 20)
+    data = weakref.ref(reader._row_cache.data)
     state = reader._io_state
     reader.prefetch(np.array([0, 98]))
     if action == "disabled":
@@ -436,6 +643,7 @@ def test_prefetch_disabled_and_resource_fallback(readers, monkeypatch, action):
             patch.setattr(ple_reader.os, "getpid", lambda: state.pid + 1)
             patch.setattr(state, "lock", None)
             patch.setattr(state, "prefetch_lock", None)
+            patch.setattr(reader._row_cache, "lock", None)
             shutdown = Mock(side_effect=AssertionError("inherited executor touched"))
             patch.setattr(state.prefetch_pool, "shutdown", shutdown)
             reader.prefetch(np.array([1]))
@@ -451,11 +659,13 @@ def test_prefetch_disabled_and_resource_fallback(readers, monkeypatch, action):
         gc.collect()
         assert reference() is None and not state.stages
         assert not any(t.name.startswith("ple-prefetch") for t in enumerate_threads())
+    assert data() is None
 
 
 @pytest.mark.parametrize("release", ["close", "fork", "finalizer"])
 def test_resource_release_and_base_fallback(readers, monkeypatch, release):
-    base, reader = readers()
+    base, reader = readers(row_cache_bytes=1)
+    assert reader._row_cache is None
     monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", 0)
     ids = np.arange(base.row_count)
     assert_same_rows(base, reader, ids)
