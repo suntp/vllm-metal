@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+from dataclasses import replace
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls import qwen4_mixed_hc as hc
+
+pytestmark = pytest.mark.skipif(
+    not mx.metal.is_available(), reason="Requires a Metal GPU"
+)
+
+
+def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(monkeypatch):
+    monkeypatch.setattr(hc, "_ready", None)
+    mx.random.seed(2026)
+    module = Qwen4ExpGatedResidual(
+        SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=16, rms_norm_eps=1e-6)
+    )
+    module.block_inject_weight = module.block_inject_weight.to_quantized(
+        group_size=64, bits=8
+    )
+    module.set_dtype(mx.bfloat16)
+    module.hc_norm.weight = mx.linspace(-0.125, 0.125, 8192).astype(mx.bfloat16)
+    assert hc._can_fuse(module)
+
+    branch = np.full((1, 5, 2048), 0.5, dtype=np.float32)
+    residual = (np.arange(5 * 8192, dtype=np.float32) % 47 / 64).reshape(1, 5, 8192)
+    gate = np.full((1, 5, 4), 1.0078125, dtype=np.float32)
+    branch[0, 0, 0] = 1.0078125
+    residual[0, 0, 0] = -1.015625
+    branch, residual, gate = (
+        mx.array(x, dtype=mx.bfloat16) for x in (branch, residual, gate)
+    )
+    expected_raw = hc._write_residual(residual, branch, gate)
+    assert expected_raw[0, 0, 0].item() == 0
+    expected_mix, _, expected_gate = module(expected_raw)
+    raw, norm, actual_gate = hc._try_hc_norm_inject(module, residual, branch, gate)
+    mixed, _, _ = hc._from_normalized(module, raw, norm, actual_gate)
+    for got, expected in (
+        (raw, expected_raw),
+        (norm, module.hc_norm(expected_raw)),
+        (actual_gate, expected_gate),
+        (mixed, expected_mix),
+    ):
+        assert mx.array_equal(got, expected).item()
+
+
+def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
+    monkeypatch.delenv("VLLM_METAL_QWEN4_MIXED_HC", raising=False)
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    tokens = mx.zeros((1, 2050), dtype=mx.int32)
+    hidden = mx.zeros((1, 2050, 8192), dtype=mx.bfloat16)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[10, 11, 100],
+        cu_seqlens=[0, 1, 2, 2050],
+        num_decode_requests=2,
+        num_decode_tokens=2,
+    )
+    assert hc._mixed_hc_eligible(ctx, hidden, tokens)
+    assert not hc._mixed_hc_eligible(
+        replace(ctx, num_decode_requests=0), hidden, tokens
+    )
+    assert not hc._mixed_hc_eligible(replace(ctx, verify_window_q=2), hidden, tokens)
+    assert not hc._mixed_hc_eligible(
+        replace(ctx, all_rows_consumed=True), hidden, tokens
+    )
+    assert not hc._mixed_hc_eligible(replace(ctx, segment_positions=[]), hidden, tokens)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "0")
+    assert not hc._mixed_hc_eligible(ctx, hidden, tokens)
+
+
+@pytest.mark.parametrize(
+    "same_hc,same_tensor", [(True, False), (False, True), (True, True)]
+)
+def test_transition_checks_exact_source_and_consumes_once(same_hc, same_tensor):
+    ctx = PagedAttentionContext(slot_mapping=[])
+    owner = object()
+    raw, norm, gate = (mx.array([x]) for x in range(3))
+    ctx.qwen4_mixed_hc_transition = (owner, raw, norm, gate)
+    pulled = hc._take_transition(
+        ctx, owner if same_hc else object(), raw if same_tensor else mx.array([0])
+    )
+    if same_hc and same_tensor:
+        assert pulled is not None and pulled[0] is norm and pulled[1] is gate
+    else:
+        assert pulled is None
+    assert ctx.qwen4_mixed_hc_transition is None
