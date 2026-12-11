@@ -6,10 +6,12 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
-from mlx_vlm.models.qwen4_exp.language import Qwen4ExpModel
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpModel
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 
+from vllm_metal import envs
 from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.qwen4_hc_up_mix import DecodeHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 
 
@@ -155,3 +157,17 @@ def install_qwen4_prefill(model: nn.Module) -> None:
     if replacements:
         body.update_modules(tree_unflatten(replacements))
     install_qwen4_mixed_hc(body)
+    if envs.VLLM_METAL_QWEN4_HC_UP_MIX:
+        for layer in body.layers:
+            for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
+                if type(hc) is not Qwen4ExpGatedResidual:
+                    continue
+                up = hc.input_mix_weight_up
+                linear = up.inner if type(up) is _PackedProjection else up
+                if (
+                    hc.hc_count == 4
+                    and hc.hidden_size == 2048
+                    and supports_hc_up_mix(linear)
+                ):
+                    object.__setattr__(hc, "_up_mix_linear", linear)
+                    hc.__class__ = DecodeHCUpMix

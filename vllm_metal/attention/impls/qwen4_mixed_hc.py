@@ -18,6 +18,7 @@ from mlx_vlm.models.qwen4_exp.language import (
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qwen4_hc_up_mix import DecodeHCUpMix
 from vllm_metal.metal import _read_v2_metal_source
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def _write_residual(residual: mx.array, branch: mx.array, gate: mx.array) -> mx.
 
 def _can_fuse(hc: Qwen4ExpGatedResidual) -> bool:
     if (
-        type(hc) is not Qwen4ExpGatedResidual
+        type(hc) not in (Qwen4ExpGatedResidual, DecodeHCUpMix)
         or type(hc.hc_norm) is not Qwen4ExpRMSNorm
         or hc.hc_norm.group_size != _HIDDEN
         or hc.hidden_size != _HIDDEN
