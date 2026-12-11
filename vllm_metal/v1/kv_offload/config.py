@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.kv_offload.config import OffloadingConfig
 
 logger = init_logger(__name__)
 
@@ -57,6 +58,32 @@ _MLA_DEFAULT_QK_ROPE_HEAD_DIM = 64
 AUTO_POOL_KEY = "_metal_auto_pool"
 
 
+def request_chunk_count(config: OffloadingConfig, tokens: int) -> int:
+    """Chunks for one prefix, including one boundary chunk per Mamba group."""
+    chunks = 0
+    for group in config.groups:
+        count = -(-tokens // (group.tokens_per_block * config.cache.blocks_per_chunk))
+        chunks += min(count, group.sliding_window_size_in_chunks or count)
+    return chunks
+
+
+def hybrid_pool_bytes(
+    vllm_config: VllmConfig, config: OffloadingConfig, *, prefill_only: bool = False
+) -> int:
+    """Two prefixes floored at one prefill step, or just that floor."""
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    size = config.worker_kv_bytes_per_block * config.cache.blocks_per_chunk
+    tokens_per_chunk = config.groups[0].tokens_per_block * config.cache.blocks_per_chunk
+    tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    chunks = -(-tokens // tokens_per_chunk) * len(config.groups)
+    if not prefill_only:
+        prefix = request_chunk_count(config, vllm_config.model_config.max_model_len)
+        chunks = max(chunks, _DEFAULT_POOL_REQUESTS * prefix)
+    return chunks * -(-size // alignment) * alignment
+
+
 def default_host_pool_bytes(vllm_config: VllmConfig) -> int:
     """Host pool bytes for two ``max_model_len`` requests of KV.
 
@@ -64,8 +91,8 @@ def default_host_pool_bytes(vllm_config: VllmConfig) -> int:
     retried on the next step. Two full-length requests is the smallest pool
     with no retries at concurrency 4 in the #1037 measurements, where every
     size from half a request to four stored the same bytes. Prompts there
-    were shorter than each pool. Offloading serves only uniform
-    full-attention models, whose KV is ``2 * kv_heads * head_size`` elements
+    were shorter than each pool. Full-attention models use
+    ``2 * kv_heads * head_size`` elements
     per token and layer. MLA keeps one latent row of
     ``kv_lora_rank + qk_rope_head_dim``. A compressed layout only lets the
     same bytes hold more blocks. The token count rounds up to whole blocks
@@ -164,20 +191,30 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         raise NotImplementedError(
             "KV offloading on Metal does not support pooling models."
         )
-    # Hybrid models keep recurrent state the connector cannot restore. The
-    # connector refuses their extra cache groups too, but after the weights.
     if model_config.is_hybrid:
-        raise NotImplementedError(
-            "KV offloading on Metal supports a single full-attention KV cache "
-            "group; hybrid models are not supported."
-        )
+        for supported, requirement in (
+            (cache_config.enable_prefix_caching, "--enable-prefix-caching"),
+            (cache_config.mamba_cache_mode == "align", "mamba_cache_mode='align'"),
+            (parallel_config.tensor_parallel_size == 1, "tensor_parallel_size=1"),
+        ):
+            if not supported:
+                raise NotImplementedError(
+                    f"Hybrid KV offloading on Metal requires {requirement}."
+                )
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_load_failure_policy != "fail"
+        ):
+            raise ValueError(
+                "Hybrid KV offloading requires kv_load_failure_policy='fail'; "
+                "'recompute' cannot restore recurrent boundary states."
+            )
     speculative_config = vllm_config.speculative_config
     if speculative_config is not None and speculative_config.method in (
         "dflash",
         "dspark",
     ):
-        # Block drafters need both target and draft cache groups restored;
-        # the Metal connector only supports one full-attention group.
+        # Block drafters require a separate target/draft restore protocol.
         raise NotImplementedError(
             "KV offloading on Metal does not support "
             f"{speculative_config.method} target/draft cache groups; remove "
@@ -211,10 +248,15 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         )
     kv_transfer_config.kv_role = "kv_both"
     extra = kv_transfer_config.kv_connector_extra_config
+    if model_config.is_hybrid:
+        kv_transfer_config.kv_load_failure_policy = "fail"
+        extra["sync_load_budget_bytes"] = 0  # vLLM #72696
     if kv_offloading_size is not None:
         extra["cpu_bytes_to_use"] = int(kv_offloading_size * (1 << 30))
         extra.pop(AUTO_POOL_KEY, None)  # a user-set size is never capped
         cache_config.kv_offloading_size = None
+    elif model_config.is_hybrid and "cpu_bytes_to_use" not in extra:
+        extra[AUTO_POOL_KEY] = True  # Sized after KV groups are resolved.
     elif "cpu_bytes_to_use" not in extra:
         extra["cpu_bytes_to_use"] = default_host_pool_bytes(vllm_config)
         extra[AUTO_POOL_KEY] = True

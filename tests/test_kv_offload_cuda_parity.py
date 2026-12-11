@@ -111,6 +111,7 @@ def test_scheduler_side_is_upstream_code() -> None:
     # Worker-side registration and sleep/wake hooks only.
     assert overridden == {
         "register_kv_caches",
+        "set_before_gather",
         "release_host_pool",
         "restore_host_pool",
     }, overridden

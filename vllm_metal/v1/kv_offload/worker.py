@@ -12,6 +12,7 @@ reaches the buffer.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -24,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
@@ -46,6 +48,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
         num_cpu_chunks: int,
         region: MetalSharedOffloadRegion,
         kv_bytes_per_chunk: int,
+        before_gather: Callable[[Sequence[int]], None] | None = None,
     ) -> None:
         if region.num_chunks != num_cpu_chunks:
             raise ValueError(
@@ -54,6 +57,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
         self.storage = storage
         # The caches upstream resolves this worker's device pointers against.
         self.kv_caches = kv_caches
+        self._before_gather = before_gather
         self.blocks_per_chunk = blocks_per_chunk
         self.num_cpu_chunks = num_cpu_chunks
         self.region: MetalSharedOffloadRegion | None = region
@@ -161,22 +165,30 @@ class MetalKVOffloadWorker(OffloadingWorker):
         if self.region is None:
             raise RuntimeError("KV offloading worker is shut down")
         group_sizes = device_ptrs.group_block_counts
-        if len(group_sizes) != 1:
-            raise ValueError(f"expected a single KV cache group, got {group_sizes!r}")
+        if len(group_sizes) != len(self.kv_caches.group_data_refs):
+            raise ValueError("device pointer groups do not match registered KV groups")
         # Upstream asserts this while resolving; asserts vanish under -O.
         if len(device_ptrs.block_indices) != len(group_sizes):
             raise ValueError(
                 f"block_indices must have one entry per KV cache group, got "
                 f"{device_ptrs.block_indices!r} for {group_sizes!r}"
             )
-        if device_ptrs.block_indices[0] < 0:
-            raise ValueError(
-                f"block index must be non-negative, got {device_ptrs.block_indices[0]}"
+        if any(index < 0 for index in device_ptrs.block_indices):
+            raise ValueError("block indices must be non-negative")
+        cpu_offset = 0
+        for group in iter_pointer_groups(device_ptrs, self.blocks_per_chunk):
+            gpu_ids = self._block_ids(
+                device_ptrs.ptrs[
+                    group.dev_ptr_offset : group.dev_ptr_offset + group.group_size
+                ],
+                group.group_idx,
             )
-        group_size = group_sizes[0]
-        if group_size == 0:
-            return
-        gpu_ids = self._block_ids(device_ptrs.ptrs[:group_size])
+            cpu_ids = cpu_spec.block_ids[cpu_offset : cpu_offset + group.n_chunks]
+            cpu_offset += group.n_chunks
+            yield from self._group_slices(gpu_ids, cpu_ids, group.skip, store=store)
+
+    def _group_slices(self, gpu_ids, cpu_ids, skip: int, *, store: bool):
+        group_size = len(gpu_ids)
         if int(gpu_ids.min()) < 0 or int(gpu_ids.max()) >= self._num_gpu_blocks:
             raise ValueError(
                 f"GPU block ids out of range [{int(gpu_ids.min())}, "
@@ -186,9 +198,9 @@ class MetalKVOffloadWorker(OffloadingWorker):
         if not store and len(np.unique(gpu_ids)) != len(gpu_ids):
             raise ValueError("duplicate GPU block ids in a load")
         factor = self.blocks_per_chunk
-        skip = device_ptrs.block_indices[0] % factor
-        cpu_ids = cpu_spec.block_ids
-        if int(cpu_ids.min()) < 0 or int(cpu_ids.max()) >= self.num_cpu_chunks:
+        if len(cpu_ids) and (
+            int(cpu_ids.min()) < 0 or int(cpu_ids.max()) >= self.num_cpu_chunks
+        ):
             raise ValueError(
                 f"CPU chunk ids out of range [{int(cpu_ids.min())}, "
                 f"{int(cpu_ids.max())}] for {self.num_cpu_chunks} chunks"
@@ -203,19 +215,23 @@ class MetalKVOffloadWorker(OffloadingWorker):
         for lo in range(0, group_size, step):
             yield gpu_ids[lo : lo + step], chunks[lo : lo + step], subs[lo : lo + step]
 
-    def _block_ids(self, ptrs: np.ndarray) -> np.ndarray:
+    def _block_ids(self, ptrs: np.ndarray, group_idx: int) -> np.ndarray:
         """Invert ``resolve_device_pointers`` for the group's first data ref.
 
         Every data ref of a group addresses the same blocks, and the copies
         move every page, so one ref is enough.
         """
-        ref = self.kv_caches.group_data_refs[0][0]
+        ref = self.kv_caches.group_data_refs[group_idx][0]
         tensor = self.kv_caches.tensors[ref.tensor_idx].tensor
         # A pointer below the base wraps outside the range _slices accepts.
         offsets = ptrs - np.uint64(tensor.data_ptr())
+        if np.any(offsets % np.uint64(tensor.stride(0))):
+            raise ValueError("Device pointer does not address a KV block boundary")
         return (offsets // np.uint64(tensor.stride(0))).astype(np.int64)
 
     def _store(self, gpu_ids, chunks, subs) -> int:
+        if self._before_gather is not None:
+            self._before_gather(gpu_ids.tolist())
         src = mx.array(gpu_ids, dtype=mx.int32)
         rows = [page[src] for page in self.storage.pages]
         mx.eval(*rows)

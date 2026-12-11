@@ -8,7 +8,7 @@ host-pool sizing, is inherited.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, override
 
@@ -23,7 +23,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
-from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
+from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, request_chunk_count
 
 logger = init_logger(__name__)
 
@@ -66,6 +66,7 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
 
     _storage: KVCacheStorage | None = None
     _metal_worker: MetalKVOffloadWorker | None = None
+    _before_gather: Callable[[Sequence[int]], None] | None = None
 
     def __init__(self, config: OffloadingConfig):
         route_fs_tiers_to_metal(config.extra_config)
@@ -82,11 +83,17 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
             cpu_page_size=self.cpu_page_size_per_worker,
         )
 
-    def bind_storage(self, storage: KVCacheStorage) -> None:
+    def bind_storage(
+        self,
+        storage: KVCacheStorage,
+        *,
+        before_gather: Callable[[Sequence[int]], None] | None = None,
+    ) -> None:
         """Bind the storage the worker copies, before its tensors register."""
         if self._storage is not None and self._storage is not storage:
             raise RuntimeError("KV offloading worker is bound to another KV storage")
         self._storage = storage
+        self._before_gather = before_gather
 
     @override
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
@@ -108,6 +115,7 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
                 # One process, one worker rank (uni executor).
                 region=self._make_region(rank=0),
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+                before_gather=self._before_gather,
             )
         return self._metal_worker
 
@@ -127,8 +135,9 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
         """
         if self.num_chunks <= 0:
             return
-        tokens_per_chunk = self.tokens_per_block[0] * self.blocks_per_chunk
-        request_chunks = self.config.model.max_model_len // tokens_per_chunk
+        request_chunks = request_chunk_count(
+            self.config, self.config.model.max_model_len
+        )
         if self.num_chunks >= request_chunks:
             return
         # Hundredths of a GiB, rounded up.

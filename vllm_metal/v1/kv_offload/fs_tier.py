@@ -17,12 +17,17 @@ import shutil
 import stat
 import time
 from collections.abc import Iterable
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    get_offloading_group_ids,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, iter_layer_specs
 from vllm.v1.kv_offload.base import (
     OffloadingCounterMetadata,
     OffloadingEvent,
@@ -41,6 +46,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 NOINDEX_DIRNAME = "blocks.noindex"
+HYBRID_LAYOUT_KEY = "_metal_hybrid_layout_signature"
 
 # Reported through upstream's tier stats, beside the CPU tier's metrics.
 STORE_BYTES_METRIC = "vllm:kv_offload_fs_store_bytes"
@@ -86,13 +92,25 @@ def prepare_root_dir(root_dir: str) -> str:
     return nested
 
 
-def layout_signature() -> str:
-    """Path component for TurboQuant settings, which ``FileMapper`` cannot see.
-
-    TurboQuant changes bytes per element without changing anything
-    ``FileMapper`` hashes. Without this, two quant settings would share block
-    paths, and a short read of the other layout's file deletes it.
-    """
+def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
+    """Fingerprint Metal formats missing from upstream's file identity."""
+    if kv_cache_config is not None:
+        groups = [
+            kv_cache_config.kv_cache_groups[i]
+            for i in get_offloading_group_ids(kv_cache_config)
+        ]
+        specs = [
+            spec for group in groups for spec in iter_layer_specs(group.kv_cache_spec)
+        ]
+        if any(isinstance(spec, MambaSpec) for spec in specs):
+            layout = [
+                "metal-pages-v1",
+                layout_signature(),
+                [asdict(group) for group in groups],
+                [(type(spec), spec.page_size_bytes) for spec in specs],
+            ]
+            payload = json.dumps(layout, sort_keys=True, default=str).encode()
+            return "hybrid-" + hashlib.sha256(payload).hexdigest()
     cfg = get_config()
     if not cfg.turboquant:
         return ""
@@ -134,7 +152,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
-        signature = layout_signature()
+        signature = offloading_spec.config.extra_config.get(
+            HYBRID_LAYOUT_KEY, layout_signature()
+        )
         if signature:
             store_dir = os.path.join(store_dir, signature)
         _make_private_dir(store_dir)
