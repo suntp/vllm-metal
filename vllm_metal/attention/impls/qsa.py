@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -14,6 +15,7 @@ from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 
@@ -23,6 +25,14 @@ def _positions(start: int, end: int) -> mx.array:
     return mx.broadcast_to(
         mx.arange(start, end, dtype=mx.int32)[None, None], (3, 1, end - start)
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _SparseDecodeRow:
+    query: mx.array
+    gate: mx.array
+    table: list[int]
+    tokens: mx.array
 
 
 class QSAPagedAttentionWrapper(nn.Module):
@@ -53,6 +63,8 @@ class QSAPagedAttentionWrapper(nn.Module):
             return self._inner(x, mask, cache, position_ids, position_embeddings)
         if ctx.kv_groups is None or ctx.cu_seqlens is None:
             raise RuntimeError("Paged QSA requires grouped KV block tables")
+        if self._pairs_enabled(ctx, x):
+            return self._forward_paired_decode(ctx, x)
         return mx.concatenate(
             [
                 self._forward_row(x[:, lo:hi], ctx, row, past)
@@ -68,13 +80,102 @@ class QSAPagedAttentionWrapper(nn.Module):
             axis=1,
         )
 
+    def _pairs_enabled(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
+        if not (
+            envs.VLLM_METAL_EXPERIMENT_QSA_PAIRED_ATTN
+            and mx.default_device() == mx.gpu
+            and x.dtype == mx.bfloat16
+            and ctx.verify_window_q == 1
+            and ctx.segment_positions is None
+            and ctx.num_decode_requests
+            == ctx.num_decode_tokens
+            == len(ctx.offsets)
+            == 4
+            and ctx.cu_seqlens == [0, 1, 2, 3, 4]
+        ):
+            return False
+        inner = self._inner
+        shape, strides, dtype = self._layer_cache.kv.layout
+        return (
+            (inner.num_attention_heads, inner.num_key_value_heads, inner.head_dim)
+            == (16, 2, 256)
+            and inner.indexer.compress_ratio == 4
+            and inner.indexer.block_topk == 512
+            and min(ctx.offsets) + 1 >= 2052
+            and shape[2:] == (2, 512)
+            and strides[-1] == 1
+            and dtype == x.dtype
+        )
+
+    def _forward_paired_decode(
+        self, ctx: PagedAttentionContext, x: mx.array
+    ) -> mx.array:
+        deferred: list[_SparseDecodeRow] = []
+        for row, past in enumerate(ctx.offsets):
+            self._forward_row(x[:, row : row + 1], ctx, row, past, deferred=deferred)
+        assert len(deferred) == 4
+        kv = self._layer_cache.kv
+        shape, _, _ = kv.layout
+        used = [(p // shape[1]) + 1 for p in ctx.offsets]
+        tables = [r.table[:n] for r, n in zip(deferred, used, strict=True)]
+        lengths = [r.tokens.size for r in deferred]
+        width = max(lengths)
+        if all(len(table) == n for table, n in zip(tables, used, strict=True)):
+            first, last = min(map(min, tables)), max(map(max, tables))
+            if 0 <= first <= last < shape[0]:
+                table_width = max(used)
+                page_ids = mx.array(
+                    [
+                        [page - first for page in table]
+                        + [-1] * (table_width - len(table))
+                        for table in tables
+                    ],
+                    dtype=mx.int32,
+                )
+                picks = mx.stack(
+                    [mx.pad(r.tokens, [(0, width - r.tokens.size)]) for r in deferred]
+                )
+                output = run_paged_head_pairs(
+                    mx.concatenate([r.query for r in deferred], axis=0),
+                    kv.read_bank(first, last + 1),
+                    picks,
+                    lengths,
+                    page_ids,
+                    self._inner.scale,
+                )
+                if output is not None:
+                    return mx.concatenate(
+                        [
+                            self._project_decode(output[i : i + 1], r.gate)
+                            for i, r in enumerate(deferred)
+                        ],
+                        axis=1,
+                    )
+        return mx.concatenate([self._gather_decode(r) for r in deferred], axis=1)
+
+    def _project_decode(self, output: mx.array, gate: mx.array) -> mx.array:
+        output = output.transpose(0, 2, 1, 3).reshape(gate.shape)
+        return self._inner.o_proj(output * mx.sigmoid(gate))
+
+    def _gather_decode(self, row: _SparseDecodeRow) -> mx.array:
+        packed = self._layer_cache.kv.read(row.table, row.tokens)
+        keys, values = mx.split(
+            packed.astype(row.query.dtype).transpose(1, 0, 2)[None], 2, axis=-1
+        )
+        output = mx.fast.scaled_dot_product_attention(
+            row.query, keys, values, scale=self._inner.scale
+        )
+        return self._project_decode(output, row.gate)
+
     def _forward_row(
         self,
         x: mx.array,
         ctx: PagedAttentionContext,
         row: int,
         past: int,
-    ) -> mx.array:
+        *,
+        deferred: list[_SparseDecodeRow] | None = None,
+    ) -> mx.array | None:
         inner: Qwen4ExpAttention = self._inner
         pool: QSAPagedLayerCache = self._layer_cache
         groups = ctx.kv_groups
@@ -166,9 +267,15 @@ class QSAPagedAttentionWrapper(nn.Module):
             block_tokens = selection.selected_blocks.reshape(-1, 1) * ratio
             picked = (block_tokens + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
             tail = mx.arange(complete * ratio, end, dtype=mx.int32)
-            packed = pool.kv.read(kv_table, mx.concatenate([picked, tail]))
-        else:
-            packed = pool.kv.read_prefix(kv_table, end)
+            selected = _SparseDecodeRow(
+                q, gate, kv_table, mx.concatenate([picked, tail])
+            )
+            if deferred is not None:
+                deferred.append(selected)
+                return None
+            return self._gather_decode(selected)
+
+        packed = pool.kv.read_prefix(kv_table, end)
 
         k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
         if decode:
