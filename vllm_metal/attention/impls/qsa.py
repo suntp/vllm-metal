@@ -22,6 +22,7 @@ from vllm_metal.attention.impls.qsa_paged_scores import (
 )
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qsa_prefill_scores import try_qsa_nax_index_scores
+from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
 from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
 
 
@@ -480,6 +481,10 @@ def _select_blocks(
 
 def _pick_blocks(indexer, scores, query_ends, *, key_len):
     complete_counts = query_ends // indexer.compress_ratio
+    if scores.shape[1] >= 64:
+        selected = try_qsa_radix_topk(scores, complete_counts, topk=indexer.block_topk)
+        if selected is not None:
+            return _make_selection(selected, query_ends, complete_counts, key_len)
     valid = mx.arange(scores.shape[-1], dtype=mx.int32) < complete_counts[..., None]
     scores = mx.where(valid, scores, -mx.inf)
     selected = _index_topk(scores, indexer.block_topk)

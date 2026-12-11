@@ -531,6 +531,25 @@ def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(monkeypatch):
     np.testing.assert_array_equal(got, expected)
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_qsa_radix_prefill_preserves_order_ties_and_invisible_blocks(monkeypatch):
+    from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
+
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    # 8191 exercises the high bit of each 32-position mask and a ragged final lane.
+    columns = mx.arange(8191, dtype=mx.int32)
+    scores = ((columns * 197 + mx.arange(64)[:, None] * 7) % 57).astype(mx.float32)[
+        None
+    ]
+    visible = mx.array([[497, 512, 513, 8191] * 16], dtype=mx.int32)
+    masked = mx.where(columns < visible[..., None], scores, -mx.inf)
+    expected = mx.argpartition(masked, kth=-512, axis=-1)[..., -512:].astype(mx.int32)
+    expected = mx.where(expected < visible[..., None], expected, -1)
+    selected = try_qsa_radix_topk(scores, visible, topk=512)
+    assert selected is not None
+    np.testing.assert_array_equal(selected, mx.sort(expected, axis=-1))
+
+
 def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
     from vllm_metal.attention.caches.qsa import QSAPageView
     from vllm_metal.attention.caches.storage import CacheViews
