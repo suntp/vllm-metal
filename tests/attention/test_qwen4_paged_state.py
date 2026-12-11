@@ -370,13 +370,24 @@ def test_qwen4_fused_gdn_prefill_preserves_packed_rows_and_conv_tails(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-def test_grouped_qsa_prefill_keeps_the_causal_tail_and_head_mapping() -> None:
-    queries = mx.random.normal((1, 8, 3, 256), dtype=mx.bfloat16)
+@pytest.mark.parametrize("query_heads", [4, 8])
+def test_grouped_qsa_prefill_keeps_the_causal_tail_and_head_mapping(
+    query_heads: int,
+) -> None:
+    mx.random.seed(0)
+    queries = mx.random.normal((1, query_heads, 3, 256), dtype=mx.bfloat16)
     keys = mx.random.normal((1, 2, 15, 256), dtype=mx.bfloat16)
     values = mx.random.normal(keys.shape, dtype=mx.bfloat16)
     blocks = mx.array([[[0, -1, -1], [1, 0, -1], [2, 0, 1]]], dtype=mx.int32)
     ends = mx.array([[6, 11, 15]], dtype=mx.int32)
     kwargs = {"scale": 256**-0.5, "block_size": 4}
+    # Unsupported inputs can have no KV head axis.
+    assert (
+        try_grouped_qsa_prefill(
+            queries, keys.reshape(-1), values, blocks, ends, **kwargs
+        )
+        is None
+    )
     expected = qsa_sparse_attention(queries, keys, values, blocks, ends, **kwargs)
     actual = try_grouped_qsa_prefill(queries, keys, values, blocks, ends, **kwargs)
     assert actual is not None

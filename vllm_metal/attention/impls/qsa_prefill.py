@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Sparse QSA prefill with K/V loads shared by two query heads."""
+"""Sparse QSA prefill with K/V loads shared across query heads."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ _GROUPED_SOURCE = r"""
     constexpr int BLOCK_SIZE = 4;
     constexpr int SELECTED = BLOCK_SIZE * TOPK;
     constexpr int TAIL_OFFSET = ((SELECTED + SIMD_WIDTH - 1) / SIMD_WIDTH) * SIMD_WIDTH;
+    using HeadValues = vec<float, HEADS_PER_GROUP>;
 
     const int group = simdgroup_index_in_threadgroup;
     const int lane = thread_index_in_simdgroup;
@@ -46,7 +47,7 @@ _GROUPED_SOURCE = r"""
     const int query_length = queries_shape[2];
     const int key_length = keys_shape[2];
     const int query = row % query_length;
-    const int first_head = (row / query_length) * 2;
+    const int first_head = (row / query_length) * HEADS_PER_GROUP;
     const int batch = first_head / queries_shape[1];
     const int kv_head = first_head / (queries_shape[1] / keys_shape[1]);
     const int query_row = batch * query_length + query;
@@ -56,17 +57,20 @@ _GROUPED_SOURCE = r"""
     const size_t head_stride = size_t(query_length) * HEAD_SIZE;
     const int lane_offset = lane * VALUES_PER_LANE;
 
-    float2 q[VALUES_PER_LANE];
-    float2 accum[VALUES_PER_LANE];
+    HeadValues q[VALUES_PER_LANE];
+    HeadValues accum[VALUES_PER_LANE];
     for (int j = 0; j < VALUES_PER_LANE; ++j) {
         const size_t i = query_base + lane_offset + j;
-        q[j] = scale[0] * float2(float(queries[i]), float(queries[i + head_stride]));
-        accum[j] = float2(0);
+        #pragma unroll
+        for (int head = 0; head < HEADS_PER_GROUP; ++head) {
+            q[j][head] = scale[0] * float(queries[i + head * head_stride]);
+        }
+        accum[j] = HeadValues(0);
     }
 
     constexpr float LOWEST = -3.4028234663852886e38f;
-    float2 max_score(LOWEST);
-    float2 sum_exp(0);
+    HeadValues max_score(LOWEST);
+    HeadValues sum_exp(0);
     // Keep the same interleaved token order and FP32 softmax as mlx-vlm.
     // The incomplete compression group adds up to three causal tail tokens.
     for (int i = group; i < TAIL_OFFSET + BLOCK_SIZE - 1; i += SIMD_WIDTH) {
@@ -84,14 +88,17 @@ _GROUPED_SOURCE = r"""
         }
         const size_t base =
             (size_t(kv_head) * key_length + key_pos) * HEAD_SIZE + lane_offset;
-        float2 score(0);
+        HeadValues score(0);
         for (int j = 0; j < VALUES_PER_LANE; ++j) {
             score += q[j] * float(keys[base + j]);
         }
-        score = float2(simd_sum(score.x), simd_sum(score.y));
-        const float2 new_max = max(max_score, score);
-        const float2 factor = fast::exp(max_score - new_max);
-        const float2 weight = fast::exp(score - new_max);
+        #pragma unroll
+        for (int head = 0; head < HEADS_PER_GROUP; ++head) {
+            score[head] = simd_sum(score[head]);
+        }
+        const HeadValues new_max = max(max_score, score);
+        const HeadValues factor = fast::exp(max_score - new_max);
+        const HeadValues weight = fast::exp(score - new_max);
         max_score = new_max;
         sum_exp = sum_exp * factor + weight;
         for (int j = 0; j < VALUES_PER_LANE; ++j) {
@@ -99,28 +106,39 @@ _GROUPED_SOURCE = r"""
         }
     }
 
-    threadgroup float2 maxima[SIMD_WIDTH];
-    threadgroup float2 denominators[SIMD_WIDTH];
-    threadgroup float2 partials[SIMD_WIDTH * SIMD_WIDTH];
+    threadgroup HeadValues maxima[SIMD_WIDTH];
+    threadgroup HeadValues denominators[SIMD_WIDTH];
+    threadgroup HeadValues partials[SIMD_WIDTH * SIMD_WIDTH];
     if (lane == 0) {
         maxima[group] = max_score;
         denominators[group] = sum_exp;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     max_score = maxima[lane];
-    const float2 global_max(simd_max(max_score.x), simd_max(max_score.y));
-    const float2 factor = fast::exp(max_score - global_max);
-    const float2 sum = denominators[lane] * factor;
-    const float2 total(simd_sum(sum.x), simd_sum(sum.y));
+    HeadValues global_max;
+    #pragma unroll
+    for (int head = 0; head < HEADS_PER_GROUP; ++head) {
+        global_max[head] = simd_max(max_score[head]);
+    }
+    const HeadValues factor = fast::exp(max_score - global_max);
+    const HeadValues sum = denominators[lane] * factor;
+    HeadValues total;
+    #pragma unroll
+    for (int head = 0; head < HEADS_PER_GROUP; ++head) {
+        total[head] = simd_sum(sum[head]);
+    }
     for (int j = 0; j < VALUES_PER_LANE; ++j) {
         partials[lane * SIMD_WIDTH + group] = accum[j];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float2 weighted = partials[group * SIMD_WIDTH + lane] * factor;
-        const float2 numerator(simd_sum(weighted.x), simd_sum(weighted.y));
-        if (lane == 0) {
-            const size_t i = query_base + group * VALUES_PER_LANE + j;
-            out[i] = T(total.x == 0 ? 0.0f : numerator.x / total.x);
-            out[i + head_stride] = T(total.y == 0 ? 0.0f : numerator.y / total.y);
+        const HeadValues weighted = partials[group * SIMD_WIDTH + lane] * factor;
+        #pragma unroll
+        for (int head = 0; head < HEADS_PER_GROUP; ++head) {
+            const float numerator = simd_sum(weighted[head]);
+            if (lane == 0) {
+                const size_t i =
+                    query_base + head * head_stride + group * VALUES_PER_LANE + j;
+                out[i] = T(total[head] == 0 ? 0.0f : numerator / total[head]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -155,7 +173,7 @@ def try_grouped_qsa_prefill(
     scale: float,
     block_size: int,
 ) -> mx.array | None:
-    """Use paired heads on supported paged QSA prefill shapes."""
+    """Group query heads that share a KV head on supported prefill shapes."""
     batch, q_heads, query_length, head_dim = queries.shape
     if query_length < 2 or head_dim != 256 or block_size != 4:
         return None
@@ -168,10 +186,12 @@ def try_grouped_qsa_prefill(
         block_size=block_size,
         causal=True,
     )
-    if plan is not QSAExecutionPlan.INDEXED_SPARSE_PREFILL or (
-        (q_heads // keys.shape[1]) % 2 != 0
-    ):
+    if plan is not QSAExecutionPlan.INDEXED_SPARSE_PREFILL:
         return None
+    heads_per_kv = q_heads // keys.shape[1]
+    if heads_per_kv % 2:
+        return None
+    heads_per_group = 4 if heads_per_kv % 4 == 0 else 2
 
     return _grouped_kernel()(
         inputs=[
@@ -182,8 +202,12 @@ def try_grouped_qsa_prefill(
             query_ends.astype(mx.int32),
             mx.array([scale], dtype=mx.float32),
         ],
-        template=[("T", queries.dtype), ("TOPK", block_indices.shape[-1])],
-        grid=(1024, batch * (q_heads // 2) * query_length, 1),
+        template=[
+            ("T", queries.dtype),
+            ("TOPK", block_indices.shape[-1]),
+            ("HEADS_PER_GROUP", heads_per_group),
+        ],
+        grid=(1024, batch * (q_heads // heads_per_group) * query_length, 1),
         threadgroup=(1024, 1, 1),
         output_shapes=[queries.shape],
         output_dtypes=[queries.dtype],
