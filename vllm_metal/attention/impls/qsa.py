@@ -21,6 +21,7 @@ from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index_batch,
 )
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
+from vllm_metal.attention.impls.qsa_prefill_scores import try_qsa_nax_index_scores
 from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
 
 
@@ -343,6 +344,14 @@ class QSAPagedAttentionWrapper(nn.Module):
                         positions[..., dense:],
                         query_ends,
                         key_len=end,
+                        offset=(
+                            past + dense
+                            if not decode
+                            and ctx.segment_positions is None
+                            and ctx.verify_window_q == 1
+                            and not ctx.all_rows_consumed
+                            else None
+                        ),
                     )
                 else:
                     selection = _pick_blocks(indexer, scores, query_ends, key_len=end)
@@ -453,11 +462,19 @@ def _select_blocks(
     query_ends: mx.array,
     *,
     key_len: int,
+    offset: int | None = None,
 ) -> SimpleNamespace:
     query = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
     query = indexer._apply_rope(query, positions)
-    scores = query.astype(mx.float32) @ keys.astype(mx.float32).T
-    scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer.head_dim)
+    scores = None
+    if offset is not None:
+        scores = try_qsa_nax_index_scores(
+            query, keys, offset=offset, block_size=indexer.compress_ratio
+        )
+    if scores is None:
+        dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
+        scores = mx.sum(mx.maximum(dots, 0), axis=1)
+    scores = scores / math.sqrt(indexer.head_dim)
     return _pick_blocks(indexer, scores, query_ends, key_len=key_len)
 
 
