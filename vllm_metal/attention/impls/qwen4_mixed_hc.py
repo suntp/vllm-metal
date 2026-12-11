@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fuse exact Qwen4 HC preparation only in mixed serving steps."""
+"""Fuse Qwen4 HC residual, normalization and injection on prefill rows."""
 
 from __future__ import annotations
 
@@ -120,30 +120,36 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
         )
         if _ready is None:
             mx.eval(raw, normed, injection)
-            logger.info("Qwen4 mixed HC residual, norm, and injection fusion active")
+            logger.info("Qwen4 HC residual, norm, and injection fusion active")
     except RuntimeError as exc:
         if _ready is not None:
             raise
         _ready = False
-        logger.warning("Qwen4 mixed HC uses the stock path: %s", exc)
+        logger.warning("Qwen4 HC uses the stock path: %s", exc)
         return None
     _ready = True
     return raw, normed, injection
 
 
-def _mixed_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) -> bool:
+def _prefill_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) -> bool:
+    if ctx is None or not ctx.cu_seqlens:
+        return False
+    decode_rows = ctx.num_decode_tokens
+    enabled = (
+        envs.VLLM_METAL_QWEN4_MIXED_HC
+        if decode_rows
+        else envs.VLLM_METAL_QWEN4_PREFILL_HC
+    )
     return (
-        ctx is not None
-        and envs.VLLM_METAL_QWEN4_MIXED_HC
+        enabled
         and not envs.VLLM_METAL_DISABLE_NAX
         and not ctx.all_rows_consumed
         and ctx.segment_positions is None
         and ctx.verify_window_q == 1
-        and ctx.cu_seqlens is not None
-        and 0 < ctx.num_decode_tokens == ctx.num_decode_requests < len(ctx.offsets)
+        and decode_rows == ctx.num_decode_requests < len(ctx.offsets)
         and hidden.shape == (1, ctx.cu_seqlens[-1], _WIDTH)
         and input_ids.shape == hidden.shape[:2]
-        and 2048 <= hidden.shape[1] - ctx.num_decode_tokens <= 8192
+        and 2048 <= hidden.shape[1] - decode_rows <= 8192
         and hidden.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
     )
@@ -168,7 +174,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
 
     def __call__(self, hidden_states, input_ids, mask, cache, position_ids):
         ctx = get_context()
-        if self.training or not _mixed_hc_eligible(ctx, hidden_states, input_ids):
+        if self.training or not _prefill_hc_eligible(ctx, hidden_states, input_ids):
             return super().__call__(hidden_states, input_ids, mask, cache, position_ids)
         assert ctx is not None
         if "ple" in self:
@@ -206,7 +212,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
 
 
 def install_qwen4_mixed_hc(body: Qwen4ExpModel) -> None:
-    if not envs.VLLM_METAL_QWEN4_MIXED_HC:
+    if not (envs.VLLM_METAL_QWEN4_MIXED_HC or envs.VLLM_METAL_QWEN4_PREFILL_HC):
         return
     for layer in body.layers:
         if type(layer) is Qwen4ExpDecoderLayer and _can_fuse(
