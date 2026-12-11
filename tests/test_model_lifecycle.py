@@ -263,11 +263,11 @@ class TestPLEOffload:
     @pytest.mark.parametrize(
         "reader",
         [
-            ("parallel", 0, True, True),
-            ("parallel", 0, False, True),
-            ("parallel", 0, True, False),
-            ("parallel", 0, False, False),
-            ("mmap", 7, True, True),
+            ("parallel", 0, True, True, None),
+            ("parallel", 0, False, True, 0),
+            ("parallel", 0, True, False, 1),
+            ("parallel", 0, False, False, None),
+            ("mmap", 7, True, True, None),
         ],
     )
     @pytest.mark.parametrize("fail_load", [False, True])
@@ -275,7 +275,8 @@ class TestPLEOffload:
         self, monkeypatch, checkpoint, policy, indexed, reader, fail_load
     ):
         mode, working_set = policy
-        io, cache_rows, prefetch, windowed_lookup = reader
+        io, cache_rows, prefetch, windowed_lookup, row_cache_mb = reader
+        expected_cache_mb = 128 if row_cache_mb is None else row_cache_mb
         path, config, dtype = checkpoint
         index = path / "model.safetensors.index.json"
         contents = index.read_bytes()
@@ -299,6 +300,8 @@ class TestPLEOffload:
             "prefetch": prefetch,
             "windowed_lookup": windowed_lookup,
         }
+        if row_cache_mb is not None:
+            options["row_cache_mb"] = row_cache_mb
         get_config().apply_ple_offload({"ple_offload": options})
         lifecycle, _ = _make_lifecycle(
             model_config=_runner_model_config(
@@ -365,7 +368,14 @@ class TestPLEOffload:
         assert install.call_args_list == (
             []
             if fail_load or io == "mmap"
-            else [call(model, io_threads=7, prefetch=prefetch)]
+            else [
+                call(
+                    model,
+                    io_threads=7,
+                    prefetch=prefetch,
+                    row_cache_bytes=expected_cache_mb << 20,
+                )
+            ]
         )
         assert calls.mock_calls == (
             []
@@ -373,7 +383,14 @@ class TestPLEOffload:
             else (
                 []
                 if io == "mmap"
-                else [call.reader(model, io_threads=7, prefetch=prefetch)]
+                else [
+                    call.reader(
+                        model,
+                        io_threads=7,
+                        prefetch=prefetch,
+                        row_cache_bytes=expected_cache_mb << 20,
+                    )
+                ]
             )
             + ([call.resident(model)] if windowed_lookup else [])
         )
@@ -385,6 +402,16 @@ class TestPLEOffload:
         assert resident_logs == (
             [call("PLE resident: windowed lookup for %d table(s)", 2)]
             if not fail_load and windowed_lookup and windowed.return_value
+            else []
+        )
+        cache_logs = [
+            c
+            for c in lifecycle_log.info.call_args_list
+            if c.args[0].startswith("PLE row cache:")
+        ]
+        assert cache_logs == (
+            [call("PLE row cache: %d MiB L1 per offloaded table", expected_cache_mb)]
+            if not fail_load and io == "parallel" and offloaded and expected_cache_mb
             else []
         )
         assert build.call_count == offloaded

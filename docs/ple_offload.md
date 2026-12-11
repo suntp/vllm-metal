@@ -8,6 +8,7 @@ Configure with `--additional-config '{"ple_offload": {...}}'`.
 |--------|---------|---------|
 | `mode` | `auto` when absent | `auto` uses the threshold below; `on` always offloads quantized PLE; `off` keeps it resident. Empty options or `cache_rows` without a mode imply `on`; lookup/reader tuning alone retains `auto`. |
 | `cache_rows` | `0` | Non-negative integer; decoded-row LRU capacity per layer. Zero disables it; an explicit value overrides an external view's cache. |
+| `row_cache_mb` | `128` | Non-negative integer MiB budget per offloaded table for the packed hot-row L1 below; zero disables it. |
 | `io` | `parallel` | Parallel reader below, or `mmap` for mlx-vlm's original reader. |
 | `io_threads` | `32` | I/O pool limit per table, an integer from 1 through 256. |
 | `prefetch` | `true` | Gather the predicted next prefill chunk on a host worker; only offloaded quantized tables with `io=parallel` participate. |
@@ -92,6 +93,30 @@ synchronous reads; close drains the worker. Read statistics include speculative 
 once, and consumed staged rows count as hits. Startup logs `PLE gather-ahead active`.
 Decode-only steps, final chunks, pooling, multimodal requests and PP/TP skip gather-ahead.
 Hashing stays on the engine thread; no extra within-layer GPU submission is added.
+
+### Hot-row L1 cache
+
+Packed quantized rows are retained in memory with a default budget of 128 MiB per
+offloaded table. Set `--additional-config '{"ple_offload": {"row_cache_mb": 0}}'`
+or `VLLM_METAL_PLE_ROW_CACHE_MB=0` to disable the cache. The explicit config key takes
+precedence over the environment variable. This tuning alone keeps mode `auto` and
+does not force offload. It applies only to offloaded quantized tables with
+`io=parallel`; resident, float and `mmap` paths allocate no L1 cache.
+The existing mlx-vlm `cache_rows` cache remains independent. For heavy 128K+
+multi-turn workloads, increase `row_cache_mb` to 256 MiB.
+
+The eight-way set-associative LRU stores row bytes, an int64 tag and an eight-byte
+recency stamp: its array footprint is `rows * (row_bytes + 16)`, with capacity
+rounded down to a multiple of eight. Qwen4 oQ4e's 80-byte rows cost 96 bytes each,
+so the default 128 MiB holds about 1.4 million rows. Untouched data pages are not
+committed until used. Prefetch skips cached rows; only lookup misses reach the I/O path.
+
+The one-line INFO report `PLE row cache: capacity=...` gives capacity, array MiB,
+packed bytes per row, resident rows, cumulative decode/prefill hits and misses
+with hit percentages, inserts and evictions. Gathers with at most 64 unique IDs
+count as decode; larger gathers count as prefill. Counters count requested rows,
+including duplicates, separately from mlx-vlm's I/O and staged-read statistics.
+Changed counters are logged at most every ten seconds and once more at close.
 
 On a Metal host, run `pytest tests/test_ple_batched.py` for CPU packing/hash checks,
 native-layer output, saved-state and exact embedding-row parity across resident,
