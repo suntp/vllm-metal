@@ -400,6 +400,7 @@ class MetalModelRunner:
     # paths that check connector state.
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
+    _block_updates_applied_to: SchedulerOutput | None = None
     _expert_store: "ExpertStore | None" = None
     _pending_ngram_sample: DeferredSamplingOutput | None = None
     _pending_ngram_forward: Callable[[], None] | None = None
@@ -1101,6 +1102,15 @@ class MetalModelRunner:
         self._kv_connector().pre_forward(scheduler_output)
         self._kv_step_finished_req_ids = scheduler_output.finished_req_ids
 
+    def _apply_kv_block_updates(self, scheduler_output: SchedulerOutput) -> None:
+        """Apply scheduler zero/CoW operations before loads or state reads."""
+        runtime = self._paged_attention_runtime
+        if runtime is not None:
+            if scheduler_output.new_block_ids_to_zero:
+                runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
+            if scheduler_output.kv_cache_block_copies:
+                runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
+
     def _close_leaked_kv_connector_step(self) -> None:
         """Close a step a previous execute_model left open when it raised.
 
@@ -1679,13 +1689,11 @@ class MetalModelRunner:
         )
         try:
             ctx = get_context()
-            if runtime is not None and apply_block_updates:
-                if scheduler_output.new_block_ids_to_zero:
-                    runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
-                if scheduler_output.kv_cache_block_copies:
-                    # Populate the rewritten CoW destinations before the
-                    # hybrid state manager reads their block tables.
-                    runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
+            if (
+                apply_block_updates
+                and self._block_updates_applied_to is not scheduler_output
+            ):
+                self._apply_kv_block_updates(scheduler_output)
             if ctx is not None and runtime is not None and runtime.needs_step_context():
                 step_req_ids = [req_id for req_id, _ in decode_reqs]
                 step_req_ids.extend(pr.req_id for pr in prefill_reqs)
@@ -3465,6 +3473,10 @@ class MetalModelRunner:
             raise spec_decode_error
 
         if has_kv_transfer_group():
+            self._close_leaked_kv_connector_step()
+            # Zero/CoW after connector loads would overwrite the loaded KV.
+            self._apply_kv_block_updates(scheduler_output)
+            self._block_updates_applied_to = scheduler_output
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # KV transfers must progress even on steps with no forward.
                 # Apply the runtime releases queued by the reconcile above, as
@@ -3473,7 +3485,6 @@ class MetalModelRunner:
                 if runtime is not None:
                     runtime.materialize_pending_state()
                 # Handles preemptions, as pre_forward does on other steps.
-                self._close_leaked_kv_connector_step()
                 return self._kv_connector().no_forward(scheduler_output)
             # Handles preemptions before opening the step.
             self._kv_connector_start_step(scheduler_output)

@@ -20,6 +20,7 @@ real ``ActiveKVConnector`` runs throughout, over a spy transfer group.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import mlx.core as mx
 import pytest
@@ -83,6 +84,66 @@ def test_zero_token_step_still_handles_preemptions(spy_group):
     # no_forward runs a whole step: preempt, open and close.
     assert spy_group.events == ["preempt:1", "open:1", "close:1"]
     assert not spy_group.metadata_bound
+
+
+def _forward_until_state_context(runner, output, monkeypatch):
+    """Drive the forward through block updates without running the model."""
+    monkeypatch.setattr(mr, "prepare_grouped", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mr, "get_context", lambda: SimpleNamespace())
+    runner._paged_attention_runtime.populate_step_context.side_effect = RuntimeError(
+        "state context reached"
+    )
+    with pytest.raises(RuntimeError, match="state context reached"):
+        runner._forward_paged(mr._ExecutionBatch(), [], [], output)
+
+
+@pytest.mark.parametrize("scheduled", [False, True], ids=["zero-token", "forward"])
+def test_block_updates_precede_connector_open_and_are_not_reapplied(
+    spy_group, monkeypatch, scheduled
+):
+    runtime = Mock()
+    runtime.needs_step_context.return_value = True
+    runtime.zero_blocks.side_effect = lambda ids: spy_group.events.append("zero")
+    runtime.copy_blocks.side_effect = lambda pairs: spy_group.events.append("copy")
+    spy_group.step = "1"
+    runner = make_stub_runner(model=SimpleNamespace(), _paged_attention_runtime=runtime)
+    output = _scheduler_output(["r0"] if scheduled else [])
+    output.new_block_ids_to_zero = [3]
+    output.kv_cache_block_copies = [(2, 4)]
+
+    if scheduled:
+        _drive_execute_model_prologue(runner, output)
+        _forward_until_state_context(runner, output, monkeypatch)
+        runner.finish_kv_connector_step()
+    else:
+        runner.execute_model(output)
+
+    assert spy_group.events == ["zero", "copy", "preempt:1", "open:1", "close:1"]
+    runtime.zero_blocks.assert_called_once_with([3])
+    runtime.copy_blocks.assert_called_once_with([(2, 4)])
+
+
+def test_no_connector_keeps_block_updates_in_forward(no_connector, monkeypatch):
+    runtime = Mock()
+    runtime.needs_step_context.return_value = True
+    runner = make_stub_runner(model=SimpleNamespace(), _paged_attention_runtime=runtime)
+    output = _scheduler_output(["r0"])
+    output.new_block_ids_to_zero = [3]
+    output.kv_cache_block_copies = [(2, 4)]
+
+    _drive_execute_model_prologue(runner, output)
+    runtime.zero_blocks.assert_not_called()
+    runtime.copy_blocks.assert_not_called()
+    _forward_until_state_context(runner, output, monkeypatch)
+
+    names = [call[0] for call in runtime.mock_calls]
+    assert (
+        names.index("zero_blocks")
+        < names.index("copy_blocks")
+        < names.index("populate_step_context")
+    )
+    runtime.zero_blocks.assert_called_once_with([3])
+    runtime.copy_blocks.assert_called_once_with([(2, 4)])
 
 
 def _pipelined_decode_step(runner, spy_group, tag: str) -> None:
