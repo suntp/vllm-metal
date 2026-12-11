@@ -410,3 +410,37 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     np.testing.assert_allclose(
         mx.concatenate(outputs, axis=1), expected, atol=1e-3, rtol=2e-3
     )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
+    from vllm_metal.attention.caches.qsa import QSAPageView
+    from vllm_metal.attention.caches.storage import CacheViews
+    from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
+    from vllm_metal.tensor_bridge import torch_to_mlx
+
+    torch.manual_seed(13)
+    raw = torch.randn((9, 8, 144), dtype=torch.bfloat16)
+    pages = QSAPageView.__new__(QSAPageView)
+    pages._views = CacheViews(
+        SimpleNamespace(region_offsets=[0], buffers=[torch_to_mlx(raw)]),
+        [raw[:, :, :128]],
+    )
+    pages._rows_per_page = 8
+    table = [6, 2, 5]
+    length = 21
+    bank = pages.index_prefix_view(table, length)
+    assert bank is not None
+    assert pages.index_prefix_view([6, -1, 5], length) is None
+    assert pages.index_prefix_view(table[:2], length) is None
+    q = mx.arange(512).reshape(1, 4, 1, 128).astype(mx.bfloat16) / 512
+    score = score_paged_index(q, *bank, length)
+    keys = pages.read_prefix(table, length)
+    reference = mx.sum(
+        mx.maximum(q.astype(mx.float32) @ keys.astype(mx.float32).T, 0), axis=1
+    ) / (128**0.5)
+    np.testing.assert_allclose(score, reference, atol=2e-6, rtol=1e-6)
+    np.testing.assert_array_equal(
+        mx.argpartition(score, kth=-4)[..., -4:],
+        mx.argpartition(reference, kth=-4)[..., -4:],
+    )

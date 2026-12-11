@@ -138,6 +138,28 @@ class QSAPageView:
         self._rows_per_page = tensor.shape[1]
         self.group_index = group_index
 
+    def index_prefix_view(
+        self, table: list[int], length: int
+    ) -> tuple[mx.array, mx.array, int, int] | None:
+        _, shape, strides, _, dtype = self._views.descriptors[0]
+        if (
+            len(shape) != 3
+            or shape[-1] != 128
+            or strides[-1] != 1
+            or dtype != mx.bfloat16
+        ):
+            return None
+        pages_needed = (length + self._rows_per_page - 1) // self._rows_per_page
+        pages = table[:pages_needed]
+        if not pages or len(pages) != pages_needed:
+            return None
+        first, last = min(pages), max(pages)
+        if first < 0 or last >= shape[0]:
+            return None
+        keys = self._views.block_range(0, first, last + 1)
+        ids = mx.array([p - first for p in pages], dtype=mx.int32)
+        return keys, ids, strides[0], strides[1]
+
     def _slot_ids(self, table: list[int], positions: mx.array) -> mx.array:
         page_size = self._rows_per_page
         pages = mx.array(table, dtype=mx.int32)

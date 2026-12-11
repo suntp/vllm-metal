@@ -108,9 +108,22 @@ class CacheViews(Sequence[mx.array]):
         return len(self.descriptors)
 
     def __getitem__(self, index: int) -> mx.array:
+        return self._view(index)
+
+    def block_range(self, index: int, start: int, stop: int) -> mx.array:
+        """Alias the specified physical pages without materializing an MLX slice."""
+        return self._view(index, (start, stop))
+
+    def _view(self, index: int, bounds: tuple[int, int] | None = None) -> mx.array:
         from vllm_metal.metal import get_ops
 
         region, shape, strides, offset, dtype = self.descriptors[index]
+        if bounds is not None:
+            start, stop = bounds
+            if not 0 <= start < stop <= shape[0]:
+                raise ValueError("Page range is outside the cache view")
+            offset += start * strides[0]
+            shape = (stop - start, *shape[1:])
         return get_ops().as_strided(
             self.storage.buffers[region].view(dtype), shape, strides, offset
         )

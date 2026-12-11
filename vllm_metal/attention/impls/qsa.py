@@ -11,8 +11,10 @@ import mlx.nn as nn
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAIndexer
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 
+from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 
 
@@ -125,16 +127,38 @@ class QSAPagedAttentionWrapper(nn.Module):
             dense = length
         selection = None
         if dense < length:
-            keys = pool.compressed_keys.read_prefix(compressed_table, complete)
             query_ends = mx.arange(past + dense + 1, end + 1, dtype=mx.int32)[None]
-            selection = _select_blocks(
-                indexer,
-                index_query[dense:],
-                keys,
-                positions[..., dense:],
-                query_ends,
-                key_len=end,
-            )
+            scores = None
+            if (
+                decode
+                and envs.VLLM_METAL_QSA_PAGED_INDEX
+                and ctx.num_decode_requests >= 2
+                and ctx.num_decode_tokens == ctx.num_decode_requests == len(ctx.offsets)
+                and ctx.segment_positions is None
+                and complete > indexer.block_topk
+                and index_query.shape == (1, 4, 128)
+                and index_query.dtype == mx.bfloat16
+                and mx.default_device() == mx.gpu
+            ):
+                bank = pool.compressed_keys.index_prefix_view(
+                    compressed_table, complete
+                )
+                if bank is not None:
+                    query = indexer.q_layernorm(index_query).transpose(1, 0, 2)[None]
+                    query = indexer._apply_rope(query, positions)
+                    scores = score_paged_index(query, *bank, complete)
+            if scores is None:
+                keys = pool.compressed_keys.read_prefix(compressed_table, complete)
+                selection = _select_blocks(
+                    indexer,
+                    index_query[dense:],
+                    keys,
+                    positions[..., dense:],
+                    query_ends,
+                    key_len=end,
+                )
+            else:
+                selection = _pick_blocks(indexer, scores, query_ends, key_len=end)
 
         if selection is not None and decode:
             # Every block picked for the single query is valid. Read just those
@@ -241,8 +265,12 @@ def _select_blocks(
     query = indexer._apply_rope(query, positions)
     scores = query.astype(mx.float32) @ keys.astype(mx.float32).T
     scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer.head_dim)
+    return _pick_blocks(indexer, scores, query_ends, key_len=key_len)
+
+
+def _pick_blocks(indexer, scores, query_ends, *, key_len):
     complete_counts = query_ends // indexer.compress_ratio
-    valid = mx.arange(keys.shape[0], dtype=mx.int32) < complete_counts[..., None]
+    valid = mx.arange(scores.shape[-1], dtype=mx.int32) < complete_counts[..., None]
     scores = mx.where(valid, scores, -mx.inf)
     topk = indexer.block_topk
     selected = mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32)
