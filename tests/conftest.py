@@ -19,6 +19,34 @@ if TYPE_CHECKING:
 os.environ["MLX_ENABLE_TF32"] = "0"  # Keep FP32 parity checks strict on M5.
 
 
+@pytest.fixture
+def hybrid_kv_config():
+    from dataclasses import replace
+
+    from vllm.v1 import kv_cache_interface as kv
+
+    attention = kv.FullAttentionSpec(
+        block_size=544, num_kv_heads=4, head_size=128, dtype=torch.float16
+    )
+    state = kv.MambaSpec(
+        block_size=544,
+        shapes=((4, 128, 128),),
+        dtypes=(torch.float32,),
+        page_size_padded=attention.page_size_bytes,
+        mamba_cache_mode="align",
+    )
+    specs = [
+        attention,
+        state,
+        replace(state, shapes=((2, 256),), dtypes=(torch.float16,)),
+        kv.CircularBufferSpec(
+            block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16
+        ),
+    ]
+    groups = [kv.KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)]
+    return kv.KVCacheConfig(8, [], groups)
+
+
 @pytest.fixture(scope="module")
 def inspect_vllm_models_in_process():
     """Opt-in, per module: skip vLLM's per-architecture registry subprocess.

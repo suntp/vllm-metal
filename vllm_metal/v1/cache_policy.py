@@ -49,7 +49,7 @@ from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
-from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
+from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, hybrid_pool_bytes
 from vllm_metal.v1.model_adapter import ModelAdapter
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
 
@@ -1093,25 +1093,63 @@ class WorkerCachePlanner:
         # (--max-model-len -1), or sizes the cache from a block override.
         request = 0
         model_config = vllm_config.model_config
+        hybrid = self._hybrid_offload_geometry if model_config.is_hybrid else None
+        if hybrid is not None:
+            per_block_bytes = hybrid[0].worker_kv_bytes_per_block
         if (
             getattr(model_config, "original_max_model_len", None) != -1
             and cache_config.num_gpu_blocks_override is None
             and getattr(cache_config, "kv_cache_memory_bytes", None) is None
         ):
             request_blocks = -(-model_config.max_model_len // block_size) + 1
+            if hybrid is not None:
+                request_blocks = 1 + sum(
+                    -(
+                        -group.kv_cache_spec.max_memory_usage_bytes(vllm_config)
+                        // group.kv_cache_spec.page_size_bytes
+                    )
+                    for group in hybrid[1].kv_cache_groups
+                )
             request = request_blocks * per_block_bytes
             cap = min(cap, kv_budget - request)
         # The host pool holds whole chunks, each aligned in the shared region.
         min_pool = _offload_chunk_bytes(extra, per_block_bytes, block_size)
+        if hybrid is not None:
+            min_pool = hybrid_pool_bytes(vllm_config, hybrid[0], prefill_only=True)
         return cap, min_pool, request, extra
+
+    @cached_property
+    def _hybrid_offload_geometry(self):
+        """Resolve padded groups without allocating KV tensors."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+            build_offloading_config,
+        )
+        from vllm.v1.core.kv_cache_planning import (
+            get_kv_cache_config_from_groups,
+            get_kv_cache_groups,
+        )
+
+        config = self._worker.vllm_config
+        groups = get_kv_cache_groups(
+            config, self._worker.model_runner.get_kv_cache_spec()
+        )
+        layout = get_kv_cache_config_from_groups(
+            config,
+            groups,
+            sum(
+                group.kv_cache_spec.page_size_bytes * len(group.layer_names)
+                for group in groups
+            ),
+        )
+        return build_offloading_config(config, layout), layout
 
     def _resolve_kv_offload_pool(self, kv_budget: int, per_block_bytes: int) -> int:
         """Host pool bytes of the Metal offloading connector, else 0.
 
         The pool shares physical RAM with the cache. It comes out of an
         automatic budget, but is additional to explicit cache bytes. An
-        automatic pool is at most a quarter of the budget, or one host chunk
-        if larger. Automatic cache sizing also leaves room for one full-length
+        automatic pool is at most a quarter of the budget, floored at one host
+        chunk (one prefill step for hybrids). It also leaves room for one full-length
         request. Writes a changed size back to cpu_bytes_to_use.
         Offloading uses the uni executor, so the connector and scheduler share
         this config and read it after planning.
@@ -1121,6 +1159,11 @@ class WorkerCachePlanner:
             return 0
         assert vllm_config.kv_transfer_config is not None
         extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        if vllm_config.model_config.is_hybrid and extra.get(AUTO_POOL_KEY) is True:
+            extra.setdefault(
+                "cpu_bytes_to_use",
+                hybrid_pool_bytes(vllm_config, self._hybrid_offload_geometry[0]),
+            )
         pool = max(0, int(extra.get("cpu_bytes_to_use", 0)))
         limits = self._auto_pool_limits(kv_budget, per_block_bytes)
         if limits is None:
