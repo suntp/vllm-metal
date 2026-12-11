@@ -138,6 +138,15 @@ class QSAPageView:
         self._rows_per_page = tensor.shape[1]
         self.group_index = group_index
 
+    def read_bank(self, first: int, stop: int) -> mx.array:
+        """Alias physical pages after prior writes to the shared cache."""
+        return self._views.block_range(0, first, stop)
+
+    @property
+    def layout(self):
+        _, shape, strides, _, dtype = self._views.descriptors[0]
+        return shape, strides, dtype
+
     def index_prefix_view(
         self, table: list[int], length: int
     ) -> tuple[mx.array, mx.array, int, int] | None:
