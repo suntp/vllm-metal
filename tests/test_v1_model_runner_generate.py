@@ -2947,6 +2947,73 @@ class TestStartPagedForwardSelectiveLogits:
     """``_start_paged_forward`` wiring: what it asks the adapter for, and the
     logits layout it records for the sampling half of the step."""
 
+    def test_qwen4_final_rows_require_a_single_sampled_text_tile(self, monkeypatch):
+        runner = self._make_runner()
+        runner.hybrid_runtime_plan = SimpleNamespace(qsa_indexer=object())
+        runner.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+        runner.vllm_config.parallel_config.world_size_across_dp = 1
+        monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: False)
+        monkeypatch.setattr(runner, "_is_mm_request", lambda req_id: False)
+        ctx = SimpleNamespace(
+            cu_seqlens=[0, 8192], all_rows_consumed=False, segment_positions=None
+        )
+        req = SimpleNamespace(prompt_len=8192, req_id="prompt")
+
+        def eligible(collect=False):
+            return runner._can_limit_qwen4_final_rows(ctx, [req], [], collect)
+
+        assert eligible()
+        assert not eligible(collect=True)
+        assert not runner._can_limit_qwen4_final_rows(
+            ctx, [req], [("d", object())], False
+        )
+        for target, field, value in (
+            (req, "prompt_len", None),
+            (ctx, "all_rows_consumed", True),
+            (ctx, "segment_positions", []),
+            (ctx, "cu_seqlens", [0, 4096, 8192]),
+            (runner, "hybrid_runtime_plan", None),
+            (runner.vllm_config, "lora_config", object()),
+            (runner.vllm_config, "speculative_config", object()),
+            (runner.vllm_config.cache_config, "enable_prefix_caching", True),
+            (runner, "_aux_capture", object()),
+            (runner.vllm_config.parallel_config, "world_size_across_dp", 2),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(target, field, value)
+                assert not eligible()
+        with monkeypatch.context() as patch:
+            patch.setattr(mr, "has_kv_transfer_group", lambda: True)
+            assert not eligible()
+        monkeypatch.setattr(runner, "_is_mm_request", lambda req_id: True)
+        assert not eligible()
+
+    @pytest.mark.parametrize("prompt_logprobs", [False, True])
+    def test_qwen4_terminal_tile_sets_only_the_sampled_tail(
+        self, monkeypatch, prompt_logprobs
+    ):
+        runner = self._make_runner()
+        runner.hybrid_runtime_plan = SimpleNamespace(qsa_indexer=object())
+        runner.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+        runner.vllm_config.parallel_config.world_size_across_dp = 1
+        ctx = mr.PagedAttentionContext(
+            slot_mapping=[], offsets=[0], cu_seqlens=[0, 8192]
+        )
+        monkeypatch.setattr(mr, "get_context", lambda: ctx)
+        monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: False)
+        prompt = self._make_prefill("prompt", [1] * 8192)
+        admit_prefill_request(runner, prompt)
+        if prompt_logprobs:
+            runner._prompt_logprobs_tracker.register("prompt", 0)
+        capture = self._run(
+            runner,
+            monkeypatch,
+            [prompt],
+            num_logits_rows=8192 if prompt_logprobs else 1,
+        )
+        assert capture["logits_indices"] == (None if prompt_logprobs else [8191])
+        assert ctx.qwen4_final_tail_rows == (0 if prompt_logprobs else 256)
+
     def _make_runner(self, **attrs) -> mr.MetalModelRunner:
         return make_stub_runner(
             model_args={"vocab_size": 16},

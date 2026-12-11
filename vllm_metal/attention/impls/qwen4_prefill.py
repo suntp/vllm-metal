@@ -6,7 +6,12 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
-from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpModel
+from mlx_vlm.models.qwen4_exp.language import (
+    Qwen4ExpAttention,
+    Qwen4ExpGatedResidual,
+    Qwen4ExpModel,
+    Qwen4ExpSparseMoeBlock,
+)
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 
 from vllm_metal import envs
@@ -104,6 +109,25 @@ class _PrefillExperts(_PackedProjection):
         return self.inner(mx.pad(x, padding), mx.pad(indices, padding))[:, :rows]
 
 
+class _FinalPrefillMoE(Qwen4ExpSparseMoeBlock):
+    """Compute the sampled tail while keeping the backbone's packed shape."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        ctx = get_context()
+        if (
+            ctx is None
+            or ctx.qwen4_final_tail_rows <= 0
+            or self.training
+            or x.ndim != 3
+            or x.shape[0] != 1
+            or ctx.cu_seqlens != [0, x.shape[1]]
+            or x.dtype != mx.bfloat16
+        ):
+            return super().__call__(x)
+        tail = super().__call__(x[:, -ctx.qwen4_final_tail_rows :])
+        return mx.pad(tail, [(0, 0), (x.shape[1] - tail.shape[1], 0), (0, 0)])
+
+
 def install_qwen4_prefill(model: nn.Module) -> None:
     """Patch only ordinary projections on the Qwen4 language backbone."""
     language = getattr(model, "language_model", model)
@@ -156,6 +180,18 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                 replacements.append((name, _PackedProjection(module)))
     if replacements:
         body.update_modules(tree_unflatten(replacements))
+    last = body.layers[-1] if body.layers else None
+    if (
+        last is not None
+        and not last.is_linear
+        and type(last.self_attn) is Qwen4ExpAttention
+        and type(last.mlp) is Qwen4ExpSparseMoeBlock
+        and last.mlp.num_experts == 256
+        and last.mlp.top_k == 8
+        and last.attn_hyper_connection.hidden_size == 2048
+    ):
+        object.__setattr__(last.self_attn, "_sampled_prefill_tail", True)
+        last.mlp.__class__ = _FinalPrefillMoE
     install_qwen4_mixed_hc(body)
     if envs.VLLM_METAL_QWEN4_HC_UP_MIX:
         for layer in body.layers:

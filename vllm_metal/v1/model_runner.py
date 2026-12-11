@@ -57,6 +57,7 @@ from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAMRoPE
 from vllm_metal.attention.context import (
     OffsetCache,
+    PagedAttentionContext,
     clear_context,
     get_context,
     prepare_grouped,
@@ -963,6 +964,33 @@ class MetalModelRunner:
             collect_hidden_states=collect_hidden_states,
             logits_indices=logits_indices,
             **capture,
+        )
+
+    def _can_limit_qwen4_final_rows(
+        self,
+        ctx: PagedAttentionContext,
+        prefill_reqs: list[PrefillRequest],
+        decode_reqs: list[tuple[str, RequestState]],
+        collect_target_hidden_states: bool,
+    ) -> bool:
+        """Check for a sole terminal tile after the logits layout selects its row."""
+        return (
+            not decode_reqs
+            and len(prefill_reqs) == 1
+            and prefill_reqs[0].prompt_len is not None
+            and ctx.cu_seqlens == [0, 8192]
+            and not ctx.all_rows_consumed
+            and ctx.segment_positions is None
+            and not collect_target_hidden_states
+            and self._aux_capture is None
+            and self.hybrid_runtime_plan is not None
+            and self.hybrid_runtime_plan.qsa_indexer is not None
+            and self.vllm_config.speculative_config is None
+            and self.vllm_config.lora_config is None
+            and not self.vllm_config.cache_config.enable_prefix_caching
+            and not self._is_mm_request(prefill_reqs[0].req_id)
+            and self.vllm_config.parallel_config.world_size_across_dp == 1
+            and not has_kv_transfer_group()
         )
 
     def _paged_logits_layout(
@@ -1891,6 +1919,14 @@ class MetalModelRunner:
                             cu_seqlens,
                             num_decode_segments=len(decode_segments),
                         )
+                    if (
+                        logits_layout.indices is not None
+                        and ctx is not None
+                        and self._can_limit_qwen4_final_rows(
+                            ctx, prefill_reqs, decode_reqs, collect_target_hidden_states
+                        )
+                    ):
+                        ctx.qwen4_final_tail_rows = 256
                     target_output = self._target_forward(
                         input_ids,
                         cache=offset_caches,
