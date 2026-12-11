@@ -444,3 +444,169 @@ def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
         mx.argpartition(score, kth=-4)[..., -4:],
         mx.argpartition(reference, kth=-4)[..., -4:],
     )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions():
+    from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpRMSNorm
+
+    from vllm_metal import envs
+    from vllm_metal.attention.impls.qsa_qk import _normalize_and_rotate
+    from vllm_metal.metal import get_ops
+
+    if envs.VLLM_METAL_DISABLE_NAX or not get_ops().nax_supported():
+        pytest.skip("Requires Metal tensor units")
+    # One SIMD lane reads two four-value blocks. Summing each separately
+    # crosses a BF16 rounding boundary on channel 2 after normalization.
+    row = np.zeros(256, dtype=np.float32)
+    row[:4] = [0.251953125, -0.73046875, -1.8359375, -0.12158203125]
+    row[128:132] = [-0.9140625, 0.267578125, -0.42578125, 0.11376953125]
+    rows = 16
+    x = mx.array(row, dtype=mx.bfloat16)
+    q = mx.broadcast_to(x, (1, rows, 16, 2, 256))
+    k = mx.broadcast_to(x, (1, rows, 2, 256))
+    norm = Qwen4ExpRMSNorm(256)
+    norm.weight = mx.full((256,), 0.125, dtype=x.dtype)
+    rotary = Qwen3_5RotaryEmbedding(64, base=10000000, mrope_section=[11, 11, 10])
+    positions = mx.arange(2044, 2044 + rows, dtype=mx.int32)
+    expected = rotary.apply_rotary(
+        norm(mx.contiguous(q[:, :, :, 0, :])).transpose(0, 2, 1, 3),
+        norm(mx.contiguous(k)).transpose(0, 2, 1, 3),
+        mx.broadcast_to(positions[None, None], (3, 1, rows)),
+        unsqueeze_dim=1,
+    )
+    actual = _normalize_and_rotate(
+        q.reshape(1, rows, -1),
+        k.reshape(1, rows, -1),
+        norm.weight,
+        norm.weight,
+        norm.eps,
+        positions,
+        rotary.inv_freq,
+    )
+    for result, reference in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(result.view(mx.uint16), reference.view(mx.uint16))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_qsa_prefill_qk_fusion_requires_opt_in(monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
+
+    from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("Requires Metal tensor units")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    cfg = replace(
+        _tiny_qwen4_config(),
+        head_dim=256,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
+    )
+    attn = Qwen4ExpAttention(cfg)
+    attn.eval()
+    attn.set_dtype(mx.bfloat16)
+    rows = 2048
+    q = mx.zeros((1, rows, 8192), dtype=mx.bfloat16)
+    k = mx.zeros((1, rows, 512), dtype=mx.bfloat16)
+    positions = mx.broadcast_to(mx.arange(rows, dtype=mx.int32), (3, 1, rows))
+    monkeypatch.delenv("VLLM_METAL_QWEN4_QK_FUSION", raising=False)
+    assert try_prefill_qk(attn, q, k, positions) is None
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QK_FUSION", "1")
+    fused = try_prefill_qk(attn, q, k, positions)
+    assert fused is not None
+    mx.eval(*fused)
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "1")
+    assert try_prefill_qk(attn, q, k, positions) is None
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> None:
+    from vllm_metal.attention.impls import qsa_qk
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("Requires Metal tensor units")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setattr(qsa_qk, "_ready", None)
+    config = replace(
+        _tiny_qwen4_config(),
+        head_dim=256,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        indexer_budget=512,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
+    )
+    mx.random.seed(17)
+    start, count = 7, 2048
+    end = start + count
+    hidden = mx.random.normal((1, end + 1, config.hidden_size), dtype=mx.bfloat16)
+
+    def run(enabled: bool):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_QK_FUSION", "1" if enabled else "0")
+        mx.random.seed(11)
+        layers = [Qwen4ExpDecoderLayer(config, i) for i in range(2)]
+        layer = layers[1]
+        layer.eval()
+        layer.set_dtype(mx.bfloat16)
+        norm = layer.self_attn.k_norm
+        norm.weight = mx.linspace(-0.2, 0.2, 256).astype(mx.bfloat16)
+        plan = build_hybrid_runtime_plan(
+            asdict(config), 2, (torch.bfloat16, torch.float32)
+        )
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
+        cache_config = initialize_hybrid_runtime(
+            runtime, 16, block_size=16, head_dim=256
+        )
+        manager = KVCacheManager(
+            cache_config,
+            max_model_len=4096,
+            scheduler_block_size=4096,
+            hash_block_size=4096,
+            enable_caching=False,
+        )
+        runtime.patch_model(SimpleNamespace(layers=layers))
+        request = Request("qk", list(range(end)), SamplingParams(max_tokens=1), None)
+        cache = layer.self_attn._layer_cache.kv
+
+        def step(offset: int, length: int, *, decode: bool = False):
+            request.num_computed_tokens = offset
+            assert manager.allocate_slots(request, length) is not None
+            block_ids = manager.get_block_ids("qk")
+            tables = [block_ids[i] for i in runtime.kv_scheduler_group_indices()]
+            prepare_grouped(
+                [(tables, offset)] if decode else [],
+                [] if decode else [(tables, length, offset)],
+                runtime.kv_group_block_sizes(),
+                slotless_groups=runtime.slotless_kv_groups,
+            )
+            try:
+                y = layer.self_attn(hidden[:, offset : offset + length])
+                outputs = [y]
+                runtime.extend_forward_eval_outputs(outputs)
+                mx.eval(*outputs)
+            finally:
+                clear_context()
+            return y, tuple(tables[cache.group_index])
+
+        step(0, start)
+        with patch.object(qsa, "try_prefill_qk", wraps=qsa.try_prefill_qk) as prep:
+            y, pages = step(start, count)
+            prep.assert_called_once()
+        kv = cache.read_prefix(list(pages), end)[start:]
+        mx.eval(kv)
+        request.append_output_token_ids(3)
+        y_decode, _ = step(end, 1, decode=True)
+        return [np.array(a.view(mx.uint16)) for a in (kv, y, y_decode)]
+
+    baseline = run(False)
+    with patch.object(
+        qsa_qk, "_normalize_and_rotate", wraps=qsa_qk._normalize_and_rotate
+    ) as fused:
+        candidate = run(True)
+        fused.assert_called_once()
+    for actual, reference in zip(candidate, baseline, strict=True):
+        np.testing.assert_array_equal(actual, reference)

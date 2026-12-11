@@ -21,6 +21,7 @@ from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index_batch,
 )
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
+from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
 
 
 def _positions(start: int, end: int) -> mx.array:
@@ -264,15 +265,29 @@ class QSAPagedAttentionWrapper(nn.Module):
             else batch_index[0][row]
         )
 
-        q, k, v, gate, _ = inner._prepare_projected_qkv(
-            inner.q_proj(x),
-            inner.k_proj(x),
-            inner.v_proj(x),
-            None,
-            positions,
-            None,
-            None,
-        )
+        query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
+        prepared = None
+        if (
+            length >= 2048
+            and end <= 32768
+            and ctx.segment_positions is None
+            and row >= ctx.num_decode_requests
+            and ctx.num_decode_tokens == ctx.num_decode_requests
+            and not ctx.all_rows_consumed
+            and value.shape == key.shape
+            and value.dtype == key.dtype
+        ):
+            prepared = try_prefill_qk(inner, query, key, positions)
+        if prepared is None:
+            q, k, v, gate, _ = inner._prepare_projected_qkv(
+                query, key, value, None, positions, None, None
+            )
+        else:
+            q, k = prepared
+            v = value.reshape(1, length, 2, 256).transpose(0, 2, 1, 3)
+            gate = query.reshape(1, length, 16, 2, 256)[:, :, :, 1].reshape(
+                1, length, -1
+            )
         pool.kv.write(
             kv_table, past, mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2)
         )
