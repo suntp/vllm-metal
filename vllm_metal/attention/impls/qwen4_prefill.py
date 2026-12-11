@@ -10,6 +10,7 @@ from mlx_vlm.models.qwen4_exp.language import Qwen4ExpModel
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 
 from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -153,3 +154,4 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                 replacements.append((name, _PackedProjection(module)))
     if replacements:
         body.update_modules(tree_unflatten(replacements))
+    install_qwen4_mixed_hc(body)
