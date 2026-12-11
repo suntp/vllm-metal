@@ -490,7 +490,7 @@ def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions():
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-def test_qsa_prefill_qk_fusion_requires_opt_in(monkeypatch):
+def test_qsa_prefill_qk_fusion_defaults_on_with_explicit_rollback(monkeypatch):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
 
     from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
@@ -514,11 +514,12 @@ def test_qsa_prefill_qk_fusion_requires_opt_in(monkeypatch):
     k = mx.zeros((1, rows, 512), dtype=mx.bfloat16)
     positions = mx.broadcast_to(mx.arange(rows, dtype=mx.int32), (3, 1, rows))
     monkeypatch.delenv("VLLM_METAL_QWEN4_QK_FUSION", raising=False)
-    assert try_prefill_qk(attn, q, k, positions) is None
-    monkeypatch.setenv("VLLM_METAL_QWEN4_QK_FUSION", "1")
     fused = try_prefill_qk(attn, q, k, positions)
     assert fused is not None
     mx.eval(*fused)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QK_FUSION", "0")
+    assert try_prefill_qk(attn, q, k, positions) is None
+    monkeypatch.delenv("VLLM_METAL_QWEN4_QK_FUSION")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "1")
     assert try_prefill_qk(attn, q, k, positions) is None
 
