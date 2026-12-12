@@ -17,6 +17,7 @@ from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache, QSARawVerifyTail
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
+from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
 from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index,
     score_paged_index_batch,
@@ -694,16 +695,27 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
             if selection is not None:
                 sparse_queries = q[:, :, sparse_start:]
-                sparse = try_grouped_qsa_prefill(
+                sparse = try_qsa_nax_prefill(
                     sparse_queries,
                     k,
                     v,
                     selection.selected_blocks,
-                    selection.query_ends,
+                    q_offset=past + sparse_start,
                     scale=inner.scale,
                     block_size=ratio,
                     indices_in_position_order=selection.in_position_order,
                 )
+                if sparse is None:
+                    sparse = try_grouped_qsa_prefill(
+                        sparse_queries,
+                        k,
+                        v,
+                        selection.selected_blocks,
+                        selection.query_ends,
+                        scale=inner.scale,
+                        block_size=ratio,
+                        indices_in_position_order=selection.in_position_order,
+                    )
                 if sparse is None:
                     sparse = dispatch_qsa_attention(
                         sparse_queries,

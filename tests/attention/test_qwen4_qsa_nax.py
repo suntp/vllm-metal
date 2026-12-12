@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Parity of the tensor-unit Qwen4 QSA sparse prefill kernel."""
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
+
+from vllm_metal import envs
+from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
+from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
+from vllm_metal.metal import get_ops
+
+_SCALE = 256**-0.5
+
+
+def _requires_nax() -> None:
+    if not mx.metal.is_available():
+        pytest.skip("Requires a Metal GPU")
+    if envs.VLLM_METAL_DISABLE_NAX or not get_ops().nax_supported():
+        pytest.skip("Requires Metal tensor units")
+
+
+def _inputs(offset: int, length: int, seed: int, *, packed: bool, qmul: float = 1.0):
+    mx.random.seed(seed)
+    rng = np.random.default_rng(seed)
+    total = offset + length
+    queries = (mx.random.normal((1, 16, length, 256)) * qmul).astype(mx.bfloat16)
+    if packed:
+        # The paged wrapper splits one [tokens, heads, K | V] gather.
+        rows = mx.random.normal((total, 2, 512)).astype(mx.bfloat16)
+        keys, values = mx.split(rows.transpose(1, 0, 2)[None], 2, axis=-1)
+    else:
+        keys = mx.random.normal((1, 2, total, 256)).astype(mx.bfloat16)
+        values = mx.random.normal((1, 2, total, 256)).astype(mx.bfloat16)
+    picks = [
+        rng.choice((offset + t + 1) // 4, 512, replace=False) for t in range(length)
+    ]
+    blocks = mx.array(np.stack(picks)[None].astype(np.int32))
+    ends = mx.arange(offset + 1, total + 1, dtype=mx.int32)[None]
+    return queries, keys, values, blocks, ends
+
+
+def _f32(x: mx.array) -> np.ndarray:
+    return np.array(x.astype(mx.float32))
+
+
+@pytest.mark.parametrize(
+    ("offset", "length", "packed", "qmul"),
+    [
+        (2047, 24, False, 1.0),
+        (2052, 37, True, 1.0),
+        (2049, 64, True, 6.0),
+        (4101, 33, True, 1.0),
+        (8190, 24, False, 6.0),
+        (2048, 512, True, 1.0),
+    ],
+)
+def test_nax_qsa_prefill_matches_reference_and_grouped(offset, length, packed, qmul):
+    _requires_nax()
+    q, k, v, blocks, ends = _inputs(offset, length, 0, packed=packed, qmul=qmul)
+    kwargs = {"scale": _SCALE, "block_size": 4}
+    actual = try_qsa_nax_prefill(q, k, v, blocks, q_offset=offset, **kwargs)
+    assert actual is not None
+    expected = qsa_sparse_attention(q, k, v, blocks, ends, **kwargs)
+    grouped = try_grouped_qsa_prefill(q, k, v, blocks, ends, **kwargs)
+    a, e, g = _f32(actual), _f32(expected), _f32(grouped)
+    assert np.isfinite(a).all()
+    # Within one BF16 rounding of the reference everywhere.
+    np.testing.assert_allclose(a, e, atol=2e-3, rtol=8e-3)
+    # Only the last bit of rare elements may differ from the grouped kernel.
+    assert np.mean(a != g) < 1e-3
+    np.testing.assert_allclose(a, g, atol=2e-3, rtol=8e-3)
+
+
+def test_nax_qsa_prefill_ignores_selection_order():
+    _requires_nax()
+    q, k, v, blocks, _ = _inputs(2052, 24, 1, packed=True)
+    shuffled = mx.array(np.random.default_rng(2).permuted(np.array(blocks), axis=-1))
+    kwargs = {"q_offset": 2052, "scale": _SCALE, "block_size": 4}
+    a = try_qsa_nax_prefill(q, k, v, blocks, **kwargs)
+    b = try_qsa_nax_prefill(q, k, v, shuffled, **kwargs)
+    ordered = mx.sort(blocks, axis=-1)
+    c = try_qsa_nax_prefill(q, k, v, ordered, indices_in_position_order=True, **kwargs)
+    assert a is not None and b is not None and c is not None
+    assert mx.array_equal(a, b).item()
+    assert mx.array_equal(a, c).item()
+
+
+def test_nax_qsa_prefill_keeps_the_causal_tail():
+    _requires_nax()
+    offset, length = 2052, 24
+    q, k, v, _, ends = _inputs(offset, length, 0, packed=False)
+    # Make dropping a tail token visible after the softmax over 2,048 keys.
+    v[:, :, offset:, :] *= 32
+    blocks = (ends[..., None] // 4 - 512) + mx.arange(511, -1, -1, dtype=mx.int32)
+    kwargs = {"scale": _SCALE, "block_size": 4}
+    expected = qsa_sparse_attention(q, k, v, blocks, ends, **kwargs)
+    actual = try_qsa_nax_prefill(q, k, v, blocks, q_offset=offset, **kwargs)
+    assert actual is not None
+    np.testing.assert_allclose(_f32(actual), _f32(expected), atol=1e-3, rtol=1e-2)
+
+
+def test_nax_qsa_prefill_declines_unsupported_inputs(monkeypatch):
+    _requires_nax()
+    q, k, v, blocks, _ = _inputs(2052, 24, 0, packed=False)
+    kwargs = {"scale": _SCALE, "block_size": 4}
+    # Too few query rows, a prefix below the selection budget, FP16 and block 8.
+    assert (
+        try_qsa_nax_prefill(q[:, :, :23], k, v, blocks[:, :23], q_offset=2052, **kwargs)
+        is None
+    )
+    assert try_qsa_nax_prefill(q, k, v, blocks, q_offset=2046, **kwargs) is None
+    half = [x.astype(mx.float16) for x in (q, k, v)]
+    assert try_qsa_nax_prefill(*half, blocks, q_offset=2052, **kwargs) is None
+    assert (
+        try_qsa_nax_prefill(q, k, v, blocks, q_offset=2052, scale=_SCALE, block_size=8)
+        is None
+    )
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_NAX", "0")
+    assert try_qsa_nax_prefill(q, k, v, blocks, q_offset=2052, **kwargs) is None
