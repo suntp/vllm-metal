@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 _TILE_QUERIES = 64
 _TILE_KEYS = 64
 _THREADS = 128
+MIN_SCORE_ROWS = 64
 MAX_SCORE_ROWS = 4096
 _ready: bool | None = None
 
@@ -55,7 +56,7 @@ def try_qsa_nax_index_scores(
         _ready is False
         or envs.VLLM_METAL_DISABLE_NAX
         or not mx.config.get("MLX_ENABLE_TF32", 1)
-        or not 64 <= rows <= MAX_SCORE_ROWS
+        or not MIN_SCORE_ROWS <= rows <= MAX_SCORE_ROWS
         # The largest qualified matrix is 4096 x 8192 FP32 scores (128 MiB).
         or not 1 <= key_count <= 8192
         or query.shape != (1, 4, rows, 128)

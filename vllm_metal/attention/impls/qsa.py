@@ -21,7 +21,11 @@ from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index_batch,
 )
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
-from vllm_metal.attention.impls.qsa_prefill_scores import try_qsa_nax_index_scores
+from vllm_metal.attention.impls.qsa_prefill_scores import (
+    MAX_SCORE_ROWS,
+    MIN_SCORE_ROWS,
+    try_qsa_nax_index_scores,
+)
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
 from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
 
@@ -491,6 +495,44 @@ class QSAPagedAttentionWrapper(nn.Module):
         return query
 
 
+def _try_windowed_topk(
+    indexer: Qwen4ExpQSAIndexer,
+    query: mx.array,
+    keys: mx.array,
+    query_ends: mx.array,
+    *,
+    key_len: int,
+    offset: int,
+) -> SimpleNamespace | None:
+    """Select one long prefill in two windows over the same compressed keys."""
+    rows = query.shape[2]
+    # Leave enough rows for both kernels even just above the one-window limit.
+    split = min(MAX_SCORE_ROWS, rows - MIN_SCORE_ROWS)
+    complete_counts = query_ends // indexer.compress_ratio
+    parts = []
+    for start, stop in ((0, split), (split, rows)):
+        # The scorer and selector both need the original causal boundary.
+        scores = try_qsa_nax_index_scores(
+            query[:, :, start:stop],
+            keys,
+            offset=offset + start,
+            block_size=indexer.compress_ratio,
+        )
+        if scores is None:
+            return None
+        indices = try_qsa_radix_topk(
+            scores / math.sqrt(indexer.head_dim),
+            complete_counts[:, start:stop],
+            topk=indexer.block_topk,
+        )
+        if indices is None:
+            return None
+        parts.append(indices)
+    return _make_selection(
+        mx.concatenate(parts, axis=1), query_ends, complete_counts, key_len
+    )
+
+
 def _select_blocks(
     indexer: Qwen4ExpQSAIndexer,
     query: mx.array,
@@ -505,9 +547,17 @@ def _select_blocks(
     query = indexer._apply_rope(query, positions)
     scores = None
     if offset is not None:
-        scores = try_qsa_nax_index_scores(
-            query, keys, offset=offset, block_size=indexer.compress_ratio
-        )
+        rows = query.shape[2]
+        if MAX_SCORE_ROWS < rows <= 2 * MAX_SCORE_ROWS and indexer.block_topk == 512:
+            selection = _try_windowed_topk(
+                indexer, query, keys, query_ends, key_len=key_len, offset=offset
+            )
+            if selection is not None:
+                return selection
+        elif rows <= MAX_SCORE_ROWS:
+            scores = try_qsa_nax_index_scores(
+                query, keys, offset=offset, block_size=indexer.compress_ratio
+            )
     if scores is None:
         dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
         scores = mx.sum(mx.maximum(dots, 0), axis=1)
@@ -517,7 +567,7 @@ def _select_blocks(
 
 def _pick_blocks(indexer, scores, query_ends, *, key_len):
     complete_counts = query_ends // indexer.compress_ratio
-    if scores.shape[1] >= 64:
+    if scores.shape[1] >= MIN_SCORE_ROWS:
         selected = try_qsa_radix_topk(scores, complete_counts, topk=indexer.block_topk)
         if selected is not None:
             return _make_selection(selected, query_ends, complete_counts, key_len)
