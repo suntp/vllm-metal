@@ -64,6 +64,22 @@ def _dense_prefix_length(
     return min(length, max(0, last_dense_end - past))
 
 
+def _share_verify_scores(
+    ctx: PagedAttentionContext, indexer: Qwen4ExpQSAIndexer, query: mx.array, past: int
+) -> bool:
+    # The cold 2K crossover is too small to justify sharing. At 8K the
+    # index holds 2048 complete keys for the tested four-token compression.
+    return (
+        past >= 8192
+        and ctx.num_decode_requests == len(ctx.offsets) == 1
+        and ctx.cu_seqlens == [0, 3]
+        and (indexer.compress_ratio, indexer.block_topk) == (4, 512)
+        and query.shape == (3, 4, 128)
+        and query.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+    )
+
+
 def _verify_score_end(
     past: int, start: int, length: int, ratio: int, *, share: bool
 ) -> int:
@@ -360,7 +376,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             group_picks = None
             group_start = dense
             group_end = dense
-            share = ctx.num_decode_requests == len(ctx.offsets) == 1 and length <= 3
+            share = _share_verify_scores(ctx, indexer, index_query, past)
             pieces = []
             for j in range(length):
                 qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
@@ -390,13 +406,19 @@ class QSAPagedAttentionWrapper(nn.Module):
                         index_query[j:group_end],
                         keys_j,
                         positions[..., j:group_end],
-                        mx.arange(visible, past + group_end + 1, dtype=mx.int32)[None],
+                        mx.arange(visible, past + group_end + 1, dtype=mx.int32)[None]
+                        if batched
+                        else mx.array([[visible]], dtype=mx.int32),
                         key_len=past + group_end,
                         batch_single_queries=batched,
                     ).selected_blocks
                 assert group_picks is not None
                 offset = j - group_start
-                blocks = group_picks[:, offset : offset + 1]
+                blocks = (
+                    group_picks
+                    if group_end == group_start + 1
+                    else group_picks[:, offset : offset + 1]
+                )
                 begins = blocks.reshape(-1, 1) * ratio
                 picked = (begins + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
                 tail = mx.arange(groups_j * ratio, visible, dtype=mx.int32)

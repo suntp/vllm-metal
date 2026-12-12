@@ -17,7 +17,7 @@ from vllm_metal.attention.impls.qsa import (
 @pytest.mark.skipif(
     not mx.metal.is_available(), reason="checks Metal matvec arithmetic"
 )
-@pytest.mark.parametrize("complete", [513, 8192])
+@pytest.mark.parametrize("complete", [513, 2048, 8192])
 @pytest.mark.parametrize("width", [2, 3])
 def test_grouped_single_query_indexes_match_singletons(
     complete: int, width: int
@@ -77,3 +77,29 @@ def test_sparse_spans_do_not_cross_key_or_dense_boundaries(past, share):
         elif end < length:
             assert visible[end] > visible[start]
         start = end
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_only_long_qwen4_three_row_verification_can_share_index_scores():
+    from vllm_metal.attention.context import PagedAttentionContext
+    from vllm_metal.attention.impls.qsa import _share_verify_scores
+
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[8192],
+        num_decode_requests=1,
+        cu_seqlens=[0, 3],
+        num_decode_tokens=3,
+        verify_window_q=3,
+    )
+    query = mx.zeros((3, 4, 128), dtype=mx.bfloat16)
+    indexer = SimpleNamespace(compress_ratio=4, block_topk=512)
+    assert _share_verify_scores(ctx, indexer, query, 8192)
+    assert not _share_verify_scores(ctx, indexer, query, 8191)
+    assert not _share_verify_scores(ctx, indexer, query.astype(mx.float16), 8192)
+    ctx.cu_seqlens = [0, 2]
+    assert not _share_verify_scores(ctx, indexer, query[:2], 32768)
+    ctx.offsets = [8192, 8192]
+    ctx.num_decode_requests = 2
+    ctx.cu_seqlens = [0, 3, 6]
+    assert not _share_verify_scores(ctx, indexer, query, 8192)
