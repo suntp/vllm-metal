@@ -170,12 +170,16 @@ if TYPE_CHECKING:
     VLLM_METAL_QSA_PAGED_INDEX: bool = True
     VLLM_METAL_QSA_BATCH_INDEX: bool = True
     VLLM_METAL_QSA_PAIRED_ATTN: bool = True
+    VLLM_METAL_QSA_VARLEN_DECODE: bool = True
+    VLLM_METAL_QSA_VARLEN_PROJECTIONS: bool = True
     VLLM_METAL_GDN_LAZY_KERNELS: bool = True
     VLLM_METAL_QWEN4_QK_FUSION: bool = True
     VLLM_METAL_QWEN4_MIXED_HC: bool = True
     VLLM_METAL_QWEN4_STAGED_SUBMIT: bool = True
     VLLM_METAL_QWEN4_GDN_DECODE_PREWORK: bool = True
     VLLM_METAL_QWEN4_GDN_DECODE_COMPACT: bool = True
+    VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK: bool = True
+    VLLM_METAL_QWEN4_PLE_VARLEN: bool = True
     VLLM_METAL_QWEN4_QSA_DECODE_INDICES: bool = True
     VLLM_METAL_QWEN4_QSA_PAGED_DECODE: bool = True
     VLLM_METAL_QWEN4_QSA_DECODE_QK: bool = True
@@ -247,6 +251,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Custom cache directory for ModelScope downloads (None if unset).
     "VLLM_METAL_MODELSCOPE_CACHE": lambda: os.getenv("VLLM_METAL_MODELSCOPE_CACHE"),
     "VLLM_METAL_QSA_PAIRED_ATTN": _bool("VLLM_METAL_QSA_PAIRED_ATTN", True),
+    "VLLM_METAL_QSA_VARLEN_DECODE": _bool("VLLM_METAL_QSA_VARLEN_DECODE", True),
+    "VLLM_METAL_QSA_VARLEN_PROJECTIONS": _bool(
+        "VLLM_METAL_QSA_VARLEN_PROJECTIONS", True
+    ),
     "VLLM_METAL_QSA_PAGED_INDEX": _bool("VLLM_METAL_QSA_PAGED_INDEX", True),
     "VLLM_METAL_QSA_BATCH_INDEX": _bool("VLLM_METAL_QSA_BATCH_INDEX", True),
     # Enable lazy GDN kernels by default.
@@ -264,6 +272,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_GDN_DECODE_COMPACT": _bool(
         "VLLM_METAL_QWEN4_GDN_DECODE_COMPACT", True
     ),
+    "VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK": _bool(
+        "VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK", True
+    ),
+    "VLLM_METAL_QWEN4_PLE_VARLEN": _bool("VLLM_METAL_QWEN4_PLE_VARLEN", True),
     "VLLM_METAL_QWEN4_QSA_DECODE_INDICES": _bool(
         "VLLM_METAL_QWEN4_QSA_DECODE_INDICES", True
     ),

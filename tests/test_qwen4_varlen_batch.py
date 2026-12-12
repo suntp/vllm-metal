@@ -1,0 +1,528 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Cross-request Qwen4 paths must preserve the isolated row reductions and state."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from vllm_metal.attention.caches.qsa_batch import prefix_pages
+from vllm_metal.attention.impls import ple_batch
+
+try:
+    import mlx.core as mx
+except ImportError as exc:
+    if "No Metal device" not in str(exc):
+        raise
+    mx = None
+
+requires_metal = pytest.mark.skipif(
+    mx is None or not mx.metal.is_available(), reason="requires Metal"
+)
+_DECODE_CASES = [([1] * batch, batch) for batch in (1, 2, 4, 8)]
+
+
+@requires_metal
+@pytest.mark.parametrize("bits", [None, 8, 4])
+def test_packed_projection_keeps_singleton_reduction(bits):
+    import mlx.nn as nn
+
+    from vllm_metal.attention.impls.qsa_varlen import project_singletons
+
+    mx.random.seed(17)
+    layer = nn.Linear(512, 128, bias=False)
+    layer.set_dtype(mx.bfloat16)
+    if bits is not None:
+        layer = layer.to_quantized(group_size=64, bits=bits)
+    x = mx.random.normal((1, 64, 512), dtype=mx.bfloat16)
+    expected = mx.concatenate(
+        [layer(x[:, i : i + 1]) for i in range(x.shape[1])], axis=1
+    )
+    actual = project_singletons(layer, x)
+    assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize("lengths", [(1,), (1, 1), (1,) * 4, (1,) * 8, (1, 2, 3, 5)])
+@pytest.mark.parametrize("xp", [np, pytest.param(mx, marks=requires_metal)])
+def test_prefix_pack_hash_and_accepted_tails(monkeypatch, lengths, xp):
+    cu = np.cumsum([0, *lengths]).tolist()
+    width = 3
+    history = [list(range(i % 4)) for i in range(len(lengths))]
+    params = tuple(
+        xp.array(a, dtype=xp.int64) for a in ([7, 17, 9, 37], [19, 23, 31], [0, 19, 42])
+    )
+    tokens = xp.arange(cu[-1], dtype=xp.int64)[None]
+    vals = xp.arange(2 * cu[-1], dtype=xp.float32).reshape(1, -1, 2)
+    old = -xp.arange(len(lengths) * width * 2, dtype=xp.float32).reshape(-1, width, 2)
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_PLE_VARLEN", str(enabled))
+        packed, positions = ple_batch.pack_with_prefixes(vals, old, cu, xp=xp)
+        tails = ple_batch.packed_conv_tail_positions(
+            cu, width, committed_rows=[min(n, 2) for n in lengths]
+        )
+        ids = ple_batch.packed_ngram_ids(
+            tokens, history, cu, params, 2, 1, width, xp=xp
+        )
+        return packed, positions, packed[:, xp.array(tails)], ids
+
+    for actual, expected in zip(run(1), run(0), strict=True):
+        assert actual.dtype == expected.dtype
+        assert xp.array_equal(actual, expected)
+
+
+def test_prefix_pages_translate_only_writing_rows():
+    batch = prefix_pages(
+        [[7, 4], [], [7, 3, 6], [5]], [5, 0, 11, 4], (8, 4, 128), writing=[2, 0]
+    )
+    assert batch is not None
+    assert batch.write_slots == (26, 16)
+    np.testing.assert_array_equal(batch.pages[[0, 2, 3], 0], [7, 7, 5])
+    np.testing.assert_array_equal(batch.pages[2], [7, 3, 6])
+
+
+@pytest.mark.parametrize("second", [[], [2], [2, -1], [2, 8], [2, 3], [3, 5]])
+def test_prefix_pages_reject_invalid_or_shared_writes(second):
+    assert prefix_pages([[2, 3], second], [8, 5], (8, 4), writing=[0, 1]) is None
+
+
+def _qsa_view(group, shape):
+    import torch
+
+    from vllm_metal.attention.caches.qsa import QSAPageView
+    from vllm_metal.attention.caches.storage import CacheViews
+    from vllm_metal.tensor_bridge import torch_to_mlx
+
+    # Each run owns its in-place cache, including unused sentinel rows.
+    backing = torch.randn(
+        (shape[0], shape[1] + 1, *shape[2:]),
+        generator=torch.Generator().manual_seed(group),
+        dtype=torch.bfloat16,
+    )
+    view = QSAPageView.__new__(QSAPageView)
+    view._views = CacheViews(
+        SimpleNamespace(region_offsets=[0], buffers=[torch_to_mlx(backing)]),
+        [backing[:, : shape[1]]],
+    )
+    view._rows_per_page = shape[1]
+    view.group_index = group
+    return view
+
+
+def _graph_nodes(path, *roots):
+    mx.export_to_dot(str(path), *roots)
+    # Count vertices incident to graph edges independently of label formatting.
+    nodes = set()
+    for line in path.read_text().splitlines():
+        if "->" in line:
+            src, dst = line.split("->", 1)
+            nodes.update((src.strip(), dst.strip().split()[0].rstrip(";")))
+    assert nodes
+    return len(nodes)
+
+
+def _run_qsa(inner, x, offsets, widths, decode, *, enabled, graph=None):
+    from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
+    from vllm_metal.attention.context import clear_context, prepare_grouped
+    from vllm_metal.attention.impls import qsa
+
+    count = len(offsets)
+    pages = 2 * count
+    pool = QSAPagedLayerCache(
+        _qsa_view(0, (pages, 16, 1, 256)),
+        _qsa_view(1, (pages, 4, 128)),
+        _qsa_view(2, (pages, 4, 128)),
+    )
+    wrapper = qsa.QSAPagedAttentionWrapper(inner, pool)
+    tables = [
+        [[pages - 1 - i, i], [pages - 1 - i], [i, pages - 1 - i]] for i in range(count)
+    ]
+    prepare_grouped(
+        [(tables[i], offsets[i], widths[i]) for i in range(decode)],
+        [(tables[i], widths[i], offsets[i]) for i in range(decode, count)],
+        (16, 4, 16),
+        merge_verify_windows=True,
+        slotless_groups=frozenset({1}),
+    )
+    picks = []
+    topk = qsa._index_topk
+
+    def record(*args, **kwargs):
+        selected = topk(*args, **kwargs)
+        picks.append(selected)
+        return selected
+
+    try:
+        with (
+            patch.object(qsa, "_index_topk", record),
+            patch.object(
+                qsa, "project_segments", wraps=qsa.project_segments
+            ) as segments,
+            patch.object(pool.kv, "write_batch", wraps=pool.kv.write_batch) as scatter,
+            patch.object(pool.kv, "read_batch", wraps=pool.kv.read_batch) as gather,
+        ):
+            y = wrapper(x)
+        packed_decode = enabled and count > 1 and decode == count == x.shape[1]
+        assert scatter.call_count == gather.call_count == int(packed_decode)
+        assert segments.call_count == (
+            5 if enabled and count > 1 and not packed_decode else 0
+        )
+        state = [
+            view.read_bank(0, pages)
+            for view in (pool.kv, pool.raw_keys, pool.compressed_keys)
+        ]
+        state.extend(tail.raw_keys for tail in pool.verify_tails)
+        nodes = _graph_nodes(graph, y, *state) if graph else None
+        mx.eval(y, *state, *picks)
+        if packed_decode:
+            positions = gather.call_args.args[1].tolist()
+            for past, row in zip(offsets, positions, strict=True):
+                # A permutation of all dense blocks can pass output tolerance.
+                if (past + 1) // 4 <= 2:
+                    assert row[: past + 1] == list(range(past + 1))
+        return y, state, picks, nodes
+    finally:
+        clear_context()
+
+
+def _qsa_layer(*, quantized=False):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
+
+    from tests.attention.test_qwen4_paged_state import _tiny_qwen4_config
+    from vllm_metal.attention.impls.qwen4_prefill import _PrefillLinear
+
+    cfg = replace(_tiny_qwen4_config(), indexer_head_dim=128, indexer_n_heads=4)
+    if quantized:
+        cfg = replace(cfg, hidden_size=512, num_attention_heads=4)
+    inner = Qwen4ExpAttention(cfg).eval()
+    inner.set_dtype(mx.bfloat16)
+    if quantized:
+        # Match the installed prefill wrappers while keeping the layer small.
+        inner.q_proj = inner.q_proj.to_quantized(group_size=64, bits=8)
+        for name in ("k_proj", "v_proj", "o_proj", "index_qk_proj"):
+            parent = inner.indexer if name == "index_qk_proj" else inner
+            layer = getattr(parent, name).to_quantized(group_size=64, bits=8)
+            setattr(parent, name, _PrefillLinear(layer))
+        inner.eval()
+    mx.eval(inner.parameters())
+    return inner
+
+
+def _compare_qsa(
+    monkeypatch, offsets, widths, decode, *, tied=False, graph=None, quantized=False
+):
+    mx.random.seed(88)
+    inner = _qsa_layer(quantized=quantized)
+    x = mx.random.normal((1, sum(widths), 512 if quantized else 32), dtype=mx.bfloat16)
+    if tied:
+        inner.indexer.index_qk_proj.weight = mx.zeros_like(
+            inner.indexer.index_qk_proj.weight
+        )
+    mx.eval(x)
+    monkeypatch.setenv("VLLM_METAL_QSA_BATCH_INDEX", "1")
+    monkeypatch.setenv("VLLM_METAL_QSA_PAGED_INDEX", "1")
+    monkeypatch.setenv("VLLM_METAL_QSA_PAIRED_ATTN", "0")
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_METAL_QSA_VARLEN_DECODE", str(enabled))
+        monkeypatch.setenv("VLLM_METAL_QSA_VARLEN_PROJECTIONS", str(enabled))
+        return _run_qsa(inner, x, offsets, widths, decode, enabled=enabled, graph=graph)
+
+    ref, old, picks, baseline = run(0)
+    got, new, batched, nodes = run(1)
+    for a, b in zip(old, new, strict=True):
+        assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+    if len(offsets) > 1 and decode == x.shape[1]:
+        sparse = [i for i, p in enumerate(offsets) if (p + 1) // 4 > 2]
+        assert len(batched) == int(bool(sparse))
+        if sparse:
+            assert mx.array_equal(
+                batched[0][mx.array(sparse)], mx.concatenate(picks)
+            ).item()
+        # Masked SDPA may use a different reduction over the padded key axis.
+        np.testing.assert_allclose(
+            got.astype(mx.float32), ref.astype(mx.float32), rtol=0.008, atol=0.002
+        )
+    else:
+        assert mx.array_equal(got, ref).item()
+        for a, b in zip(picks, batched, strict=True):
+            assert mx.array_equal(a, b).item()
+    return nodes, baseline
+
+
+@requires_metal
+@pytest.mark.parametrize("batch", [1, 2, 4, 8])
+def test_qsa_decode_batches(monkeypatch, batch):
+    _compare_qsa(monkeypatch, [16] * batch, [1] * batch, batch)
+
+
+@requires_metal
+def test_qsa_dense_batch_without_any_complete_group(monkeypatch):
+    _compare_qsa(monkeypatch, [0, 2], [1, 1], 2)
+
+
+@requires_metal
+@pytest.mark.parametrize("tied", [False, True])
+def test_qsa_decode_mixed_prefixes_and_partial_pages(monkeypatch, tied):
+    offsets = [0, 7, 10, 11, 12, 15, 16, 22]
+    _compare_qsa(monkeypatch, offsets, [1] * 8, 8, tied=tied)
+
+
+@requires_metal
+@pytest.mark.parametrize(
+    "offsets,widths,decode",
+    [
+        ([15, 3, 0, 1], [1, 1, 3, 5], 2),
+        ([10, 15, 3], [2, 3, 1], 3),
+        ([11, 15, 0], [2, 3, 4], 2),
+    ],
+)
+def test_qsa_segment_projections(monkeypatch, offsets, widths, decode):
+    _compare_qsa(monkeypatch, offsets, widths, decode)
+
+
+@requires_metal
+@pytest.mark.parametrize("widths", [[1] * 8, [2, 3, 1]])
+def test_qsa_affine8_wrapped_projections(monkeypatch, widths):
+    offsets = [11, 16, 12, 0, 7, 15, 10, 18][: len(widths)]
+    _compare_qsa(monkeypatch, offsets, widths, len(widths), quantized=True)
+
+
+@requires_metal
+def test_qsa_decode_graph_is_bounded(monkeypatch, tmp_path):
+    def count(batch):
+        return _compare_qsa(
+            monkeypatch,
+            [7, 16] * (batch // 2),
+            [1] * batch,
+            batch,
+            graph=tmp_path / "qsa.dot",
+        )
+
+    small, _ = count(2)
+    large, reference = count(8)
+    assert large < reference
+    assert large <= small + 8
+
+
+def _gdn_layer():
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedDeltaNet
+
+    from tests.attention.test_qwen4_paged_state import _tiny_qwen4_config
+
+    cfg = replace(
+        _tiny_qwen4_config(),
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_num_value_heads=2,
+        output_gate_type="sigmoid",
+    )
+    inner = Qwen4ExpGatedDeltaNet(cfg).eval()
+    inner.set_dtype(mx.bfloat16)
+    return inner
+
+
+def _step_context(widths, decode):
+    from vllm_metal.attention.context import PagedAttentionContext
+
+    return PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[7] * len(widths),
+        state_slot_mapping=[6, 1, 4, 2, 0, 8, 5, 3][: len(widths)],
+        cu_seqlens=np.cumsum([0, *widths]).tolist(),
+        num_decode_requests=decode,
+        num_decode_tokens=sum(widths[:decode]),
+        ngram_context=[[1, i] for i in range(len(widths))],
+    )
+
+
+def _new_state(dim, width, *, recurrent=False):
+    from tests.stub_runner import make_state_cache
+
+    cache = make_state_cache(
+        num_layers=1,
+        max_seqs=9,
+        conv_kernel_dim=width + 1,
+        conv_dim=dim,
+        num_v_heads=2 if recurrent else None,
+        value_head_dim=128,
+        key_head_dim=128,
+        dtype=mx.bfloat16,
+    )
+    cache.conv_states[0] = mx.random.normal(
+        (9, width, dim), dtype=mx.bfloat16, key=mx.random.key(29)
+    )
+    if recurrent:
+        cache.recurrent_states[0] = mx.random.normal(
+            (9, 2, 128, 128), key=mx.random.key(30)
+        )
+    return cache
+
+
+@requires_metal
+@pytest.mark.parametrize(
+    "widths,decode,accepted",
+    [
+        ([1, 1, 2, 5], 2, None),
+        ([2, 3, 1], 3, [1, 2, 1]),
+        ([3, 2, 4], 2, [3, 2]),
+    ],
+)
+def test_gdn_varlen_stash_and_commit(monkeypatch, widths, decode, accepted):
+    from vllm_metal.attention.impls import linear
+    from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
+
+    monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
+    inner = _gdn_layer()
+    ctx = _step_context(widths, decode)
+    x = mx.random.normal((1, sum(widths), inner.hidden_size), dtype=mx.bfloat16)
+    monkeypatch.setattr(linear, "get_context", lambda: ctx)
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK", str(enabled))
+        cache = _new_state(inner.conv_dim, 3, recurrent=True)
+        cache.set_pending_conv_state(
+            0,
+            [4, 6, 1],
+            (mx.arange(9 * inner.conv_dim).reshape(3, 3, -1) / 8192).astype(
+                mx.bfloat16
+            ),
+        )
+        layer = linear.GDNPagedAttentionWrapper(inner, 0, 0, cache)
+        lazy = layer._gdn_lazy
+        with patch.object(
+            lazy, "qwen4_prefill_norm_gate", wraps=lazy.qwen4_prefill_norm_gate
+        ) as gate:
+            output = layer(x)
+        assert gate.call_count == enabled
+        pending = cache.pending_conv_state(0, ctx.state_slot_mapping)
+        assert pending is not None
+        arrays = [output, pending]
+        if accepted:
+            (stash,) = cache.spec_verify_stash.layers
+            arrays.extend(
+                [stash.mixed_qkv, stash.q, stash.k, stash.v, stash.g, stash.beta]
+            )
+            arrays.append(cache.pending_recurrent_states[0])
+            mx.eval(*arrays)
+            assert apply_spec_decode_acceptance(cache, lazy, accepted) == (
+                accepted != widths[:decode]
+            )
+            assert cache.spec_verify_stash is None
+        cache.apply_pending_states()
+        arrays.extend([cache.conv_states[0], cache.recurrent_states[0]])
+        mx.eval(*arrays)
+        return arrays
+
+    for ref, got in zip(run(0), run(1), strict=True):
+        assert mx.array_equal(ref, got).item()
+
+
+@requires_metal
+@pytest.mark.parametrize("widths,decode", [*_DECODE_CASES, ([1, 2, 3, 5], 2)])
+def test_gdn_conv_fallback_preserves_slots_and_deferred_tails(
+    monkeypatch, widths, decode
+):
+    from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
+
+    monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
+    inner = _gdn_layer()
+    ctx = _step_context(widths, decode)
+    x = mx.random.normal((1, sum(widths), inner.conv_dim), dtype=mx.bfloat16)
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK", str(enabled))
+        cache = _new_state(inner.conv_dim, 3)
+        layer = GDNPagedAttentionWrapper(inner, 0, 0, cache)
+        state = layer._prepare_gdn_forward_state(x[..., : inner.hidden_size], ctx)
+        with (
+            patch.object(layer._gdn_lazy, "try_conv_decode", return_value=None),
+            patch.object(layer._gdn_lazy, "try_conv_prefill", return_value=None),
+            patch.object(
+                cache, "gather_conv_rows", wraps=cache.gather_conv_rows
+            ) as gather,
+            patch.object(
+                cache, "write_conv_rows", wraps=cache.write_conv_rows
+            ) as scatter,
+        ):
+            y = layer._run_conv(x, state)
+            batched = enabled and len(widths) > 1
+            assert gather.call_count == int(batched)
+            writes = 1 if batched else len(widths)
+            assert scatter.call_count == (0 if decode < len(widths) else writes)
+        assert cache.has_pending_conv_state(0) == (decode < len(widths))
+        cache.apply_pending_conv_state(0)
+        mx.eval(y, cache.conv_states[0])
+        return y, cache.conv_states[0]
+
+    for ref, got in zip(run(0), run(1), strict=True):
+        assert mx.array_equal(ref.view(mx.uint16), got.view(mx.uint16)).item()
+
+
+@requires_metal
+@pytest.mark.parametrize("widths,decode", [*_DECODE_CASES, ([2, 3, 1, 4], 3)])
+def test_ple_layer_preserves_conv_state_after_acceptance(monkeypatch, widths, decode):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpPLELayer
+
+    from tests.attention.test_qwen4_paged_state import _tiny_qwen4_config
+    from vllm_metal.attention.impls import ple
+
+    inner = Qwen4ExpPLELayer(_tiny_qwen4_config(), 0, 0).eval()
+    inner.set_dtype(mx.bfloat16)
+    ctx = _step_context(widths, decode)
+    monkeypatch.setattr(ple, "get_context", lambda: ctx)
+    dim = inner.hc_count * inner.hidden_size
+    x = mx.random.normal((1, sum(widths), dim), dtype=mx.bfloat16)
+    ids = mx.arange(sum(widths), dtype=mx.int32)[None]
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_PLE_VARLEN", str(enabled))
+        cache = _new_state(dim, inner.short_conv_state_len)
+        layer = ple.PLEPagedWrapper(inner, 0, 0, cache)
+        with patch.object(
+            ple_batch, "gather_with_prefixes", wraps=ple_batch.gather_with_prefixes
+        ) as gather:
+            y = layer(x, ids, None, None)
+        assert gather.call_count == (2 if enabled and len(widths) > 1 else 0)
+        if widths[0] > 1:
+            ple.apply_ple_verify_acceptance(cache, [1, 2, 1])
+        mx.eval(y, cache.conv_states[0])
+        return y, cache.conv_states[0]
+
+    for ref, got in zip(run(0), run(1), strict=True):
+        assert mx.array_equal(ref.view(mx.uint16), got.view(mx.uint16)).item()
+
+
+@requires_metal
+def test_qsa_excludes_unsupported_modes_before_writes():
+    from vllm_metal.attention.impls.qsa_varlen import supports_packed_qsa
+
+    inner, ctx = _qsa_layer(), _step_context([1, 1], 2)
+    x = mx.zeros((1, 2, 32), dtype=mx.bfloat16)
+    assert supports_packed_qsa(inner, ctx, x)
+    for unsupported in (
+        replace(ctx, qwen4_final_tail_rows=1),
+        replace(ctx, segment_positions=[None, None]),
+        replace(ctx, cu_seqlens=[0, 2, 2]),
+        replace(ctx, all_rows_consumed=True),
+    ):
+        assert not supports_packed_qsa(inner, unsupported, x)
+    assert not supports_packed_qsa(inner, ctx, x.astype(mx.float16))
+    inner.train()
+    assert not supports_packed_qsa(inner, ctx, x)
+
+
+@requires_metal
+def test_prefix_gather_graph_is_bounded(monkeypatch, tmp_path):
+    def nodes(n, enabled):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_PLE_VARLEN", str(enabled))
+        x = mx.ones((1, n, 8), dtype=mx.bfloat16)
+        history = mx.ones((n, 3, 8), dtype=x.dtype)
+        mx.eval(x, history)
+        packed, _ = ple_batch.pack_with_prefixes(x, history, list(range(n + 1)), xp=mx)
+        return _graph_nodes(tmp_path / "prefix.dot", packed)
+
+    assert nodes(2, 1) == nodes(8, 1) < nodes(8, 0)

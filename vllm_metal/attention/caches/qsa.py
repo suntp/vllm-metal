@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
+from vllm_metal.attention.caches.qsa_batch import QSAPageBatch, prefix_pages
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
 
@@ -224,29 +225,36 @@ class QSAPageView:
         return keys, ids, strides[0], strides[1]
 
     def index_batch_prefix_view(
-        self, tables: list[list[int]], length: int
+        self, batch: QSAPageBatch | None
     ) -> tuple[mx.array, mx.array, int, int] | None:
+        """Bind the page bank after any compressed-key scatters for this step."""
         shape, strides, dtype = self.layout
         if (
-            len(shape) != 3
+            batch is None
+            or not batch.pages.size
+            or len(shape) != 3
             or shape[-1] != 128
             or strides[-1] != 1
             or dtype != mx.bfloat16
         ):
             return None
-        page_count = (length + self._rows_per_page - 1) // self._rows_per_page
-        pages = [t[:page_count] for t in tables]
-        if not page_count or any(len(t) != page_count for t in pages):
-            return None
-        first, last = min(map(min, pages)), max(map(max, pages))
-        if first < 0 or last >= shape[0]:
-            return None
+        pages = batch.pages
+        first, last = int(pages.min()), int(pages.max())
         return (
             self.read_bank(first, last + 1),
-            mx.array([[page - first for page in t] for t in pages], dtype=mx.int32),
+            mx.array(pages - first, dtype=mx.int32),
             strides[0],
             strides[1],
         )
+
+    def batch_pages(
+        self,
+        tables: list[list[int]],
+        lengths: list[int],
+        *,
+        writing: list[int] | None = None,
+    ) -> QSAPageBatch | None:
+        return prefix_pages(tables, lengths, self.layout[0], writing=writing)
 
     def _slot_ids(self, table: list[int], positions: mx.array) -> mx.array:
         page_size = self._rows_per_page
@@ -282,6 +290,13 @@ class QSAPageView:
         else:
             positions = mx.arange(start, start + rows.shape[0], dtype=mx.int32)
             slots = self._slot_ids(table, positions)
+        self._scatter(slots, rows)
+
+    def write_batch(self, batch: QSAPageBatch, rows: mx.array) -> None:
+        """Scatter one new row per writing request, in batch order."""
+        self._scatter(_decode_ids(batch.write_slots), rows)
+
+    def _scatter(self, slots: mx.array, rows: mx.array) -> None:
         pool = self._views[0]
         if rows.dtype != pool.dtype:
             rows = rows.astype(pool.dtype)
@@ -289,6 +304,16 @@ class QSAPageView:
 
     def read(self, table: list[int], positions: mx.array) -> mx.array:
         return self._views.gather_rows(0, self._slot_ids(table, positions), paged=True)
+
+    def read_batch(self, batch: QSAPageBatch, positions: mx.array) -> mx.array:
+        """Translate request-local [B, L] tokens and gather just those KV rows."""
+        size = self._rows_per_page
+        ids = mx.take_along_axis(mx.array(batch.pages), positions // size, axis=1)
+        # Flattening a strided page bank can materialize the entire KV pool.
+        return self._views[0][ids, positions % size]
+
+    def read_pages(self, ids: mx.array) -> mx.array:
+        return self._views.gather_rows(0, ids)
 
     def read_decode_blocks(
         self, table: list[int], blocks: mx.array, ratio: int, end: int
@@ -314,7 +339,7 @@ class QSAPageView:
         page_ids = (
             _decode_ids(tuple(ids)) if single_decode else mx.array(ids, dtype=mx.int32)
         )
-        pages = self._views.gather_rows(0, page_ids)
+        pages = self.read_pages(page_ids)
         return pages.reshape(pages.shape[0] * pages.shape[1], *pages.shape[2:])[:length]
 
 

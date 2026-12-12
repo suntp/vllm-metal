@@ -1,7 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed PLE history and identical NumPy/MLX n-gram hashing."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+from functools import lru_cache
+from itertools import chain, pairwise
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
+
+from vllm_metal import envs
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 
 def next_prefill_chunk(token_ids, prompt_len, start, scheduled, context_len, *, budget):
@@ -20,17 +32,70 @@ def next_prefill_chunk(token_ids, prompt_len, start, scheduled, context_len, *, 
     )
 
 
-def packed_ngram_ids(tokens, history, boundaries, params, eos, heads, width, *, xp=np):
+def packed_ngram_ids(
+    tokens, history, boundaries, params, eos, heads, width, *, xp=np, varlen=True
+):
     """Hash request-local tokens with the same EOS padding on every path."""
-    prefixes = xp.array(
-        [[eos] * (width - len(tail)) + tail for tail in history], dtype=xp.int64
+    if varlen and envs.VLLM_METAL_QWEN4_PLE_VARLEN and len(history) > 1:
+        counts = np.fromiter(map(len, history), dtype=np.int32)
+        prefix = np.full((len(history), width), eos, dtype=np.int64)
+        prefix[np.arange(width) >= width - counts[:, None]] = np.fromiter(
+            chain.from_iterable(history), dtype=np.int64
+        )
+        prefixes = xp.array(prefix, dtype=xp.int64)
+    else:
+        prefixes = xp.array(
+            [[eos] * (width - len(tail)) + tail for tail in history], dtype=xp.int64
+        )
+    packed, positions = pack_with_prefixes(
+        tokens, prefixes, boundaries, xp=xp, varlen=varlen
     )
-    packed, positions = pack_with_prefixes(tokens, prefixes, boundaries, xp=xp)
     return ngram_ids(packed, *params, eos, heads, xp=xp)[:, positions]
 
 
-def pack_with_prefixes(values, prefixes, boundaries, *, xp=np):
+@lru_cache(maxsize=32)
+def _pack_indices(
+    boundaries: tuple[int, ...], width: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map [all prefixes, all tokens] to request order without caching values."""
+    cu = np.asarray(boundaries, dtype=np.int32)
+    prefix_count = width * (len(cu) - 1)
+    history = np.arange(prefix_count, dtype=np.int32)
+    tokens = np.arange(cu[-1], dtype=np.int32)
+    positions = tokens + np.repeat(
+        np.arange(1, len(cu), dtype=np.int32) * width, np.diff(cu)
+    )
+    indices = np.empty(prefix_count + cu[-1], dtype=np.int32)
+    indices[history + np.repeat(cu[:-1], width)] = history
+    indices[positions] = prefix_count + tokens
+    return indices, positions
+
+
+def gather_with_prefixes(
+    values: mx.array | np.ndarray,
+    prefixes: mx.array | np.ndarray,
+    boundaries: Sequence[int],
+    *,
+    xp: Any,
+) -> tuple[mx.array | np.ndarray, mx.array | np.ndarray]:
+    indices, positions = _pack_indices(tuple(boundaries), prefixes.shape[1])
+    history = prefixes.reshape(1, -1, *prefixes.shape[2:])
+    source = xp.concatenate((history, values), axis=1)
+    return xp.take(source, xp.array(indices), axis=1), xp.array(positions)
+
+
+def pack_with_prefixes(values, prefixes, boundaries, *, xp=np, varlen=True):
     """Prepend each request's history and return its scheduled-token positions."""
+    if (
+        varlen
+        and envs.VLLM_METAL_QWEN4_PLE_VARLEN
+        and len(boundaries) > 2
+        and prefixes.shape[0] == len(boundaries) - 1
+        and values.shape[:2] == (1, boundaries[-1])
+        and boundaries[0] == 0
+        and all(a < b for a, b in pairwise(boundaries))
+    ):
+        return gather_with_prefixes(values, prefixes, boundaries, xp=xp)
     parts, positions = [], []
     width = prefixes.shape[1]
     for row, (start, end) in enumerate(
@@ -41,13 +106,30 @@ def pack_with_prefixes(values, prefixes, boundaries, *, xp=np):
     return xp.concatenate(parts, axis=1), xp.array(positions, dtype=xp.int32)
 
 
-def packed_conv_tail_positions(boundaries, width, *, committed_rows=None):
+def conv_tail_indices(
+    boundaries: Sequence[int],
+    width: int,
+    committed_rows: Sequence[int] | None = None,
+) -> np.ndarray:
+    cu = np.asarray(boundaries, dtype=np.int32)
+    ends = cu[1:]
+    if committed_rows is not None:
+        counts = np.asarray(committed_rows, dtype=np.int32)
+        if counts.shape != ends.shape or np.any((counts < 0) | (counts > np.diff(cu))):
+            raise ValueError("Committed PLE rows exceed the packed request span")
+        ends = cu[:-1] + counts
+    return np.repeat(ends, width) + np.arange(len(ends) * width, dtype=np.int32)
+
+
+def packed_conv_tail_positions(boundaries, width, *, committed_rows=None, varlen=True):
     """Select each PLE convolution tail at the committed span end.
 
     Offsets refer to the original packed input, not a repacked accepted batch.
     A committed decode span includes its incoming anchor row. None preserves
     the current behavior of committing every scheduled row.
     """
+    if varlen and envs.VLLM_METAL_QWEN4_PLE_VARLEN and len(boundaries) > 2:
+        return conv_tail_indices(boundaries, width, committed_rows).tolist()
     if committed_rows is None:
         return [
             i

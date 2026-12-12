@@ -32,10 +32,14 @@ class PLEVerifyLayer:
     width: int
     slots: mx.array
     num_decode_requests: int
+    varlen: bool = False
 
     def tails(self, committed_rows: list[int]) -> mx.array:
         positions = packed_conv_tail_positions(
-            self.boundaries, self.width, committed_rows=committed_rows
+            self.boundaries,
+            self.width,
+            committed_rows=committed_rows,
+            varlen=self.varlen,
         )
         return self.conv_input[:, mx.array(positions, dtype=mx.int32)].reshape(
             self.slots.size, self.width, self.conv_input.shape[-1]
@@ -97,7 +101,7 @@ class PLEPagedWrapper(nn.Module):
             table, "prefetch_enabled", False
         )
 
-    def _hash_ids(self, tokens, history, boundaries, *, xp):
+    def _hash_ids(self, tokens, history, boundaries, *, xp, varlen=True):
         embedding = self._inner.ple_embedding
         params = (
             embedding.layer_multipliers,
@@ -119,6 +123,7 @@ class PLEPagedWrapper(nn.Module):
             embedding.heads_per_ngram,
             embedding.context_len,
             xp=xp,
+            varlen=varlen,
         )
 
     def prefetch(self, chunks: list[tuple[list[int], list[int]]]) -> None:
@@ -162,6 +167,15 @@ class PLEPagedWrapper(nn.Module):
             hidden_states.dtype
         )
         inner = self._inner
+        varlen = (
+            num_requests > 1
+            and not inner.training
+            and ctx.segment_positions is None
+            and not ctx.qwen4_final_tail_rows
+            and hidden_states.ndim == 3
+            and hidden_states.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and mx.default_device() == mx.gpu
+        )
         embedding = inner.ple_embedding
         table = embedding.ngram_embedding
         if any(len(tokens) > embedding.context_len for tokens in history):
@@ -173,7 +187,7 @@ class PLEPagedWrapper(nn.Module):
             tokens = input_ids.astype(mx.int64)
         # Every selected token has a full context prefix, so no hash window
         # reaches another request, even without an intervening EOS.
-        hashed = self._hash_ids(tokens, history, boundaries, xp=xp)
+        hashed = self._hash_ids(tokens, history, boundaries, xp=xp, varlen=varlen)
         embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
         if (
             num_requests == ctx.num_decode_requests
@@ -202,7 +216,9 @@ class PLEPagedWrapper(nn.Module):
             gated = mx.where(mask[..., None], gated, 0)
             normed = mx.where(mask[..., None], normed, 0)
 
-        conv_input, positions = pack_with_prefixes(normed, conv_rows, boundaries, xp=mx)
+        conv_input, positions = pack_with_prefixes(
+            normed, conv_rows, boundaries, xp=mx, varlen=varlen
+        )
         width = inner.short_conv_state_len
         # Valid convolution output j ends at input j + width. Gather only
         # scheduled tokens, whose entire dilated window is request-local.
@@ -216,11 +232,13 @@ class PLEPagedWrapper(nn.Module):
                     width,
                     ids,
                     ctx.num_decode_requests,
+                    varlen,
                 )
             )
         else:
             tail_positions = mx.array(
-                packed_conv_tail_positions(boundaries, width), dtype=mx.int32
+                packed_conv_tail_positions(boundaries, width, varlen=varlen),
+                dtype=mx.int32,
             )
             tails = conv_input[:, tail_positions].reshape(conv_rows.shape)
             state_cache.write_conv_rows(cache_idx, tails, ids)

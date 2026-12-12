@@ -121,7 +121,6 @@ def test_decode_switch_preserves_gate_and_bypasses_gather(
         indexer=SimpleNamespace(compress_ratio=4, head_dim=128),
         rotary_emb=SimpleNamespace(dim=64),
         scale=0.125,
-        o_proj=lambda x: x[..., ::2],
     )
     wrapper = QSAPagedAttentionWrapper(inner, SimpleNamespace(kv=kv))
     gate = mx.linspace(-4, 4, q.size).astype(q.dtype).reshape(1, 1, -1)
@@ -131,6 +130,7 @@ def test_decode_switch_preserves_gate_and_bypasses_gather(
         baseline.setattr(kv, "decode_view", lambda *a: pytest.fail("paged decode"))
         baseline.setenv(_SWITCH, "0")
         reference = wrapper._gather_decode(row, **kwargs)
+        assert reference.shape == gate.shape
         if topk:
             baseline.setenv(_SWITCH, "1")
             _assert_close(mx, wrapper._gather_decode(row, verify=True), reference)

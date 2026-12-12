@@ -9,6 +9,7 @@ or disabled lazy paths use the eager conv / C++ Metal recurrent fallback path.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Any
 
 import mlx.core as mx
@@ -34,6 +35,7 @@ from vllm_metal.attention.impls.gdn_spec import (
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
+from vllm_metal.attention.impls.ple_batch import conv_tail_indices, gather_with_prefixes
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
@@ -73,6 +75,7 @@ class _GDNForwardState:
     exact_verify_projection: bool = False
     compact_decode: bool = False
     fused_verify: bool = False
+    varlen_prework: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,7 +130,7 @@ class GDNPagedAttentionWrapper(nn.Module):
 
     The forward pass decomposes the mlx_lm GDN module into:
     1. Projections (in_proj_qkv, z, a, b) — stateless, batched
-    2. Conv1d with state management — per-request (stateful)
+    2. Conv1d with request-local state prefixes
     3. Q/K/V split + RMS norm + gating — stateless, batched
     4. Recurrent update — lazy Metal decode/prefill fast paths, with fallback
     5. Output norm + projection — stateless, batched
@@ -240,13 +243,21 @@ class GDNPagedAttentionWrapper(nn.Module):
         # The original two-row prework also serves non-MTP verify batches.
         verify = state.fused_verify or (
             state.is_spec_verify
-            and state.num_decode_requests == state.num_requests == 1
-            and state.total_tokens == 2
+            and (
+                state.varlen_prework
+                or (
+                    state.num_decode_requests == state.num_requests == 1
+                    and state.total_tokens == 2
+                )
+            )
         )
-        prefill = (
-            not state.is_spec_verify
-            and state.total_tokens - state.cu_seqlens[state.num_decode_requests]
+        prefill = not state.is_spec_verify and (
+            state.total_tokens - state.cu_seqlens[state.num_decode_requests]
             >= _QWEN4_MIN_FUSED_PREFILL_TOKENS
+            or (
+                state.varlen_prework
+                and 0 < state.num_decode_requests < state.num_requests
+            )
         )
         # Pure one-token decode: the same launch replaces the conv kernel, the
         # Q/K split and both L2 norms, and its tail feeds the next decode.
@@ -354,6 +365,31 @@ class GDNPagedAttentionWrapper(nn.Module):
         )
 
         verify = is_spec_verify_batch(ctx.num_decode_requests, cu_seqlens)
+        inner = self._inner
+        varlen = (
+            num_requests > 1
+            and type(inner) is Qwen4ExpGatedDeltaNet
+            and envs.VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK
+            and not inner.training
+            and type(inner.conv1d) is nn.Conv1d
+            and (
+                inner.conv1d.stride,
+                inner.conv1d.dilation,
+                inner.conv1d.padding,
+                inner.conv1d.groups,
+            )
+            == (1, 1, 0, inner.conv_dim)
+            and ctx.segment_positions is None
+            and not ctx.qwen4_final_tail_rows
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and x.shape[-1] == inner.hidden_size
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and mx.default_device() == mx.gpu
+            and cu_seqlens[0] == 0
+            and cu_seqlens[-1] == x.shape[1]
+            and all(lo < hi for lo, hi in pairwise(cu_seqlens))
+        )
         return _GDNForwardState(
             x=x,
             cu_seqlens=cu_seqlens,
@@ -366,6 +402,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             ),
             is_spec_verify=verify,
             fused_verify=verify and self._can_fuse_verify(ctx, x),
+            varlen_prework=varlen,
             compact_decode=(
                 type(self._inner) is Qwen4ExpGatedDeltaNet
                 and x.shape[:2] == (1, 1)
@@ -446,7 +483,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         return mx.concatenate((merged, linear(x[:, decode_rows:])), axis=1)
 
     def _run_conv(self, mixed_qkv: mx.array, state: _GDNForwardState) -> mx.array:
-        # === Step 2: Conv1d (per-request, needs conv_state) ===
+        # === Step 2: Conv1d with stable state slots ===
         inner = self._inner
         state_cache = self._gdn_state_cache
         cache_idx = self._gdn_cache_idx
@@ -466,9 +503,13 @@ class GDNPagedAttentionWrapper(nn.Module):
                 return conv_packed
 
         state_cache.apply_pending_conv_state(cache_idx)
+        defer_conv_state = self._should_defer_conv_prefill_containing_state(state)
+        if state.varlen_prework:
+            packed = self._try_varlen_conv(mixed_qkv, state, defer_conv_state)
+            if packed is not None:
+                return packed
         conv_outputs = []
         conv_updates = []
-        defer_conv_state = self._should_defer_conv_prefill_containing_state(state)
         for req_idx in range(state.num_requests):
             slot = slot_ids[req_idx]
             start = state.cu_seqlens[req_idx]
@@ -501,6 +542,36 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
 
         return mx.concatenate(conv_outputs, axis=1)
+
+    def _try_varlen_conv(
+        self, mixed_qkv: mx.array, state: _GDNForwardState, defer: bool
+    ) -> mx.array | None:
+        conv = self._inner.conv1d
+        width = self._inner.conv_kernel_size - 1
+        cache, index = self._gdn_state_cache, self._gdn_cache_idx
+        dim = self._inner.conv_dim
+        if not (
+            width > 0
+            and conv.weight.shape == (dim, width + 1, 1)
+            and mixed_qkv.shape == (1, state.total_tokens, dim)
+            and mixed_qkv.dtype == state.x.dtype == cache.dtype == conv.weight.dtype
+            and cache.conv_states[index].shape[1:] == (width, dim)
+        ):
+            return None
+        slots = mx.array(state.slot_ids, dtype=mx.int32)
+        history = cache.gather_conv_rows(index, slots)
+        packed, positions = gather_with_prefixes(
+            mixed_qkv, history, state.cu_seqlens, xp=mx
+        )
+        # Discard the convolution windows straddling two requests.
+        output = mx.take(nn.silu(conv(packed)), positions - width, axis=1)
+        ends = mx.array(conv_tail_indices(state.cu_seqlens, width))
+        tails = mx.take(packed, ends, axis=1).reshape(history.shape)
+        if defer:
+            cache.set_pending_conv_state(index, state.slot_ids, tails)
+        else:
+            cache.write_conv_rows(index, tails, slots)
+        return output
 
     def _split_and_normalize(
         self, conv_packed: mx.array, state: _GDNForwardState
