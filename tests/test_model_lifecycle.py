@@ -653,14 +653,9 @@ class TestModelLifecycle:
 
     def test_model_load_request_resolves_effective_vlm_once(self) -> None:
         hf_config = SimpleNamespace(model_type="custom")
-        calls: list[object] = []
-
-        class _Adapter:
-            def multimodal_backbone_mode(
-                self, model_config: object, speculative_config: object = None
-            ) -> str:
-                calls.append(model_config)
-                return "text_only"
+        adapter = _mode_adapter("text_only")
+        resolve = Mock(wraps=adapter.multimodal_backbone_mode)
+        adapter.multimodal_backbone_mode = resolve
 
         runner = make_stub_runner(
             model_config=_runner_model_config(
@@ -670,13 +665,14 @@ class TestModelLifecycle:
             ),
         )
 
-        request = GenerationLoadRequest.from_runner(runner, _Adapter())
+        request = GenerationLoadRequest.from_runner(runner, adapter)
 
         assert request.model_name == "stub-model"
         assert request.hf_config is hf_config
         assert request.is_vlm is False
         assert request.target_dtype is not None
-        assert calls == [runner.model_config]
+        resolve.assert_called_once()
+        assert resolve.call_args.args[0] is runner.model_config
 
     def test_effective_multimodal_gguf_is_rejected(self) -> None:
         runner = make_stub_runner(
