@@ -41,9 +41,9 @@ _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP = 8
 
 
 @cache
-def _single_decode_indices() -> tuple[mx.array, mx.array]:
+def _single_decode_indices(tokens: int) -> tuple[mx.array, mx.array]:
     # The selected state row is always at slot zero, even for a nonzero page.
-    return mx.array([0, 1], dtype=mx.int32), mx.array([0], dtype=mx.int32)
+    return mx.array([0, tokens], dtype=mx.int32), mx.array([0], dtype=mx.int32)
 
 
 @cache
@@ -123,6 +123,7 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     defer_state_scatter: bool = False
     qwen4_prefill: bool = False
     num_decode_requests: int = 0
+    compact_verify: bool = False
 
 
 class GDNLazyKernels:
@@ -468,10 +469,14 @@ class GDNLazyKernels:
             return None
 
         if compact_decode:
+            if total_tokens > 1:
+                # Even a matching pending tail is the rollback point. Publish
+                # it before binding a compact view of the stable pool.
+                state_cache.apply_pending_conv_state(cache_idx)
             conv_state = _single_decode_state(
                 state_cache, cache_idx, slot_ids, conv=True
             )
-            cu, slots = _single_decode_indices()
+            cu, slots = _single_decode_indices(total_tokens)
         else:
             state_cache.apply_pending_conv_state(cache_idx)
             conv_state = state_cache.conv_states[cache_idx]
@@ -550,7 +555,7 @@ class GDNLazyKernels:
             state_in = _single_decode_state(
                 state_cache, request.cache_idx, request.slot_ids, conv=False
             )
-            _, state_slot_ids_arr = _single_decode_indices()
+            _, state_slot_ids_arr = _single_decode_indices(1)
             # Flat Metal indexing ignores the leading singleton batch axis.
             activations = [request.q, request.k, request.v, request.g, request.beta]
         else:
@@ -647,15 +652,10 @@ class GDNLazyKernels:
         if state_cache.has_pending_recurrent_state(request.cache_idx):
             state_cache.apply_pending_recurrent_state(request.cache_idx)
         state_in = state_cache.recurrent_states[request.cache_idx]
-        slot_ids_arr = mx.array(request.slot_ids, dtype=mx.int32)
-        cu_seqlens_arr = mx.array(request.cu_seqlens, dtype=mx.int32)
         kernel_dtype = request.compute_dtype or request.output_dtype
         state_dtype = state_in.dtype
-
-        pipeline = None
-        if (
-            request.qwen4_prefill
-            and 2048 <= total_tokens - request.num_decode_requests <= 8192
+        bf16_scan = (
+            (request.compact_verify or request.qwen4_prefill)
             and (n_hk, n_hv, d_k, d_v) == (16, 32, 128, 128)
             and state_dtype == kernel_dtype == request.g.dtype == mx.float32
             and request.q.dtype == request.k.dtype == request.v.dtype
@@ -663,6 +663,30 @@ class GDNLazyKernels:
             == request.beta.dtype
             == request.output_dtype
             == mx.bfloat16
+        )
+        compact = (
+            request.compact_verify
+            and bf16_scan
+            and num_requests == request.num_decode_requests == 1
+            and total_tokens in (2, 3)
+            and request.defer_state_scatter
+        )
+        if compact:
+            # The scan widens each load to FP32, including beta. Keep the
+            # exact same packed reduction and round only its output to BF16.
+            (slot,) = request.slot_ids
+            state_in = state_in[slot : slot + 1]
+            cu_seqlens_arr, slot_ids_arr = _single_decode_indices(total_tokens)
+            kernel_dtype = request.output_dtype
+        else:
+            slot_ids_arr = mx.array(request.slot_ids, dtype=mx.int32)
+            cu_seqlens_arr = mx.array(request.cu_seqlens, dtype=mx.int32)
+
+        pipeline = None
+        if (
+            request.qwen4_prefill
+            and 2048 <= total_tokens - request.num_decode_requests <= 8192
+            and bf16_scan
             and not envs.VLLM_METAL_DISABLE_NAX
         ):
             if num_requests == 1:
@@ -672,17 +696,16 @@ class GDNLazyKernels:
             if pipeline is not None or 0 < request.num_decode_requests < num_requests:
                 kernel_dtype = request.output_dtype
 
-        kernel_inputs = [
-            request.q.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
-            request.k.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
-            request.v.reshape(total_tokens, n_hv, d_v).astype(kernel_dtype),
-            request.g.reshape(total_tokens, n_hv),
-            request.beta.reshape(total_tokens, n_hv).astype(kernel_dtype),
-            state_in,
-            cu_seqlens_arr,
-            slot_ids_arr,
-            num_requests,
-        ]
+        if compact:
+            activations = [request.q, request.k, request.v, request.g, request.beta]
+        else:
+            activations = [
+                request.q.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
+                request.k.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
+                request.v.reshape(total_tokens, n_hv, d_v).astype(kernel_dtype),
+                request.g.reshape(total_tokens, n_hv),
+                request.beta.reshape(total_tokens, n_hv).astype(kernel_dtype),
+            ]
         use_packed_prefill = (
             d_k == _RECURRENT_PREFILL_PACKED_KEY_HEAD_DIM
             and d_v % _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP == 0
@@ -720,7 +743,8 @@ class GDNLazyKernels:
                 1,
             )
         y_out, state_updates = kernel(
-            inputs=kernel_inputs,
+            inputs=[*activations, state_in, cu_seqlens_arr, slot_ids_arr, num_requests],
+            compact_decode=compact,
             template=template,
             grid=grid,
             threadgroup=threadgroup,
@@ -735,5 +759,4 @@ class GDNLazyKernels:
             request.state_cache.write_recurrent_rows(
                 request.cache_idx, state_updates, slot_ids_arr
             )
-        y_out = y_out.astype(request.output_dtype)
-        return y_out
+        return y_out if compact else y_out.astype(request.output_dtype)

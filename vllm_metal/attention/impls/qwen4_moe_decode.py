@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Three-launch BF16 decode for the Qwen4-35B oQ4e MoE block.
+"""Three-launch BF16 decode and MTP verification for the Qwen4-35B oQ4e MoE block.
 
 Adapted from oMLX 5872dbca, qwen35_moe_routed_decode.py and
 qwen35_moe_router.py (Apache-2.0). mlx-vlm 0.8.3 has separate gate/up
@@ -30,10 +30,12 @@ from vllm_metal.attention.impls.qwen4_moe import (
     has_affine4_experts,
     has_affine_weights,
 )
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 from vllm_metal.metal import _read_v2_metal_source
 
 logger = logging.getLogger(__name__)
 _ready: bool | None = None
+_verify = VerifyFusion("MoE")
 _Unwrap = Callable[[nn.Module], nn.Module]
 # Two output rows per SIMD group, two groups per gate/up threadgroup.
 _ROWS = 2
@@ -154,22 +156,24 @@ def _router(x: mx.array, weight: mx.array) -> mx.array:
     return _router_kernel()(
         inputs=[x, weight],
         template=[("H", _HIDDEN)],
-        grid=(32, _EXPERTS, 1),
+        grid=(32, _EXPERTS, x.shape[1]),
         threadgroup=(32, 4, 1),
-        output_shapes=[(1, 1, _EXPERTS)],
+        output_shapes=[(1, x.shape[1], _EXPERTS)],
         output_dtypes=[mx.bfloat16],
     )[0]
 
 
 def _gate_up(plan: _Plan, x: mx.array, logits: mx.array):
     # Block zero computes the shared gate and writes routing for the down pass.
+    tokens = x.shape[1]
+    routes = (1, tokens, _TOP_K)
     blocks = 1 + _SLOTS * _WIDTH // (_GROUPS * _ROWS)
     return _gate_up_kernel()(
         inputs=[x, logits, *plan.gate_up],
         template=_TEMPLATE,
-        grid=(32, blocks * _GROUPS, 1),
+        grid=(32, blocks * _GROUPS, tokens),
         threadgroup=(32, _GROUPS, 1),
-        output_shapes=[(_SLOTS * _WIDTH + 1,), (1, 1, _TOP_K), (1, 1, _TOP_K)],
+        output_shapes=[(tokens * (_SLOTS * _WIDTH + 1),), routes, routes],
         output_dtypes=[mx.bfloat16, mx.uint32, mx.bfloat16],
     )
 
@@ -179,7 +183,7 @@ def _decode(plan: _Plan, x: mx.array) -> mx.array:
     return _down_kernel()(
         inputs=[activated, indices, scores, *plan.down],
         template=_TEMPLATE,
-        grid=(32, _SLOTS * _HIDDEN // _ROWS, 1),
+        grid=(32, _SLOTS * _HIDDEN // _ROWS, x.shape[1]),
         threadgroup=(32, _SLOTS, 1),
         output_shapes=[x.shape],
         output_dtypes=[x.dtype],
@@ -191,32 +195,40 @@ def try_fused_moe_decode(
     x: mx.array,
     ctx: PagedAttentionContext,
     unwrap: _Unwrap,
+    *,
+    verify_reference: Callable[[], mx.array] | None = None,
 ) -> mx.array | None:
-    """Return None to keep the original block outside pure one-token decode."""
+    """Keep the one-token and verify checks and kill switches independent."""
     global _ready  # noqa: PLW0603
-    if (
+    if verify_reference is not None:
+        if not (
+            is_verify_window(ctx, x)
+            and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
+            and _verify.ready.get(x.shape[1]) is not False
+        ):
+            return None
+    elif (
         _ready is False
-        or x.shape != (1, 1, _HIDDEN)
+        or not ctx.is_single_text_decode
+        or not envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
+    ):
+        return None
+    if (
+        x.shape != (1, ctx.num_decode_tokens, _HIDDEN)
         or x.dtype != mx.bfloat16
-        or ctx.num_decode_requests != 1
-        or ctx.num_decode_tokens != 1
-        or len(ctx.offsets) != 1
-        or ctx.cu_seqlens != [0, 1]
-        or ctx.verify_window_q != 1
         or ctx.qwen4_final_tail_rows
-        or ctx.segment_positions is not None
-        or ctx.all_rows_consumed
         or block.training
         or block.num_experts != _EXPERTS
         or block.top_k != _TOP_K
         or not block.norm_topk_prob
-        or not envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
         or mx.default_device() != mx.gpu
     ):
         return None
     plan = _plan_for(block, unwrap)
     if plan is None:
         return None
+    if verify_reference is not None:
+        return _verify.run(x.shape[1], lambda: _decode(plan, x), verify_reference)
     try:
         y = _decode(plan, x)
         if _ready is None:

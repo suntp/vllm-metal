@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bitwise parity with the unmodified mlx-vlm one-row MoE."""
+"""Bitwise parity with the one-row and original MTP MoE paths."""
 
 from dataclasses import replace
 from unittest.mock import patch
@@ -19,6 +19,7 @@ from vllm_metal.attention.context import (
 from vllm_metal.attention.impls import qwen4_moe_decode as decode
 from vllm_metal.attention.impls.qwen4_prefill import (
     _unwrap_projection,
+    _VerifyMoe,
     install_qwen4_prefill,
 )
 
@@ -103,6 +104,14 @@ def test_decode_is_bitwise_equal_to_composed_block(moe, ctx):
         assert launch.call_count == 3  # Stock fallback would mask a broken kernel.
 
 
+def _router_reference(logits):
+    probs = mx.softmax(logits, axis=-1, precise=True)
+    ids = mx.argpartition(probs, kth=-8, axis=-1)[..., -8:]
+    scores = mx.take_along_axis(probs, ids, axis=-1)
+    scores = scores / scores.sum(axis=-1, keepdims=True)
+    return ids, scores
+
+
 @pytest.mark.parametrize("ties", [False, True])
 def test_folded_router_keeps_argpartition_order_and_bf16_scores(
     moe, ctx, monkeypatch, ties
@@ -112,10 +121,7 @@ def test_folded_router_keeps_argpartition_order_and_bf16_scores(
     if not ties:
         logits[[0, 1, 2, 3, 128, 129, 130, 131]] = [1, 4, 2, 3, 2.5, 1.5, 3.5, 0.5]
     logits = mx.array(logits, dtype=mx.bfloat16).reshape(1, 1, 256)
-    probs = mx.softmax(logits, axis=-1, precise=True)
-    ids = mx.argpartition(probs, kth=-8, axis=-1)[..., -8:]
-    scores = mx.take_along_axis(probs, ids, axis=-1)
-    scores = scores / scores.sum(axis=-1, keepdims=True)
+    ids, scores = _router_reference(logits)
 
     plan = decode._build_plan(moe, _unwrap_projection)
     assert plan is not None
@@ -206,3 +212,73 @@ def test_first_call_failure_disables_decode_and_returns_stock(moe, ctx, failure)
             )
         assert launch.call_count == 1
     assert decode._ready is False
+
+
+@pytest.fixture
+def verify_moe(moe, ctx, monkeypatch):
+    # Reuse the quantized 256-expert banks with the MTP installation class.
+    monkeypatch.setattr(moe, "__class__", _VerifyMoe)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", "1")
+    monkeypatch.setattr(decode._verify, "ready", {})
+    return moe
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_verify_moe_matches_original_window_and_serial_decode(
+    verify_moe, ctx, width, monkeypatch
+):
+    block = verify_moe
+    window = replace(
+        ctx, num_decode_tokens=width, cu_seqlens=[0, width], verify_window_q=width
+    )
+    key = "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED"
+    for seed in (53, 86, 227):
+        mx.random.seed(seed)
+        x = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
+        set_context(ctx)
+        serial = mx.concatenate([block(x[:, j : j + 1]) for j in range(width)], axis=1)
+        set_context(window)
+        monkeypatch.setenv(key, "0")
+        expected = block(x)
+        monkeypatch.setenv(key, "1")
+        with patch.object(decode, "_decode", wraps=decode._decode) as launch:
+            actual = block(x)
+        launch.assert_called_once()
+        assert decode._verify.ready[width]
+        for ref in (expected, serial):
+            np.testing.assert_array_equal(actual.view(mx.uint16), ref.view(mx.uint16))
+
+        # Check routing independently, including each row's BF16 normalization.
+        plan = decode._plan_for(block, _unwrap_projection)
+        logits = decode._router(x, plan.router)
+        _, selected, normalized = decode._gate_up(plan, x, logits)
+        for j in range(width):
+            row = block.gate(mx.contiguous(x[:, j : j + 1]))
+            np.testing.assert_array_equal(
+                logits[:, j : j + 1].view(mx.uint16), row.view(mx.uint16)
+            )
+            ids, scores = _router_reference(row)
+            np.testing.assert_array_equal(selected[:, j : j + 1], ids)
+            np.testing.assert_array_equal(
+                normalized[:, j : j + 1].view(mx.uint16), scores.view(mx.uint16)
+            )
+
+
+@pytest.mark.parametrize("failure", ["runtime", "mismatch"])
+def test_verify_failure_keeps_old_router_and_does_not_disable_decode(
+    verify_moe, ctx, failure
+):
+    x = mx.random.normal((1, 2, 2048), dtype=mx.bfloat16)
+    set_context(replace(ctx, num_decode_tokens=2, cu_seqlens=[0, 2], verify_window_q=2))
+    expected = verify_moe._route_verify_window(x)
+    with patch.object(decode, "_decode", return_value=expected + 1) as launch:
+        if failure == "runtime":
+            launch.side_effect = RuntimeError("build failed")
+        for _ in range(2):
+            np.testing.assert_array_equal(
+                verify_moe(x).view(mx.uint16), expected.view(mx.uint16)
+            )
+        launch.assert_called_once()
+    assert decode._verify.ready == {2: False}
+    assert decode._ready is None

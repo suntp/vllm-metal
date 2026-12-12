@@ -219,8 +219,17 @@ class QSAPageView:
         return pages[positions // page_size] * page_size + positions % page_size
 
     def _decode_slots(self, table: list[int], start: int, count: int) -> mx.array:
-        page, offset = divmod(start, self._rows_per_page)
-        first = table[page] * self._rows_per_page + offset
+        size = self._rows_per_page
+        page, offset = divmod(start, size)
+        if offset + count > size:
+            # A verify window can cross into a nonadjacent physical page.
+            return _decode_ids(
+                tuple(
+                    table[i // size] * size + i % size
+                    for i in range(start, start + count)
+                )
+            )
+        first = table[page] * size + offset
         return _decode_ids(tuple(range(first, first + count)))
 
     def write(
@@ -233,8 +242,8 @@ class QSAPageView:
     ) -> None:
         if rows.shape[0] == 0:
             return
-        if single_decode and rows.shape[0] == 1:
-            slots = self._decode_slots(table, start, 1)
+        if single_decode and rows.shape[0] <= 3:
+            slots = self._decode_slots(table, start, rows.shape[0])
         else:
             positions = mx.arange(start, start + rows.shape[0], dtype=mx.int32)
             slots = self._slot_ids(table, positions)

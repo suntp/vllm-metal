@@ -10,11 +10,13 @@ import mlx.core as mx
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpRMSNorm
 
 from vllm_metal import envs
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 logger = logging.getLogger(__name__)
 _ready: bool | None = None
 _decode_ready: bool | None = None
+_verify_qk = VerifyFusion("QSA Q/K norm and RoPE")
 
 
 @cache
@@ -116,9 +118,36 @@ def try_decode_qk(
     key: mx.array,
     value: mx.array,
     positions: mx.array,
+    *,
+    verify: bool = False,
 ) -> tuple[mx.array, mx.array] | None:
-    """Reuse the 256-channel text kernel only for one ordinary decode row."""
+    """Reuse the text kernel with independent checks for each decode width."""
     global _decode_ready  # noqa: PLW0603
+    if verify:
+        rows = query.shape[1]
+        if (
+            rows not in (2, 3)
+            or _verify_qk.ready.get(rows) is False
+            or not _supports_text_qk(inner, query, key, positions)
+        ):
+            return None
+        if _verify_qk.ready.get(rows):
+            return _text_qk(inner, query, key, positions)
+        try:
+            supported = get_ops().nax_supported()
+        except RuntimeError as exc:
+            logger.warning("Qwen4 verify Q/K capability check failed: %s", exc)
+            supported = False
+        if not supported:
+            _verify_qk.ready[rows] = False
+            return None
+        return _verify_qk.run(
+            rows,
+            lambda: _text_qk(inner, query, key, positions),
+            lambda: inner._prepare_projected_qkv(
+                query, key, value, None, positions, None, None
+            )[:2],
+        )
     if (
         _decode_ready is False
         or query.shape[1] != 1

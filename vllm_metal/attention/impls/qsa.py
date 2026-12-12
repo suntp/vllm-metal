@@ -17,6 +17,7 @@ from vllm.logger import init_logger
 from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache, QSARawVerifyTail
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
 from vllm_metal.attention.impls.qsa_paged_scores import (
@@ -32,11 +33,16 @@ from vllm_metal.attention.impls.qsa_prefill_scores import (
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
 from vllm_metal.attention.impls.qsa_qk import try_decode_qk, try_prefill_qk
 from vllm_metal.attention.impls.qwen4_prefill import (
+    _unwrap_projection,
     project_prefill_tile,
     supports_qsa_tail,
 )
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 
 logger = init_logger(__name__)
+_verify_inputs = VerifyFusion("QSA input projections")
+_verify_dense = VerifyFusion("QSA dense attention and output")
+_verify_sparse = VerifyFusion("QSA indexed attention and output")
 
 
 def _positions(start: int, end: int) -> mx.array:
@@ -47,8 +53,8 @@ def _positions(start: int, end: int) -> mx.array:
 
 
 @lru_cache(maxsize=4)
-def _decode_position(position: int) -> mx.array:
-    return mx.array([[[position]]] * 3, dtype=mx.int32)
+def _decode_position(position: int, rows: int = 1) -> mx.array:
+    return mx.array([[list(range(position, position + rows))]] * 3, dtype=mx.int32)
 
 
 @mx.compile
@@ -68,6 +74,13 @@ def _verify_singleton_projection(linear, x: mx.array) -> mx.array:
     return mx.concatenate(
         [linear(mx.contiguous(x[:, j : j + 1])) for j in range(x.shape[1])],
         axis=1,
+    )
+
+
+def _verify_projection(linear, x: mx.array) -> mx.array:
+    projected = affine_q8_verify(_unwrap_projection(linear), x)
+    return (
+        projected if projected is not None else _verify_singleton_projection(linear, x)
     )
 
 
@@ -168,6 +181,18 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
                 assert output is not None
                 return output
+        if (
+            is_verify_window(ctx, x)
+            and envs.VLLM_METAL_QWEN4_VERIFY_QSA_FUSED
+            and x.shape[-1] == 2048
+            and type(self._inner) is Qwen4ExpAttention
+            and not self._inner.training
+            and self._inner.indexer.compress_ratio == 4
+            and supports_qsa_tail(self._inner)
+        ):
+            output = self._forward_row(x, ctx, 0, ctx.offsets[0], fused_verify=True)
+            assert output is not None
+            return output
         if self._pairs_enabled(ctx, x):
             if ctx.verify_window_q == 1:
                 return self._forward_paired_decode(ctx, x)
@@ -418,13 +443,72 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _attend_decode(
         self, query: mx.array, gate: mx.array, packed: mx.array, *, compile_gate: bool
     ) -> mx.array:
+        output = self._decode_attention(query, packed)
+        return self._project_decode(output, gate, compile_gate=compile_gate)
+
+    def _decode_attention(self, query: mx.array, packed: mx.array) -> mx.array:
         if packed.dtype != query.dtype:
             packed = packed.astype(query.dtype)
         keys, values = mx.split(packed.transpose(1, 0, 2)[None], 2, axis=-1)
-        output = mx.fast.scaled_dot_product_attention(
+        return mx.fast.scaled_dot_product_attention(
             query, keys, values, scale=self._inner.scale
         )
-        return self._project_decode(output, gate, compile_gate=compile_gate)
+
+    def _attend_verify_window(
+        self,
+        ctx: PagedAttentionContext,
+        q: mx.array,
+        gate: mx.array,
+        index_query: mx.array,
+        positions: mx.array,
+        past: int,
+        dense: int,
+        kv_table: list[int],
+        compressed_table: list[int],
+    ) -> mx.array:
+        """Gather each prefix once, preserving per-depth SDPA and index reductions."""
+        pool = self._layer_cache
+        indexer = self._inner.indexer
+        ratio = indexer.compress_ratio
+        rows = gate.shape[1]
+        outputs = []
+        if dense:
+            prefix = pool.kv.read_prefix(kv_table, past + dense, single_decode=True)
+            for j in range(dense):
+                outputs.append(
+                    self._decode_attention(q[:, :, j : j + 1], prefix[: past + j + 1])
+                )
+        if dense < rows:
+            keys = pool.compressed_keys.read_prefix(
+                compressed_table, (past + rows) // ratio, single_decode=True
+            )
+            share = _share_verify_scores(ctx, indexer, index_query, past)
+            start = dense
+            while start < rows:
+                stop = _verify_score_end(past, start, rows, ratio, share=share)
+                complete = (past + start + 1) // ratio
+                query = _rotate_index_query(
+                    indexer, index_query[start:stop], positions[..., start:stop]
+                )
+                if stop > start + 1:
+                    query = query.swapaxes(0, 2)
+                # This span sees exactly the same complete groups. Slicing
+                # before scoring makes both visibility masks all true.
+                scores = _index_scores(query, keys[:complete]) / math.sqrt(
+                    indexer.head_dim
+                )
+                blocks = _index_topk(scores, indexer.block_topk, single_decode=True)
+                for j in range(start, stop):
+                    packed = pool.kv.read_decode_blocks(
+                        kv_table, blocks[j - start], ratio, past + j + 1
+                    )
+                    outputs.append(self._decode_attention(q[:, :, j : j + 1], packed))
+                start = stop
+
+        # Each SDPA output has one query [1, heads, 1, dim]. Concatenating
+        # along the head axis already gives token-major storage for the gate.
+        output = mx.concatenate(outputs, axis=1).reshape(gate.shape)
+        return _verify_projection(self._inner.o_proj, _decode_gate(output, gate))
 
     def _paged_decode_scores(
         self,
@@ -466,6 +550,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         verify_deferred: list[list[_SparseDecodeRow]] | None = None,
         decode_indices: bool = False,
         compile_gate: bool = False,
+        fused_verify: bool = False,
     ) -> mx.array | None:
         inner: Qwen4ExpAttention = self._inner
         pool: QSAPagedLayerCache = self._layer_cache
@@ -484,7 +569,9 @@ class QSAPagedAttentionWrapper(nn.Module):
         group_positions = None
         if positions is None:
             positions = (
-                _decode_position(past) if decode_indices else _positions(past, end)
+                _decode_position(past, length)
+                if decode_indices or fused_verify
+                else _positions(past, end)
             )
         else:
             if ctx.qsa_group_positions is None:
@@ -507,9 +594,23 @@ class QSAPagedAttentionWrapper(nn.Module):
             and supports_qsa_tail(inner)
         )
         index_projection = None
-        tail_qkv = None
-        if short_prefill:
-            *tail_qkv, index_projection = project_prefill_tile(
+        projected_qkv = None
+        if fused_verify:
+            linears = (
+                inner.q_proj,
+                inner.k_proj,
+                inner.v_proj,
+                inner.indexer.index_qk_proj,
+            )
+            *projected_qkv, index_projection = _verify_inputs.run(
+                length,
+                lambda: tuple(_verify_projection(proj, x) for proj in linears),
+                lambda: tuple(
+                    _verify_singleton_projection(proj, x) for proj in linears
+                ),
+            )
+        elif short_prefill:
+            *projected_qkv, index_projection = project_prefill_tile(
                 x, inner.q_proj, inner.k_proj, inner.v_proj, inner.indexer.index_qk_proj
             )
         index_query = verify_index_query
@@ -522,7 +623,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     compressed_table,
                     group_positions,
                     projected=index_projection,
-                    single_decode=decode_indices,
+                    single_decode=decode_indices or fused_verify,
                     verify_row=row
                     if row < ctx.num_decode_requests and length > 1
                     else None,
@@ -532,23 +633,24 @@ class QSAPagedAttentionWrapper(nn.Module):
             )
 
         verify = row < ctx.num_decode_requests and length > 1
-        if verify:
+        if projected_qkv is not None:
+            query, key, value = projected_qkv
+        elif verify:
             query, key, value = (
                 _verify_singleton_projection(linear, x)
                 for linear in (inner.q_proj, inner.k_proj, inner.v_proj)
             )
-        elif tail_qkv is not None:
-            query, key, value = tail_qkv
         else:
             query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
         prepared = None
         if (
-            length == 1
-            and ctx.is_single_text_decode
+            (fused_verify or (length == 1 and ctx.is_single_text_decode))
             and value.shape == key.shape
             and value.dtype == key.dtype
         ):
-            prepared = try_decode_qk(inner, query, key, value, positions)
+            prepared = try_decode_qk(
+                inner, query, key, value, positions, verify=fused_verify
+            )
         elif (
             length >= 2048
             and end <= 32768
@@ -574,7 +676,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             kv_table,
             past,
             mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2),
-            single_decode=decode_indices,
+            single_decode=decode_indices or fused_verify,
         )
 
         indexer = inner.indexer
@@ -602,6 +704,24 @@ class QSAPagedAttentionWrapper(nn.Module):
         dense = _dense_prefix_length(
             past, length, ratio, indexer.block_topk, decode=decode_segment
         )
+        if fused_verify:
+            check = _verify_dense if dense == length else _verify_sparse
+
+            def attend_window():
+                return self._attend_verify_window(
+                    ctx,
+                    q,
+                    gate,
+                    index_query,
+                    positions,
+                    past,
+                    dense,
+                    kv_table,
+                    compressed_table,
+                )
+
+            if check.ready.get(length):
+                return attend_window()
         if verify and ctx.segment_positions is None:
             # Only queries seeing exactly the same completed index groups may
             # share a score bank. Their visible KV tails remain row-specific.
@@ -615,13 +735,9 @@ class QSAPagedAttentionWrapper(nn.Module):
                 visible = past + j + 1
                 if j < dense:
                     packed = pool.kv.read_prefix(kv_table, visible)
-                    kj, vj = mx.split(
-                        packed.astype(qj.dtype).transpose(1, 0, 2)[None], 2, axis=-1
+                    pieces.append(
+                        self._attend_decode(qj, gate_j, packed, compile_gate=False)
                     )
-                    output = mx.fast.scaled_dot_product_attention(
-                        qj, kj, vj, scale=inner.scale
-                    )
-                    pieces.append(self._project_decode(output, gate_j))
                     continue
                 groups_j = visible // ratio
                 if verify_blocks is not None:
@@ -689,7 +805,13 @@ class QSAPagedAttentionWrapper(nn.Module):
                     pieces.append(self._gather_decode(sparse_row))
                 else:
                     verify_deferred[j].append(sparse_row)
-            return mx.concatenate(pieces, axis=1) if verify_deferred is None else None
+            if verify_deferred is not None:
+                return None
+            reference = mx.concatenate(pieces, axis=1)
+            if fused_verify:
+                # Both attention paths only read the pages written above.
+                return check.run(length, attend_window, lambda: reference)
+            return reference
         # K/V and both index-cache writes above always cover the entire input.
         # Earlier layers continue to consume every query. The final layer needs
         # only the sampling tile; pad before o_proj to preserve its reduction.
@@ -841,7 +963,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
         first = past // ratio
         tail_length = past % ratio
-        if single_decode and tail_length + 1 < ratio:
+        if single_decode and verify_row is None and tail_length + 1 < ratio:
             # The previous raw keys are already in the ring. Read them only
             # when this token closes the group and needs the pooled mean.
             pool.raw_keys.write(raw_table, tail_length, raw_keys, single_decode=True)

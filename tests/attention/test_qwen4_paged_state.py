@@ -1689,3 +1689,272 @@ def test_qwen4_fused_gdn_decode_matches_unfused_decode(
                 )
     finally:
         clear_context()
+
+
+def _assert_same_bits(actual, expected):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+@pytest.mark.parametrize("width", [2, 3])
+def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
+    width, monkeypatch
+):
+    from vllm_metal.attention.impls import linear
+
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
+    monkeypatch.setattr(linear._verify_gdn, "ready", {})
+    key = "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED"
+    mx.random.seed(103)
+    inner = Qwen4ExpGatedDeltaNet(TextConfig(output_gate_type="sigmoid"))
+    inner.set_dtype(mx.bfloat16)
+    inner.norm.weight = mx.random.normal((128,), dtype=mx.bfloat16)
+    # oQ4e uses affine8/64 on all five GDN projections, including a and b.
+    for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"):
+        layer = inner[name].to_quantized(bits=8, group_size=64)
+        if name in ("in_proj_qkv", "in_proj_z"):
+            layer = _PackedProjection(layer)
+        elif name == "out_proj":
+            layer = _PrefillLinear(layer)
+        inner[name] = layer
+    inner.eval()
+    slots = [2]
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[27],
+        state_slot_mapping=slots,
+        cu_seqlens=[0, width],
+        num_decode_requests=1,
+        num_decode_tokens=width,
+        verify_window_q=width,
+    )
+
+    def make_wrapper(conv, recurrent):
+        cache = make_state_cache(
+            num_layers=1,
+            max_seqs=3,
+            conv_kernel_dim=4,
+            conv_dim=inner.conv_dim,
+            num_v_heads=32,
+            value_head_dim=128,
+            key_head_dim=128,
+            dtype=mx.bfloat16,
+        )
+        # A matching pending slab must become the depth-zero rollback point.
+        cache.set_pending_conv_state(0, slots, conv)
+        cache.set_pending_recurrent_state(0, slots, recurrent)
+        return GDNPagedAttentionWrapper(inner, 0, 0, cache), cache
+
+    try:
+        set_context(ctx)
+        # Reject only after the initial shadow scan, exercising steady-state rollback.
+        for committed in range(width, 0, -1):
+            mx.random.seed(31 + committed)
+            x = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
+            conv = mx.random.normal((1, 3, inner.conv_dim), dtype=mx.bfloat16)
+            recurrent = mx.random.normal((1, 32, 128, 128))
+            ref, old = make_wrapper(conv, recurrent)
+            fast, new = make_wrapper(conv, recurrent)
+            monkeypatch.setenv(key, "0")
+            expected = ref(x)
+            monkeypatch.setenv(key, "1")
+            lazy = fast._gdn_lazy
+            with (
+                patch.object(
+                    lazy,
+                    "_recurrent_prefill_kernel",
+                    wraps=lazy._recurrent_prefill_kernel,
+                ) as scan,
+                patch.object(
+                    lazy, "qwen4_prefill_norm_gate", wraps=lazy.qwen4_prefill_norm_gate
+                ) as gate,
+                patch.object(
+                    linear, "affine_q8_verify", wraps=linear.affine_q8_verify
+                ) as qmv,
+            ):
+                actual = fast(x)
+            assert linear._verify_gdn.ready[width]
+            assert scan.call_args.kwargs["compact_decode"]
+            assert gate.call_args.kwargs["compact_decode"]
+            if committed < width:
+                assert (qmv.call_count, gate.call_count, scan.call_count) == (5, 1, 1)
+            _assert_same_bits(actual, expected)
+            if width == 3 and committed == 1:
+                # Only the candidate runs the fused norm at q=3. A late
+                # failure must leave exactly one usable reference stash.
+                monkeypatch.setattr(linear._verify_gdn, "ready", {})
+                retry, fallback = make_wrapper(conv, recurrent)
+                with patch.object(
+                    lazy,
+                    "qwen4_prefill_norm_gate",
+                    side_effect=RuntimeError("norm failed"),
+                ):
+                    _assert_same_bits(retry(x), expected)
+                assert linear._verify_gdn.ready == {3: False}
+                assert len(fallback.spec_verify_stash.layers) == 1
+                assert apply_spec_decode_acceptance(fallback, lazy, [committed])
+            _assert_same_bits(new.conv_states[0][2:3], conv)
+            _assert_same_bits(new.recurrent_states[0][2:3], recurrent)
+            (saved,) = new.spec_verify_stash.layers
+            (original,) = old.spec_verify_stash.layers
+            for name in ("mixed_qkv", "q", "k", "v", "g", "beta"):
+                _assert_same_bits(getattr(saved, name), getattr(original, name))
+            # The packed scan has its own reduction. Compare its inputs to
+            # the actual serial decode chain, including the rolling conv tail.
+            serial, _ = make_wrapper(conv, recurrent)
+            set_context(
+                replace(ctx, cu_seqlens=[0, 1], num_decode_tokens=1, verify_window_q=1)
+            )
+            with patch.object(
+                lazy, "try_recurrent_decode", wraps=lazy.try_recurrent_decode
+            ) as decode:
+                for j in range(width):
+                    row = mx.contiguous(x[:, j : j + 1])
+                    serial(row)
+                    request = decode.call_args.args[0]
+                    _assert_same_bits(
+                        saved.mixed_qkv[:, j : j + 1], inner.in_proj_qkv(row)
+                    )
+                    for name in ("q", "k", "v", "g", "beta"):
+                        _assert_same_bits(
+                            getattr(saved, name)[:, j : j + 1], getattr(request, name)
+                        )
+            set_context(ctx)
+            for cache in (old, new):
+                assert apply_spec_decode_acceptance(
+                    cache, fast._gdn_lazy, [committed]
+                ) == (committed < width)
+                assert cache.spec_verify_stash is None
+            _assert_same_bits(
+                new.pending_conv_state(0, slots), old.pending_conv_state(0, slots)
+            )
+            _assert_same_bits(
+                new.pending_recurrent_state(0, slots),
+                old.pending_recurrent_state(0, slots),
+            )
+    finally:
+        clear_context()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+@pytest.mark.parametrize("width", [2, 3])
+def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkeypatch):
+    from vllm_metal.attention.impls import qsa_qk
+    from vllm_metal.metal import get_ops
+
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    for check in (
+        qsa._verify_inputs,
+        qsa._verify_dense,
+        qsa._verify_sparse,
+        qsa_qk._verify_qk,
+    ):
+        monkeypatch.setattr(check, "ready", {})
+    mx.random.seed(711)
+    cfg = replace(
+        _tiny_qwen4_config(),
+        hidden_size=2048,
+        ple_layer_ids=[],
+        head_dim=256,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
+    )
+    inner = Qwen4ExpAttention(cfg)
+    inner.set_dtype(mx.bfloat16)
+    for norm in (inner.q_norm, inner.k_norm):
+        norm.weight = mx.random.normal((256,), dtype=mx.bfloat16)
+    nn.quantize(inner, group_size=64, bits=8)
+    inner.k_proj = _PrefillLinear(inner.k_proj)
+    inner.v_proj = _PrefillLinear(inner.v_proj)
+    inner.o_proj = _PrefillLinear(inner.o_proj)
+    inner.indexer.index_qk_proj = _PrefillLinear(inner.indexer.index_qk_proj)
+    inner.eval()
+    plan = build_hybrid_runtime_plan(asdict(cfg), 2, (torch.bfloat16, torch.float32))
+
+    def run(past, committed, *, serial=False, enabled=False):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_VERIFY_QSA_FUSED", str(int(enabled)))
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
+        pages = (past + width + 15) // 16
+        initialize_hybrid_runtime(
+            runtime, 4 * pages, block_size=16, num_kv_heads=2, head_dim=256
+        )
+        bank = runtime.kv_cache.layers[0]
+        wrapper = qsa.QSAPagedAttentionWrapper(inner, bank)
+        sizes = runtime.kv_group_block_sizes()
+        # Disjoint, descending block tables exercise a nonadjacent page crossing.
+        tables = [
+            list(reversed(range(i * pages, (i + 1) * pages))) for i in range(len(sizes))
+        ]
+        mx.random.seed(past)
+        x = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
+        for view, shape in (
+            (bank.kv, (past, 2, 512)),
+            (bank.raw_keys, (past % 4, 128)),
+            (bank.compressed_keys, (past // 4, 128)),
+        ):
+            if shape[0]:
+                view.write(
+                    tables[view.group_index],
+                    0,
+                    mx.random.normal(shape, dtype=mx.bfloat16),
+                )
+
+        def forward(j, count):
+            prepare_grouped(
+                [(tables, past + j, count)],
+                [],
+                sizes,
+                merge_verify_windows=True,
+                slotless_groups=runtime.slotless_kv_groups,
+            )
+            try:
+                out = wrapper(x[:, j : j + count])
+                roots = [out]
+                runtime.extend_forward_eval_outputs(roots)
+                mx.eval(*roots)
+                return out
+            finally:
+                clear_context()
+
+        if serial:
+            output = mx.concatenate([forward(j, 1) for j in range(width)], axis=1)
+        else:
+            output = forward(0, width)
+            assert len(bank.verify_tails) == 1
+            runtime.commit_verify_state([[0] * committed])
+            assert not bank.verify_tails
+        result = [
+            output,
+            bank.kv.read(
+                tables[bank.kv.group_index],
+                mx.arange(past, past + width, dtype=mx.int32),
+            ),
+        ]
+        end = past + committed
+        for view, count in ((bank.compressed_keys, end // 4), (bank.raw_keys, end % 4)):
+            if count:
+                result.append(view.read_prefix(tables[view.group_index], count))
+        return [np.array(a.view(mx.uint16)) for a in result]
+
+    # Dense, dense-to-sparse, sparse page crossing and a shared score span.
+    for past, committed in ((2047, width), (2050, 1), (2063, width), (8192, width)):
+        expected = run(past, committed)
+        with patch.object(qsa, "affine_q8_verify", wraps=qsa.affine_q8_verify) as qmv:
+            actual = run(past, committed, enabled=True)
+        assert qmv.call_count == 5
+        check = qsa._verify_dense if past + width < 2052 else qsa._verify_sparse
+        assert qsa._verify_inputs.ready[width] and check.ready[width]
+        if get_ops().nax_supported():
+            assert qsa_qk._verify_qk.ready[width]
+        for got, ref in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(got, ref)
+        if committed == width:
+            for got, ref in zip(actual, run(past, width, serial=True), strict=True):
+                np.testing.assert_array_equal(got, ref)

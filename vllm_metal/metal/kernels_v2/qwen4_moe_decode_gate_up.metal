@@ -3,6 +3,13 @@
 const uint lane = thread_index_in_simdgroup;
 const uint group = simdgroup_index_in_threadgroup;
 const uint block = threadgroup_position_in_grid.y;
+// One independent copy of the decode launch per verification depth.
+const uint token = threadgroup_position_in_grid.z;
+const auto hidden = x + token * H;
+const auto routing = logits + token * 256;
+const auto ids = indices + token * TOPK;
+const auto probs = scores + token * TOPK;
+const auto act = activated + token * ((TOPK + 1) * I + 1);
 constexpr uint BLOCKS = I / (2 * ROWS);
 
 if (block == 0) {
@@ -11,10 +18,10 @@ if (block == 0) {
     if (group == 0) {
         const AffineBank bank[] = {{scale_w, scale_s, scale_b}};
         bfloat16_t logit[1];
-        moe_qmv<H, 8, 64, 1>(x, bank, 0, lane, logit);
-        if (lane == 0) activated[(TOPK + 1) * I] = logit[0];
+        moe_qmv<H, 8, 64, 1>(hidden, bank, 0, lane, logit);
+        if (lane == 0) act[(TOPK + 1) * I] = logit[0];
     } else {
-        moe_select<true>(logits, lane, 0, indices, scores);
+        moe_select<true>(routing, lane, 0, ids, probs);
     }
     return;
 }
@@ -28,12 +35,12 @@ if (block <= BLOCKS) {
         {shared_gate_w, shared_gate_s, shared_gate_b},
         {shared_up_w, shared_up_s, shared_up_b},
     };
-    moe_qmv<H, 8, 128, ROWS>(x, banks, row, lane, result);
+    moe_qmv<H, 8, 128, ROWS>(hidden, banks, row, lane, result);
 } else {
     slot = (block - 1) / BLOCKS - 1;
-    const uint expert = moe_select<false>(logits, lane, slot, indices, scores);
+    const uint expert = moe_select<false>(routing, lane, slot, ids, probs);
     const AffineBank banks[] = {{gate_w, gate_s, gate_b}, {up_w, up_s, up_b}};
-    moe_qmv<H, 4, 64, ROWS>(x, banks, expert * I + row, lane, result);
+    moe_qmv<H, 4, 64, ROWS>(hidden, banks, expert * I + row, lane, result);
 }
 
 if (lane == 0) {
@@ -44,6 +51,6 @@ if (lane == 0) {
         const auto tail = 1 / (1 + metal::precise::exp(metal::abs(g)));
         const bfloat16_t sigmoid = (g < 0) ? tail : 1 - tail;
         const bfloat16_t silu = g * sigmoid;
-        activated[slot * I + row + r] = silu * result[ROWS + r];
+        act[slot * I + row + r] = silu * result[ROWS + r];
     }
 }

@@ -31,9 +31,7 @@ def _affine8(linear):
     return nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8).eval()
 
 
-@pytest.mark.parametrize("inject", [False, True], ids=["mixer", "attention"])
-def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, inject):
-    mx.random.seed(705)
+def _affine8_hc(inject):
     cfg = SimpleNamespace(
         hc_count=4,
         hidden_size=2048,
@@ -53,6 +51,13 @@ def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, i
     hc.set_dtype(mx.bfloat16)
     hc.hc_norm.weight = mx.random.normal((8192,), dtype=mx.bfloat16)
     body.eval()
+    return body, hc
+
+
+@pytest.mark.parametrize("inject", [False, True], ids=["mixer", "attention"])
+def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, inject):
+    mx.random.seed(705)
+    body, hc = _affine8_hc(inject)
     x = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
     ref = hc(x)
     expected = ref if inject else (ref,)
@@ -220,3 +225,49 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch):
     actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
     assert up_mix._prefill_ready is True
     np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, width):
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setattr(up_mix._verify_mix, "ready", {})
+    monkeypatch.setattr(up_mix._verify_norm, "ready", {})
+    mx.random.seed(483)
+    body, hc = _affine8_hc(inject=True)
+    install_qwen4_prefill(body)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[17],
+        cu_seqlens=[0, width],
+        num_decode_tokens=width,
+        num_decode_requests=1,
+        verify_window_q=width,
+    )
+    key = "VLLM_METAL_QWEN4_VERIFY_HC_FUSED"
+    try:
+        for seed in (8, 61, 179):
+            mx.random.seed(seed)
+            x = mx.random.normal((1, width, 8192), dtype=mx.bfloat16)
+            set_context(ctx)
+            monkeypatch.setenv(key, "0")
+            expected = hc(x)
+            monkeypatch.setenv(key, "1")
+            actual = hc(x)
+            assert up_mix._verify_norm.ready[width] and up_mix._verify_mix.ready[width]
+            carried = up_mix.mix_normalized(hc, hc.hc_norm(x), decode_rows=width)
+            np.testing.assert_array_equal(
+                carried.view(mx.uint16), expected[0].view(mx.uint16)
+            )
+            set_context(
+                replace(ctx, cu_seqlens=[0, 1], num_decode_tokens=1, verify_window_q=1)
+            )
+            serial = [hc(x[:, j : j + 1]) for j in range(width)]
+            for got, ref in zip(actual, expected, strict=True):
+                np.testing.assert_array_equal(got.view(mx.uint16), ref.view(mx.uint16))
+            # The four-output injector keeps mlx-vlm's gathered projection.
+            mixed = mx.concatenate([row[0] for row in serial], axis=1)
+            np.testing.assert_array_equal(
+                actual[0].view(mx.uint16), mixed.view(mx.uint16)
+            )
+    finally:
+        clear_context()

@@ -292,11 +292,21 @@ class _VerifyMoe(_PrefillMoE):
             or not is_spec_verify_batch(ctx.num_decode_requests, cu)
         ):
             return call(x)
-        if ctx.num_decode_requests == 1 and 2 <= x.shape[1] <= 3:
+        if ctx.num_decode_requests != 1 or x.shape[1] not in (2, 3):
+            return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
+
+        def reference():
             routed = self._route_verify_window(x)
-            if routed is not None:
-                return routed
-        return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
+            return (
+                routed
+                if routed is not None
+                else project_verify_decode_rows(call, x, cu, 1)
+            )
+
+        fused = try_fused_moe_decode(
+            self, x, ctx, _unwrap_projection, verify_reference=reference
+        )
+        return fused if fused is not None else reference()
 
     def _route_verify_window(self, x: mx.array) -> mx.array | None:
         # Keep the router's top-k/order and shared part on native decode shape.
@@ -476,6 +486,10 @@ def install_qwen4_prefill(model: nn.Module) -> None:
         envs.VLLM_METAL_QWEN4_HC_UP_MIX
         or envs.VLLM_METAL_QWEN4_COMPILED_HC
         or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
+        or (
+            envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+            and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
+        )
     ):
         # Include the final mixer, which has no injection projection.
         for hc in body.modules():

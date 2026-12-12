@@ -185,6 +185,10 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_HC_UP_MIX: bool = True
     VLLM_METAL_QWEN4_MOE_PREFILL: bool = True
     VLLM_METAL_QWEN4_MOE_DECODE_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_GDN_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_MOE_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_QSA_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_HC_FUSED: bool = True
     VLLM_METAL_EXPERIMENT_QWEN4_MTP: bool = False
     VLLM_METAL_QWEN4_MTP_LOCKSTEP: bool = False
     VLLM_METAL_QWEN4_MTP_COMMIT: str = "per_row"
@@ -275,6 +279,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_MTP_COMMIT": _choice(
         "VLLM_METAL_QWEN4_MTP_COMMIT", "per_row", QWEN4_MTP_COMMIT_MODES
     ),
+    # Single-request BF16 verification windows in the Qwen4 MTP experiment.
+    "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED": _bool(
+        "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED", True
+    ),
+    "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED": _bool(
+        "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", True
+    ),
+    "VLLM_METAL_QWEN4_VERIFY_QSA_FUSED": _bool(
+        "VLLM_METAL_QWEN4_VERIFY_QSA_FUSED", True
+    ),
+    "VLLM_METAL_QWEN4_VERIFY_HC_FUSED": _bool("VLLM_METAL_QWEN4_VERIFY_HC_FUSED", True),
     "VLLM_METAL_EXPERIMENT_QWEN4_MTP": _bool("VLLM_METAL_EXPERIMENT_QWEN4_MTP", False),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
     # native samples (including seeded requests) defer the sync one step so the
