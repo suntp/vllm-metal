@@ -29,6 +29,10 @@ from vllm_metal.attention.impls.qsa_prefill_scores import (
 )
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
 from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
+from vllm_metal.attention.impls.qwen4_prefill import (
+    project_prefill_tile,
+    supports_qsa_tail,
+)
 
 logger = init_logger(__name__)
 
@@ -436,6 +440,26 @@ class QSAPagedAttentionWrapper(nn.Module):
                     "Paged QSA requires M-RoPE compression group positions"
                 )
             group_positions = ctx.qsa_group_positions[row]
+        # Keep short continuations on the long prompt's Q8 matrix reductions.
+        # Position math and all cache writes still use the real segment length.
+        short_prefill = (
+            row >= ctx.num_decode_requests
+            and 0 < length <= 32
+            and past >= 2048
+            and ctx.num_decode_tokens == ctx.num_decode_requests
+            and ctx.segment_positions is None
+            and not ctx.all_rows_consumed
+            and x.dtype == mx.bfloat16
+            and x.shape[-1] == 2048
+            and not inner.training
+            and supports_qsa_tail(inner)
+        )
+        index_projection = None
+        tail_qkv = None
+        if short_prefill:
+            *tail_qkv, index_projection = project_prefill_tile(
+                x, inner.q_proj, inner.k_proj, inner.v_proj, inner.indexer.index_qk_proj
+            )
         index_query = verify_index_query
         if index_query is None:
             index_query = (
@@ -445,6 +469,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     raw_table,
                     compressed_table,
                     group_positions,
+                    projected=index_projection,
                     verify_row=row
                     if row < ctx.num_decode_requests and length > 1
                     else None,
@@ -459,6 +484,8 @@ class QSAPagedAttentionWrapper(nn.Module):
                 _verify_singleton_projection(linear, x)
                 for linear in (inner.q_proj, inner.k_proj, inner.v_proj)
             )
+        elif tail_qkv is not None:
+            query, key, value = tail_qkv
         else:
             query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
         prepared = None
@@ -697,7 +724,10 @@ class QSAPagedAttentionWrapper(nn.Module):
         if tail_only:
             output = mx.pad(output, [(0, 0), (0, 0), (sparse_start, 0), (0, 0)])
         output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)
-        return inner.o_proj(output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        if short_prefill:
+            return project_prefill_tile(gated, inner.o_proj)[0]
+        return inner.o_proj(gated)
 
     def _update_indexer(
         self,
@@ -708,15 +738,18 @@ class QSAPagedAttentionWrapper(nn.Module):
         group_positions: mx.array | None,
         *,
         verify_row: int | None = None,
+        projected: mx.array | None = None,
     ) -> mx.array:
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
         ratio = indexer.compress_ratio
-        projected = (
-            indexer.index_qk_proj(x)
-            if verify_row is None
-            else _verify_singleton_projection(indexer.index_qk_proj, x)
-        ).reshape(x.shape[1], indexer.n_heads + 1, indexer.head_dim)
+        if projected is None:
+            projected = (
+                indexer.index_qk_proj(x)
+                if verify_row is None
+                else _verify_singleton_projection(indexer.index_qk_proj, x)
+            )
+        projected = projected.reshape(x.shape[1], indexer.n_heads + 1, indexer.head_dim)
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
         first = past // ratio
         tail_length = past % ratio

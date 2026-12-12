@@ -46,8 +46,11 @@ from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qwen4_prefill import (
+    _PackedProjection,
+    _PrefillLinear,
     _project_narrow_prefill,
     install_qwen4_prefill,
+    project_prefill_tile,
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
@@ -180,6 +183,42 @@ def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:
     actual = _project_narrow_prefill(project, rows)
     assert [c.args[0].shape[1] for c in project.call_args_list] == [2048, 1025]
     np.testing.assert_array_equal(actual, rows + 1)
+
+
+def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> None:
+    # A leading decode and two prefill segments pack to exactly one tile.
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[8192, 8191, 0],
+        cu_seqlens=[0, 1, 2, 64],
+        num_decode_tokens=1,
+        num_decode_requests=1,
+    )
+    with mx.stream(mx.cpu):
+        x = mx.array([[[3.0, 7.0]]])
+        linear = nn.Linear(2, 2, bias=False)
+        linear.weight = mx.eye(2)
+        set_context(ctx)
+        try:
+            with patch.object(mx, "gather_mm", wraps=mx.gather_mm) as gather:
+                q, k = project_prefill_tile(x, linear, _PrefillLinear(linear))
+            assert gather.call_args.args[0].shape[1] == 64
+            np.testing.assert_array_equal(q, x)
+            np.testing.assert_array_equal(k, x)
+
+            # A separate one-row suffix must use the same matrix path.
+            ctx.cu_seqlens = [0, 1, 2]
+            ctx.offsets = [8192, 8191]
+            project = Mock(side_effect=lambda rows: rows)
+            packed = _PackedProjection(project)
+            object.__setattr__(packed, "_pad_tail", True)
+            pair = mx.concatenate([x, x + 1], axis=1).astype(mx.bfloat16)
+            y = packed(pair)
+            sizes = [call.args[0].shape[1] for call in project.call_args_list]
+            assert sorted(sizes) == [1, 64]
+            np.testing.assert_array_equal(y.view(mx.uint16), pair.view(mx.uint16))
+        finally:
+            clear_context()
 
 
 def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
