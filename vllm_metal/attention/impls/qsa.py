@@ -11,6 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAIndexer
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
+from vllm.logger import init_logger
 
 from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache, QSARawVerifyTail
@@ -28,6 +29,8 @@ from vllm_metal.attention.impls.qsa_prefill_scores import (
 )
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
 from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
+
+logger = init_logger(__name__)
 
 
 def _positions(start: int, end: int) -> mx.array:
@@ -59,6 +62,32 @@ def _dense_prefix_length(
     # Verification packs successive decode positions, not a prefill chunk.
     last_dense_end = (topk + 1) * ratio - 1 if decode else topk * ratio
     return min(length, max(0, last_dense_end - past))
+
+
+def _share_verify_scores(
+    ctx: PagedAttentionContext, indexer: Qwen4ExpQSAIndexer, query: mx.array, past: int
+) -> bool:
+    # The cold 2K crossover is too small to justify sharing. At 8K the
+    # index holds 2048 complete keys for the tested four-token compression.
+    return (
+        past >= 8192
+        and ctx.num_decode_requests == len(ctx.offsets) == 1
+        and ctx.cu_seqlens == [0, 3]
+        and (indexer.compress_ratio, indexer.block_topk) == (4, 512)
+        and query.shape == (3, 4, 128)
+        and query.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+    )
+
+
+def _verify_score_end(
+    past: int, start: int, length: int, ratio: int, *, share: bool
+) -> int:
+    """End a sparse score span before the next compressed key becomes visible."""
+    if not share:
+        return start + 1
+    complete = (past + start + 1) // ratio
+    return min(length, (complete + 1) * ratio - past - 1)
 
 
 class QSAPagedAttentionWrapper(nn.Module):
@@ -342,7 +371,12 @@ class QSAPagedAttentionWrapper(nn.Module):
             past, length, ratio, indexer.block_topk, decode=decode_segment
         )
         if verify and ctx.segment_positions is None:
-            # Preserve the single-row reduction and each query's causal end.
+            # Only queries seeing exactly the same completed index groups may
+            # share a score bank. Their visible KV tails remain row-specific.
+            group_picks = None
+            group_start = dense
+            group_end = dense
+            share = _share_verify_scores(ctx, indexer, index_query, past)
             pieces = []
             for j in range(length):
                 qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
@@ -358,16 +392,34 @@ class QSAPagedAttentionWrapper(nn.Module):
                     pieces.append(self._project_decode(output, gate_j))
                     continue
                 groups_j = visible // ratio
-                keys_j = pool.compressed_keys.read_prefix(compressed_table, groups_j)
-                selection_j = _select_blocks(
-                    indexer,
-                    index_query[j : j + 1],
-                    keys_j,
-                    positions[..., j : j + 1],
-                    mx.array([[visible]], dtype=mx.int32),
-                    key_len=visible,
+                if j == group_end:
+                    group_start = j
+                    group_end = _verify_score_end(past, j, length, ratio, share=share)
+                    batched = group_end > j + 1
+                    if batched:
+                        logger.info_once("Qwen4 MTP shared index spans active")
+                    keys_j = pool.compressed_keys.read_prefix(
+                        compressed_table, groups_j
+                    )
+                    group_picks = _select_blocks(
+                        indexer,
+                        index_query[j:group_end],
+                        keys_j,
+                        positions[..., j:group_end],
+                        mx.arange(visible, past + group_end + 1, dtype=mx.int32)[None]
+                        if batched
+                        else mx.array([[visible]], dtype=mx.int32),
+                        key_len=past + group_end,
+                        batch_single_queries=batched,
+                    ).selected_blocks
+                assert group_picks is not None
+                offset = j - group_start
+                blocks = (
+                    group_picks
+                    if group_end == group_start + 1
+                    else group_picks[:, offset : offset + 1]
                 )
-                begins = selection_j.selected_blocks.reshape(-1, 1) * ratio
+                begins = blocks.reshape(-1, 1) * ratio
                 picked = (begins + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
                 tail = mx.arange(groups_j * ratio, visible, dtype=mx.int32)
                 pieces.append(
@@ -610,11 +662,14 @@ def _select_blocks(
     *,
     key_len: int,
     offset: int | None = None,
+    batch_single_queries: bool = False,
 ) -> SimpleNamespace:
     query = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
     query = indexer._apply_rope(query, positions)
+    if batch_single_queries:
+        query = query.swapaxes(0, 2)
     scores = None
-    if offset is not None:
+    if offset is not None and not batch_single_queries:
         rows = query.shape[2]
         if MAX_SCORE_ROWS < rows <= 2 * MAX_SCORE_ROWS and indexer.block_topk == 512:
             selection = _try_windowed_topk(
@@ -630,6 +685,8 @@ def _select_blocks(
         dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
         scores = mx.sum(mx.maximum(dots, 0), axis=1)
     scores = scores / math.sqrt(indexer.head_dim)
+    if batch_single_queries:
+        scores = scores.swapaxes(0, 1)
     return _pick_blocks(indexer, scores, query_ends, key_len=key_len)
 
 
