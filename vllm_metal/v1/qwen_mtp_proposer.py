@@ -40,7 +40,7 @@ from vllm.v1.outputs import DraftTokenIds
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
-from vllm_metal.v1.proposer import DraftEligibility, NoOwnKVProposer
+from vllm_metal.v1.proposer import DraftEligibility, NoOwnKVProposer, PendingDraftIds
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -152,6 +152,8 @@ class _DraftStats:
 class QwenMTPProposer(NoOwnKVProposer):
     """:class:`vllm_metal.v1.proposer.MetalProposer` backed by Qwen's MTP layer."""
 
+    _defer_two_drafts = False
+
     def __init__(
         self,
         *,
@@ -252,7 +254,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             "draft_kv_used_bytes": self.cache_budget.used_bytes,
         }
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         self.release_requests(ctx.finished_req_ids)
         try:
             return self._propose(ctx)
@@ -262,7 +264,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             self.release_requests(self._over_budget)
             self._over_budget.clear()
 
-    def _propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         hidden = ctx.target_hidden_states
         if self.cache_budget.limit_bytes:
             if hidden is None:
@@ -340,22 +342,24 @@ class QwenMTPProposer(NoOwnKVProposer):
         self._stats.num_draft_kv_fallback_request_steps += len(
             draft_requests & self._over_budget
         )
-        if touched or drafts:
-            mx.eval(
-                *[
-                    layer_cache.state
-                    for state in touched
-                    for layer_cache in state.cache
-                ],
-                *drafts.values(),
-            )
+        roots = [layer.state for state in touched for layer in state.cache]
+        self._stats.num_drafted_request_steps += len(drafts)
+        self._stats.num_drafted_tokens += sum(row.size for row in drafts.values())
+        # Leave one-token drafts on the synchronous path, including
+        # capped final steps. The scheduler resolves a pair on demand.
+        if self._defer_two_drafts and len(drafts) == 1:
+            ((req_id, tokens),) = drafts.items()
+            if tokens.size == 2:
+                mx.async_eval(*roots, tokens)
+                logger.info_once("Qwen4 asynchronous draft pair handoff active")
+                return PendingDraftIds(req_id, tokens)
+        if roots or drafts:
+            mx.eval(*roots, *drafts.values())
         if not drafts:
             return None
-        req_ids = list(drafts)
-        draft_token_ids = [drafts[req_id].tolist() for req_id in req_ids]
-        self._stats.num_drafted_request_steps += len(req_ids)
-        self._stats.num_drafted_tokens += sum(map(len, draft_token_ids))
-        return DraftTokenIds(req_ids=req_ids, draft_token_ids=draft_token_ids)
+        return DraftTokenIds(
+            req_ids=list(drafts), draft_token_ids=[t.tolist() for t in drafts.values()]
+        )
 
     def _next_draft_width(
         self,
@@ -558,6 +562,7 @@ class QwenMTPProposer(NoOwnKVProposer):
 class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
+    _defer_two_drafts = True
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
     @classmethod
@@ -596,7 +601,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         # QSA trims the index tensors even when the KV backing stays allocated.
         self.cache_budget.used_bytes += cache.nbytes - before
 
-    def _propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         try:
             return super()._propose(ctx)
         finally:

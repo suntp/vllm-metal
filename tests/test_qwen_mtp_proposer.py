@@ -19,7 +19,7 @@ from vllm import SamplingParams
 
 from tests.stub_runner import make_stub_runner, qwen_mtp_spec_config
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
-from vllm_metal.v1.proposer import ProposeContext
+from vllm_metal.v1.proposer import PendingDraftIds, ProposeContext
 from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
@@ -702,8 +702,10 @@ def test_qwen4_skips_random_requests():
     assert not control._allows_sampling(_request_state(temperature=0.6))
 
 
-@pytest.mark.parametrize("accepted", [0, 1, 2])
-def test_qwen4_two_drafts_match_committed_history(accepted):
+@pytest.mark.parametrize(
+    ("depth", "accepted"), [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+)
+def test_qwen4_drafts_match_committed_history(depth, accepted):
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
 
@@ -726,20 +728,26 @@ def test_qwen4_two_drafts_match_committed_history(accepted):
         return proposer
 
     def propose(proposer, ctx):
-        out = proposer.propose(replace(ctx, num_speculative_tokens=2))
+        out = proposer.propose(replace(ctx, num_speculative_tokens=depth))
         assert proposer._states["r"].draft_feedback_hc is None
-        drafts = _drafts(out)["r"]
-        assert len(drafts) == 2
+        assert isinstance(out, PendingDraftIds) == (depth == 2)
+        runner = make_stub_runner()
+        runner._draft_token_ids = out
+        drafts = _drafts(runner.take_draft_token_ids())["r"]
+        assert runner.take_draft_token_ids() is None
+        assert len(drafts) == depth
         return drafts
 
     hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
     incremental, reference = make(), make()
     prompt = [1, 2, 3, 4, 5, 6, 7]
     drafts = propose(incremental, _prefill_ctx("r", prompt, 0, hidden[:7], 8))
-    last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < 2 else 9
+    last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < depth else 9
     result = propose(
         incremental,
-        _verify_ctx("r", 8, drafts, [*drafts[:accepted], last], 7, hidden[7:]),
+        _verify_ctx(
+            "r", 8, drafts, [*drafts[:accepted], last], 7, hidden[7 : 8 + depth]
+        ),
     )
     committed = [*prompt, 8, *drafts[:accepted]]
     assert result == propose(
