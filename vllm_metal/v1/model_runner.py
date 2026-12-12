@@ -62,8 +62,6 @@ from vllm_metal.attention.context import (
     get_context,
     prepare_grouped,
 )
-from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
-from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
 from vllm_metal.attention.impls.ple_batch import next_prefill_chunk
@@ -1611,11 +1609,10 @@ class MetalModelRunner:
                 ),
                 self._paged_request_seq_lens,
             )
-        # Any GDN verify-span stash left from a prior step is stale (consumed
-        # or dropped when that step's verification resolved); start clean.
+        # No uncommitted verify inputs may outlive their forward.
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            hybrid_runtime.state_cache.spec_verify_stash = None
+            hybrid_runtime.clear_verify_state()
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -2422,20 +2419,10 @@ class MetalModelRunner:
         for pr in prefill_reqs:
             self._paged_request_seq_lens[pr.req_id] = pr.start_pos + len(pr.token_ids)
 
-        # ---- roll hybrid GDN state back to the accepted depth ----
-        # The verify forward staged each GDN layer's span-final state as a
-        # deferred update over the untouched pre-span state. Requests that
-        # rejected a draft committed fewer rows than their span, so the staged
-        # state must be re-scanned at the accepted depth. If every request
-        # accepts its full span, the staged updates need no re-scan.
+        # ---- commit hybrid operator state at the accepted depth ----
         hybrid_runtime = self._paged_attention_runtime
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            state_cache = hybrid_runtime.state_cache
-            if state_cache.spec_verify_stash is not None:
-                committed_rows = [len(ids) for ids in decode_token_ids]
-                apply_spec_decode_acceptance(
-                    state_cache, GDNLazyKernels.shared(), committed_rows
-                )
+            hybrid_runtime.commit_verify_state(decode_token_ids)
 
         # ---- postprocess: write results back into batch ----
         for i, entry in enumerate(batch.paged_prefill_entries):

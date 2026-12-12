@@ -195,6 +195,9 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
         use_async_scheduling=False,
         _drafter=Mock(spec=QwenMTPProposer),
         _spec_decode_controller=SimpleNamespace(verify=verify),
+        _paged_attention_runtime=SimpleNamespace(
+            commit_verify_state=Mock(return_value=True)
+        ),
         _start_paged_forward=Mock(),
         _execute_model_state=state,
     )
@@ -211,14 +214,11 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
             return "intermediate"
         (ids,), _ = runner._draw_paged_samples()
         req.token_ids.extend(ids)
-        probe.model_runner.apply_spec_decode_acceptance(None, None, [len(ids)])
+        runner._paged_attention_runtime.commit_verify_state([ids])
         runner._drafter.propose(None)
         return "sampled"
 
     runner._sample_paged_batch = sample
-    monkeypatch.setattr(
-        probe.model_runner, "apply_spec_decode_acceptance", Mock(return_value=True)
-    )
     monkeypatch.setattr(probe, "_measure", lambda fn, *a, **kw: (fn(*a, **kw), 2.0))
     worker = probe.HybridVerifyProbe()
     worker.model_runner = runner

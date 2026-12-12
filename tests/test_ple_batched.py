@@ -11,6 +11,7 @@ from vllm_metal.attention.impls.ple_batch import (
     next_prefill_chunk,
     ngram_ids,
     pack_with_prefixes,
+    packed_conv_tail_positions,
     packed_ngram_ids,
 )
 
@@ -121,12 +122,15 @@ def test_packed_convolution_windows_never_cross_requests(lengths, dilation):
     )
 
 
-@pytest.mark.parametrize("lengths", _LENGTHS)
+@pytest.mark.parametrize(
+    "lengths, committed",
+    [(lengths, None) for lengths in _LENGTHS] + [((2, 2, 1, 4), (1, 2, 1))],
+)
 @pytest.mark.parametrize("storage", ["resident", "mmap", "parallel"])
 @pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize("ngram_size", [2, 3])
 def test_batched_layer_matches_native_requests(
-    tmp_path, monkeypatch, lengths, storage, masked, ngram_size
+    tmp_path, monkeypatch, lengths, committed, storage, masked, ngram_size
 ):
     import mlx.core as mx
     from mlx_vlm.models.cache import ArraysCache
@@ -199,17 +203,39 @@ def test_batched_layer_matches_native_requests(
         tails.append(cache[2])
     expected_ids = np.concatenate([np.asarray(ids) for ids, _ in calls], axis=1)
     expected_rows = mx.concatenate([rows for _, rows in calls], axis=1)
+    if committed is not None:
+        for row, accepted in enumerate(committed):
+            if accepted == lengths[row]:
+                continue
+            start = boundaries[row]
+            end = start + accepted
+            cache = ArraysCache(4)
+            cache[2], cache[3] = (
+                states[row : row + 1],
+                mx.array(prefixes[row : row + 1]),
+            )
+            serial = layer(
+                hidden[:, start:end],
+                inputs[:, start:end],
+                cache,
+                mask[:, start:end] if masked else None,
+            )
+            assert_allclose(expected[row][:, :accepted], serial, atol=2e-5, rtol=2e-5)
+            tails[row] = cache[2]
     calls.clear()
     slots = [4, 1, 5, 2][: len(lengths)]
     ctx = PagedAttentionContext(
         slot_mapping=[],
         cu_seqlens=boundaries,
         ngram_context=history,
-        num_decode_requests=lengths.count(1),
-        num_decode_tokens=lengths.count(1),
+        num_decode_requests=len(committed) if committed else lengths.count(1),
+        num_decode_tokens=sum(lengths[: len(committed)])
+        if committed
+        else lengths.count(1),
     )
     monkeypatch.setattr(ple, "get_context", lambda: ctx)
     state_cache = Mock(spec=PagedStateCache)
+    state_cache.ple_verify_stash = []
     state_cache.step_slot_ids.return_value = slots
     state_cache.gather_conv_rows.return_value = states
     conv = Mock(wraps=layer.conv1d)
@@ -248,6 +274,10 @@ def test_batched_layer_matches_native_requests(
             read_rows.assert_called_once()
             dequantize.assert_called_once()
         assert_allclose(actual, mx.concatenate(expected, axis=1), atol=2e-5, rtol=2e-5)
+        if committed is not None:
+            state_cache.write_conv_rows.assert_not_called()
+            ple.apply_ple_verify_acceptance(state_cache, list(committed))
+            assert not state_cache.ple_verify_stash
         state_cache.write_conv_rows.assert_called_once()
         index, written, written_slots = state_cache.write_conv_rows.call_args.args
         assert index == 0
@@ -256,3 +286,34 @@ def test_batched_layer_matches_native_requests(
     finally:
         if storage == "parallel":
             table.close()
+
+
+@pytest.mark.parametrize("width", [2, 6, 10])
+@pytest.mark.parametrize("committed", [(1, 2, 1, 4), (2, 1, 1, 4), (2, 2, 1, 4)])
+def test_packed_ple_convolution_tail_matches_only_committed_rows(width, committed):
+    # Two K=1 verify spans, one ordinary decode and one prefill; give each
+    # request history/token row unique values to detect span contamination.
+    lengths = (2, 2, 1, 4)
+    boundaries = np.cumsum([0, *lengths]).tolist()
+    old = np.arange(4 * width).reshape(4, width, 1)
+    rows = (100 + np.arange(sum(lengths))).reshape(1, -1, 1)
+    packed, _ = pack_with_prefixes(rows, old, boundaries)
+    positions = packed_conv_tail_positions(boundaries, width, committed_rows=committed)
+    actual = packed[:, positions].reshape(old.shape)
+    expected = np.stack(
+        [
+            np.concatenate((old[r], rows[0, start : start + kept]), axis=0)[-width:]
+            for r, (start, kept) in enumerate(
+                zip(boundaries[:-1], committed, strict=True)
+            )
+        ]
+    )
+    assert_array_equal(actual, expected)
+    assert packed_conv_tail_positions(boundaries, width) == packed_conv_tail_positions(
+        boundaries, width, committed_rows=lengths
+    )
+
+
+def test_packed_ple_convolution_tail_rejects_commit_past_the_verify_span():
+    with pytest.raises(ValueError, match="Committed PLE rows"):
+        packed_conv_tail_positions([0, 2, 4], 2, committed_rows=(3, 1))

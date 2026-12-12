@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 from vllm.v1.kv_cache_interface import (
@@ -222,10 +222,28 @@ class QSAPageView:
 
 
 @dataclass(frozen=True, slots=True)
+class QSARawVerifyTail:
+    row: int
+    view: QSAPageView
+    table: list[int]
+    raw_keys: mx.array
+    previous_tail_length: int
+    ratio: int
+
+    def commit(self, count: int) -> None:
+        end = self.previous_tail_length + count
+        if not self.previous_tail_length < end <= self.raw_keys.shape[0]:
+            raise ValueError("Committed QSA rows must be within the verify span")
+        start = end - end % self.ratio
+        self.view.write(self.table, 0, self.raw_keys[start:end])
+
+
+@dataclass(frozen=True, slots=True)
 class QSAPagedLayerCache:
     kv: QSAPageView
     raw_keys: QSAPageView
     compressed_keys: QSAPageView
+    verify_tails: list[QSARawVerifyTail] = field(default_factory=list)
 
 
 class QSAPagedCache:
@@ -246,11 +264,13 @@ class QSAPagedCache:
         self.slotless_groups = frozenset(
             ordinals[raw_name] for _, raw_name, _ in layer_names
         )
+        self.verify_tails: list[QSARawVerifyTail] = []
         self.layers = tuple(
             QSAPagedLayerCache(
                 kv=QSAPageView(storage, kv, ordinals[kv]),
                 raw_keys=QSAPageView(storage, raw, ordinals[raw]),
                 compressed_keys=QSAPageView(storage, compressed, ordinals[compressed]),
+                verify_tails=self.verify_tails,
             )
             for kv, raw, compressed in layer_names
         )

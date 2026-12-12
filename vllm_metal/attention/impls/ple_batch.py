@@ -41,6 +41,31 @@ def pack_with_prefixes(values, prefixes, boundaries, *, xp=np):
     return xp.concatenate(parts, axis=1), xp.array(positions, dtype=xp.int32)
 
 
+def packed_conv_tail_positions(boundaries, width, *, committed_rows=None):
+    """Select each PLE convolution tail at the committed span end.
+
+    Offsets refer to the original packed input, not a repacked accepted batch.
+    A committed decode span includes its incoming anchor row. None preserves
+    the current behavior of committing every scheduled row.
+    """
+    if committed_rows is None:
+        return [
+            i
+            for row, end in enumerate(boundaries[1:])
+            for i in range(end + row * width, end + (row + 1) * width)
+        ]
+    spans = zip(boundaries[:-1], boundaries[1:], strict=True)
+    positions = []
+    for row, ((start, end), committed) in enumerate(
+        zip(spans, committed_rows, strict=True)
+    ):
+        if not 0 <= committed <= end - start:
+            raise ValueError("Committed PLE rows exceed the packed request span")
+        tail_start = start + row * width + committed
+        positions.extend(range(tail_start, tail_start + width))
+    return positions
+
+
 def ngram_ids(tokens, multipliers, sizes, offsets, eos, heads_per_ngram, *, xp=np):
     """Hash int64 tokens; EOS resets history *after* its own position."""
     positions = xp.arange(tokens.shape[1], dtype=xp.int64)

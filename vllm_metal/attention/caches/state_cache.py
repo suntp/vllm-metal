@@ -13,6 +13,7 @@ import mlx.core as mx
 if TYPE_CHECKING:
     from vllm_metal.attention.context import PagedAttentionContext
     from vllm_metal.attention.impls.gdn_spec import GDNSpecVerifyStep
+    from vllm_metal.attention.impls.ple import PLEVerifyLayer
 
 
 @functools.cache
@@ -54,6 +55,7 @@ class PagedStateCache:
         # fixup (speculative decode on hybrid GDN models); None off the
         # speculative path. Owned by gdn_spec, cleared every step.
         self.spec_verify_stash: GDNSpecVerifyStep | None = None
+        self.ple_verify_stash: list[PLEVerifyLayer] = []
 
     def store_conv_state(self, layer_idx: int, array: mx.array) -> None:
         """Store a layer's updated conv pool, keeping pool siblings aliased."""
@@ -286,6 +288,7 @@ class PagedStateCache:
                 arrays.extend(
                     (layer.q, layer.k, layer.v, layer.g, layer.beta, layer.mixed_qkv)
                 )
+        arrays.extend(layer.conv_input for layer in self.ple_verify_stash)
         return arrays
 
     def _scatter_rows(self, pool: mx.array, rows: mx.array, ids: mx.array) -> mx.array:
@@ -347,6 +350,8 @@ class PagedStateCache:
             self.apply_pending_recurrent_state(layer_idx)
 
     def discard_pending_states(self) -> None:
+        self.spec_verify_stash = None
+        self.ple_verify_stash.clear()
         for pending in (
             self.pending_conv_states,
             self.pending_conv_slot_ids,

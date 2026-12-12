@@ -22,11 +22,13 @@ from vllm_metal.attention.caches.qsa import QSAPagedCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
+from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
-from vllm_metal.attention.impls.ple import PLEPagedWrapper
+from vllm_metal.attention.impls.ple import PLEPagedWrapper, apply_ple_verify_acceptance
 from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
 from vllm_metal.attention.impls.qwen4_prefill import install_qwen4_prefill
 from vllm_metal.attention.impls.sdpa import is_sdpa
@@ -295,6 +297,41 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             raise RuntimeError("state_cache accessed before initialize()")
         return self._state_caches[0]
 
+    def clear_verify_state(self) -> None:
+        """Drop uncommitted verify spans before preparing a new forward."""
+        self.state_cache.spec_verify_stash = None
+        for cache in self._state_caches:
+            cache.ple_verify_stash.clear()
+        kv_cache = self.kv_cache
+        if isinstance(kv_cache, QSAPagedCache):
+            kv_cache.verify_tails.clear()
+
+    def commit_verify_state(self, decode_token_ids: list[list[int]]) -> bool:
+        """Commit accepted hybrid state and report whether GDN needed a rescan."""
+        state_cache = self.state_cache
+        kv_cache = self.kv_cache
+        tails = kv_cache.verify_tails if isinstance(kv_cache, QSAPagedCache) else ()
+        ple_caches = tuple(
+            cache for cache in self._state_caches if cache.ple_verify_stash
+        )
+        if state_cache.spec_verify_stash is None and not (ple_caches or tails):
+            return False
+        counts = [len(ids) for ids in decode_token_ids]
+        try:
+            rescanned = (
+                state_cache.spec_verify_stash is not None
+                and apply_spec_decode_acceptance(
+                    state_cache, GDNLazyKernels.shared(), counts
+                )
+            )
+            for cache in ple_caches:
+                apply_ple_verify_acceptance(cache, counts)
+            for tail in tails:
+                tail.commit(counts[tail.row])
+            return rescanned
+        finally:
+            self.clear_verify_state()
+
     @property
     def ngram_context_len(self) -> int:
         return self._hybrid_plan.ngram_context_len
@@ -340,6 +377,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
+        cache = self.kv_cache
+        if isinstance(cache, QSAPagedCache) and cache.verify_tails:
+            outputs.extend(tail.raw_keys for tail in cache.verify_tails)
         self.storage.depend(outputs)
         outputs.extend(self.storage.buffers)
         self.state_manager.extend_forward_eval_outputs(outputs)
@@ -351,6 +391,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self.state_manager.materialize_pending_state()
 
     def release_kv_memory(self) -> None:
+        self.clear_verify_state()
         self.state_manager.discard_pending_state()
         self.storage.release()
 
