@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import mlx.core as mx
 from mlx.nn.layers.distributed import shard_inplace, shard_linear
 from mlx_vlm.models.qwen4_exp.language import (
+    Qwen4ExpAttention,
     Qwen4ExpGatedDeltaNet,
     Qwen4ExpModel,
     Qwen4ExpSparseMoeBlock,
@@ -133,6 +134,41 @@ def _shard_gdn(
     attn.conv1d.groups = attn.conv_dim = local.state_geometry().conv_dim
 
 
+def _check_qsa(attn: Qwen4ExpAttention, args: TextConfig) -> None:
+    if type(attn) is not Qwen4ExpAttention:
+        raise NotImplementedError("Qwen4 TP requires native unwrapped QSA blocks")
+    hidden = args.hidden_size
+    q_width = args.num_attention_heads * args.head_dim
+    kv_width = args.num_key_value_heads * args.head_dim
+    _check_projection(attn.q_proj, "q_proj", (2 * q_width, hidden))
+    _check_projection(attn.k_proj, "k_proj", (kv_width, hidden))
+    _check_projection(attn.v_proj, "v_proj", (kv_width, hidden))
+    _check_projection(attn.o_proj, "o_proj", (hidden, q_width))
+    indexer = attn.indexer
+    if (
+        min(indexer.n_heads, indexer.head_dim, indexer.compress_ratio) <= 0
+        or indexer.block_topk <= 0
+        or indexer.block_topk * indexer.compress_ratio != args.indexer_budget
+    ):
+        raise ValueError("Invalid Qwen4 QSA indexer budget or geometry")
+    _check_projection(
+        indexer.index_qk_proj,
+        "index_qk_proj",
+        ((indexer.n_heads + 1) * indexer.head_dim, hidden),
+    )
+
+
+def _shard_qsa(
+    attn: Qwen4ExpAttention, tp: TensorParallelGroup, local: Qwen4TPLayout
+) -> None:
+    # q_proj interleaves query and gate per head. A contiguous head slice
+    # preserves those pairs. The indexer scores the full prefix on both ranks.
+    for projection in (attn.q_proj, attn.k_proj, attn.v_proj):
+        shard_inplace(projection, "all-to-sharded", group=tp.group)
+    attn.o_proj = shard_linear(attn.o_proj, "sharded-to-all", group=tp.group)
+    attn.num_attention_heads, attn.num_key_value_heads, _ = local.attention_dims
+
+
 def shard_qwen4_layers(body: Qwen4ExpModel, tp: TensorParallelGroup) -> None:
     """Validate every layer before mutating the first lazy projection."""
     validate_tp_binding(body, tp)
@@ -149,8 +185,12 @@ def shard_qwen4_layers(body: Qwen4ExpModel, tp: TensorParallelGroup) -> None:
         _check_moe(layer.mlp, body.args, tp.size)
         if layer.is_linear:
             _check_gdn(layer.linear_attn, body.args.hidden_size)
+        else:
+            _check_qsa(layer.self_attn, body.args)
     for layer in body.layers:
         _shard_moe(layer.mlp, tp)
         if layer.is_linear:
             _shard_gdn(layer.linear_attn, tp, local.gdn)
-    local.gdn.validate_layers(body.layers, plan.layer_roles)
+        else:
+            _shard_qsa(layer.self_attn, tp, local)
+    local.validate_layers(body.layers, plan)

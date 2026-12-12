@@ -444,6 +444,40 @@ def test_qwen4_gdn_splits_each_conv_segment_and_reduces_once(monkeypatch):
     _check_paged_gdn_projection(full, shards, world)
 
 
+def test_qwen4_qsa_keeps_selected_blocks_and_query_gate_pairs(monkeypatch):
+    body = _qwen4_body()
+    full = body.layers[1].self_attn
+    nn.quantize(
+        full, group_size=32, bits=8, class_predicate=lambda _, m: type(m) is nn.Linear
+    )
+    world = _Collectives(monkeypatch, 2)
+    shards = _qwen4_shards(body, world)
+    # Three complete groups exceed the tiny two-block budget.
+    x = mx.random.normal((1, 12, 64))
+    pos = mx.broadcast_to(mx.arange(12)[None, None], (3, 1, 12))
+    selected = full.indexer.select(x, None, pos).selected_blocks
+    expected = full(x, mask="causal", position_ids=pos)
+    local = [model.layers[1].self_attn for model in shards]
+    for rank, attn in enumerate(local):
+        assert (attn.num_attention_heads, attn.num_key_value_heads) == (2, 1)
+        _close(attn.q_proj(x), mx.split(full.q_proj(x), 2, axis=-1)[rank])
+        np.testing.assert_array_equal(
+            attn.indexer.select(x, None, pos).selected_blocks, selected
+        )
+    # Keep the provider's attention graph on its creating thread. Capture
+    # the two contributions at the collective boundary and sum them here.
+    calls = []
+
+    def local_partial(x, *, group):
+        calls.append(group)
+        return x
+
+    monkeypatch.setattr(mx.distributed, "all_sum", local_partial)
+    parts = [attn(x, mask="causal", position_ids=pos) for attn in local]
+    assert calls == world.groups
+    _close(parts[0] + parts[1], expected)
+
+
 def test_quantized_experts_and_projections_match_unsharded(monkeypatch):
     reference = _model(
         moe=True,
