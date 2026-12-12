@@ -102,6 +102,19 @@ class ProposeContext:
     draft_caps: Mapping[str, int] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PendingDraftIds:
+    """Device-resident draft IDs, resolved at the synchronous scheduler handoff."""
+
+    req_id: str
+    tokens: mx.array
+
+    def resolve(self) -> DraftTokenIds:
+        return DraftTokenIds(
+            req_ids=[self.req_id], draft_token_ids=[self.tokens.tolist()]
+        )
+
+
 class MetalProposer(Protocol):
     """Uniform drafting seam."""
 
@@ -114,7 +127,7 @@ class MetalProposer(Protocol):
         """Whether the runner must collect target hidden states for this drafter."""
         ...
 
-    def propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+    def propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         """Return per-request draft tokens for the next step, or ``None``."""
         ...
 

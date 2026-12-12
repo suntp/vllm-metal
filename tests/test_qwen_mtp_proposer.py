@@ -19,7 +19,7 @@ from vllm import SamplingParams
 
 from tests.stub_runner import make_stub_runner, qwen_mtp_spec_config
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
-from vllm_metal.v1.proposer import ProposeContext
+from vllm_metal.v1.proposer import PendingDraftIds, ProposeContext
 from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
@@ -728,7 +728,11 @@ def test_qwen4_two_drafts_match_committed_history(accepted):
     def propose(proposer, ctx):
         out = proposer.propose(replace(ctx, num_speculative_tokens=2))
         assert proposer._states["r"].draft_feedback_hc is None
-        drafts = _drafts(out)["r"]
+        assert isinstance(out, PendingDraftIds)
+        runner = make_stub_runner()
+        runner._draft_token_ids = out
+        drafts = _drafts(runner.take_draft_token_ids())["r"]
+        assert runner.take_draft_token_ids() is None
         assert len(drafts) == 2
         return drafts
 
