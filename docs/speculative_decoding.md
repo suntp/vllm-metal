@@ -7,7 +7,7 @@ for method behavior and configuration details.
 | | MTP | Draft model | N-gram |
 |---|---|---|---|
 | `--speculative-config` method | `mtp` | `draft_model` | `ngram` |
-| Target models | Gemma4 and Qwen3.5-family GDN models | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
+| Target models | Gemma4, Qwen3.5-family GDN models and experimental Qwen4 MoE | Non-hybrid paged-attention models | Non-hybrid paged-attention models and hybrid GDN targets |
 | Draft source | Matching Gemma4 assistant or Qwen MTP layer | Separate smaller model | Prompt and output token history |
 | `num_speculative_tokens` | Configurable (2–3 typical) | Configurable (3–5 typical) | Configurable (3–5 typical) |
 | Additional model weights | Assistant or MTP layer | Draft model | None |
@@ -36,6 +36,24 @@ These methods currently have these Metal-specific constraints:
 - Heterogeneous draft vocabularies are not supported.
 - `long_prefill_token_threshold`, when set, must be at least
   `1 + num_speculative_tokens`.
+
+## Qwen4 MoE
+
+For a trusted checkpoint with a single embedded MTP layer, enable the
+experimental MLX path explicitly. It shares the target embedding and output
+head. Only greedy text requests draft. Random requests use ordinary sampling.
+The draft cache, including QSA index keys, consumes part of the KV budget.
+
+```bash
+VLLM_METAL_EXPERIMENT_QWEN4_MTP=1 vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
+  --trust-remote-code --max-num-seqs 1 --no-enable-prefix-caching \
+  --limit-mm-per-prompt '{"image":0,"video":0}' --mamba-ssm-cache-dtype float32 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
+```
+
+Use the same FP32 recurrent state for both sides of a greedy comparison.
+This initial path requires one sequence and one draft token. It can run
+slower than ordinary decoding.
 
 ## Hybrid GDN targets
 

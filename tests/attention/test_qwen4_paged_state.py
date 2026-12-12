@@ -14,6 +14,7 @@ import pytest
 import torch
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.language import (
+    LanguageModel,
     QSAKVCache,
     Qwen4ExpDecoderLayer,
     Qwen4ExpGatedDeltaNet,
@@ -21,6 +22,8 @@ from mlx_vlm.models.qwen4_exp.language import (
 )
 from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
 from mlx_vlm.models.qwen4_moe.config import TextConfig
+from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
+from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
 from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.request import Request
@@ -47,6 +50,9 @@ from vllm_metal.attention.impls.qwen4_prefill import (
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.v1.model_adapter import DefaultModelAdapter
+from vllm_metal.v1.qwen4_mtp import forward_qwen4_mtp_head
+from vllm_metal.v1.qwen_mtp_proposer import Qwen4MTPProposer
 
 
 def _tiny_qwen4_config() -> TextConfig:
@@ -80,6 +86,90 @@ def _tiny_qwen4_config() -> TextConfig:
         split_ngram_parts=1,
         eos_token_id=2,
     )
+
+
+def test_qwen4_mtp_target_capture_leaves_target_logits_unchanged() -> None:
+    mx.random.seed(49)
+    cfg = _tiny_qwen4_config()
+    model = LanguageModel(cfg)
+    model.eval()
+    ids = mx.array([[7, 8, 9, 10]])
+    expected = model(
+        ids,
+        cache=model.make_cache(),
+        return_hidden=True,
+        position_ids=mx.arange(4)[None],
+    )
+    adapter = DefaultModelAdapter()
+    indices = mx.array([1, 3], dtype=mx.int32)
+    actual = adapter.target_forward(
+        model, ids, collect_hidden_states=True, logits_indices=indices
+    )
+    hidden = expected.hidden_states[0]
+    assert hidden.shape == (1, 4, cfg.hc_count * cfg.hidden_size)
+    np.testing.assert_array_equal(actual.hidden_states, hidden[0])
+    np.testing.assert_allclose(
+        actual.logits, expected.logits[:, indices], atol=1e-6, rtol=1e-6
+    )
+
+
+def test_qwen4_mtp_head_uses_each_requests_position_and_cache() -> None:
+    mx.random.seed(83)
+    cfg = _tiny_qwen4_config()
+    head = Qwen4ExpMTPDraftModel(Qwen4ExpMTPConfig(text_config=cfg))
+    head.eval()
+    head._next_position = 77
+    ids = mx.array([[5, 7, 9, 11, 13]])
+    emb = mx.random.normal((1, ids.size, cfg.hidden_size))
+    hc = mx.random.normal((1, ids.size, cfg.hc_count * cfg.hidden_size))
+    serial = head.make_cache()
+    expected, expected_hc = forward_qwen4_mtp_head(head, emb, hc, ids, serial, 0)
+    split = head.make_cache()
+    forward_qwen4_mtp_head(head, emb[:, :4], hc[:, :4], ids[:, :4], split, 0)
+    other = head.make_cache()
+    forward_qwen4_mtp_head(head, emb[:, :1], hc[:, :1], ids[:, :1], other, 191)
+    last, last_hc = forward_qwen4_mtp_head(
+        head, emb[:, 4:], hc[:, 4:], ids[:, 4:], split, 4
+    )
+    np.testing.assert_allclose(last, expected[:, -1:], atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(last_hc, expected_hc[:, -1:], atol=1e-5, rtol=1e-5)
+    assert split[0].offset == 5 and other[0].offset == 1
+    assert head._next_position == 77
+
+
+def test_qwen4_mtp_draft_budget_includes_raw_and_pooled_indices() -> None:
+    cfg = _tiny_qwen4_config()
+    head = Qwen4ExpMTPDraftModel(Qwen4ExpMTPConfig(text_config=cfg))
+    head._input_embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+    proposer = Qwen4MTPProposer(drafter=head, controller=Mock())
+    proposer._kv_bytes_per_token()
+    kv, raw, pooled, ratio = proposer._qsa_bytes
+    state = proposer._state_at("a", 0, prefill=False)
+    (cache,) = state.cache
+    h = mx.zeros((ratio, cfg.hc_count * cfg.hidden_size))
+    tokens = list(range(ratio))
+    cost = cache.step * kv + ratio * raw + pooled
+    proposer.cache_budget.limit_bytes = cost - 1
+    assert proposer._forward(state, tokens, h) is None
+    assert cache.offset == 0 and proposer.cache_budget.used_bytes == 0
+
+    proposer.cache_budget.limit_bytes = cost
+    result = proposer._forward(state, tokens, h)
+    assert result is not None and state.next_position == ratio
+    mx.eval(result, cache.state)
+    assert proposer.cache_budget.used_bytes == cache.nbytes == cost
+    proposer.cache_budget.limit_bytes = 4 * cache.step * (kv + raw + pooled)
+    remaining = cache.step - ratio
+    assert (
+        proposer._forward(state, [1] * remaining, mx.zeros((remaining, h.shape[-1])))
+        is not None
+    )
+    assert cache.offset == cache.step
+    assert proposer._forward(state, [2], h[:1]) is not None
+    assert cache.offset == cache.step + 1
+    assert proposer.cache_budget.used_bytes == cache.nbytes
+    proposer.release_requests({"a"})
+    assert proposer.cache_budget.used_bytes == 0
 
 
 def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:

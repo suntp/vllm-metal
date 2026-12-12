@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native MTP drafting for Qwen3.5-family hybrid GDN targets (vLLM ``method="mtp"``).
+"""Native MTP drafting for Qwen hybrid GDN targets (vLLM ``method="mtp"``).
 
-The drafter is the checkpoint's own MTP layer, loaded through mlx-vlm's
+Qwen4 binds an embedded head to the target and collects its pre-mixer state.
+The Qwen3.5-family drafter loads through mlx-vlm's
 ``Qwen3_5MTPDraftModel`` with ``--speculative-config '{"method": "mtp", ...}'``:
 from the target checkpoint when it still carries its ``mtp.*`` tensors, or from
 a split drafter (``model_type`` ``qwen3_5_mtp``, e.g. for MLX conversions that
@@ -37,6 +38,7 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
+from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.proposer import DraftEligibility, NoOwnKVProposer
 
@@ -58,14 +60,14 @@ QWEN_MTP_DRAFT_MODEL_TYPE = "qwen3_5_mtp"
 
 
 def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
-    """Whether the config asks for the Qwen3.5-family native MTP drafter."""
+    """Whether the config asks for a supported native Qwen MTP drafter."""
     if speculative_config is None or speculative_config.method != "mtp":
         return False
     draft_model_config = speculative_config.draft_model_config
     if draft_model_config is None:
         return False
     model_type = getattr(draft_model_config.hf_config, "model_type", None)
-    return model_type == QWEN_MTP_DRAFT_MODEL_TYPE
+    return model_type == QWEN_MTP_DRAFT_MODEL_TYPE or is_qwen4_mtp(speculative_config)
 
 
 def _embedded_snapshot(source: str, directory: Path, token: str | bool | None) -> str:
@@ -388,6 +390,9 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     # -- drafter cache ---------------------------------------------------------
 
+    def _new_request_cache(self) -> list[Any]:
+        return self.cache_budget.make_cache(len(self._drafter.layers))
+
     def _state_at(
         self, req_id: str, position: int, *, prefill: bool
     ) -> _RequestDraftState:
@@ -401,9 +406,7 @@ class QwenMTPProposer(NoOwnKVProposer):
                 if position == state.next_position - state.round_appended:
                     return state
             self.release_requests({req_id})
-        state = _RequestDraftState(
-            req_id, self.cache_budget.make_cache(len(self._drafter.layers)), position
-        )
+        state = _RequestDraftState(req_id, self._new_request_cache(), position)
         self._states[req_id] = state
         return state
 
@@ -539,3 +542,94 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     def _greedy(self, hidden: mx.array) -> mx.array:
         return mx.argmax(self._drafter._lm_head_fn(hidden), axis=-1).astype(mx.int32)
+
+
+class Qwen4MTPProposer(QwenMTPProposer):
+    """Single-draft native MTP using the model's QSA-aware request caches."""
+
+    _qsa_bytes: tuple[int, int, int, int] | None = None
+
+    @classmethod
+    def build(cls, runner: MetalModelRunner) -> Qwen4MTPProposer:
+        from vllm_metal.v1.qwen4_mtp import load_qwen4_mtp_head
+
+        spec = runner.vllm_config.speculative_config
+        if spec is None or spec.num_speculative_tokens != 1:
+            raise ValueError("Qwen4 MTP currently requires exactly one draft token")
+        checkpoint = runner._model_lifecycle.checkpoint_dir
+        if checkpoint is None:
+            raise ValueError("Qwen4 MTP requires the local target checkpoint")
+        drafter = load_qwen4_mtp_head(checkpoint)
+        args = runner._model_adapter.text_model(runner.model).args
+        if (args.hc_count, args.hidden_size) != (
+            drafter.args.hc_count,
+            drafter.args.hidden_size,
+        ):
+            raise ValueError("Qwen4 target and draft HC geometry do not match")
+        drafter.bind(runner.model)
+        return cls(drafter=drafter, controller=runner._spec_decode_controller)
+
+    def _new_request_cache(self) -> list[Any]:
+        return self._drafter.make_cache()
+
+    def _kv_bytes_per_token(self) -> int:
+        from vllm_metal.v1.qwen4_mtp import forward_qwen4_mtp_head
+
+        d = self._drafter
+        ratio = d.layers[0].self_attn.indexer.compress_ratio
+        ids = mx.zeros((1, ratio), dtype=mx.int32)
+        embed = d._input_embed(ids)
+        hc = mx.zeros((*ids.shape, d.args.hc_count * d.args.hidden_size), embed.dtype)
+        (cache,) = d.make_cache()
+        forward_qwen4_mtp_head(d, embed, hc, ids, [cache], 0)
+        k, v, raw, positions, blocks, _ = cache.state
+        kv = (k.nbytes + v.nbytes) // ratio
+        raw_and_position = (raw.nbytes + positions.nbytes) // ratio
+        pooled = blocks.nbytes
+        self._qsa_bytes = kv, raw_and_position, pooled, ratio
+        return kv + raw_and_position + (pooled + ratio - 1) // ratio
+
+    def _forward(
+        self,
+        state: _RequestDraftState,
+        tokens: Sequence[int] | mx.array,
+        hidden: mx.array,
+    ) -> mx.array | None:
+        from vllm_metal.v1.qwen4_mtp import forward_qwen4_mtp_head
+
+        if self._qsa_bytes is None:
+            raise RuntimeError("Qwen4 MTP cache bytes were not profiled")
+        kv, raw, pooled, ratio = self._qsa_bytes
+        (cache,) = state.cache
+        ids = mx.array(tokens, dtype=mx.int32).reshape(1, -1)
+        n = ids.shape[1]
+        end = cache.offset + n
+        capacity = max(
+            (end + cache.step - 1) // cache.step * cache.step,
+            cache.keys.shape[2] if cache.keys is not None else 0,
+        )
+        upper_bytes = capacity * kv + end * raw + end // ratio * pooled
+        before = cache.nbytes
+        budget = self.cache_budget
+        if budget.used_bytes + upper_bytes - before > budget.limit_bytes:
+            budget.denied_growths += 1
+            self._over_budget.add(state.req_id)
+            return None
+        try:
+            cache.prefix_cache_reserve(end)
+            embed = self._drafter._input_embed(ids)
+            mixed, _ = forward_qwen4_mtp_head(
+                self._drafter,
+                embed,
+                hidden.reshape(1, n, -1),
+                ids,
+                state.cache,
+                state.next_position,
+            )
+        finally:
+            budget.used_bytes += cache.nbytes - before
+            budget.peak_bytes = max(budget.peak_bytes, budget.used_bytes)
+        if cache.nbytes > upper_bytes:
+            raise RuntimeError("Qwen4 MTP cache exceeded its profiled reservation")
+        state.next_position += n
+        return mixed[0, -1:]

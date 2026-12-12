@@ -19,6 +19,9 @@ from vllm_metal.attention.impls.ple_batch import (
     packed_conv_tail_positions,
     packed_ngram_ids,
 )
+from vllm_metal.attention.impls.qwen4_verify_projection import (
+    project_verify_decode_rows,
+)
 
 
 @dataclass(frozen=True)
@@ -172,10 +175,22 @@ class PLEPagedWrapper(nn.Module):
         # reaches another request, even without an intervening EOS.
         hashed = self._hash_ids(tokens, history, boundaries, xp=xp)
         embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
-        keys = inner.norm_key(inner.key_proj(embeddings)).reshape(
+        if (
+            num_requests == ctx.num_decode_requests
+            and ctx.num_decode_tokens > ctx.num_decode_requests
+        ):
+            projected_keys = project_verify_decode_rows(
+                inner.key_proj, embeddings, boundaries, ctx.num_decode_requests
+            )
+            values = project_verify_decode_rows(
+                inner.value_proj, embeddings, boundaries, ctx.num_decode_requests
+            )
+        else:
+            projected_keys = inner.key_proj(embeddings)
+            values = inner.value_proj(embeddings)
+        keys = inner.norm_key(projected_keys).reshape(
             *hidden_states.shape[:-1], inner.hc_count, inner.hidden_size
         )
-        values = inner.value_proj(embeddings)
         queries = inner.norm_query(hidden_states).reshape(keys.shape)
         gate = mx.sum(keys * queries, axis=-1, keepdims=True) / math.sqrt(
             inner.hidden_size

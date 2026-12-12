@@ -79,6 +79,7 @@ from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
+from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
@@ -129,7 +130,11 @@ from vllm_metal.v1.proposer import (
     ProposeContext,
 )
 from vllm_metal.v1.qwen4_replay import AlignedReplayState, forward_qwen4_replay
-from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer, is_qwen_mtp
+from vllm_metal.v1.qwen_mtp_proposer import (
+    Qwen4MTPProposer,
+    QwenMTPProposer,
+    is_qwen_mtp,
+)
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
@@ -775,7 +780,9 @@ class MetalModelRunner:
             self._model_lifecycle.install_pooling_backend()
 
         spec = self.vllm_config.speculative_config
-        if is_qwen_mtp(spec):
+        if is_qwen4_mtp(spec):
+            self._drafter = Qwen4MTPProposer.build(self)
+        elif is_qwen_mtp(spec):
             self._drafter = QwenMTPProposer.build(self)
         elif spec is not None and spec.method in ("dflash", "dspark"):
             from vllm_metal.v1.dflash_proposer import DFlashProposer

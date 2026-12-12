@@ -389,7 +389,9 @@ class TestSpecDecodePolicy:
         )
 
     def test_hybrid_rejects_non_ngram_speculator(self) -> None:
-        with pytest.raises(NotImplementedError, match="ngram method and Qwen3.5 MTP"):
+        with pytest.raises(
+            NotImplementedError, match="ngram method and native Qwen MTP"
+        ):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],

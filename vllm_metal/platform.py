@@ -619,6 +619,7 @@ class MetalPlatform(Platform):
                 )
 
         if isinstance(add, dict) and QWEN_MTP_DRAFTER_KEY in add:
+            from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
             from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 
             drafter = add[QWEN_MTP_DRAFTER_KEY]
@@ -626,7 +627,9 @@ class MetalPlatform(Platform):
                 raise ValueError(
                     f"{QWEN_MTP_DRAFTER_KEY} must be a repo id or path, got {drafter!r}"
                 )
-            if not is_qwen_mtp(vllm_config.speculative_config):
+            if not is_qwen_mtp(vllm_config.speculative_config) or is_qwen4_mtp(
+                vllm_config.speculative_config
+            ):
                 raise ValueError(
                     f"{QWEN_MTP_DRAFTER_KEY} requires method='mtp' on a Qwen3.5 "
                     "family target"
@@ -635,6 +638,10 @@ class MetalPlatform(Platform):
         # Apply TurboQuant config from --additional-config
         # Example: --additional-config '{"turboquant": true, "k_quant": "q4_0"}'
         if isinstance(add, dict) and add.get("turboquant"):
+            from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+
+            if is_qwen4_mtp(vllm_config.speculative_config):
+                raise NotImplementedError("Qwen4 MTP requires floating-point KV.")
             config.turboquant = True
             config.k_quant = add.get("k_quant", "q8_0")
             config.v_quant = add.get("v_quant", "q3_0")
@@ -822,15 +829,23 @@ class MetalPlatform(Platform):
                 model_config.hf_text_config.model_type
             )
             if vllm_config.speculative_config is not None:
+                from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+                from vllm_metal.v1.model_provider import is_qwen4_moe
                 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 
+                if is_qwen4_mtp(vllm_config.speculative_config) and not is_qwen4_moe(
+                    getattr(model_config, "hf_config", None)
+                ):
+                    raise NotImplementedError(
+                        "Native Qwen4 MTP requires a Qwen4 MoE target."
+                    )
                 spec_method = vllm_config.speculative_config.method
                 hybrid_validated = spec_method == "ngram" or is_qwen_mtp(
                     vllm_config.speculative_config
                 )
                 if not hybrid_validated or state_family.label != "gdn":
-                    # The verify-span staging and acceptance rollback live in
-                    # the GDN state wrapper only; other hybrid state families
+                    # The verified hybrid targets use the GDN state wrapper.
+                    # Other hybrid state families
                     # (mamba2, KDA, shortconv) would silently corrupt their
                     # recurrent state on a partial accept, and the other
                     # speculators are not validated on any hybrid target.
@@ -838,7 +853,7 @@ class MetalPlatform(Platform):
                     # forward.
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
-                        "implemented for the ngram method and Qwen3.5 MTP on "
+                        "implemented for the ngram method and native Qwen MTP on "
                         "GDN-family targets only; this configuration pairs "
                         f"method {spec_method!r} with the "
                         f"{state_family.label!r} state family."
