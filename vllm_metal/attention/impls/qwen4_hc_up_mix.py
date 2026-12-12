@@ -144,7 +144,8 @@ def _prefill_kernel():
         name="qwen4_hc_affine8_up_mix",
         input_names=["act", "w", "scales", "biases", "xn"],
         output_names=["mixed"],
-        header=_read_v2_metal_source("qwen4_hc_prefill_header.metal"),
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal")
+        + _read_v2_metal_source("qwen4_hc_prefill_header.metal"),
         source=_read_v2_metal_source("qwen4_hc_prefill.metal"),
     )
 

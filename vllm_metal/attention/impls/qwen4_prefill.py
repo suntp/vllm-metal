@@ -21,6 +21,7 @@ from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
 from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
+from vllm_metal.attention.impls.qwen4_moe import can_fuse_experts, try_fused_experts
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -136,7 +137,47 @@ class _PrefillExperts(_PackedProjection):
         return self.inner(mx.pad(x, padding), mx.pad(indices, padding))[:, :rows]
 
 
-class _VerifyMoe(Qwen4ExpSparseMoeBlock):
+class _PrefillMoE(Qwen4ExpSparseMoeBlock):
+    """Fuse only the prefill suffix of the routed expert branch."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        ctx = get_context()
+        if (
+            ctx is None
+            or self.training
+            or self.num_experts != 256
+            or self.top_k != 8
+            or type(self.switch_mlp) is not _PrefillExperts
+            or not can_fuse_experts(self.switch_mlp.inner, x, ctx)
+        ):
+            return super().__call__(x)
+
+        # Keep mlx-vlm's precise softmax and unsorted top-k selection. Compute
+        # the gate on the full packed input so _PrefillLinear splits it once.
+        gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+        if gates.shape != (*x.shape[:2], self.num_experts):
+            return super().__call__(x)
+        indices = mx.stop_gradient(
+            mx.argpartition(gates, kth=-self.top_k, axis=-1)[..., -self.top_k :]
+        )
+        scores = mx.take_along_axis(gates, indices, axis=-1)
+        if self.norm_topk_prob:
+            scores = scores / scores.sum(axis=-1, keepdims=True)
+
+        n = ctx.num_decode_tokens
+        experts = self.switch_mlp.inner
+        routed = try_fused_experts(experts, x[:, n:], indices[:, n:], scores[:, n:])
+        if routed is None:
+            return super().__call__(x)
+        if n:
+            decode = experts(x[:, :n], indices[:, :n])
+            decode = (decode * scores[:, :n, :, None]).sum(axis=-2)
+            routed = mx.concatenate([decode, routed], axis=1)
+        shared = self.shared_expert(x)
+        return routed + self._shared_expert_scale(x) * shared
+
+
+class _VerifyMoe(_PrefillMoE):
     """Keep the decode row shape for expert selection and projection."""
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -298,10 +339,19 @@ def install_qwen4_prefill(model: nn.Module) -> None:
     ):
         object.__setattr__(last.self_attn, "_sampled_prefill_tail", True)
         last.mlp.__class__ = _FinalPrefillMoE
-    if envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP:
-        for layer in body.layers:
-            if type(layer.mlp) is Qwen4ExpSparseMoeBlock:
-                layer.mlp.__class__ = _VerifyMoe
+    for layer in body.layers:
+        mlp = layer.mlp
+        if type(mlp) is not Qwen4ExpSparseMoeBlock:
+            continue
+        if envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP:
+            mlp.__class__ = _VerifyMoe
+        elif (
+            envs.VLLM_METAL_QWEN4_MOE_PREFILL
+            and mlp.num_experts == 256
+            and mlp.top_k == 8
+            and type(mlp.switch_mlp) is _PrefillExperts
+        ):
+            mlp.__class__ = _PrefillMoE
     install_qwen4_mixed_hc(body)
     if envs.VLLM_METAL_QWEN4_HC_UP_MIX:
         # Include the final mixer, which has no injection projection.
