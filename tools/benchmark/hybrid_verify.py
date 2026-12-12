@@ -31,8 +31,23 @@ ARMS = ("target-async", "target-sync", "mtp-sync")
 PHASES = ("target_forward_ms", "verify_tokens_ms", "rollback_ms", "propose_ms")
 
 
+def replay_prompt(row, prefix_tokens):
+    """Append the same recorded history to each arm's cold input."""
+    ids = token_ids(row.get("input_ids"), name="input_ids")
+    if prefix_tokens < 0:
+        raise ValueError("Replay prefix must be nonnegative")
+    if prefix_tokens:
+        history = token_ids(row.get("tokens"), name="tokens")
+        if prefix_tokens > len(history):
+            raise ValueError("Replay prefix must fit the recorded completion")
+        ids.extend(history[:prefix_tokens])
+        return {"input_ids": ids}
+    return row
+
+
 def summarize_steps(steps):
     groups = {}
+    by_depth = {}
     coverage = {
         "full": 0,
         "partial": 0,
@@ -75,9 +90,17 @@ def summarize_steps(steps):
         coverage["all_full_steps"] += bool(widths) and not step["rescanned"]
         coverage["rescan_steps"] += step["rescanned"]
         for width, count in zip(widths, accepted, strict=True):
+            for depth in range(1, min(width, count + 1) + 1):
+                totals = by_depth.setdefault(depth, {"reached": 0, "accepted": 0})
+                totals["reached"] += 1
+                totals["accepted"] += depth <= count
             key = "full" if width == count else ("partial" if count else "first_reject")
             coverage[key] += 1
-    return {"totals_by_step_type": groups, "coverage": coverage}
+    return {
+        "totals_by_step_type": groups,
+        "coverage": coverage,
+        "acceptance_by_depth": by_depth,
+    }
 
 
 def traced_outputs(inputs, outputs, observations):
@@ -201,6 +224,8 @@ def run_arm(args, inputs, arm, directory, trace):
         str(args.chunk_tokens),
         "--async-scheduling" if arm == "target-async" else "--no-async-scheduling",
     ]
+    if args.text_only:
+        extra.extend(["--limit-mm-per-prompt", '{"image":0,"video":0}'])
     if args.kv_cache_memory_bytes is not None:
         extra.extend(["--kv-cache-memory-bytes", str(args.kv_cache_memory_bytes)])
     additional = (
@@ -214,12 +239,13 @@ def run_arm(args, inputs, arm, directory, trace):
     with serving(
         args.model,
         length,
-        4,
+        max(args.concurrency),
         args.gpu_memory_utilization,
         directory / "server.log",
         env,
         additional_config=json.dumps(additional) if additional else None,
         speculative_config=spec,
+        trust_remote_code=args.trust_remote_code,
         extra_args=extra,
     ) as url:
         base = url.removesuffix("/v1")
@@ -231,7 +257,7 @@ def run_arm(args, inputs, arm, directory, trace):
         ) != (arm == "target-async", mtp, False):
             raise ValueError(f"Unexpected engine configuration: {config}")
         completed = 0
-        for batch in (1, 4):
+        for batch in args.concurrency:
             dest = directory / f"b{batch}"
             dest.mkdir()
             start = perf_counter()
@@ -248,7 +274,7 @@ def run_arm(args, inputs, arm, directory, trace):
             write_json(dest / "serving.json", result)
             reports[batch] = result
         if trace:
-            for batch in (1, 4):
+            for batch in args.concurrency:
                 dest = directory / f"b{batch}"
                 label = "mtp" if mtp else "target"
                 before = settled_metrics(
@@ -293,18 +319,27 @@ def main():
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.6)
     parser.add_argument("--kv-cache-memory-bytes", type=int)
     parser.add_argument("--order", choices=ARMS, nargs="+", default=ARMS)
+    parser.add_argument(
+        "--concurrency", type=int, nargs="+", choices=(1, 4), default=[1, 4]
+    )
+    parser.add_argument("--replay-prefix-tokens", type=int, default=0)
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--text-only", action="store_true")
     args = parser.parse_args()
+    if len(set(args.concurrency)) != len(args.concurrency):
+        parser.error("duplicate concurrency")
     inputs = json.loads(args.inputs.read_text())
     if not isinstance(inputs, list) or any(not isinstance(row, dict) for row in inputs):
         parser.error("--inputs must contain an array of tokenized prompts")
     try:
-        keys = [
-            tuple(token_ids(row.get("input_ids"), name="input_ids")) for row in inputs
-        ]
+        inputs = [replay_prompt(row, args.replay_prefix_tokens) for row in inputs]
+        keys = [tuple(row["input_ids"]) for row in inputs]
     except ValueError as error:
         parser.error(str(error))
-    if len(keys) < 4 or len(set(keys)) != len(keys):
-        parser.error("supply at least four distinct tokenized prompts")
+    if len(keys) < max(args.concurrency) or len(set(keys)) != len(keys):
+        parser.error(
+            "supply distinct tokenized prompts covering the requested concurrency"
+        )
     if (
         set(args.order) != set(ARMS)
         or args.draft_tokens < 1
@@ -344,6 +379,10 @@ def main():
             "output_tokens": args.output_tokens,
             "chunk_tokens": args.chunk_tokens,
             "order": args.order,
+            "concurrency": args.concurrency,
+            "replay_prefix_tokens": args.replay_prefix_tokens,
+            "trust_remote_code": args.trust_remote_code,
+            "text_only": args.text_only,
             "kv_cache_memory_bytes": args.kv_cache_memory_bytes,
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "versions": package_versions(
@@ -386,7 +425,7 @@ def compare_runs(runs, max_tokens):
     ok = True
     comparisons = {}
     drift = []
-    for batch in (1, 4):
+    for batch in first["target-sync"]["batches"]:
         target = first["target-sync"]["batches"][batch]
         mtp = first["mtp-sync"]["batches"][batch]
         coverage = mtp["trace"]["coverage"]
