@@ -80,6 +80,27 @@ vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
 | `--kv-offloading-backend` | Automatic offloading requires `native` (default). Metal refuses `lmcache` with a positive size. |
 | `--kv-transfer-config` | Any supplied config suppresses automatic offloading. To use the default pool size explicitly, set `kv_connector` to `OffloadingConnector` or `MetalOffloadingConnector` and `kv_role` to `kv_both`. Only `fs` secondary tiers are supported. |
 
+### Host pool and disk
+
+With a disk tier, the host pool defaults to **staging mode**. Once every
+configured tier has stored a chunk and the last reader finishes, Metal
+returns its host pages to macOS. A disk restore holds the chunk until the
+worker has copied it back into the Metal KV cache. This avoids keeping a
+second copy in unified memory between requests. Repeated restores within
+the same server process read the block files again, usually from the
+reclaimable OS file cache.
+
+If a tier skips a store under backpressure, fails to write it, or evicts the
+file before the last read finishes, the host copy stays eligible for normal
+cache eviction. With multiple tiers, a restore from just one tier confirms
+only that tier's copy.
+
+Set `"keep_host_cache": true` in `kv_connector_extra_config`, alongside
+`secondary_tiers`, to keep a RAM cache for faster repeated hits at the cost
+of higher resident memory. A host-only pool always caches blocks in RAM.
+
+### Filesystem tier
+
 Explicit `fs` tiers accept the following keys.
 
 | Key | Default | Description |
@@ -88,6 +109,12 @@ Explicit `fs` tiers accept the following keys.
 | `root_dir` | required | Where block files are stored. |
 | `max_size_gib` | 10% of the volume | Disk cap in GiB. `0` means no cap. If unset and the disk has less free space than 10% of the volume, startup fails. |
 | `io_tasks_per_job` | `8` | Maximum parallel tasks per load or store job. Must be a positive integer. Each split task handles at least 16 blocks. Set to `1` to process each job serially. |
+
+### Pool sizing
+
+Staging leaves the default size and KV budget accounting unchanged. The
+pool's virtual size bounds temporary host memory use, the longest prefix
+that can be restored, and how many disk restores can run concurrently.
 
 Without `--kv-offloading-size`, the pool defaults to the KV of two
 `--max-model-len` requests, rounded up to whole blocks. A store that does not fit
@@ -120,7 +147,7 @@ cache, or one host chunk if that is larger. For example, an 8 GiB KV cache with
 the default chunk size gets a pool of up to 2 GiB, so the two need up to 10 GiB
 plus weights and activations.
 
-The pool takes memory only as chunks are stored. Level 1 sleep frees it (see
+The pool takes memory as chunks are stored or restored. Level 1 sleep frees it (see
 [Sleep mode](configuration.md#sleep-mode)).
 
 ## Limits

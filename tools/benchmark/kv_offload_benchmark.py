@@ -392,22 +392,20 @@ def bench_serve(
     return json.loads(out_json.read_text())
 
 
+def _disk_budget_bytes() -> float:
+    # Every staged block needs a file, including those that fit in the host pool.
+    return max(0, shutil.disk_usage(work_root()).free - DISK_HEADROOM_GB * (1 << 30))
+
+
 def affordable_spill(
     args: argparse.Namespace, kv_tokens: int, bytes_per_token: float
 ) -> tuple[float, str | None]:
-    """How far past the KV cache the disk can actually take us.
-
-    The disk tier holds whatever the host pool cannot, so a 1.4x spill on a
-    large cache can ask for more block files than the filesystem has room
-    for. Scale the target down to fit rather than filling the disk mid-run.
-    """
-    if not bytes_per_token:
+    """How far past the KV cache the disk can actually take us."""
+    if args.no_disk_tier or not bytes_per_token:
         return 1.4, None
-    free_gb = shutil.disk_usage(work_root()).free / (1 << 30) - DISK_HEADROOM_GB
-    if free_gb <= 0:
+    budget_bytes = _disk_budget_bytes()
+    if not budget_bytes:
         return 1.0, "no disk headroom; the spilling workload cannot run here"
-    # Blocks beyond the host pool land on disk.
-    budget_bytes = free_gb * (1 << 30) + args.offload_size_gib * (1 << 30)
     max_tokens = budget_bytes / bytes_per_token
     affordable = max_tokens / kv_tokens if kv_tokens else 1.4
     if affordable < 1.4:
@@ -421,19 +419,11 @@ def affordable_spill(
 def affordable_no_reuse(
     args: argparse.Namespace, bytes_per_token: float
 ) -> tuple[int, str | None]:
-    """How many distinct prompts the disk can take.
-
-    The no-reuse workload writes every evicted block and reads none back, so
-    its store is close to the whole working set less the host pool. On a 32B
-    model with 96 prompts that was 84 GB. Scale the prompt count down to fit
-    rather than filling the disk on a control.
-    """
-    if not bytes_per_token:
+    """How many distinct prompts the disk can take."""
+    if args.no_disk_tier or not bytes_per_token:
         return args.num_prompts, None
     per_request = args.prefix_len + args.suffix_len
-    free_gb = shutil.disk_usage(work_root()).free / (1 << 30) - DISK_HEADROOM_GB
-    budget_bytes = max(free_gb, 0.0) * (1 << 30) + args.offload_size_gib * (1 << 30)
-    max_prompts = int(budget_bytes / (per_request * bytes_per_token))
+    max_prompts = int(_disk_budget_bytes() / (per_request * bytes_per_token))
     if max_prompts >= args.num_prompts:
         return args.num_prompts, None
     prompts = max(8, max_prompts)
@@ -731,8 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--keep-logs", action="store_true")
     args = parser.parse_args(argv)
-    free_gib = shutil.disk_usage(work_root()).free / (1 << 30)
-    args.store_cap_gib = round(max(1.0, free_gib - DISK_HEADROOM_GB), 1)
+    args.store_cap_gib = round(max(1.0, _disk_budget_bytes() / (1 << 30)), 1)
     print(f"disk store cap: {args.store_cap_gib} GiB", file=sys.stderr)
 
     for warning in preflight_memory(args):
@@ -770,9 +759,7 @@ def main(argv: list[str] | None = None) -> int:
                 "cannot derive --offload-size-gib without a probe; pass it "
                 "explicitly alongside --kv-cache-tokens"
             )
-        # Above the KV cache, not below it. A pool smaller than the cache
-        # loses blocks to its own LRU before the cache would re-request
-        # them, so restores mostly miss (see warn_if_pool_undersized).
+        # Leave enough room for revisits even in the host-only benchmark.
         args.offload_size_gib = round(1.3 * kv_tokens * bytes_per_token / (1 << 30), 1)
         print(
             f"host pool {args.offload_size_gib} GiB "

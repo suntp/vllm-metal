@@ -257,6 +257,31 @@ def test_transfers_are_sliced() -> None:
     )
 
 
+@pytest.mark.parametrize("padded", [False, True], ids=["full", "hybrid"])
+def test_load_unpacks_sub_slots_across_slice_boundaries(padded):
+    storage = make_storage(num_layers=1)
+    page = storage.pages[0].shape[1]
+    width = 64 if padded else page
+    layout = {"page_bytes": [page], "valid_bytes": {"0": [width]}} if padded else None
+    worker = make_worker(storage, blocks_per_chunk=2, page_layout=layout)
+    worker._blocks_per_slice = 3
+    try:
+        # Supply packed input independently of the worker's store implementation.
+        rows = np.asarray(worker.region.create_kv_memoryview()).view(np.uint8)
+        rows.fill(0xAB)
+        for i, row in enumerate(rows):
+            row[:width] = 2 * i + 1
+            row[width : 2 * width] = 2 * i + 2
+        blocks = [6, 1, 4, 3]
+        ptrs = device_ptrs(worker, blocks, block_index=1)
+        assert worker.submit_load(1, CPULoadStoreSpec([2, 0, 3]), ptrs)
+        expected = np.zeros((4, page), dtype=np.uint8)
+        expected[:, :width] = np.array([6, 1, 2, 7])[:, None]
+        np.testing.assert_array_equal(snapshot_blocks(storage, blocks)[0], expected)
+    finally:
+        worker.shutdown()
+
+
 def test_expedited_load_is_finished_when_waited_on() -> None:
     # vLLM's synchronous loads submit with expedited=True, then wait.
     storage = make_storage()

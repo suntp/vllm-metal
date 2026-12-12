@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TieringOffloadingSpec with the Metal shared region and worker.
 
-Upstream's region is a ``/dev/shm`` file and its worker copies with a
-CUDA-only engine. Everything else, including the scheduler-side manager and
-host-pool sizing, is inherited.
+Upstream owns tiering and pool sizing. Its private _manager cache lets us
+wire the staging reports only once, when the tiers are created.
 """
 
 from __future__ import annotations
@@ -21,10 +20,12 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, request_chunk_count
 from vllm_metal.v1.kv_offload.fs_tier import HYBRID_PAGE_BYTES_KEY
+from vllm_metal.v1.kv_offload.primary_tier import MetalCPUPrimaryTierOffloadingManager
 
 logger = init_logger(__name__)
 
@@ -46,8 +47,8 @@ def route_fs_tiers_to_metal(extra_config: dict[str, Any]) -> None:
 
 
 @contextmanager
-def _metal_shared_region() -> Iterator[None]:
-    """Swap in MetalSharedOffloadRegion while upstream's get_manager runs.
+def _metal_tiering(*, staging: bool) -> Iterator[None]:
+    """Swap in the Metal region and optional staging primary during get_manager.
 
     Not re-entrant. The platform requires the uni executor for offloading, so
     only one engine runs per process.
@@ -55,10 +56,16 @@ def _metal_shared_region() -> Iterator[None]:
     from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 
     original_region = _tiering_spec_module.SharedOffloadRegion
+    original_primary = _tiering_spec_module.CPUPrimaryTierOffloadingManager
     _tiering_spec_module.SharedOffloadRegion = MetalSharedOffloadRegion
+    if staging:
+        _tiering_spec_module.CPUPrimaryTierOffloadingManager = (
+            MetalCPUPrimaryTierOffloadingManager
+        )
     try:
         yield
     finally:
+        _tiering_spec_module.CPUPrimaryTierOffloadingManager = original_primary
         _tiering_spec_module.SharedOffloadRegion = original_region
 
 
@@ -70,8 +77,12 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
     _before_gather: Callable[[Sequence[int]], None] | None = None
 
     def __init__(self, config: OffloadingConfig):
+        keep_host_cache = config.extra_config.get("keep_host_cache", False)
+        if not isinstance(keep_host_cache, bool):
+            raise ValueError("keep_host_cache must be a boolean")
         route_fs_tiers_to_metal(config.extra_config)
         super().__init__(config)
+        self._staging = bool(self.secondary_tier_configs) and not keep_host_cache
 
     def _make_region(self, rank: int | None) -> MetalSharedOffloadRegion:
         from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
@@ -123,10 +134,23 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
 
     @override
     def get_manager(self) -> OffloadingManager:
-        """Upstream body with the Metal shared region."""
+        if self._manager is not None:
+            return self._manager
         self._warn_if_pool_under_one_request()
-        with _metal_shared_region():
-            return super().get_manager()
+        with _metal_tiering(staging=self._staging):
+            manager = super().get_manager()
+        if self._staging:
+            assert isinstance(manager, TieringOffloadingManager)
+            assert isinstance(
+                manager.primary_tier, MetalCPUPrimaryTierOffloadingManager
+            )
+            manager.primary_tier.track_persistence(manager.secondary_tiers)
+            logger.info("KV offloading host pool runs in staging mode")
+        elif self.secondary_tier_configs:
+            logger.info(
+                "KV offloading host pool keeps a RAM cache (keep_host_cache=true)"
+            )
+        return manager
 
     def _warn_if_pool_under_one_request(self) -> None:
         """Warn when the host pool holds less than one full-length request.

@@ -116,6 +116,7 @@ def test_restores_from_the_host_pool_and_from_disk(tmp_path) -> None:
                 "kv_connector_extra_config": {
                     # Each prompt stores its 62 full blocks, as _wait_for_disk expects.
                     "offload_prompt_only": True,
+                    "keep_host_cache": True,
                     "secondary_tiers": [tier],
                 }
             }

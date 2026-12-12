@@ -1,39 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the shared region, and the spec driving upstream's tiering."""
 
-import hashlib
+import mmap
 import uuid
-from dataclasses import replace
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import call, patch
 
 import numpy as np
 import psutil
 import pytest
-from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.tiering.base import TransferJob
-
-from tests.kv_offload_helpers import (
-    device_ptrs,
-    make_region,
-    make_storage,
-    make_turboquant_storage,
-    make_worker,
-    randomize,
-    snapshot_blocks,
-    zero_blocks,
+from vllm.v1.kv_offload.base import (
+    LookupResult,
+    Medium,
+    ReqContext,
+    ScheduleEndContext,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+from tests.test_kv_offload_fs_tier import _key, _keys, _lookup
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
-from vllm_metal.v1.kv_offload.fs_tier import MetalFileSystemTierManager
+from vllm_metal.v1.kv_offload.fs_tier import (
+    HYBRID_PAGE_BYTES_KEY,
+    MetalFileSystemTierManager,
+)
+from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
 
 _SPEC_LOGGER = "vllm_metal.v1.kv_offload.spec"
 
 NUM_CHUNKS = 4
 BLOCKS_PER_CHUNK = 2
+BLOCK_BYTES = 1 << 14
+
+
+def _region(engine_id=None, rank=None, num_chunks=NUM_CHUNKS):
+    return MetalSharedOffloadRegion(
+        engine_id=engine_id or uuid.uuid4().hex,
+        num_chunks=num_chunks,
+        rank=rank,
+        kv_bytes_per_chunk=2 * mmap.PAGESIZE,
+        cpu_page_size=2 * mmap.PAGESIZE,
+    )
 
 
 def _attach(storage, rank, engine_id):
+    from tests.kv_offload_helpers import make_region
+
     return make_region(
         storage,
         blocks_per_chunk=BLOCKS_PER_CHUNK,
@@ -47,9 +61,11 @@ def _attach(storage, rank, engine_id):
 def test_memoryview_round_trips_chunk_rows(turboquant: bool) -> None:
     """The fs tier reads and writes whole chunk rows through the
     scheduler-side memoryview; a load must restore from those bytes."""
-    storage = make_turboquant_storage() if turboquant else make_storage()
+    from tests import kv_offload_helpers as kv
+
+    storage = kv.make_turboquant_storage() if turboquant else kv.make_storage()
     engine_id = f"test-{uuid.uuid4().hex[:8]}"
-    worker = make_worker(
+    worker = kv.make_worker(
         storage,
         blocks_per_chunk=BLOCKS_PER_CHUNK,
         num_cpu_chunks=NUM_CHUNKS,
@@ -59,10 +75,10 @@ def test_memoryview_round_trips_chunk_rows(turboquant: bool) -> None:
     view = scheduler.create_kv_memoryview()
     flat = view.cast("B")
     try:
-        randomize(storage)
-        original = snapshot_blocks(storage, [3, 4])
+        kv.randomize(storage)
+        original = kv.snapshot_blocks(storage, [3, 4])
         assert worker.submit_store(
-            1, device_ptrs(worker, [3, 4]), CPULoadStoreSpec([1])
+            1, kv.device_ptrs(worker, [3, 4]), CPULoadStoreSpec([1])
         )
 
         # Address rows as the fs tier does. Move chunk 1 to chunk 3, so
@@ -74,9 +90,11 @@ def test_memoryview_round_trips_chunk_rows(turboquant: bool) -> None:
         flat[3 * row : 4 * row] = stored
         flat[row : 2 * row] = b"\x00" * row
 
-        zero_blocks(storage, [3, 4])
-        assert worker.submit_load(2, CPULoadStoreSpec([3]), device_ptrs(worker, [3, 4]))
-        for a, b in zip(original, snapshot_blocks(storage, [3, 4]), strict=True):
+        kv.zero_blocks(storage, [3, 4])
+        assert worker.submit_load(
+            2, CPULoadStoreSpec([3]), kv.device_ptrs(worker, [3, 4])
+        )
+        for a, b in zip(original, kv.snapshot_blocks(storage, [3, 4]), strict=True):
             np.testing.assert_array_equal(a, b)
     finally:
         del flat, view
@@ -85,35 +103,58 @@ def test_memoryview_round_trips_chunk_rows(turboquant: bool) -> None:
 
 
 def test_region_registry_shares_and_releases() -> None:
-    storage = make_storage()
     engine_id = f"test-{uuid.uuid4().hex[:8]}"
-    a = _attach(storage, 0, engine_id)
-    b = _attach(storage, None, engine_id)
+    a = _region(engine_id, 0)
+    b = _region(engine_id)
     a._base[0] = 42
     assert int(b._base[0]) == 42
 
-    other = _attach(storage, None, f"other-{uuid.uuid4().hex[:8]}")
+    other = _region()
     assert int(other._base[0]) == 0
     other.cleanup()
 
     # Releasing one attachment, even twice, keeps the buffer for the other.
     a.cleanup()
     a.cleanup()
-    c = _attach(storage, None, engine_id)
+    c = _region(engine_id)
     assert int(c._base[0]) == 42
     b.cleanup()
     c.cleanup()
 
     # After the last release a new attachment gets a fresh buffer.
-    d = _attach(storage, None, engine_id)
+    d = _region(engine_id)
     assert int(d._base[0]) == 0
     d.cleanup()
 
 
+def test_chunk_advice_coalesces_only_adjacent_rows(monkeypatch):
+    region = _region(num_chunks=8)
+    stride = region.total_size_bytes // 8
+    monkeypatch.setattr(mmap, "MADV_FREE_REUSABLE", 7, raising=False)
+    monkeypatch.setattr(mmap, "MADV_FREE_REUSE", 8, raising=False)
+    try:
+        with patch.object(region._state, "mapping") as mapping:
+            region.release_chunks([7, 2, 3, 2, 1])
+            region.reuse_chunks([3, 1, 2, 7])
+            assert mapping.madvise.call_args_list == [
+                call(advice, start * stride, length * stride)
+                for advice in (7, 8)
+                for start, length in ((1, 3), (7, 1))
+            ]
+
+            # Neither operation is safe without a matching reuse call.
+            monkeypatch.delattr(mmap, "MADV_FREE_REUSE")
+            mapping.reset_mock()
+            region.release_chunks([1])
+            region.reuse_chunks([1])
+            mapping.madvise.assert_not_called()
+    finally:
+        region.cleanup()
+
+
 def test_released_region_frees_its_pages() -> None:
     """Sleep frees the pool in place. USS is the footprint on macOS."""
-    storage = make_storage()
-    region = make_region(storage, num_cpu_chunks=4096)
+    region = _region(num_chunks=2048)
     sample = region.total_size_bytes
     try:
         # Random bytes, so the compressor cannot shrink the pages first.
@@ -136,8 +177,7 @@ def test_released_region_frees_its_pages() -> None:
 
 def test_failed_release_keeps_the_pool(caplog) -> None:
     """Freeing the pool is an optimisation, so a failure must not fail sleep."""
-    storage = make_storage()
-    region = make_region(storage)
+    region = _region()
 
     def refuse(advice):
         raise OSError("madvise refused")
@@ -157,7 +197,7 @@ def test_failed_release_keeps_the_pool(caplog) -> None:
 
 def test_failed_reuse_raises() -> None:
     """Wake must not go on: the kernel can drop writes to pages not taken back."""
-    region = make_region(make_storage())
+    region = _region()
 
     def refuse(advice):
         raise OSError("madvise refused")
@@ -176,9 +216,11 @@ def test_failed_reuse_raises() -> None:
 def test_released_pool_round_trips_after_reuse() -> None:
     """After wake the same views store and load, and the scheduler side
     reads the stored bytes, so the disk tier still sees them."""
-    storage = make_storage()
+    from tests import kv_offload_helpers as kv
+
+    storage = kv.make_storage()
     engine_id = f"test-{uuid.uuid4().hex[:8]}"
-    worker = make_worker(
+    worker = kv.make_worker(
         storage,
         blocks_per_chunk=BLOCKS_PER_CHUNK,
         num_cpu_chunks=NUM_CHUNKS,
@@ -186,14 +228,14 @@ def test_released_pool_round_trips_after_reuse() -> None:
     )
     scheduler = _attach(storage, None, engine_id)
     try:
-        randomize(storage)
-        ptrs = device_ptrs(worker, [3, 4])
+        kv.randomize(storage)
+        ptrs = kv.device_ptrs(worker, [3, 4])
         assert worker.submit_store(1, ptrs, CPULoadStoreSpec([1]))
         worker.release_host_pool()
         worker.restore_host_pool()
 
-        randomize(storage, seed=1)
-        original = snapshot_blocks(storage, [3, 4])
+        kv.randomize(storage, seed=1)
+        original = kv.snapshot_blocks(storage, [3, 4])
         assert worker.submit_store(2, ptrs, CPULoadStoreSpec([1]))
         row = scheduler.total_size_bytes // NUM_CHUNKS
         assert bytes(scheduler._base[row : 2 * row].numpy()) == bytes(
@@ -201,9 +243,9 @@ def test_released_pool_round_trips_after_reuse() -> None:
         )
         assert any(scheduler._base[row : 2 * row].numpy())
 
-        zero_blocks(storage, [3, 4])
+        kv.zero_blocks(storage, [3, 4])
         assert worker.submit_load(3, CPULoadStoreSpec([1]), ptrs)
-        for a, b in zip(original, snapshot_blocks(storage, [3, 4]), strict=True):
+        for a, b in zip(original, kv.snapshot_blocks(storage, [3, 4]), strict=True):
             np.testing.assert_array_equal(a, b)
     finally:
         worker.shutdown()
@@ -211,29 +253,21 @@ def test_released_pool_round_trips_after_reuse() -> None:
 
 
 def test_region_geometry_mismatch_rejected() -> None:
-    storage = make_storage()
     engine_id = f"test-{uuid.uuid4().hex[:8]}"
-    a = _attach(storage, 0, engine_id)
+    a = _region(engine_id, 0)
     try:
         with pytest.raises(ValueError, match="mismatched geometry"):
-            make_region(
-                storage,
-                blocks_per_chunk=BLOCKS_PER_CHUNK,
-                num_cpu_chunks=NUM_CHUNKS + 1,
-                rank=None,
-                engine_id=engine_id,
-            )
+            _region(engine_id, num_chunks=NUM_CHUNKS + 1)
     finally:
         a.cleanup()
 
 
 def test_empty_pool_rejected_before_registering() -> None:
-    storage = make_storage()
     engine_id = f"test-{uuid.uuid4().hex[:8]}"
     with pytest.raises(ValueError, match="holds no chunks"):
-        make_region(storage, num_cpu_chunks=0, engine_id=engine_id)
+        _region(engine_id, num_chunks=0)
     # Nothing was left in the registry under that id.
-    region = make_region(storage, num_cpu_chunks=NUM_CHUNKS, engine_id=engine_id)
+    region = _region(engine_id)
     assert int(region._base[0]) == 0
     region.cleanup()
 
@@ -260,10 +294,10 @@ def _offloading_config(
                 tokens_per_block=tokens_per_block, layer_names=("l0",), group_id=0
             ),
         ),
-        worker_kv_bytes_per_block=1 << 14,
+        worker_kv_bytes_per_block=BLOCK_BYTES,
         enable_kv_cache_events=enable_kv_cache_events,
         extra_config=extra_config or {"cpu_bytes_to_use": 64 << 20},
-        engine_id="test-engine",
+        engine_id=uuid.uuid4().hex,
         model=OffloadingModelConfig(
             name="test-model", dtype="float16", max_model_len=max_model_len
         ),
@@ -285,23 +319,296 @@ def _offloading_config(
     )
 
 
-def test_tiering_spec_builds_manager_through_upstream(tmp_path) -> None:
-    """Drive upstream's get_manager: catches signature drift at the region
-    call site, and a silent fall back to upstream's fs tier."""
-    spec = MetalTieringOffloadingSpec(
-        _offloading_config(
-            extra_config={
-                "cpu_bytes_to_use": 64 << 20,
-                "secondary_tiers": [
-                    {"type": "fs", "root_dir": str(tmp_path), "max_size_gib": 1}
-                ],
-            }
-        )
+@contextmanager
+def _tiering(tmp_path, *, tiers=1, chunks=2, blocks_per_chunk=1, **extra):
+    config = _offloading_config(
+        blocks_per_chunk=blocks_per_chunk,
+        enable_kv_cache_events=True,
+        extra_config={
+            "cpu_bytes_to_use": chunks * blocks_per_chunk * BLOCK_BYTES,
+            "secondary_tiers": [
+                {
+                    "type": "fs",
+                    "root_dir": str(tmp_path / str(i)),
+                    "max_size_gib": 1,
+                    "enable_kv_events": True,
+                    "n_read_threads": 1,
+                    "n_write_threads": 1,
+                }
+                for i in range(tiers)
+            ],
+            **extra,
+        },
     )
+    spec = MetalTieringOffloadingSpec(config)
     manager = spec.get_manager()
-    assert manager is not None
-    (tier,) = manager.secondary_tiers
-    assert isinstance(tier, MetalFileSystemTierManager)
+    try:
+        yield spec, manager
+    finally:
+        manager.shutdown()
+
+
+def _request(manager):
+    ctx = ReqContext(req_id=uuid.uuid4().hex)
+    manager.on_new_request(ctx)
+    return ctx
+
+
+def _drain(manager):
+    # End the submitting step, wait for IO, then poll in a fresh step.
+    step = ScheduleEndContext(set(), set())
+    manager.on_schedule_end(step)
+    for tier in manager.secondary_tiers:
+        tier.drain_jobs()
+    manager.on_schedule_end(step)
+
+
+def _store(manager, keys):
+    ctx = _request(manager)
+    result = manager.prepare_store(keys, ctx)
+    assert result.keys_to_store == keys
+    manager.complete_store(keys, ctx)
+    _drain(manager)
+    return ctx
+
+
+def _promote(manager, keys):
+    ctx = _request(manager)
+    for key in keys:
+        assert _lookup(manager.secondary_tiers[0], key, ctx) is LookupResult.HIT
+        assert manager.lookup(key, ctx) is LookupResult.HIT_PENDING
+    _drain(manager)
+    return ctx
+
+
+def _counts(primary):
+    """Free, evictable and write-pending chunks, respectively."""
+    return (
+        primary._get_num_free_chunks(),
+        primary._num_evictable_cache_chunks,
+        primary._num_write_pending_chunks,
+    )
+
+
+def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path):
+    with _tiering(tmp_path, chunks=1) as (spec, manager):
+        primary = manager.primary_tier
+        (tier,) = manager.secondary_tiers
+        assert isinstance(tier, MetalFileSystemTierManager)
+        ctx = _request(manager)
+        key = _key(b"prefix")
+        pool = np.asarray(primary.get_kv_memoryview()).view(np.uint8)
+        data = np.random.default_rng(0).integers(
+            256, size=spec.kv_bytes_per_chunk, dtype=np.uint8
+        )
+        region = primary._mmap_region
+        with patch.object(
+            region, "release_chunks", wraps=region.release_chunks
+        ) as release:
+            result = manager.prepare_store([key], ctx)
+            assert _counts(primary) == (0, 0, 1)
+            pool[result.store_spec.chunk_ids] = data
+            manager.complete_store([key], ctx)
+            assert primary.lookup(key, ctx) is LookupResult.HIT
+            assert _counts(primary) == (0, 0, 0)
+            release.assert_not_called()
+            _drain(manager)
+            release.assert_called_once_with([0])
+        assert primary.lookup(key, ctx) is LookupResult.MISS
+        assert _counts(primary) == (1, 0, 0)
+        assert [
+            (e.medium, e.removed) for e in manager.take_events() if key in e.keys
+        ] == [(Medium.CPU, False), (Medium.CPU, True), (Medium.STORAGE, False)]
+
+        ctx = _request(manager)
+        assert _lookup(tier, key, ctx) is LookupResult.HIT
+        with patch.object(region, "reuse_chunks", wraps=region.reuse_chunks) as reuse:
+            assert manager.lookup(key, ctx) is LookupResult.HIT_PENDING
+            # The allocation is visible now, before the tier receives its job.
+            reuse.assert_called_once()
+            assert list(reuse.call_args.args[0]) == [0]
+        pool.fill(0)
+        _drain(manager)
+        assert manager.lookup(key, ctx) is LookupResult.HIT
+        load = manager.prepare_load([key], ctx)
+        np.testing.assert_array_equal(pool[load.chunk_ids[0]], data)
+        manager.complete_load([key], ctx)
+        assert _counts(primary) == (1, 0, 0)
+
+
+def test_staging_drops_after_the_last_promoted_reader(tmp_path):
+    with _tiering(tmp_path) as (spec, manager):
+        key = _key(b"shared")
+        _store(manager, [key])
+        ctx = _promote(manager, [key])
+        primary = spec.get_manager().primary_tier
+        assert _counts(primary) == (1, 1, 0)
+        other = _request(manager)
+        manager.prepare_load([key], ctx)
+        manager.prepare_load([key], other)
+        manager.complete_load([key], ctx)
+        assert primary.lookup(key, other) is LookupResult.HIT
+        manager.complete_load([key], other)
+        assert primary.lookup(key, other) is LookupResult.MISS
+        assert _counts(primary) == (2, 0, 0)
+
+
+@pytest.mark.parametrize("options", [{"tiers": 0}, {"keep_host_cache": True}])
+def test_host_cache_preserves_ram_hits(tmp_path, options):
+    with _tiering(tmp_path, **options) as (_, manager):
+        key = _key(b"cached")
+        ctx = _store(manager, [key])
+        manager.prepare_load([key], ctx)
+        manager.complete_load([key], ctx)
+        assert manager.lookup(key, ctx) is LookupResult.HIT
+        assert _counts(manager.primary_tier) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("second", ["pending", "skipped", "failed"])
+def test_staging_requires_a_successful_store_on_each_tier(tmp_path, second):
+    bp = {"backpressure_cls": "EMABackpressureDetector"}
+    with _tiering(tmp_path, tiers=2, backpressure=bp) as (_, manager):
+        first, last = manager.secondary_tiers
+        key = _key(b"prefix")
+        keys = [key]
+        if second == "pending":
+            delay = patch.object(last, "get_finished_jobs", return_value=[])
+        elif second == "skipped":
+            delay = patch.object(last.bp_detector, "should_store", return_value=False)
+        else:
+            path = Path(last.file_mapper.get_file_name(key))
+            path.parent.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.touch()  # The last tier cannot create the block's directory.
+            delay = nullcontext()
+        with delay:
+            ctx = _store(manager, keys)
+        assert Path(first.file_mapper.get_file_name(key)).is_file()
+        assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
+        _drain(manager)
+        if second == "pending":
+            assert manager.primary_tier.lookup(key, ctx) is LookupResult.MISS
+            # A subsequent promotion only confirms the first tier's copy.
+            ctx = _promote(manager, keys)
+        manager.prepare_load(keys, ctx)
+        manager.complete_load(keys, ctx)
+        assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
+        assert _counts(manager.primary_tier) == (1, 1, 0)
+
+
+def test_oversized_cascade_keeps_the_trimmed_tail_in_ram(tmp_path):
+    with _tiering(tmp_path) as (_, manager):
+        # The first file fits, but its child is evicted at job completion.
+        tier = manager.secondary_tiers[0]
+        tier._max_store_bytes = BLOCK_BYTES * 3 // 2
+        first, last = _keys(2)
+        ctx = _store(manager, [first, last])
+        assert manager.primary_tier.lookup(first, ctx) is LookupResult.MISS
+        assert manager.primary_tier.lookup(last, ctx) is LookupResult.HIT
+        assert _counts(manager.primary_tier) == (1, 1, 0)
+
+
+def test_file_eviction_revokes_persistence_before_last_read(tmp_path):
+    with _tiering(tmp_path) as (_, manager):
+        key = _key(b"evicted")
+        _store(manager, [key])
+        ctx = _promote(manager, [key])
+        manager.prepare_load([key], ctx)
+        manager.secondary_tiers[0]._evict_to(0)
+        manager.complete_load([key], ctx)
+        assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
+        assert _counts(manager.primary_tier) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["lru", "reset"])
+def test_reallocated_key_cannot_reuse_a_previous_report(tmp_path, reset):
+    with _tiering(tmp_path, chunks=1) as (_, manager):
+        key = _key(b"reallocated")
+        _store(manager, [key])
+        _promote(manager, [key])
+        if reset:
+            manager.reset_cache()
+            manager.on_reset_flushed()
+        else:
+            _store(manager, [_key(b"replacement")])
+        # No new cascade. The previous promotion's report must be gone.
+        primary = manager.primary_tier
+        ctx = _request(manager)
+        assert primary.prepare_store([key], ctx).keys_to_store == [key]
+        primary.complete_store([key], ctx)
+        manager.prepare_load([key], ctx)
+        manager.complete_load([key], ctx)
+        assert primary.lookup(key, ctx) is LookupResult.HIT
+
+
+def test_partial_promotion_releases_verified_prefix_and_repairs_corruption(tmp_path):
+    with _tiering(tmp_path) as (_, manager):
+        keys = _keys(2)
+        _store(manager, keys)
+        first, last = keys
+        path = Path(manager.secondary_tiers[0].file_mapper.get_file_name(last))
+        data = bytearray(path.read_bytes())
+        data[-1] ^= 1
+        path.write_bytes(data)
+        ctx = _promote(manager, keys)
+        assert manager.lookup(first, ctx) is LookupResult.HIT
+        assert manager.lookup(last, ctx) is LookupResult.MISS
+        assert not path.exists()
+        manager.prepare_load([first], ctx)
+        manager.complete_load([first], ctx)
+        assert _counts(manager.primary_tier) == (2, 0, 0)
+
+        _store(manager, [last])
+        ctx = _promote(manager, [last])
+        assert manager.lookup(last, ctx) is LookupResult.HIT
+        manager.prepare_load([last], ctx)
+        manager.complete_load([last], ctx)
+        assert _counts(manager.primary_tier) == (2, 0, 0)
+
+
+@pytest.mark.parametrize("padded", [False, True], ids=["full", "hybrid"])
+def test_worker_restores_staged_pages_from_disk_after_sleep(tmp_path, padded):
+    from tests import kv_offload_helpers as kv
+
+    storage = kv.make_storage(head_dim=64, block_size=16)
+    page_sizes = [page.shape[1] for page in storage.pages]
+    widths = [64, page_sizes[1] // 2] if padded else page_sizes
+    extra = {}
+    if padded:
+        extra[HYBRID_PAGE_BYTES_KEY] = {
+            "page_bytes": page_sizes,
+            "valid_bytes": {"0": widths},
+        }
+    with _tiering(tmp_path, blocks_per_chunk=2, **extra) as (spec, manager):
+        spec.bind_storage(storage)
+        worker = spec.get_worker(kv.canonical_caches(storage))
+        try:
+            keys = _keys(2)
+            blocks = [5, 1, 7, 3]
+            kv.randomize(storage)
+            expected = kv.snapshot_blocks(storage, blocks)
+            ptrs = kv.device_ptrs(worker, blocks)
+            ctx = _request(manager)
+            result = manager.prepare_store(keys, ctx)
+            assert worker.submit_store(1, ptrs, result.store_spec)
+            manager.complete_store(keys, ctx)
+            _drain(manager)
+            assert _counts(manager.primary_tier) == (2, 0, 0)
+            manager.reset_cache()
+            worker.release_host_pool()
+            worker.restore_host_pool()
+            manager.on_reset_flushed()
+            kv.zero_blocks(storage, blocks)
+            ctx = _promote(manager, keys)
+            assert worker.submit_load(2, manager.prepare_load(keys, ctx), ptrs)
+            manager.complete_load(keys, ctx)
+            assert _counts(manager.primary_tier) == (2, 0, 0)
+            for before, after, width in zip(
+                expected, kv.snapshot_blocks(storage, blocks), widths, strict=True
+            ):
+                before[:, width:] = 0
+                np.testing.assert_array_equal(before, after)
+        finally:
+            worker.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -335,8 +642,6 @@ def test_pool_under_one_request_warns(
         extra_config=extra_config,
         max_model_len=max_model_len,
     )
-    # Its own region: other tests leave one under the default id.
-    config = replace(config, engine_id=f"test-{uuid.uuid4().hex[:8]}")
     spec = MetalTieringOffloadingSpec(config)
     assert spec.num_chunks == 4096 // blocks_per_chunk
     with caplog.at_level("WARNING", logger=_SPEC_LOGGER):
@@ -360,7 +665,7 @@ def test_reset_empties_the_host_pool_index() -> None:
     try:
         ctx = ReqContext(req_id="r-sleep")
         manager.on_new_request(ctx)
-        key = make_offload_key(hashlib.sha256(b"slept").digest(), 0)
+        key = _key(b"slept")
         assert manager.prepare_store([key], ctx) is not None
         manager.complete_store([key], ctx)
         assert manager.lookup(key, ctx) is LookupResult.HIT
@@ -369,44 +674,3 @@ def test_reset_empties_the_host_pool_index() -> None:
         assert manager.lookup(key, ctx) is LookupResult.MISS
     finally:
         manager.shutdown()
-
-
-def test_events_reach_the_manager_from_the_disk_tier(tmp_path) -> None:
-    """A stored block must surface as an event at the manager, where
-    a KV-aware router reads it, not only at the tier."""
-    spec = MetalTieringOffloadingSpec(
-        _offloading_config(
-            extra_config={
-                "cpu_bytes_to_use": 64 << 20,
-                "secondary_tiers": [
-                    {
-                        "type": "fs",
-                        "root_dir": str(tmp_path),
-                        "max_size_gib": 1,
-                        "enable_kv_events": True,
-                    }
-                ],
-            },
-            enable_kv_cache_events=True,
-        )
-    )
-    manager = spec.get_manager()
-    (tier,) = manager.secondary_tiers
-    assert tier.events is not None, "events not enabled on the tier"
-
-    key = hashlib.sha256(b"routed").digest() + (0).to_bytes(4, "big")
-    tier.submit_store(
-        TransferJob(
-            job_id=1,
-            keys=[key],
-            chunk_ids=[0],
-            req_context=ReqContext(req_id="r-route"),
-            is_promotion=False,
-        )
-    )
-    tier.drain_jobs()
-    list(tier.get_finished_jobs())
-
-    events = list(manager.take_events())
-    assert events, "no event reached the manager; a router would see nothing"
-    assert any(key in e.keys for e in events)

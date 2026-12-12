@@ -33,10 +33,11 @@ from vllm_metal.v1.kv_offload.fs_tier import (
     _make_private_dir,
     prepare_root_dir,
 )
+from vllm_metal.v1.kv_offload.primary_tier import MetalCPUPrimaryTierOffloadingManager
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 from vllm_metal.v1.kv_offload.spec import (
     MetalTieringOffloadingSpec,
-    _metal_shared_region,
+    _metal_tiering,
     route_fs_tiers_to_metal,
 )
 
@@ -177,12 +178,19 @@ def test_fs_tier_config_routes_to_metal_class() -> None:
     assert "MetalFileSystemTierManager" not in SecondaryTierFactory._registry
 
 
-def test_metal_region_swapped_only_within_scope() -> None:
+def test_metal_tiering_swapped_only_within_scope() -> None:
     original = tiering_spec_module.SharedOffloadRegion
+    primary = tiering_spec_module.CPUPrimaryTierOffloadingManager
     assert original is not MetalSharedOffloadRegion
-    with _metal_shared_region():
+    assert primary is not MetalCPUPrimaryTierOffloadingManager
+    with _metal_tiering(staging=True):
         assert tiering_spec_module.SharedOffloadRegion is MetalSharedOffloadRegion
+        assert (
+            tiering_spec_module.CPUPrimaryTierOffloadingManager
+            is MetalCPUPrimaryTierOffloadingManager
+        )
     assert tiering_spec_module.SharedOffloadRegion is original
+    assert tiering_spec_module.CPUPrimaryTierOffloadingManager is primary
 
 
 def test_metric_definitions_resolve_metal_tier_classes(monkeypatch) -> None:
@@ -578,7 +586,7 @@ def test_empty_jobs_complete_and_leave_no_bookkeeping(tmp_path: Path) -> None:
         assert done.wait(timeout=10), "drain_jobs() hung on a keyless job"
         assert len(list(tier.get_finished_jobs())) == 4
         assert tier._store_job_paths == {} and tier._load_job_paths == {}
-        assert tier._load_job_keys == {} and tier._job_bytes == {}
+        assert tier._load_job_keys == {} and tier._job_payloads == {}
     finally:
         tier.shutdown()
 
