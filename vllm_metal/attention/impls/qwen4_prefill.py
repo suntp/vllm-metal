@@ -19,6 +19,7 @@ from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
 from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
+from vllm_metal.attention.impls.qwen4_hc_projection import prepare_hc_projection
 from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 from vllm_metal.attention.impls.qwen4_moe import can_fuse_experts, try_fused_experts
@@ -490,6 +491,7 @@ def install_qwen4_prefill(model: nn.Module) -> None:
             envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
             and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
         )
+        or envs.VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION
     ):
         # Include the final mixer, which has no injection projection.
         for hc in body.modules():
@@ -503,4 +505,12 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                 and supports_hc_up_mix(linear)
             ):
                 object.__setattr__(hc, "_up_mix_linear", linear)
+                down = hc.input_mix_weight_down
+                if (
+                    type(down) is _PrefillLinear
+                    and down._verify_by_depth
+                    and "block_inject_weight" in hc
+                ):
+                    plan = prepare_hc_projection(down, hc.block_inject_weight)
+                    object.__setattr__(hc, "_hc_projection", plan)
                 hc.__class__ = FusedHCUpMix

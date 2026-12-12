@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Fuse grouped RMSNorm and affine8 injection for Qwen4-35B prefill.
+// Fuse grouped RMSNorm and affine8 injection for Qwen4-35B.
 constexpr uint HIDDEN = 2048;
 constexpr uint STREAMS = 4;
 constexpr uint WIDTH = STREAMS * HIDDEN;
-constexpr uint GROUP_SIZE = 64;
 constexpr uint SIMD_GROUPS = 16;
 
 const uint token = threadgroup_position_in_grid.z;
@@ -52,29 +51,18 @@ for (uint stream = 0; stream < STREAMS; ++stream) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-// MLX's gathered QMV uses four adjacent affine8 values per lane for the
-// four-output injector. Reuse the normalized stream values in threadgroup memory.
-if (simd_group >= STREAMS) return;
-const device uchar* packed =
-    reinterpret_cast<const device uchar*>(weights) + simd_group * WIDTH;
-const device T* s = scales + simd_group * (WIDTH / GROUP_SIZE);
-const device T* b = biases + simd_group * (WIDTH / GROUP_SIZE);
-float accum = 0.0f;
-for (uint start = 4 * lane; start < WIDTH; start += 128) {
-    const vec<T, 4> row = normalized[start / 4];
-    float sum = 0.0f;
-    float dot = 0.0f;
-    for (uint i = 0; i < 4; ++i) {
-        const float value = float(row[i]);
-        sum += value;
-        dot += value * packed[start + i];
-    }
-    accum += float(s[start / GROUP_SIZE]) * dot + sum * float(b[start / GROUP_SIZE]);
-}
-const float projected = simd_sum(accum);
+// Singleton QuantizedLinear uses one active SIMD group for all four rows.
+// Keep the existing one-group-per-output schedule for gathered windows.
+constexpr uint ROWS = GATHER_INJECT ? 1 : STREAMS;
+const uint first_row = simd_group * ROWS;
+if (first_row >= STREAMS) return;
+T projected[ROWS];
+hc_qmv<WIDTH, GATHER_INJECT>(
+    reinterpret_cast<const threadgroup T*>(normalized),
+    weights, scales, biases, first_row, lane, projected);
 if (lane == 0) {
-    const T arg = T(projected) / T(STREAMS);
-    const auto tail = 1 / (1 + metal::precise::exp(metal::abs(arg)));
-    const T sigmoid = arg < 0 ? tail : 1 - tail;
-    injection[token * STREAMS + simd_group] = T(2) * sigmoid;
+    for (uint r = 0; r < ROWS; ++r) {
+        const T arg = projected[r] / T(STREAMS);
+        injection[token * STREAMS + first_row + r] = T(2) * hc_sigmoid(arg);
+    }
 }

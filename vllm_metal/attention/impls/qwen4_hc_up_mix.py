@@ -10,17 +10,26 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpGatedResidual,
     Qwen4ExpRMSNorm,
     _qwen4_hyper_pointwise,
-    _row_invariant_quantized_projection,
 )
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qwen4_hc_projection import (
+    _HIDDEN,
+    _RANK,
+    _STREAMS,
+    _WIDTH,
+    HCProjection,
+    can_project_hc,
+    has_hc_weights,
+    same_bf16_bits,
+    single_hc_step,
+    stock_injection_gate,
+    try_hc_projection,
+)
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
-_HIDDEN = 2048
-_WIDTH = 4 * _HIDDEN
-_RANK = 256
 _ROWS = 4
 _EPS = 1e-6
 _prefill_ready: bool | None = None
@@ -40,7 +49,7 @@ def _decode_mix(projected: mx.array, normed: mx.array) -> mx.array:
     total = 0
     for gate, stream in zip(gates, streams, strict=True):
         total = mx.sigmoid(gate) * stream + total
-    return total * 0.25
+    return mx.multiply(total, 0.25)
 
 
 @mx.compile
@@ -53,7 +62,7 @@ def _decode_norm(x: mx.array, weight: mx.array) -> mx.array:
 
 
 def _same_bits(candidate: mx.array, reference: mx.array, name: str) -> bool:
-    if mx.array_equal(candidate.view(mx.uint16), reference.view(mx.uint16)).item():
+    if same_bf16_bits(candidate, reference):
         return True
     logger.warning(
         "Qwen4 decode HC %s differs from mlx-vlm, keeping the stock path", name
@@ -134,20 +143,7 @@ def _log_path() -> None:
 
 
 def supports_hc_up_mix(linear: nn.Module) -> bool:
-    return (
-        type(linear) is nn.QuantizedLinear
-        and linear.mode == "affine"
-        and linear.group_size == 64
-        and linear.bits == 8
-        and "bias" not in linear
-        and linear.weight.shape == (_WIDTH, _RANK // 4)
-        and linear.weight.dtype == mx.uint32
-        and linear.scales.shape == (_WIDTH, _RANK // 64)
-        and linear.scales.dtype == mx.bfloat16
-        and linear.biases is not None
-        and linear.biases.shape == linear.scales.shape
-        and linear.biases.dtype == mx.bfloat16
-    )
+    return has_hc_weights(linear, _WIDTH, _RANK)
 
 
 def try_hc_up_mix(
@@ -198,7 +194,7 @@ def hc_rows_eligible(
     *,
     allow_singleton: bool = False,
 ) -> bool:
-    """Only residual fusion admits singleton decode and short MTP verify steps."""
+    """Eligibility for prefill up/mix and residual fusion."""
     if ctx is None or not ctx.cu_seqlens:
         return False
     decode_rows = ctx.num_decode_tokens
@@ -212,10 +208,7 @@ def hc_rows_eligible(
         # One-row decode is the same packed shape with or without MTP; the
         # two- and three-row verification windows stay with the experiment.
         and (envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or decode_rows == 1)
-        and ctx.num_decode_requests == len(ctx.offsets) == 1
-        and decode_rows in (1, 2, 3)
-        and ctx.cu_seqlens == [0, decode_rows]
-        and ctx.verify_window_q == decode_rows
+        and single_hc_step(ctx)
     )
     prefill = (
         ctx.verify_window_q == 1
@@ -295,12 +288,17 @@ def _try_prefill_up_mix(
 
 
 def mix_normalized(
-    hc: Qwen4ExpGatedResidual, normed: mx.array, *, decode_rows: int
+    hc: Qwen4ExpGatedResidual,
+    normed: mx.array,
+    *,
+    decode_rows: int,
+    low: mx.array | None = None,
 ) -> mx.array:
     """Mix freshly normalized streams or the previous layer's fused residual."""
     global _decode_mix_ready  # noqa: PLW0603
-    activate, mix_streams, _ = _qwen4_hyper_pointwise(4, _HIDDEN)
-    low = activate(hc.input_mix_weight_down(normed))
+    activate, mix_streams, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
+    if low is None:
+        low = activate(hc.input_mix_weight_down(normed))
     if (
         decode_rows in (2, 3)
         and type(hc) is FusedHCUpMix
@@ -334,7 +332,6 @@ def mix_normalized(
         and _decode_mix_ready is not False
         and envs.VLLM_METAL_QWEN4_COMPILED_HC
     ):
-        # Keep both projections and mlx-vlm's compiled activation unchanged.
         projected = hc.input_mix_weight_up(low)
         if projected.dtype != normed.dtype:
             return mix_streams(projected, normed)
@@ -363,7 +360,9 @@ def mix_normalized(
 
 
 class FusedHCUpMix(Qwen4ExpGatedResidual):
-    """Use the ordinary HC projection down and preserve the injection gate."""
+    """Select HC kernels independently for the current packed step."""
+
+    _hc_projection: HCProjection | None = None
 
     def __call__(self, hyper_input: mx.array):
         ctx = get_context()
@@ -382,18 +381,20 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
             normed = _normalize_decode(self.hc_norm, hyper_input)
         elif _verify_hc(ctx, hyper_input):
             normed = _normalize_decode(self.hc_norm, hyper_input, verify=True)
-        elif envs.VLLM_METAL_QWEN4_HC_UP_MIX and (
-            hc_rows_eligible(ctx, hyper_input)
-            or ("block_inject_weight" in self and _pure_c4(ctx, hyper_input))
+        elif (self._hc_projection is not None and can_project_hc(ctx, hyper_input)) or (
+            envs.VLLM_METAL_QWEN4_HC_UP_MIX
+            and (
+                hc_rows_eligible(ctx, hyper_input)
+                or ("block_inject_weight" in self and _pure_c4(ctx, hyper_input))
+            )
         ):
             normed = self.hc_norm(hyper_input)
         else:
             return super().__call__(hyper_input)
-        mixed = mix_normalized(self, normed, decode_rows=ctx.num_decode_tokens)
+        low, gate = try_hc_projection(self, normed, ctx) or (None, None)
+        mixed = mix_normalized(self, normed, decode_rows=ctx.num_decode_tokens, low=low)
         if "block_inject_weight" not in self:
             return mixed
-        _, _, injection_gate = _qwen4_hyper_pointwise(4, _HIDDEN)
-        injection = _row_invariant_quantized_projection(
-            self.block_inject_weight, normed
-        )
-        return mixed, hyper_input, injection_gate(injection)
+        if gate is None:
+            gate = stock_injection_gate(self, normed)
+        return mixed, hyper_input, gate

@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
     monkeypatch, rows
 ):
-    monkeypatch.setattr(hc, "_ready", None)
+    monkeypatch.setattr(hc, "_ready", {})
     mx.random.seed(2026)
     module = Qwen4ExpGatedResidual(
         SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=16, rms_norm_eps=1e-6)
@@ -52,7 +52,7 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
         (actual_gate, expected_gate),
         (mixed, expected_mix),
     ):
-        assert mx.array_equal(got, expected).item()
+        np.testing.assert_array_equal(got.view(mx.uint16), expected.view(mx.uint16))
 
 
 def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):

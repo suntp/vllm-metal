@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -10,6 +11,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpGatedResidual,
     Qwen4ExpModel,
     _qwen4_hyper_pointwise,
+    _row_invariant_quantized_projection,
 )
 
 from vllm_metal.attention.context import (
@@ -17,13 +19,15 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
+from vllm_metal.attention.impls import qwen4_hc_projection as projection
 from vllm_metal.attention.impls import qwen4_hc_up_mix as up_mix
-from vllm_metal.attention.impls.qwen4_mixed_hc import _can_fuse
+from vllm_metal.attention.impls import qwen4_mixed_hc as mixed_hc
 from vllm_metal.attention.impls.qwen4_prefill import install_qwen4_prefill
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Requires a Metal GPU"
 )
+_HYBRID = "VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION"
 
 
 def _affine8(linear):
@@ -54,6 +58,26 @@ def _affine8_hc(inject):
     return body, hc
 
 
+def _hc_body(inject=True):
+    return _affine8_hc(inject)[0]
+
+
+def _single_request(q):
+    return PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[19],
+        cu_seqlens=[0, q],
+        num_decode_tokens=q,
+        num_decode_requests=1,
+        verify_window_q=q,
+    )
+
+
+def _assert_hc_bits(actual, expected):
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got.view(mx.uint16), want.view(mx.uint16))
+
+
 @pytest.mark.parametrize("inject", [False, True], ids=["mixer", "attention"])
 def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, inject):
     mx.random.seed(705)
@@ -61,13 +85,7 @@ def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, i
     x = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
     ref = hc(x)
     expected = ref if inject else (ref,)
-    ctx = PagedAttentionContext(
-        slot_mapping=[],
-        offsets=[19],
-        cu_seqlens=[0, 1],
-        num_decode_tokens=1,
-        num_decode_requests=1,
-    )
+    ctx = _single_request(1)
     mix_key = "VLLM_METAL_QWEN4_COMPILED_HC"
     norm_key = "VLLM_METAL_QWEN4_HC_DECODE_NORM"
     monkeypatch.delenv(mix_key, raising=False)
@@ -88,10 +106,7 @@ def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, i
             assert up_mix._decode_mix_ready is up_mix._decode_norm_ready is None
             set_context(ctx)
             result = hc(x)
-            for got, want in zip(
-                result if inject else (result,), expected, strict=True
-            ):
-                np.testing.assert_array_equal(got.view(mx.uint16), want.view(mx.uint16))
+            _assert_hc_bits(result if inject else (result,), expected)
             assert up_mix._decode_mix_ready is (True if mix else None)
             assert up_mix._decode_norm_ready is (True if norm else None)
             if inject:
@@ -149,10 +164,10 @@ def test_same_packed_width_changes_only_pure_c4_and_preserves_mixed_path(monkeyp
     hc.set_dtype(mx.bfloat16)
     hidden = mx.random.normal((1, 4, 8192), dtype=mx.bfloat16)
     ref = hc(hidden)
-    assert _can_fuse(hc)
+    assert mixed_hc._can_fuse(hc)
     object.__setattr__(hc, "_up_mix_linear", hc.input_mix_weight_up)
     hc.__class__ = up_mix.FusedHCUpMix
-    assert _can_fuse(hc)
+    assert mixed_hc._can_fuse(hc)
 
     ctx = PagedAttentionContext(
         slot_mapping=[],
@@ -271,3 +286,292 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
             )
     finally:
         clear_context()
+
+
+@pytest.fixture
+def hybrid_hc(monkeypatch):
+    monkeypatch.delenv(_HYBRID, raising=False)
+    monkeypatch.setattr(projection, "_ready", {})
+    monkeypatch.setattr(mixed_hc, "_ready", {})
+    body = _hc_body()
+    install_qwen4_prefill(body)
+    try:
+        yield body.hyper_connection_mixer
+    finally:
+        clear_context()
+
+
+@pytest.mark.parametrize("seed", [3, 71, 2026])
+def test_hybrid_raw_banks_match_singleton_down_and_row_invariant_injection(seed):
+    mx.random.seed(seed)
+    body = _hc_body()
+    install_qwen4_prefill(body)
+    hc = body.hyper_connection_mixer
+    plan = hc._hc_projection
+    assert plan is not None
+    down = hc.input_mix_weight_down.inner
+    inject = hc.block_inject_weight
+    activate, _, _ = _qwen4_hyper_pointwise(4, 2048)
+    for q in (1, 2, 3):
+        x = mx.random.normal((1, 64 * q, 8192), dtype=mx.bfloat16)
+        windows = mx.split(x, 64, axis=1)
+        # _PrefillLinear projects down by depth. The four-output injector
+        # instead uses a single gathered QMV for a multi-row window.
+        expected = mx.concatenate(
+            [down(row) for row in mx.split(x, x.shape[1], axis=1)], axis=1
+        )
+        expected_inject = mx.concatenate(
+            [_row_invariant_quantized_projection(inject, w) for w in windows], axis=1
+        )
+        pairs = [projection._project(plan, w, gate_ready=False) for w in windows]
+        low, injection = (
+            mx.concatenate(parts, axis=1) for parts in zip(*pairs, strict=True)
+        )
+        activated = mx.concatenate(
+            [projection._project(plan, w, gate_ready=True)[0] for w in windows], axis=1
+        )
+        _assert_hc_bits(
+            (low, injection, activated), (expected, expected_inject, activate(expected))
+        )
+
+
+@pytest.mark.parametrize("q", [1, 2, 3])
+def test_injection_cancellation_changes_the_rounded_gate(hybrid_hc, q):
+    hc = hybrid_hc
+    inject = hc.block_inject_weight
+    hc.hc_norm.weight = mx.zeros_like(hc.hc_norm.weight)
+    # Four values/lane lose -2^-20 between -32 and +32 in lane 0. Eight
+    # values/lane keep it in lane 16 until simd_sum, breaking the BF16 tie
+    # at -8.03125. The difference survives the gate's second BF16 rounding.
+    cols = np.array([0, 128, 256, 512, 8192 - 256])
+    packed = np.zeros(inject.weight.shape, dtype=np.uint32)
+    packed[:, cols // 4] = 1
+    scales = np.zeros(inject.scales.shape, dtype=np.float32)
+    scales[:, cols // 64] = (-32, -(2**-20), 32, -8, -(2**-5))
+    inject.weight = mx.array(packed)
+    inject.scales = mx.array(scales, dtype=mx.bfloat16)
+    inject.biases = mx.zeros_like(inject.biases)
+
+    residual = mx.ones((1, q, 8192), dtype=mx.bfloat16)
+    branch = mx.zeros((1, q, 2048), dtype=mx.bfloat16)
+    gate = mx.ones((1, q, 4), dtype=mx.bfloat16)
+    normed = hc.hc_norm(residual)
+    expected = _row_invariant_quantized_projection(inject, normed)
+    assert expected[0, 0, 0].item() == (-8.0625 if q == 1 else -8.0)
+    _, _, injection_gate = _qwen4_hyper_pointwise(4, 2048)
+    prepared = mixed_hc._try_hc_norm_inject(hc, residual, branch, gate)
+    assert prepared is not None
+    plan = projection.prepare_hc_projection(hc.input_mix_weight_down, inject)
+    assert plan is not None
+    _, actual = projection._project(plan, normed, gate_ready=False)
+    _assert_hc_bits((actual, prepared[2]), (expected, injection_gate(expected)))
+
+
+def test_hybrid_preserves_affine_contraction_in_last_pack(hybrid_hc):
+    hc = hybrid_hc
+    down = hc.input_mix_weight_down
+    inject = hc.block_inject_weight
+    for bank in (down.inner, inject):
+        bank.weight = mx.array(np.full(bank.weight.shape, 0xC0C0C0C0, dtype=np.uint32))
+        bank.scales = mx.full_like(bank.scales, 1.5)
+        bank.biases = mx.full_like(bank.biases, -288)
+    plan = projection.prepare_hc_projection(down, inject)
+    assert plan is not None
+    # Rounding scale * dot before adding sum * bias cancels to zero.
+    for q in (1, 2, 3):
+        values = np.zeros((1, q, 8192), dtype=np.float32)
+        values[..., -4:-2] = (1, 2**-21)
+        x = mx.array(values, dtype=mx.bfloat16)
+        expected = mx.tile(down.inner(x[:, :1]), (1, q, 1))
+        actual = projection._project(plan, x, gate_ready=False)
+        _assert_hc_bits(
+            actual, (expected, _row_invariant_quantized_projection(inject, x))
+        )
+
+
+def test_singleton_injection_stress_matches_stock_one_row_calls(hybrid_hc):
+    hc = hybrid_hc
+    hc.hc_norm.weight = mx.linspace(-0.125, 0.125, 8192).astype(mx.bfloat16)
+    branch = mx.random.normal((1, 1, 2048), dtype=mx.bfloat16)
+    gate = mx.ones((1, 1, 4), dtype=mx.bfloat16)
+    _, _, injection_gate = _qwen4_hyper_pointwise(4, 2048)
+    # 100,000 outputs. Batch evaluation, but keep every projection M=1.
+    for _ in range(50):
+        residuals = mx.random.normal((1, 500, 8192), dtype=mx.bfloat16)
+        gates, projections = [], []
+        for row in mx.split(residuals, 500, axis=1):
+            prepared = mixed_hc._try_hc_norm_inject(hc, row, branch, gate)
+            assert prepared is not None
+            _, normed, actual = prepared
+            gates.append(actual)
+            # Isolate injection from any differences in the grouped norm.
+            projections.append(hc.block_inject_weight(normed))
+        expected = injection_gate(mx.concatenate(projections, axis=1))
+        _assert_hc_bits((mx.concatenate(gates, axis=1),), (expected,))
+
+
+@pytest.mark.parametrize("q", [1, 2, 3])
+@pytest.mark.parametrize("carried", [False, True], ids=["direct", "residual"])
+def test_hybrid_switch_preserves_full_hc_and_uses_one_dispatch(
+    hybrid_hc, monkeypatch, q, carried
+):
+    hc = hybrid_hc
+    ctx = _single_request(q)
+    set_context(ctx)
+    x = mx.random.normal((1, q, 8192), dtype=mx.bfloat16)
+    if carried:
+        branch = mx.random.normal((1, q, 2048), dtype=mx.bfloat16)
+        gate = mx.random.normal((1, q, 4), dtype=mx.bfloat16)
+        prepared = mixed_hc._try_hc_norm_inject(hc, x, branch, gate)
+        assert prepared is not None
+
+    def run():
+        if carried:
+            return mixed_hc._from_normalized(hc, *prepared, ctx=ctx)
+        return hc(x)
+
+    with patch.object(projection, "_project", wraps=projection._project) as launch:
+        monkeypatch.setenv(_HYBRID, "0")
+        expected = run()
+        if carried:
+            _assert_hc_bits(expected, hc(mixed_hc._write_residual(x, branch, gate)))
+        launch.assert_not_called()
+        monkeypatch.setenv(_HYBRID, "1")
+        first = run()
+        # Only the first call may also evaluate the original down projection.
+        with patch.object(
+            type(hc.input_mix_weight_down),
+            "__call__",
+            side_effect=AssertionError("unexpected split down projection"),
+        ):
+            warm = run()
+        _assert_hc_bits(first, expected)
+        _assert_hc_bits(warm, expected)
+        assert launch.call_count == 2
+        assert projection._ready == {(q, carried): True}
+
+
+def test_hybrid_rejects_prefill_other_requests_and_wrong_shapes(hybrid_hc):
+    hc = hybrid_hc
+    ctx = _single_request(2)
+    x = mx.zeros((1, 2, 8192), dtype=mx.bfloat16)
+    with patch.object(projection, "_project") as launch:
+        for other in (
+            replace(ctx, num_decode_requests=0, num_decode_tokens=0, verify_window_q=1),
+            replace(
+                ctx,
+                cu_seqlens=[0, 1, 2],
+                offsets=[19, 0],
+                num_decode_tokens=1,
+                verify_window_q=1,
+            ),
+            replace(
+                ctx,
+                cu_seqlens=[0, 1, 2],
+                offsets=[19, 23],
+                num_decode_requests=2,
+                verify_window_q=1,
+            ),
+            replace(ctx, verify_window_q=1),
+            replace(ctx, segment_positions=[]),
+            replace(ctx, all_rows_consumed=True),
+            replace(ctx, cu_seqlens=[0, 1]),
+            replace(ctx, qwen4_final_tail_rows=1),
+        ):
+            assert projection.try_hc_projection(hc, x, other) is None
+        for invalid in (
+            x.astype(mx.float16),
+            x[:, :1],
+            x[..., :2048],
+            mx.tile(x, (2, 1, 1)),
+        ):
+            assert projection.try_hc_projection(hc, invalid, ctx) is None
+        for gate in (x[..., :3], x[..., :4].astype(mx.float16)):
+            assert projection.try_hc_projection(hc, x, ctx, gate) is None
+        four = mx.tile(x, (1, 2, 1))
+        c4 = replace(
+            ctx,
+            cu_seqlens=[0, 1, 2, 3, 4],
+            offsets=[19] * 4,
+            num_decode_requests=4,
+            num_decode_tokens=4,
+            verify_window_q=1,
+        )
+        for other in (_single_request(4), c4):
+            assert projection.try_hc_projection(hc, four, other) is None
+        hc.train()
+        assert projection.try_hc_projection(hc, x, ctx) is None
+        launch.assert_not_called()
+
+
+def test_hybrid_rejects_incompatible_and_replaced_banks(hybrid_hc, monkeypatch):
+    hc = hybrid_hc
+    down = hc.input_mix_weight_down
+    inject = hc.block_inject_weight
+    x = mx.zeros((1, 1, 8192), dtype=mx.bfloat16)
+    ctx = _single_request(1)
+    for name, value in (("bits", 4), ("group_size", 32), ("mode", "mxfp8")):
+        with monkeypatch.context() as change:
+            change.setattr(down.inner, name, value)
+            assert projection.prepare_hc_projection(down, inject) is None
+            assert projection.try_hc_projection(hc, x, ctx) is None
+    for name, value in (
+        ("bias", mx.zeros((4,), dtype=mx.bfloat16)),
+        ("weight", inject.weight[:3]),
+        ("scales", inject.scales.astype(mx.float16)),
+        ("biases", inject.biases[:, :-1]),
+    ):
+        with monkeypatch.context() as change:
+            change.setitem(inject, name, value)
+            assert projection.prepare_hc_projection(down, inject) is None
+            assert projection.try_hc_projection(hc, x, ctx) is None
+            assert (
+                mixed_hc._try_hc_norm_inject(hc, x, x[..., :2048], x[..., :4]) is None
+            )
+    hc.block_inject_weight = _affine8(nn.Linear(8192, 4, bias=False))
+    assert projection.try_hc_projection(hc, x, ctx) is None
+
+
+@pytest.mark.parametrize("failure", ["launch", "mismatch"])
+def test_hybrid_first_call_failure_falls_back_once(hybrid_hc, monkeypatch, failure):
+    hc = hybrid_hc
+    set_context(_single_request(1))
+    x = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
+    monkeypatch.setenv(_HYBRID, "0")
+    expected = hc(x)
+    monkeypatch.setenv(_HYBRID, "1")
+    with patch.object(projection, "_project") as launch:
+        if failure == "launch":
+            launch.side_effect = RuntimeError("kernel unavailable")
+        else:
+            normed = hc.hc_norm(x)
+            launch.return_value = [
+                hc.input_mix_weight_down(normed),
+                mx.zeros((1, 1, 4), dtype=x.dtype),
+            ]
+        for _ in range(2):
+            _assert_hc_bits(hc(x), expected)
+        launch.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["launch", "mismatch"])
+def test_verify_warmup_cannot_bypass_singleton_gate_check(hybrid_hc, failure):
+    hc = hybrid_hc
+    x = mx.ones((1, 2, 8192), dtype=mx.bfloat16)
+    branch = mx.zeros((1, 2, 2048), dtype=mx.bfloat16)
+    gate = mx.ones((1, 2, 4), dtype=mx.bfloat16)
+    assert mixed_hc._try_hc_norm_inject(hc, x, branch, gate) is not None
+    row = x[:, :1]
+    with patch.object(mixed_hc, "_kernel") as kernel:
+        launch = kernel.return_value
+        if failure == "launch":
+            launch.side_effect = RuntimeError("kernel unavailable")
+        else:
+            launch.return_value = row, hc.hc_norm(row), -gate[:, :1]
+        for _ in range(2):
+            assert (
+                mixed_hc._try_hc_norm_inject(hc, row, branch[:, :1], gate[:, :1])
+                is None
+            )
+        launch.assert_called_once()
+    assert mixed_hc._try_hc_norm_inject(hc, x, branch, gate) is not None
