@@ -570,23 +570,24 @@ class TestGemma4MTPDraftSeeds:
         )
 
 
+@pytest.mark.parametrize("mode", ["per_row", "common_prefix"])
 @pytest.mark.parametrize(
-    "peers,second,stop,expect",
+    "peers,second,stop,per_row,common_prefix",
     [
-        (2, 1, None, [[0, 2], [1, 2]]),
-        (2, 0, None, [[0], [0]]),
-        (3, 1, None, [[0], [1]]),
-        (2, 1, "eos", [[0], [1]]),
-        (2, 1, "stop", [[0], [1]]),
-        (2, 1, "ignore", [[0, 2], [1, 2]]),
+        (2, 1, None, [[0, 2], [1, 2]], [[0, 2], [1, 2]]),
+        (2, 0, None, [[0, 2], [0]], [[0], [0]]),
+        (3, 1, None, [[0, 2], [1, 2]], [[0], [1]]),
+        (2, 1, "eos", [[0, 2], [1]], [[0], [1]]),
+        (2, 1, "stop", [[0, 2], [1]], [[0], [1]]),
+        (2, 1, "ignore", [[0, 2], [1, 2]], [[0, 2], [1, 2]]),
+        (2, 1, "budget", [[0, 2], [1]], [[0, 2], [1, 2]]),
     ],
 )
-def test_qwen4_common_commit_keeps_verified_logprobs_in_step(
-    peers, second, stop, expect
+def test_qwen4_commit_keeps_verified_logprobs_in_step(
+    monkeypatch, mode, peers, second, stop, per_row, common_prefix
 ):
-    spec = qwen_mtp_spec_config()
-    spec.draft_model_config.hf_config.model_type = "qwen4_exp_mtp"
-    controller = SpeculativeDecodeController(spec)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
+    controller = SpeculativeDecodeController(qwen_mtp_spec_config(qwen4=True))
     state = SimpleNamespace(
         sampling_params=SamplingParams(temperature=0.0, logprobs=0), generated_tokens=1
     )
@@ -594,6 +595,7 @@ def test_qwen4_common_commit_keeps_verified_logprobs_in_step(
         sampling_params=SamplingParams(
             temperature=0.0,
             logprobs=0,
+            max_tokens=2 if stop == "budget" else 16,
             ignore_eos=stop == "ignore",
             stop_token_ids=[1] if stop == "stop" else None,
         ),
@@ -606,7 +608,7 @@ def test_qwen4_common_commit_keeps_verified_logprobs_in_step(
         PagedDecodeSegment(rid, (0, i), 2 * i, 2, (i,), 1, ((0,),))
         for i, (rid, _) in enumerate(requests)
     ]
-    logits = mx.eye(3)[mx.array([0, 2, second, 2])]
+    logits = mx.eye(3)[mx.array([0, 2, second, 2])] * mx.arange(1, 5)[:, None]
     tokens, scores = controller.verify(
         logits[None],
         requests,
@@ -616,9 +618,13 @@ def test_qwen4_common_commit_keeps_verified_logprobs_in_step(
         next_native_rng_key=None,
         batch_decode_count=peers,
     )
-    assert tokens == expect
+    assert tokens == (per_row if mode == "per_row" else common_prefix)
     for index, ids in enumerate(tokens):
         assert scores[index].logprob_token_ids[:, 0].tolist() == ids
+        for j, token in enumerate(ids):
+            row = logits[segments[index].start_row + j]
+            expected = (row[token] - mx.logsumexp(row)).item()
+            assert scores[index].logprobs[j, 0] == pytest.approx(expected, abs=1e-6)
 
 
 class TestVerifySampledQwen:

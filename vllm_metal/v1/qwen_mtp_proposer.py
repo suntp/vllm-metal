@@ -614,7 +614,11 @@ class Qwen4MTPProposer(QwenMTPProposer):
         ctx: ProposeContext,
         seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
     ) -> bool:
-        if not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP or len(ctx.decode_reqs) < 2:
+        if (
+            envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
+            or not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+            or len(ctx.decode_reqs) < 2
+        ):
             return True
         # Don't force all peers through a verification and rollback when
         # a surviving request cannot advance by more than one token.
@@ -640,7 +644,10 @@ class Qwen4MTPProposer(QwenMTPProposer):
         try:
             result = super()._propose(ctx)
             if isinstance(result, DraftTokenIds) and len(result.req_ids) > 1:
-                logger.info_once("Qwen4 lockstep multi-request drafts issued")
+                logger.info_once(
+                    "Qwen4 multi-request drafts issued (commit=%s)",
+                    envs.VLLM_METAL_QWEN4_MTP_COMMIT,
+                )
             return result
         finally:
             # Feedback is consumed within a single round. A slice of the last

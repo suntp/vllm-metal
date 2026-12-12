@@ -102,6 +102,11 @@ def test_fast_synch_warns_when_mlx_may_have_cached_the_old_value(monkeypatch, ca
             "VLLM_METAL_MM_PREFIX_PATH must be one of kernel, recompute, got 'kernle'",
         ),
         (
+            "VLLM_METAL_QWEN4_MTP_COMMIT",
+            "batch",
+            "VLLM_METAL_QWEN4_MTP_COMMIT must be one of per_row, common_prefix, got 'batch'",
+        ),
+        (
             "VLLM_METAL_MULTIMODAL_MODE",
             "vlm",
             "VLLM_METAL_MULTIMODAL_MODE must be one of auto, multimodal-native, "
@@ -152,6 +157,8 @@ def test_a_bad_value_names_the_variable_and_the_value(
         ("VLLM_METAL_TP_INIT_TIMEOUT", "60", 60),
         ("VLLM_METAL_TP_INIT_TIMEOUT", "300", 300),
         ("VLLM_METAL_MM_PREFIX_PATH", "recompute", "recompute"),
+        ("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row", "per_row"),
+        ("VLLM_METAL_QWEN4_MTP_COMMIT", "common_prefix", "common_prefix"),
         ("VLLM_METAL_MULTIMODAL_MODE", "text-only", "text-only"),
         ("VLLM_MLX_DEVICE", "cpu", "cpu"),
         ("VLLM_METAL_KV_OFFLOAD_DIR", "/tmp/kv", "/tmp/kv"),
@@ -220,6 +227,7 @@ def test_validate_environment_accepts_the_defaults(
         monkeypatch.delenv(name, raising=False)
 
     envs.validate_environment()
+    assert envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
 
 
 def test_validate_environment_reports_every_bad_value_at_once(

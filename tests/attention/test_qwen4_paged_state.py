@@ -592,6 +592,57 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
     assert reused_state_groups == set(state_groups)
 
 
+def _qwen4_gdn_cache(inner, dtype):
+    return make_state_cache(
+        num_layers=1,
+        max_seqs=5,
+        conv_kernel_dim=inner.conv_kernel_size,
+        conv_dim=inner.conv_dim,
+        num_v_heads=inner.num_v_heads,
+        value_head_dim=inner.head_v_dim,
+        key_head_dim=inner.head_k_dim,
+        dtype=dtype,
+    )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
+def test_qwen4_mixed_verify_gdn_state_matches_individual_decode():
+    inner = Qwen4ExpGatedDeltaNet(_tiny_qwen4_config())
+    tokens = mx.random.normal((1, 5, inner.hidden_size))
+
+    def run(x, slots, cu, committed):
+        cache = _qwen4_gdn_cache(inner, mx.float32)
+        layer = GDNPagedAttentionWrapper(inner, 0, 0, cache)
+        set_context(
+            PagedAttentionContext(
+                slot_mapping=[],
+                offsets=[0] * len(slots),
+                state_slot_mapping=slots,
+                cu_seqlens=cu,
+                num_decode_requests=len(slots),
+                num_decode_tokens=cu[-1],
+                verify_window_q=int(max(np.diff(cu))),
+            )
+        )
+        try:
+            layer(x)
+            apply_spec_decode_acceptance(cache, layer._gdn_lazy, committed)
+            cache.apply_pending_states()
+            return cache.recurrent_states[0], cache.conv_states[0]
+        finally:
+            clear_context()
+
+    # Rejection and full acceptance straddle a plain decode row. The slot
+    # order differs from both packed token order and compact verify order.
+    slots, cu, counts = [4, 1, 3], [0, 2, 3, 5], [1, 1, 2]
+    batched = run(tokens, slots, cu, counts)
+    for i, (slot, count) in enumerate(zip(slots, counts, strict=True)):
+        prefix = tokens[:, cu[i] : cu[i] + count]
+        alone = run(prefix, [0], [0, count], [count])
+        for actual, expected in zip(batched, alone, strict=True):
+            np.testing.assert_allclose(actual[slot], expected[0], atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize(
@@ -615,19 +666,7 @@ def test_qwen4_fused_gdn_preserves_packed_rows_and_conv_tails(
     )
     inner.set_dtype(dtype)
     inner.norm.weight = mx.random.normal(inner.norm.weight.shape).astype(dtype)
-    caches = [
-        make_state_cache(
-            num_layers=1,
-            max_seqs=5,
-            conv_kernel_dim=4,
-            conv_dim=inner.conv_dim,
-            num_v_heads=inner.num_v_heads,
-            value_head_dim=128,
-            key_head_dim=128,
-            dtype=dtype,
-        )
-        for _ in range(2)
-    ]
+    caches = [_qwen4_gdn_cache(inner, dtype) for _ in range(2)]
     # Exercise mixed prefill and all possible accepted prefixes of a single
     # verification window, including the full pending convolution tail.
     slots = [4, 1, 3]
@@ -1126,12 +1165,14 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize(
-    ("accepted", "lengths"),
+    ("verify_counts", "lengths"),
     [
         ((1, 1), (10, 11)),
         ((2, 1), (10, 11)),
         ((1, 2), (10, 11)),
         ((2, 2), (10, 11)),
+        # The rejected draft closes a group. The accepted draft starts one.
+        pytest.param((1, None, 2), (10, 9, 11), id="mixed-widths"),
         pytest.param(
             (1, 2),
             (2053, 2054),
@@ -1151,11 +1192,12 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
     ],
 )
 def test_qsa_verify_raw_tail_matches_serial_decode(
-    accepted, lengths, monkeypatch
+    verify_counts, lengths, monkeypatch
 ) -> None:
     from vllm_metal.attention.impls import qsa
 
-    # Exercise both the dense tail and the production sparse index.
+    # None marks an ordinary decode row, whose raw tail updates immediately.
+    committed = [1 if count is None else count for count in verify_counts]
     paged = min(lengths) >= 2051
     # In the sparse case only the last row closes a group on its draft.
     dtype = mx.bfloat16 if paged else mx.float16
@@ -1217,13 +1259,13 @@ def test_qsa_verify_raw_tail_matches_serial_decode(
             block_ids = manager.get_block_ids(str(i))
             tables.append([block_ids[j] for j in runtime.kv_scheduler_group_indices()])
 
-        def forward(chunks, *, past=None, prefill=False):
+        def forward(chunks, *, past=None, prefill=False, block_tables=tables):
             if past is None:
                 past = (0,) * len(lengths)
             runtime.clear_verify_state()
             args = [
                 (table, x.shape[1], offset) if prefill else (table, offset, x.shape[1])
-                for table, x, offset in zip(tables, chunks, past, strict=True)
+                for table, x, offset in zip(block_tables, chunks, past, strict=True)
             ]
             prepare_grouped(
                 [] if prefill else args,
@@ -1252,52 +1294,56 @@ def test_qsa_verify_raw_tail_matches_serial_decode(
                 for table, count in zip(tables, counts, strict=True)
             ]
 
+        def single(row, position):
+            return forward(
+                [hidden[row][:, position : position + 1]],
+                past=[position],
+                block_tables=[tables[row]],
+            )
+
         forward([x[:, :n] for x, n in zip(hidden, lengths, strict=True)], prefill=True)
         anchors = [x[:, n : n + 1] for x, n in zip(hidden, lengths, strict=True)]
         if verify:
             before = read_keys(pool.raw_keys, lengths, raw=True)
-            drafts = [
-                x[:, n + 1 + (alternate and accepted[i] == 1) :][:, :1]
-                for i, (x, n) in enumerate(zip(hidden, lengths, strict=True))
-            ]
-            verify_output = forward(
-                [
-                    mx.concatenate((a, d), axis=1)
-                    for a, d in zip(anchors, drafts, strict=True)
-                ],
-                past=lengths,
-            )
-            first = verify_output[:, ::2]
-            for old, live in zip(
-                before, read_keys(pool.raw_keys, lengths, raw=True), strict=True
+            chunks = list(anchors)
+            for i, count in enumerate(verify_counts):
+                if count is not None:
+                    start = lengths[i] + 1 + (alternate and count == 1)
+                    draft = hidden[i][:, start : start + 1]
+                    chunks[i] = mx.concatenate((anchors[i], draft), axis=1)
+            verify_output = forward(chunks, past=lengths)
+            starts = np.cumsum([0, *(x.shape[1] for x in chunks[:-1])])
+            first = verify_output[:, starts]
+            for count, old, live in zip(
+                verify_counts,
+                before,
+                read_keys(pool.raw_keys, lengths, raw=True),
+                strict=True,
             ):
-                np.testing.assert_array_equal(old, live)
-            runtime.commit_verify_state([[0] * count for count in accepted])
+                if count is not None:
+                    np.testing.assert_array_equal(old, live)
+            runtime.commit_verify_state([[0] * count for count in committed])
         else:
-            first = forward(anchors, past=lengths)
-            for row, count in enumerate(accepted):
-                if count == 1:
-                    continue
-                position = lengths[row] + 1
-                prepare_grouped(
-                    [(tables[row], position)],
-                    [],
-                    runtime.kv_group_block_sizes(),
-                    slotless_groups=runtime.slotless_kv_groups,
-                )
-                try:
-                    roots = [wrapper(hidden[row][:, position : position + 1])]
-                    runtime.extend_forward_eval_outputs(roots)
-                    mx.eval(*roots)
-                finally:
-                    clear_context()
-        ends = tuple(n + count for n, count in zip(lengths, accepted, strict=True))
+            first = (
+                np.concatenate([single(i, n) for i, n in enumerate(lengths)], axis=1)
+                if None in verify_counts
+                else forward(anchors, past=lengths)
+            )
+            for row, count in enumerate(committed):
+                if count > 1:
+                    single(row, lengths[row] + 1)
+        ends = tuple(n + count for n, count in zip(lengths, committed, strict=True))
         raw = read_keys(pool.raw_keys, ends, raw=True)
         pooled = read_keys(pool.compressed_keys, ends, raw=False)
         continuation = forward(
             [x[:, n + 3 : n + 4] for x, n in zip(hidden, lengths, strict=True)],
             past=ends,
         )
+        if None in verify_counts:
+            # The continuation must replace the group closed by the rejected draft.
+            pooled.extend(
+                read_keys(pool.compressed_keys, [end + 1 for end in ends], raw=False)
+            )
         return first, raw, pooled, continuation
 
     def check_rows(actual, expected):

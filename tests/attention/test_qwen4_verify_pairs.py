@@ -84,7 +84,11 @@ def test_qsa_pair_route_rejects_mixed_and_dense_windows(monkeypatch):
     ctx.offsets[0] += 1
     ctx.cu_seqlens = [0, 1, 4, 6, 8]
     assert not route(wrapper, ctx, x)
+    ctx.cu_seqlens = [0, 2, 3, 5, 6]
+    ctx.num_decode_tokens = 6
+    assert not route(wrapper, ctx, x[:, :6])
 
+    ctx.num_decode_tokens = 8
     ctx.cu_seqlens = [0, 2, 4, 6, 8]
     ctx.verify_window_q = 3
     assert not route(wrapper, ctx, x)
