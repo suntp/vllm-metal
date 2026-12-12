@@ -16,7 +16,7 @@ from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from vllm.logger import init_logger
 
 from vllm_metal import envs
-from vllm_metal.attention.context import get_context
+from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
 from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
@@ -48,8 +48,27 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
     return linear(mx.pad(x, [(0, 0), (0, 1025 - rows), (0, 0)]))[:, :rows]
 
 
+def _short_tail(ctx: PagedAttentionContext, x: mx.array) -> bool:
+    """Only a whole packed input may be separated into decode and prefill."""
+    n = ctx.num_decode_requests
+    return (
+        0 < x.shape[1] - n <= 32
+        and n < len(ctx.offsets)
+        and n == ctx.num_decode_tokens
+        and ctx.cu_seqlens is not None
+        and ctx.cu_seqlens[-1] == x.shape[1]
+        and ctx.segment_positions is None
+        and not ctx.all_rows_consumed
+        and x.dtype == mx.bfloat16
+        and min(ctx.offsets[n:]) >= 2048
+    )
+
+
 class _PackedProjection(nn.Module):
     """Keep decode rows on their own projection path in mixed steps."""
+
+    _pad_tail = False
+    _keep_packed = False
 
     def __init__(self, inner: nn.Module, *, verify_by_depth: bool = False) -> None:
         super().__init__()
@@ -57,10 +76,13 @@ class _PackedProjection(nn.Module):
         self._verify_by_depth = verify_by_depth
 
     def __call__(self, x: mx.array, *args: mx.array) -> mx.array:
-        if x.ndim != 3 or x.shape[0] != 1 or x.shape[1] <= 1:
+        if x.ndim != 3 or x.shape[0] != 1:
             return self.inner(x, *args)
         ctx = get_context()
         if ctx is None:
+            return self.inner(x, *args)
+        short_tail = self._pad_tail and _short_tail(ctx, x)
+        if (x.shape[1] <= 1 or self._keep_packed) and not short_tail:
             return self.inner(x, *args)
         cu = ctx.cu_seqlens
         if (
@@ -81,6 +103,23 @@ class _PackedProjection(nn.Module):
         if ctx.num_decode_requests == len(ctx.offsets):
             return self.inner(x, *args)
 
+        if short_tail:
+            n = ctx.num_decode_tokens
+            # Expert routing has its own minimum route count. Only the dense
+            # projections need a tile here, including a one-row continuation.
+            if args:
+                suffix = self._project_prefill(x[:, n:], *(a[:, n:] for a in args))
+            else:
+                suffix = project_prefill_tile(x[:, n:], self)[0]
+            if not n:
+                return suffix
+            head = (
+                self.inner(x)[:, :n]
+                if self._keep_packed
+                else self.inner(x[:, :n], *(a[:, :n] for a in args))
+            )
+            return mx.concatenate([head, suffix], axis=1)
+
         # The runner packs decode first. QSA and PLE can already be operating
         # on a single segment, so only split a full packed tensor.
         n = ctx.num_decode_tokens
@@ -99,26 +138,75 @@ class _PrefillLinear(_PackedProjection):
     """Keep the reduction order stable across differently packed spans."""
 
     def _project_prefill(self, x: mx.array) -> mx.array:
-        linear = self.inner
-        if linear.weight.shape[0] == 256 and x.shape[-1] == 8192:
-            return _project_narrow_prefill(linear, x)
+        return _project_matrix(self.inner, x)
 
-        # A single RHS index broadcasts the existing weights. Unlike ordinary
-        # matmul, the gathered matrix kernels don't repartition K as M changes.
-        rhs = mx.zeros((1,), dtype=mx.uint32)
-        if isinstance(linear, nn.Linear):
-            return mx.gather_mm(x, linear.weight.T[None], rhs_indices=rhs)
-        return mx.gather_qmm(
-            x,
-            linear.weight[None],
-            scales=linear.scales[None],
-            biases=linear.biases[None],
-            rhs_indices=rhs,
-            transpose=True,
-            group_size=linear.group_size,
-            bits=linear.bits,
-            mode=linear.mode,
-        )
+
+def _project_matrix(linear: nn.Module, x: mx.array) -> mx.array:
+    if linear.weight.shape[0] == 256 and x.shape[-1] == 8192:
+        return _project_narrow_prefill(linear, x)
+
+    # A single RHS index broadcasts the existing weights. Unlike ordinary
+    # matmul, the gathered matrix kernels don't repartition K as M changes.
+    rhs = mx.zeros((1,), dtype=mx.uint32)
+    if isinstance(linear, nn.Linear):
+        return mx.gather_mm(x, linear.weight.T[None], rhs_indices=rhs)
+    return mx.gather_qmm(
+        x,
+        linear.weight[None],
+        scales=linear.scales[None],
+        biases=linear.biases[None],
+        rhs_indices=rhs,
+        transpose=True,
+        group_size=linear.group_size,
+        bits=linear.bits,
+        mode=linear.mode,
+    )
+
+
+def supports_qsa_tail(attn: Qwen4ExpAttention) -> bool:
+    """Restrict padding to the Qwen4-35B affine Q8 projections."""
+    if (attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim) != (
+        16,
+        2,
+        256,
+    ):
+        return False
+    for proj in (
+        attn.q_proj,
+        attn.k_proj,
+        attn.v_proj,
+        attn.indexer.index_qk_proj,
+        attn.o_proj,
+    ):
+        layer = proj.inner if type(proj) is _PrefillLinear else proj
+        if not (
+            type(layer) is nn.QuantizedLinear
+            and "bias" not in layer
+            and layer.mode == "affine"
+            and layer.bits == 8
+            and layer.group_size == 64
+        ):
+            return False
+    return True
+
+
+def project_prefill_tile(x: mx.array, *linears: nn.Module) -> tuple[mx.array, ...]:
+    """Use one matrix tile for a short, already isolated prefill segment."""
+    rows = x.shape[1]
+    tile = mx.pad(x, [(0, 0), (0, 64 - rows), (0, 0)])
+    # The tile may be as long as the whole packed step. Never split its
+    # leading rows off as decode tokens, even on a one-row continuation.
+    outputs = []
+    for linear in linears:
+        inner = linear.inner if isinstance(linear, _PackedProjection) else linear
+        # The shared expert's 512 -> 2048 projection can still split the
+        # reduction at 64 rows. Gathered QMM keeps its long-prompt order.
+        if type(inner) in (nn.Linear, nn.QuantizedLinear):
+            y = _project_matrix(inner, tile)
+        else:
+            y = inner(tile)
+        outputs.append(y[:, :rows])
+    return tuple(outputs)
 
 
 class _PrefillExperts(_PackedProjection):
@@ -266,6 +354,14 @@ def install_qwen4_prefill(model: nn.Module) -> None:
     if not isinstance(body, Qwen4ExpModel):
         return
 
+    last = body.layers[-1] if body.layers else None
+    pad_tail = (
+        last is not None
+        and not last.is_linear
+        and type(last.self_attn) is Qwen4ExpAttention
+        and last.attn_hyper_connection.hidden_size == 2048
+        and supports_qsa_tail(last.self_attn)
+    )
     replacements: list[tuple[str, nn.Module]] = []
     for name, module in body.named_modules():
         if (
@@ -286,7 +382,13 @@ def install_qwen4_prefill(model: nn.Module) -> None:
             and module.mode == "affine"
             and "bias" not in module
         ):
-            if name.endswith(
+            if pad_tail and name.endswith(".ple.key_proj"):
+                # PLE projects this key over the full batch. Preserve those
+                # exact decode rows even when its prefill suffix is short.
+                wrapped = _PackedProjection(module)
+                object.__setattr__(wrapped, "_keep_packed", True)
+                replacements.append((name, wrapped))
+            elif name.endswith(
                 (
                     ".input_mix_weight_down",
                     ".out_proj",
@@ -326,8 +428,10 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                     )
                 )
     if replacements:
+        if pad_tail:
+            for _, wrapper in replacements:
+                object.__setattr__(wrapper, "_pad_tail", True)
         body.update_modules(tree_unflatten(replacements))
-    last = body.layers[-1] if body.layers else None
     if (
         last is not None
         and not last.is_linear
