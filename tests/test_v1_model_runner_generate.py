@@ -1371,25 +1371,28 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 assert np.isneginf(scores.logprobs[j, k + 1 :]).all()
 
     @pytest.mark.parametrize(
-        ("targets", "expected"),
+        ("targets", "expected", "stop"),
         [
-            ([5, 9], [5]),
-            ([7, 9], [7, 9]),
-            ([5, 8, 9], [5]),
-            ([5, 4, 9], [5]),
-            ([7, 5, 9], [7, 5]),
-            ([7, 8, 9], [7, 8, 9]),
+            ([5, 9], [5], None),
+            ([7, 9], [7, 9], None),
+            ([5, 8, 9], [5], None),
+            ([5, 4, 9], [5], None),
+            ([7, 5, 9], [7, 5], None),
+            ([7, 8, 9], [7, 8, 9], None),
+            ([7, 8, 9], [7], "eos"),
+            ([7, 8, 9], [7, 8], "explicit"),
+            ([7, 8, 9], [7, 8], "budget"),
         ],
     )
     @pytest.mark.parametrize("enabled", [False, True])
     def test_qwen4_greedy_commit_and_sync_count(
-        self, monkeypatch, targets, expected, enabled
+        self, monkeypatch, targets, expected, stop, enabled
     ):
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT", str(int(enabled)))
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
         runner = self._make_runner()
-        spec = qwen_mtp_spec_config()
-        spec.draft_model_config.hf_config.model_type = "qwen4_exp_mtp"
+        spec = qwen_mtp_spec_config(qwen4=True)
         runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
         runner.num_layers = 0
         runner._drafter = Mock()
@@ -1401,6 +1404,12 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             )
         )
         state = self._make_state([1, 6])
+        if stop == "eos":
+            state.sampling_params.update_from_generation_config({}, eos_token_id=7)
+        elif stop == "explicit":
+            state.sampling_params = SamplingParams(temperature=0, stop_token_ids=[8])
+        elif stop == "budget":
+            state.sampling_params.max_tokens = state.generated_tokens + 2
         state.block_ids = [[0]]
         batch = mr._ExecutionBatch()
         batch.paged_decode_reqs = [("r", state)]
@@ -1421,7 +1430,9 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             assert any(root is decision for root in submit.call_args.args)
             assert evaluated_hidden is hidden
             assert decision.dtype == mx.int32
-            assert decision.tolist() == [len(expected) - 1, expected[-1]]
+            # The graph returns raw matches, then the host clips the commit.
+            raw = targets if stop else expected
+            assert decision.tolist() == [len(raw) - 1, raw[-1]]
         assert result.sampled_tokens == [expected]
         assert state.token_ids == [1, 6, *expected]
         assert (

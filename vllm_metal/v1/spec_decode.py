@@ -63,7 +63,12 @@ def _reached_stop(
     )
 
 
-def _truncate_at_stop(state: RequestState, ids: list[int]) -> list[int]:
+def committed_greedy_ids(
+    state: RequestState, ids: list[int], commit_mode: str | None
+) -> list[int]:
+    """Clip a verified per-row result before updating request and cache state."""
+    if commit_mode != "per_row":
+        return ids
     # Verification precedes the runner's output-count update. Keep the stop
     # token itself, but never commit a following draft or bonus row.
     for count in range(1, len(ids)):
@@ -491,8 +496,7 @@ class SpeculativeDecodeController:
             greedy_spans = {}
             for i, ids in zip(greedy, greedy_ids, strict=True):
                 state = decode_reqs[i][1]
-                if commit_mode == "per_row":
-                    ids = _truncate_at_stop(state, ids)
+                ids = committed_greedy_ids(state, ids, commit_mode)
                 emitted[i] = ids
                 k = state.sampling_params.logprobs
                 if k is not None:

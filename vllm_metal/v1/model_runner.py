@@ -158,6 +158,7 @@ from vllm_metal.v1.sampling_policy import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+    committed_greedy_ids,
     resolve_async_ngram_drafts,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
@@ -2198,7 +2199,12 @@ class MetalModelRunner:
         if state.greedy_verification is not None and grammar_output is None:
             accepted, token = cast(list[int], state.greedy_verification.tolist())
             drafts = decode_segments[0].draft_token_ids
-            return [[*drafts[:accepted], token]], {}, _SamplingResult([])
+            ids = committed_greedy_ids(
+                decode_reqs[0][1],
+                [*drafts[:accepted], token],
+                envs.VLLM_METAL_QWEN4_MTP_COMMIT,
+            )
+            return [ids], {}, _SamplingResult([])
         num_decode_tokens = state.num_decode_tokens
         num_decode_segments = len(decode_segments)
         prefill_reqs = state.prefill_reqs
