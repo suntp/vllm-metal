@@ -28,7 +28,12 @@ from vllm.v1.kv_cache_interface import (
     iter_layer_specs,
 )
 
-from vllm_metal.v1.kv_offload.fs_tier import HYBRID_LAYOUT_KEY, layout_signature
+from vllm_metal.v1.kv_offload.fs_tier import (
+    HYBRID_LAYOUT_KEY,
+    HYBRID_PAGE_BYTES_KEY,
+    hybrid_page_layout,
+    layout_signature,
+)
 from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
 
 if TYPE_CHECKING:
@@ -74,9 +79,9 @@ class MetalOffloadingConnector(OffloadingConnector):
             validate_metal_support(kv_cache_config)
             if vllm_config.model_config.is_hybrid:
                 # Scheduler specs lose per-layer state dtypes when flattened.
-                vllm_config.kv_transfer_config.kv_connector_extra_config[
-                    HYBRID_LAYOUT_KEY
-                ] = layout_signature(kv_cache_config)
+                extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+                extra[HYBRID_LAYOUT_KEY] = layout_signature(kv_cache_config)
+                extra[HYBRID_PAGE_BYTES_KEY] = hybrid_page_layout(kv_cache_config)
         self._before_gather: Callable[[Sequence[int]], None] | None = None
         super().__init__(vllm_config, role, kv_cache_config)
         kv_transfer_config = vllm_config.kv_transfer_config

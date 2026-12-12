@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, request_chunk_count
+from vllm_metal.v1.kv_offload.fs_tier import HYBRID_PAGE_BYTES_KEY
 
 logger = init_logger(__name__)
 
@@ -116,6 +117,7 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
                 region=self._make_region(rank=0),
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                 before_gather=self._before_gather,
+                page_layout=self.config.extra_config.get(HYBRID_PAGE_BYTES_KEY),
             )
         return self._metal_worker
 

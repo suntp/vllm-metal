@@ -3,8 +3,8 @@
 
 Transfers run synchronously in ``submit_store``/``submit_load``. Upstream
 resolves their blocks to device pointers; the worker turns those back into
-block ids and moves whole pages of ``storage.pages``, the regions of vLLM's KV
-allocation, through MLX. Loads write with the native scatter, as
+block ids and moves page rows through MLX. Hybrid groups pack only their valid
+prefixes into the host pool. Loads write with the native scatter, as
 ``KVCacheStorage.copy_blocks`` does: an MLX index-assign on a page view never
 reaches the buffer.
 """
@@ -16,6 +16,9 @@ from collections.abc import Callable, Sequence
 
 import mlx.core as mx
 import numpy as np
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    get_offloading_group_ids,
+)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
@@ -28,6 +31,7 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.v1.kv_offload.fs_tier import HybridPageLayout
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 
 logger = init_logger(__name__)
@@ -49,6 +53,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
         region: MetalSharedOffloadRegion,
         kv_bytes_per_chunk: int,
         before_gather: Callable[[Sequence[int]], None] | None = None,
+        page_layout: HybridPageLayout | None = None,
     ) -> None:
         if region.num_chunks != num_cpu_chunks:
             raise ValueError(
@@ -80,7 +85,21 @@ class MetalKVOffloadWorker(OffloadingWorker):
             if host.ctypes.data != view.data_ptr():
                 raise RuntimeError("host pool view is not zero-copy")
             self._host.append(host)
-        block_bytes = sum(host.shape[2] for host in self._host)
+
+        page_sizes = [host.shape[2] for host in self._host]
+        self._group_hosts: list[list[np.ndarray]] = []
+        if page_layout is not None:
+            # DevicePointers and group_data_refs follow the selected group order.
+            group_ids = [str(i) for i in get_offloading_group_ids(storage.config)]
+            valid = page_layout["valid_bytes"]
+            if page_layout["page_bytes"] != page_sizes:
+                raise ValueError("hybrid page sizes do not match KV storage")
+            num_groups = len(kv_caches.group_data_refs)
+            if len(group_ids) != num_groups or set(group_ids) != valid.keys():
+                raise ValueError("hybrid page layout does not match offloaded groups")
+            self._group_hosts = [self._packed_views(valid[i]) for i in group_ids]
+
+        block_bytes = sum(page_sizes)
         self._blocks_per_slice = max(1, _SLICE_BYTES // max(block_bytes, 1))
 
         # The spec rounds each chunk up to BLOCK_SIZE_ALIGNMENT. Anything
@@ -99,6 +118,17 @@ class MetalKVOffloadWorker(OffloadingWorker):
             blocks_per_chunk,
             len(self._host),
         )
+
+    def _packed_views(self, valid_bytes: list[int]) -> list[np.ndarray]:
+        """Pack sub-slots within each page segment, keeping its chunk stride."""
+        views = []
+        for host, width in zip(self._host, valid_bytes, strict=True):
+            chunks, blocks, page_bytes = host.shape
+            if not 0 <= width <= page_bytes:
+                raise ValueError(f"invalid prefix {width} for {page_bytes}-byte page")
+            flat = host.reshape(chunks, -1)
+            views.append(flat[:, : blocks * width].reshape(chunks, blocks, width))
+        return views
 
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
@@ -141,11 +171,9 @@ class MetalKVOffloadWorker(OffloadingWorker):
     ) -> None:
         start = time.perf_counter()
         num_bytes = 0
-        for gpu_ids, chunks, subs in self._slices(device_ptrs, cpu_spec, store=store):
-            if store:
-                num_bytes += self._store(gpu_ids, chunks, subs)
-            else:
-                num_bytes += self._load(gpu_ids, chunks, subs)
+        transfer = self._store if store else self._load
+        for batch in self._slices(device_ptrs, cpu_spec, store=store):
+            num_bytes += transfer(*batch)
         self._finished.append(
             TransferResult(
                 job_id=job_id,
@@ -156,7 +184,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
         )
 
     def _slices(self, device_ptrs: DevicePointers, cpu_spec, *, store: bool):
-        """Validate a transfer and yield it in slices of (gpu, chunk, sub-slot).
+        """Yield a group's host views and slices of (gpu, chunk, sub-slot).
 
         The first chunk may be entered mid-chunk: ``block_indices[0] %
         blocks_per_chunk`` sub-slots are skipped, as in upstream's CUDA worker.
@@ -185,7 +213,11 @@ class MetalKVOffloadWorker(OffloadingWorker):
             )
             cpu_ids = cpu_spec.block_ids[cpu_offset : cpu_offset + group.n_chunks]
             cpu_offset += group.n_chunks
-            yield from self._group_slices(gpu_ids, cpu_ids, group.skip, store=store)
+            hosts = (
+                self._group_hosts[group.group_idx] if self._group_hosts else self._host
+            )
+            for batch in self._group_slices(gpu_ids, cpu_ids, group.skip, store=store):
+                yield hosts, *batch
 
     def _group_slices(self, gpu_ids, cpu_ids, skip: int, *, store: bool):
         group_size = len(gpu_ids)
@@ -218,8 +250,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
     def _block_ids(self, ptrs: np.ndarray, group_idx: int) -> np.ndarray:
         """Invert ``resolve_device_pointers`` for the group's first data ref.
 
-        Every data ref of a group addresses the same blocks, and the copies
-        move every page, so one ref is enough.
+        Every data ref of a group addresses the same blocks.
         """
         ref = self.kv_caches.group_data_refs[group_idx][0]
         tensor = self.kv_caches.tensors[ref.tensor_idx].tensor
@@ -229,20 +260,24 @@ class MetalKVOffloadWorker(OffloadingWorker):
             raise ValueError("Device pointer does not address a KV block boundary")
         return (offsets // np.uint64(tensor.stride(0))).astype(np.int64)
 
-    def _store(self, gpu_ids, chunks, subs) -> int:
+    def _store(self, hosts, gpu_ids, chunks, subs) -> int:
         if self._before_gather is not None:
             self._before_gather(gpu_ids.tolist())
         src = mx.array(gpu_ids, dtype=mx.int32)
         rows = [page[src] for page in self.storage.pages]
         mx.eval(*rows)
         moved = 0
-        for host, page_rows in zip(self._host, rows, strict=True):
+        for host, page_rows in zip(hosts, rows, strict=True):
+            width = host.shape[2]
+            if not width:
+                continue
             data = np.frombuffer(memoryview(page_rows), dtype=np.uint8)
-            host[chunks, subs] = data.reshape(page_rows.shape)
+            data = data.reshape(page_rows.shape)[:, :width]
+            host[chunks, subs] = data
             moved += data.nbytes
         return moved
 
-    def _load(self, gpu_ids, chunks, subs) -> int:
+    def _load(self, hosts, gpu_ids, chunks, subs) -> int:
         """Scatter host rows into the pages.
 
         The scatter reads the current page view, so it runs after any pending
@@ -250,11 +285,14 @@ class MetalKVOffloadWorker(OffloadingWorker):
         """
         moved = 0
         rows = []
-        for host in self._host:
+        for host, full in zip(hosts, self._host, strict=True):
             # Fancy indexing copies, so the pool row is free once this returns.
             host_rows = host[chunks, subs]
-            rows.append(mx.array(host_rows))
             moved += host_rows.nbytes
+            padding = full.shape[2] - host.shape[2]
+            if padding:
+                host_rows = np.pad(host_rows, ((0, 0), (0, padding)))
+            rows.append(mx.array(host_rows))
         self.storage.scatter_rows(rows, gpu_ids)
         mx.eval(*self.storage.pages)
         return moved
@@ -276,6 +314,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
             self.region.reuse_pages()
 
     def shutdown(self) -> None:
+        self._group_hosts.clear()
         self._host.clear()
         if self.region is not None:
             self.region.cleanup()
