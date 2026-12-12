@@ -47,6 +47,8 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_VERIFY_HC_FUSED` | `1` | Use grouped FP32 RMSNorm and fuse the affine8 up projection with the four-stream mix for those MTP rows. Existing residual fusion remains under `VLLM_METAL_QWEN4_MIXED_HC`. |
 | `VLLM_METAL_QWEN4_MTP_LOCKSTEP` | `0` | Allow two to four sequences in the [Qwen4 K=1 experiment](speculative_decoding.md#qwen4-moe). Pauses drafting on prefill steps. |
 | `VLLM_METAL_QWEN4_MTP_COMMIT` | `per_row` | Draft, commit and roll back independently for each Qwen4 MTP request. Use `common_prefix` for the original fixed-group exit order. |
+| `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB` | `1` | Limit eligible single-request [Qwen4 MTP](speculative_decoding.md#qwen4-moe) proposals to a prefix of the shared output head. The target always verifies over the full vocabulary. |
+| `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` | `100352` | Number of rows in the draft prefix. Values at or below zero or at least 248,320 disable the shortlist. |
 | `VLLM_METAL_QWEN4_MOE_PREFILL` | `1` | Use segmented affine4 expert projections and an ordered weighted sum for 2,048–8,192 Qwen4 text prefill rows on Metal tensor units. Mixed steps keep decode rows on the existing path. Set to `0` to disable. |
 | `VLLM_METAL_QWEN4_MOE_DECODE_FUSED` | `1` | Fuse routing, routed and shared experts, and their weighted sum for single-request, one-token Qwen4-35B oQ4e BF16 decode. Set to `0` to use the original MoE block. |
 | `VLLM_METAL_QWEN4_HC_UP_MIX` | `1` | Fuse the affine8 HC up projection and gated stream mix in eligible Qwen4 prefill and four-request decode steps. In mixed steps only the prefill rows use the fused up projection. Set to `0` to disable. |

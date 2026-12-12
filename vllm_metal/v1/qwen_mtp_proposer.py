@@ -30,6 +30,7 @@ the drafter starts at the first available target row.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,13 +39,14 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal import envs
+from vllm_metal.attention.impls.affine_q6 import is_affine_q6_head
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.proposer import DraftEligibility, NoOwnKVProposer, PendingDraftIds
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from vllm.config import SpeculativeConfig, VllmConfig
 
@@ -55,9 +57,14 @@ if TYPE_CHECKING:
         SpeculativeDecodeController,
     )
 
+    _DraftSelector = Callable[[mx.array], mx.array]
+
 logger = init_logger(__name__)
 
 QWEN_MTP_DRAFT_MODEL_TYPE = "qwen3_5_mtp"
+_QWEN4_VOCAB_SIZE = 248_320
+_QWEN4_TEXT_VOCAB_SIZE = 248_044
+_QWEN4_DRAFT_HISTORY = 256
 
 
 def is_qwen_mtp(speculative_config: SpeculativeConfig | None) -> bool:
@@ -139,10 +146,14 @@ class _RequestDraftState:
     draft_feedback_hc: mx.array | None = None
 
 
+_DraftSeed = tuple[_RequestDraftState, mx.array, int]
+
+
 @dataclass(slots=True)
 class _DraftStats:
     num_drafted_request_steps: int = 0
     num_drafted_tokens: int = 0
+    num_draft_vocab_shortlist_request_steps: int = 0
     num_sampling_fallback_request_steps: int = 0
     num_zero_width_request_steps: int = 0
     num_boundary_clipped_request_steps: int = 0
@@ -274,7 +285,7 @@ class QwenMTPProposer(NoOwnKVProposer):
 
         # Keep cache ingestion on paused and boundary-limited steps so later
         # proposals start from the newest committed token.
-        seeds: list[tuple[_RequestDraftState, mx.array, int]] = []
+        seeds: list[_DraftSeed] = []
         touched: list[_RequestDraftState] = []
         draft_requests: set[str] = set()
 
@@ -339,7 +350,11 @@ class QwenMTPProposer(NoOwnKVProposer):
             if width > 0:
                 seeds.append((state, out, width))
 
-        drafts = self._draft(seeds) if self._can_issue_batch(ctx, seeds) else {}
+        drafts = (
+            self._draft(seeds, self._draft_selector(ctx, seeds))
+            if seeds and self._can_issue_batch(ctx, seeds)
+            else {}
+        )
         self._stats.num_draft_kv_fallback_request_steps += len(
             draft_requests & self._over_budget
         )
@@ -374,7 +389,7 @@ class QwenMTPProposer(NoOwnKVProposer):
     def _can_issue_batch(
         self,
         ctx: ProposeContext,
-        seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
+        seeds: Sequence[_DraftSeed],
     ) -> bool:
         return True
 
@@ -517,20 +532,21 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     # -- drafting ------------------------------------------------------------
 
-    def _draft(
-        self,
-        seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
-    ) -> dict[str, mx.array]:
-        if not seeds:
-            return {}
+    def _draft_selector(
+        self, ctx: ProposeContext, seeds: Sequence[_DraftSeed]
+    ) -> _DraftSelector:
+        return self._greedy
 
+    def _draft(
+        self, seeds: Sequence[_DraftSeed], select: _DraftSelector
+    ) -> dict[str, mx.array]:
         # The MTP layer runs per request (each has its own KV cache); the LM
         # head, the costliest part of a draft step, runs once per step over
         # every request still drafting.
         hidden = [seed_hidden for _, seed_hidden, _ in seeds]
         tokens: dict[str, list[mx.array]] = {state.req_id: [] for state, _, _ in seeds}
         active = list(range(len(seeds)))
-        step_tokens = self._greedy(mx.concatenate(hidden, axis=0))
+        step_tokens = select(mx.concatenate(hidden, axis=0))
         for step in range(max(k for _, _, k in seeds)):
             next_active = []
             for j, i in enumerate(active):
@@ -548,9 +564,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             if not next_active:
                 break
             active = next_active
-            step_tokens = self._greedy(
-                mx.concatenate([hidden[i] for i in active], axis=0)
-            )
+            step_tokens = select(mx.concatenate([hidden[i] for i in active], axis=0))
         return {
             req_id: mx.concatenate(parts)
             for req_id, parts in tokens.items()
@@ -582,6 +596,14 @@ class Qwen4MTPProposer(QwenMTPProposer):
     _defer_drafts = True
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
+    def __init__(
+        self, *, drafter: Any, controller: SpeculativeDecodeController
+    ) -> None:
+        super().__init__(drafter=drafter, controller=controller)
+        self._lockstep = envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+        self._draft_vocab_size = envs.VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE
+        self._shortlist = self._build_draft_shortlist()
+
     @classmethod
     def build(cls, runner: MetalModelRunner) -> Qwen4MTPProposer:
         from vllm_metal.v1.qwen4_mtp import load_qwen4_mtp_head
@@ -602,6 +624,74 @@ class Qwen4MTPProposer(QwenMTPProposer):
         drafter.bind(runner.model)
         return cls(drafter=drafter, controller=runner._spec_decode_controller)
 
+    def _build_draft_shortlist(self) -> _DraftSelector | None:
+        prefix = self._draft_vocab_size
+        head = getattr(self._drafter, "_lm_head_fn", None)
+        if (
+            not envs.VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB
+            or not 0 < prefix < _QWEN4_VOCAB_SIZE
+            or head is None
+            or not is_affine_q6_head(head)
+            or head.weight.shape[0] != _QWEN4_VOCAB_SIZE
+            or head.scales.ndim != 2
+            or head.scales.shape[0] != _QWEN4_VOCAB_SIZE
+        ):
+            return None
+
+        # Keep views for proposals only. The target still verifies with the full head.
+        weight = head.weight[:prefix]
+        scales = head.scales[:prefix]
+        biases = head.biases[:prefix]
+        group_size, bits, mode = head.group_size, head.bits, head.mode
+
+        def select(hidden: mx.array) -> mx.array:
+            logits = mx.quantized_matmul(
+                hidden,
+                weight,
+                scales,
+                biases,
+                transpose=True,
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+            )
+            # A row prefix starts at zero, so every index is already a full-vocab ID.
+            return mx.argmax(logits, axis=-1).astype(mx.int32)
+
+        return select
+
+    def _draft_selector(
+        self, ctx: ProposeContext, seeds: Sequence[_DraftSeed]
+    ) -> _DraftSelector:
+        if (
+            self._shortlist is None
+            or len(seeds) != 1
+            or len(ctx.decode_reqs) != 1
+            or ctx.prefill_reqs
+        ):
+            return self._greedy
+        req_id, request = ctx.decode_reqs[0]
+        if seeds[0][0].req_id != req_id or request.generated_tokens < 2:
+            return self._greedy
+        history = request.token_ids
+        if len(history) < _QWEN4_DRAFT_HISTORY:
+            return self._greedy
+
+        prefix = self._draft_vocab_size
+        outside = 0
+        for token in islice(reversed(history), _QWEN4_DRAFT_HISTORY):
+            if prefix <= token < _QWEN4_TEXT_VOCAB_SIZE:
+                outside += 1
+                if outside > 3:
+                    return self._greedy
+
+        if self._stats.num_draft_vocab_shortlist_request_steps == 0:
+            logger.info_once(
+                "Qwen4 MTP draft vocabulary shortlist active (%d rows)", prefix
+            )
+        self._stats.num_draft_vocab_shortlist_request_steps += 1
+        return self._shortlist
+
     def _trim_draft_cache(self, cache: Any, count: int) -> None:
         # Pinned mlx-vlm invalidates every index block on trim. A native
         # Qwen4 text draft cache has no left padding: whole groups ending
@@ -621,11 +711,11 @@ class Qwen4MTPProposer(QwenMTPProposer):
     def _can_issue_batch(
         self,
         ctx: ProposeContext,
-        seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
+        seeds: Sequence[_DraftSeed],
     ) -> bool:
         if (
             envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
-            or not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+            or not self._lockstep
             or len(ctx.decode_reqs) < 2
         ):
             return True
@@ -644,11 +734,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         # A verification row would otherwise shrink the next prefill slice
         # and change the target-only mix of prefill and decode work.
-        if (
-            envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
-            and ctx.prefill_reqs
-            and ctx.num_speculative_tokens == 1
-        ):
+        if self._lockstep and ctx.prefill_reqs and ctx.num_speculative_tokens == 1:
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
             result = super()._propose(ctx)

@@ -57,6 +57,13 @@ draft uses the raw hyper-connection state. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
 Both depths default to a single sequence and can run slower than ordinary decoding.
 
+For a single decode request without prefill, Qwen4 MTP can propose from the
+first 100,352 rows of a 248,320-row affine Q6 head. After two generated tokens,
+the shortlist applies when the last 256 tokens contain at most three IDs from
+the prefix size up to but excluding 248,044. The target still verifies against
+the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable the
+shortlist or change `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` before startup.
+
 For experiments with two to four concurrent requests, keep
 `num_speculative_tokens=1`, set `VLLM_METAL_QWEN4_MTP_LOCKSTEP=1` in
 addition to the MTP flag, and set `--max-num-seqs` to the group size.
@@ -193,6 +200,7 @@ stats_per_worker = llm.collective_rpc("get_qwen_mtp_stats")
 | Counter | What it counts |
 |---|---|
 | `num_drafted_request_steps`, `num_drafted_tokens` | Nonempty proposals and their token counts before the scheduler uses them. |
+| `num_draft_vocab_shortlist_request_steps` | Qwen4 request steps that use the draft vocabulary prefix, counted once for either draft depth. |
 | `num_sampling_fallback_request_steps` | Continuing requests with sampling parameters outside MTP eligibility. |
 | `num_zero_width_request_steps` | Eligible requests paused by a scheduled K of zero. |
 | `num_boundary_clipped_request_steps` | Positive widths reduced by the output budget or an aligned state-block boundary. |

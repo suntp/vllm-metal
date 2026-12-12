@@ -113,20 +113,28 @@ def _q6_verify_kernel():
     )
 
 
+def is_affine_q6_head(linear: nn.Module) -> bool:
+    """Check the shared LM head layout before projecting its packed weights."""
+    return (
+        type(linear) is nn.QuantizedLinear
+        and linear.mode == "affine"
+        and linear.bits == 6
+        and linear.group_size == 64
+        and (biases := linear.get("biases")) is not None
+        and biases.shape == linear.scales.shape
+        and "bias" not in linear
+        and linear.weight.dtype == mx.uint32
+        and linear.weight.ndim == 2
+    )
+
+
 def affine_q6_verify(linear: nn.Module, rows: mx.array) -> mx.array | None:
     """Use one shared projection for two or three rows of an affine Q6 head."""
     if (
-        type(linear) is not nn.QuantizedLinear
-        or linear.mode != "affine"
-        or linear.bits != 6
-        or linear.group_size != 64
-        or linear.biases is None
-        or "bias" in linear
+        not is_affine_q6_head(linear)
         or rows.ndim != 3
         or rows.shape[0] != 1
         or rows.shape[1] not in (2, 3)
-        or linear.weight.dtype != mx.uint32
-        or linear.weight.ndim != 2
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu
         or rows.dtype not in (mx.bfloat16, mx.float16)
@@ -139,7 +147,6 @@ def affine_q6_verify(linear: nn.Module, rows: mx.array) -> mx.array | None:
     if (
         input_size != 2048
         or linear.scales.shape != (output_size, input_size // linear.group_size)
-        or linear.biases.shape != linear.scales.shape
         or linear.weight.shape[1] * 32 != input_size * 6
         or not output_size
         or output_size % 8
