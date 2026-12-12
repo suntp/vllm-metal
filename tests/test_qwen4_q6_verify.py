@@ -48,7 +48,9 @@ def test_only_single_request_qwen4_verify_uses_shared_head():
         lm_head=head, args=SimpleNamespace(model_type="qwen4_moe_text")
     )
     rows = mx.zeros((1, 2, 2048))
-    ctx = SimpleNamespace(num_decode_requests=1, offsets=[0], num_decode_tokens=2)
+    ctx = SimpleNamespace(
+        num_decode_requests=1, offsets=[0], num_decode_tokens=2, cu_seqlens=[0, 2]
+    )
     with (
         patch.object(model_adapter, "get_context", return_value=ctx),
         patch.object(model_adapter, "affine_q6_verify", return_value=None) as route,

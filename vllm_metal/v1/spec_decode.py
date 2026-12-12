@@ -373,6 +373,7 @@ class SpeculativeDecodeController:
         sampler: Sampler,
         vocab_size: int,
         next_native_rng_key: Callable[[], mx.array] | None,
+        batch_decode_count: int | None = None,
     ) -> tuple[list[list[int]], dict[int, LogprobsLists]]:
         """Return committed tokens and requested scores keyed by verify request index."""
         if not self._qwen_mtp:
@@ -401,6 +402,24 @@ class SpeculativeDecodeController:
                 [decode_reqs[i] for i in greedy],
                 [decode_segments[i] for i in greedy],
             )
+            if self._qwen4_mtp and (batch_decode_count or len(greedy_ids)) > 1:
+                # Equal progress keeps exits in the same order as plain greedy
+                # decoding. A non-speculating peer advances by exactly one.
+                # Clip before collecting scores or committing hybrid state.
+                committed = min(map(len, greedy_ids))
+                if batch_decode_count is not None and batch_decode_count > len(
+                    greedy_ids
+                ):
+                    committed = 1
+                # The next depth must not use a peer that would already have
+                # stopped after the first token in ordinary greedy decoding.
+                if committed > 1 and any(
+                    self.draft_eligibility(decode_reqs[i][1], ids[:1])
+                    is DraftEligibility.FINISHED
+                    for i, ids in zip(greedy, greedy_ids, strict=True)
+                ):
+                    committed = 1
+                greedy_ids = [ids[:committed] for ids in greedy_ids]
             greedy_spans = {}
             for i, ids in zip(greedy, greedy_ids, strict=True):
                 emitted[i] = ids

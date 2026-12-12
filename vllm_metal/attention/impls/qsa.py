@@ -277,6 +277,33 @@ class QSAPagedAttentionWrapper(nn.Module):
         )
         return self._project_decode(output, row.gate)
 
+    def _paged_decode_scores(
+        self,
+        ctx: PagedAttentionContext,
+        table: list[int],
+        query: mx.array,
+        positions: mx.array,
+        complete: int,
+    ) -> mx.array | None:
+        """Use the same paged reduction for one visible query at each depth."""
+        indexer = self._inner.indexer
+        if not (
+            envs.VLLM_METAL_QSA_PAGED_INDEX
+            and 2 <= ctx.num_decode_requests == len(ctx.offsets)
+            and ctx.segment_positions is None
+            and complete > indexer.block_topk
+            and query.shape == (1, 4, 128)
+            and query.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+        ):
+            return None
+        bank = self._layer_cache.compressed_keys.index_prefix_view(table, complete)
+        if bank is None:
+            return None
+        normalized = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
+        rotated = indexer._apply_rope(normalized, positions)
+        return score_paged_index(rotated, *bank, complete)
+
     def _forward_row(
         self,
         x: mx.array,
@@ -398,20 +425,41 @@ class QSAPagedAttentionWrapper(nn.Module):
                     batched = group_end > j + 1
                     if batched:
                         logger.info_once("Qwen4 MTP shared index spans active")
-                    keys_j = pool.compressed_keys.read_prefix(
-                        compressed_table, groups_j
-                    )
-                    group_picks = _select_blocks(
-                        indexer,
-                        index_query[j:group_end],
-                        keys_j,
-                        positions[..., j:group_end],
+                    queries = index_query[j:group_end]
+                    pos = positions[..., j:group_end]
+                    ends = (
                         mx.arange(visible, past + group_end + 1, dtype=mx.int32)[None]
                         if batched
-                        else mx.array([[visible]], dtype=mx.int32),
-                        key_len=past + group_end,
-                        batch_single_queries=batched,
-                    ).selected_blocks
+                        else mx.array([[visible]], dtype=mx.int32)
+                    )
+                    # Never score against a group closed by a later draft.
+                    paged = (
+                        self._paged_decode_scores(
+                            ctx, compressed_table, queries, pos, groups_j
+                        )
+                        if ctx.num_decode_requests > 1
+                        else None
+                    )
+                    if paged is not None:
+                        logger.info_once(
+                            "Qwen4 multi-request verify paged index active"
+                        )
+                        group_picks = _pick_blocks(
+                            indexer, paged, ends, key_len=visible
+                        ).selected_blocks
+                    else:
+                        keys_j = pool.compressed_keys.read_prefix(
+                            compressed_table, groups_j
+                        )
+                        group_picks = _select_blocks(
+                            indexer,
+                            queries,
+                            keys_j,
+                            pos,
+                            ends,
+                            key_len=past + group_end,
+                            batch_single_queries=batched,
+                        ).selected_blocks
                 assert group_picks is not None
                 offset = j - group_start
                 blocks = (
@@ -453,28 +501,10 @@ class QSAPagedAttentionWrapper(nn.Module):
                     precomputed[row : row + 1], query_ends, query_ends // ratio, end
                 )
             else:
-                if (
-                    decode
-                    and envs.VLLM_METAL_QSA_PAGED_INDEX
-                    and ctx.num_decode_requests >= 2
-                    and ctx.num_decode_tokens
-                    == ctx.num_decode_requests
-                    == len(ctx.offsets)
-                    and ctx.segment_positions is None
-                    and complete > indexer.block_topk
-                    and index_query.shape == (1, 4, 128)
-                    and index_query.dtype == mx.bfloat16
-                    and mx.default_device() == mx.gpu
-                ):
-                    bank = pool.compressed_keys.index_prefix_view(
-                        compressed_table, complete
+                if decode and ctx.num_decode_tokens == ctx.num_decode_requests:
+                    scores = self._paged_decode_scores(
+                        ctx, compressed_table, index_query, positions, complete
                     )
-                    if bank is not None:
-                        query = indexer.q_layernorm(index_query).transpose(1, 0, 2)[
-                            None
-                        ]
-                        query = indexer._apply_rope(query, positions)
-                        scores = score_paged_index(query, *bank, complete)
                 if scores is None:
                     keys = pool.compressed_keys.read_prefix(compressed_table, complete)
                     selection = _select_blocks(

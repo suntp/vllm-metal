@@ -1086,28 +1086,69 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
         np.testing.assert_array_equal(actual, reference)
 
 
-@pytest.mark.parametrize("accepted", [(1, 1), (2, 1), (1, 2), (2, 2)])
-def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
-    # 4n+2: only the draft closes a group. 4n+3: the anchor closes it.
-    # The next step must use the same index keys as serial decode in both cases.
-    lengths = (10, 11)
+@pytest.mark.parametrize(
+    ("accepted", "lengths"),
+    [
+        ((1, 1), (10, 11)),
+        ((2, 1), (10, 11)),
+        ((1, 2), (10, 11)),
+        ((2, 2), (10, 11)),
+        pytest.param(
+            (1, 2),
+            (2053, 2054),
+            id="paged",
+            marks=pytest.mark.skipif(
+                not mx.metal.is_available(), reason="requires Metal"
+            ),
+        ),
+    ],
+)
+def test_qsa_verify_raw_tail_matches_serial_decode(
+    accepted, lengths, monkeypatch
+) -> None:
+    from vllm_metal.attention.impls import qsa
+
+    # Exercise both the dense tail and the production sparse index.
+    paged = min(lengths) >= 2051
+    # In the sparse case only the last row closes a group on its draft.
+    dtype = mx.bfloat16 if paged else mx.float16
     cfg = replace(_tiny_qwen4_config(), ple_layer_ids=[])
+    if paged:
+        cfg = replace(
+            cfg,
+            head_dim=256,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            indexer_head_dim=128,
+            indexer_n_heads=4,
+            indexer_budget=2048,
+            rope_parameters={
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [11, 11, 10],
+            },
+        )
+        monkeypatch.setenv("VLLM_METAL_QSA_PAGED_INDEX", "1")
     mx.random.seed(81)
     hidden = [
-        mx.random.normal((1, n + 4, cfg.hidden_size)).astype(mx.float16)
-        for n in lengths
+        mx.random.normal((1, n + 4, cfg.hidden_size)).astype(dtype) for n in lengths
     ]
 
     def run(verify: bool, alternate: bool = False):
         mx.random.seed(11)
         layers = [Qwen4ExpDecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers)]
-        layers[1].set_dtype(mx.float16)
+        layers[1].set_dtype(dtype)
         plan = build_hybrid_runtime_plan(
-            asdict(cfg), cfg.num_hidden_layers, (torch.float16, torch.float32)
+            asdict(cfg),
+            cfg.num_hidden_layers,
+            (torch.bfloat16 if paged else torch.float16, torch.float32),
         )
-        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=dtype)
         cache_config = initialize_hybrid_runtime(
-            runtime, 16, block_size=16, head_dim=cfg.head_dim
+            runtime,
+            1280 if paged else 16,
+            block_size=16,
+            num_kv_heads=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim,
         )
         manager = KVCacheManager(
             cache_config,
@@ -1128,7 +1169,9 @@ def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
             block_ids = manager.get_block_ids(str(i))
             tables.append([block_ids[j] for j in runtime.kv_scheduler_group_indices()])
 
-        def forward(chunks, *, past=(0, 0), prefill=False):
+        def forward(chunks, *, past=None, prefill=False):
+            if past is None:
+                past = (0,) * len(lengths)
             runtime.clear_verify_state()
             args = [
                 (table, x.shape[1], offset) if prefill else (table, offset, x.shape[1])
@@ -1146,14 +1189,16 @@ def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
                 roots = [value]
                 runtime.extend_forward_eval_outputs(roots)
                 mx.eval(*roots)
-                return np.asarray(value)
+                return np.asarray(value.astype(mx.float32))
             finally:
                 clear_context()
 
         def read_keys(view, ends, *, raw):
             counts = [end % 4 if raw else end // 4 for end in ends]
             return [
-                np.asarray(view.read_prefix(table[view.group_index], count)).copy()
+                np.asarray(
+                    view.read_prefix(table[view.group_index], count).astype(mx.float32)
+                ).copy()
                 if count
                 else np.empty((0, cfg.indexer_head_dim), np.float16)
                 for table, count in zip(tables, counts, strict=True)
@@ -1207,15 +1252,24 @@ def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
         )
         return first, raw, pooled, continuation
 
+    def check_rows(actual, expected):
+        if paged:
+            np.testing.assert_array_equal(actual, expected)
+        else:
+            np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=2e-3)
+
     reference = run(False)
     for alternate in (False, True):
-        first, raw, pooled, next_row = run(True, alternate)
-        np.testing.assert_allclose(first, reference[0], atol=1e-3, rtol=2e-3)
+        with patch.object(qsa.logger, "info_once", wraps=qsa.logger.info_once) as route:
+            first, raw, pooled, next_row = run(True, alternate)
+            if paged:
+                route.assert_any_call("Qwen4 multi-request verify paged index active")
+        check_rows(first, reference[0])
         for observed, expected in zip(
             raw + pooled, reference[1] + reference[2], strict=True
         ):
-            np.testing.assert_allclose(observed, expected, atol=1e-3, rtol=2e-3)
-        np.testing.assert_allclose(next_row, reference[3], atol=1e-3, rtol=2e-3)
+            check_rows(observed, expected)
+        check_rows(next_row, reference[3])
 
 
 @pytest.mark.parametrize("count", [0, 3])
