@@ -17,12 +17,13 @@ import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 from vllm.v1.kv_cache_interface import KVCacheTensor, UniformTypeKVCacheSpecs
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.tiering.base import ScheduleEndContext, TransferJob
+from vllm.v1.kv_offload.tiering.base import JobResult, ScheduleEndContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
-from vllm.v1.kv_offload.tiering.fs import io as upstream_io
 
 from vllm_metal.v1.kv_offload import fs_tier
+from vllm_metal.v1.kv_offload.block_io import HEADER_BYTES
 from vllm_metal.v1.kv_offload.fs_tier import (
+    CORRUPT_BLOCKS_METRIC,
     EVICTED_BLOCKS_METRIC,
     NOINDEX_DIRNAME,
     STORE_BYTES_METRIC,
@@ -39,6 +40,7 @@ from vllm_metal.v1.kv_offload.spec import (
 )
 
 BLOCK = 4096
+FILE_BYTES = HEADER_BYTES + BLOCK
 
 
 def _mode(path: Path) -> int:
@@ -99,16 +101,19 @@ def _job(job_id, keys, chunk, promotion=False) -> TransferJob:
     )
 
 
-def _finish(tier) -> list[tuple[int, bool]]:
+def _finish(tier, job_id: int) -> JobResult:
     tier.drain_jobs()
-    return [(r.job_id, r.success) for r in tier.get_finished_jobs()]
+    (result,) = tier.get_finished_jobs()
+    assert result.job_id == job_id
+    return result
 
 
 def _store_keys(tier, keys, first_job_id: int = 100) -> None:
     """Store each key from pool block 0, one job each."""
     for i, key in enumerate(keys):
-        tier.submit_store(_job(first_job_id + i, [key], 0))
-        assert _finish(tier) == [(first_job_id + i, True)]
+        job_id = first_job_id + i
+        tier.submit_store(_job(job_id, [key], 0))
+        assert _finish(tier, job_id).success
 
 
 def _lookup(tier, key, ctx) -> LookupResult:
@@ -262,24 +267,25 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
     try:
         key = _key(b"round-trip")
         tier.submit_store(_job(1, [key], 0))
-        assert _finish(tier) == [(1, True)]
-        assert Path(tier.file_mapper.get_file_name(key)).stat().st_size == BLOCK
+        stored = _finish(tier, 1)
+        assert stored.success and stored.transfer_bytes == BLOCK
+        assert Path(tier.file_mapper.get_file_name(key)).stat().st_size == FILE_BYTES
 
         tier.submit_load(_job(2, [key], 1, promotion=True))
-        assert _finish(tier) == [(2, True)]
+        loaded = _finish(tier, 2)
+        assert loaded.success and loaded.transfer_bytes == BLOCK
         np.testing.assert_array_equal(pool[1], pool[0])
     finally:
         tier.shutdown()
 
 
-def test_trimmed_io_upstream_contract(tmp_path: Path) -> None:
-    """Flag upstream changes to the private state used by _submit_trimmed."""
+def test_io_upstream_contract(tmp_path: Path) -> None:
+    """Flag upstream changes to the private state used by _submit_io."""
     tier = _tier(tmp_path)
     try:
         assert {
             "_pool",
             "_primary_kv_view",
-            "_use_o_direct",
             "_store_jobs",
             "_load_job_keys",
             "_load_progress",
@@ -296,21 +302,24 @@ def test_hybrid_files_round_trip_and_reserve_only_their_size(tmp_path: Path) -> 
         "valid_bytes": {"0": [512, 128], "2": [64, 0]},
     }
     sizes = [2 * (1024 + 128), 2 * 64]
+    file_sizes = [HEADER_BYTES + size for size in sizes]
     pool = np.random.default_rng(0).integers(0, 256, (4, BLOCK), dtype=np.uint8)
-    tier = _tier(tmp_path, spec=spec, pool=pool, max_size_gib=sum(sizes) / (1 << 30))
+    tier = _tier(
+        tmp_path, spec=spec, pool=pool, max_size_gib=sum(file_sizes) / (1 << 30)
+    )
     try:
         keys = [_key(b"A"), _key(b"B", 2)]
         paths = [Path(tier.file_mapper.get_file_name(k)) for k in keys]
         tier.submit_store(_job(1, keys, [0, 1]))
-        assert _finish(tier) == [(1, True)]
-        assert [p.stat().st_size for p in paths] == sizes
-        assert tier._store_bytes == sum(sizes)
+        stored = _finish(tier, 1)
+        assert stored.success and stored.transfer_bytes == sum(sizes)
+        assert [p.stat().st_size for p in paths] == file_sizes
+        assert tier._store_bytes == sum(file_sizes)
 
         pool[2:] = 0
         tier.submit_load(_job(2, keys, [2, 3], promotion=True))
-        tier.drain_jobs()
-        (result,) = tier.get_finished_jobs()
-        assert result.success and result.transfer_bytes == sum(sizes)
+        loaded = _finish(tier, 2)
+        assert loaded.success and loaded.transfer_bytes == sum(sizes)
         for i, size in enumerate(sizes):
             np.testing.assert_array_equal(pool[i + 2, :size], pool[i, :size])
             assert not pool[i + 2, size:].any()
@@ -318,7 +327,7 @@ def test_hybrid_files_round_trip_and_reserve_only_their_size(tmp_path: Path) -> 
         # Reserving a full chunk here would evict both files.
         _store_keys(tier, [_key(b"C", 2)])
         assert not paths[0].exists() and paths[1].exists()
-        assert tier._store_bytes == 2 * sizes[1]
+        assert tier._store_bytes == 2 * file_sizes[1]
     finally:
         tier.shutdown()
 
@@ -336,14 +345,13 @@ def test_hybrid_short_read_keeps_prefix_across_size_runs(tmp_path: Path) -> None
         load = _job(1, keys, 1, promotion=True)
         bad = Path(tier.file_mapper.get_file_name(keys[2]))
         assert _lookup(tier, keys[2], load.req_context) is LookupResult.HIT
-        bad.write_bytes(bytes(127))
+        os.truncate(bad, bad.stat().st_size - 1)
         tier.submit_load(load)
-        tier.drain_jobs()
-        (result,) = tier.get_finished_jobs()
+        result = _finish(tier, 1)
         assert not result.success and result.successful_keys == tuple(keys[:2])
         assert tier.lookup(keys[2], load.req_context) is LookupResult.MISS
         assert not bad.exists()
-        assert tier._store_bytes == 2 * BLOCK + 128
+        assert tier._store_bytes == 2 * FILE_BYTES + HEADER_BYTES + 128
     finally:
         tier.shutdown()
 
@@ -377,57 +385,93 @@ def test_restart_restores_only_the_loaded_weights(tmp_path: Path) -> None:
     restart(q4, LookupResult.MISS)
 
 
-def test_legacy_block_is_evicted_without_being_restored(tmp_path: Path) -> None:
+@pytest.mark.parametrize("namespace", ["", "native"], ids=["legacy", "pre-framing"])
+def test_legacy_block_is_evicted_without_being_restored(
+    tmp_path: Path, namespace
+) -> None:
     key = _key(b"legacy prefix")
     store = prepare_root_dir(str(tmp_path / "kv-store"))
     legacy_mapper = FileMapper.from_offloading_spec(
-        store, _fake_spec(BLOCK), parallel_agnostic=True
+        str(Path(store) / namespace), _fake_spec(BLOCK), parallel_agnostic=True
     )
     legacy = Path(legacy_mapper.get_file_name(key))
     legacy.parent.mkdir(parents=True)
     legacy.write_bytes(bytes(BLOCK))
 
-    tier = _tier(tmp_path, max_size_gib=BLOCK / (1 << 30))
+    tier = _tier(tmp_path, max_size_gib=FILE_BYTES / (1 << 30))
     try:
+        assert tier._store_index[str(legacy)] == (BLOCK, None)
         assert _lookup(tier, key, ReqContext(req_id="probe")) is LookupResult.MISS
         _store_keys(tier, [key])
         assert not legacy.exists()
-        assert Path(tier.file_mapper.get_file_name(key)).is_file()
+        current = Path(tier.file_mapper.get_file_name(key))
+        assert current.is_relative_to(Path(store) / "framed-v1" / "native")
+        assert current.is_file()
     finally:
         tier.shutdown()
 
 
 def test_failed_load_overrides_cached_hit(tmp_path: Path) -> None:
-    """Upstream's failed-load negative cache (vllm#49328) still works here."""
+    """A file removed after lookup is a miss without a corruption report."""
+    tier = _tier(tmp_path, max_size_gib=0)
+    try:
+        key = _key(b"missing")
+        _store_keys(tier, [key])
+        load = _job(1, [key], 1, promotion=True)
+        assert _lookup(tier, key, load.req_context) is LookupResult.HIT
+        os.remove(tier.file_mapper.get_file_name(key))
+        tier.submit_load(load)
+        result = _finish(tier, 1)
+        assert not result.success and result.successful_keys is None
+        assert tier.lookup(key, load.req_context) is LookupResult.MISS
+        assert tier._store_bytes == 0
+        assert CORRUPT_BLOCKS_METRIC not in tier.get_stats()._values
+    finally:
+        tier.shutdown()
+
+
+def test_corrupt_load_keeps_prefix_and_allows_repair(tmp_path: Path, caplog) -> None:
     pool = np.zeros((4, BLOCK), dtype=np.uint8)
     pool[0] = 7
-    tier = _tier(tmp_path, pool=pool, max_size_gib=0)
+    tier = _tier(tmp_path, pool=pool, enable_kv_events=True)
     try:
-        key = _key(b"block-A")
-        path = Path(tier.file_mapper.get_file_name(key))
-        _store_keys(tier, [key])
+        keys = [_key(b"A"), _key(b"B"), _key(b"C")]
+        _store_keys(tier, keys)
+        load = _job(1, keys, [1, 2, 3], promotion=True)
+        ctx = load.req_context
+        for key in keys:
+            assert _lookup(tier, key, ctx) is LookupResult.HIT
+        bad = Path(tier.file_mapper.get_file_name(keys[1]))
+        data = bytearray(bad.read_bytes())
+        data[-1] ^= 1
+        bad.write_bytes(data)
 
-        ctx = ReqContext(req_id="r-hit")
-        assert _lookup(tier, key, ctx) is LookupResult.HIT
-        path.write_bytes(b"x" * 10)  # corrupt after the cached HIT
-        tier.submit_load(
-            TransferJob(
-                job_id=2,
-                keys=[key],
-                chunk_ids=np.array([1]),
-                is_promotion=True,
-                req_context=ctx,
-            )
-        )
-        assert _finish(tier) == [(2, False)]
-        assert tier.lookup(key, ctx) is LookupResult.MISS
-        # Upstream deleted the short-read file; the cap stops counting it.
-        assert not path.exists()
-        assert tier._store_bytes == 0
-        tier.on_request_finished(ctx)
+        tier.submit_load(load)
+        result = _finish(tier, 1)
+        assert not result.success and result.successful_keys == (keys[0],)
+        np.testing.assert_array_equal(pool[1], pool[0])
+        assert tier.lookup(keys[0], ctx) is LookupResult.HIT
+        assert tier.lookup(keys[1], ctx) is LookupResult.MISS
+        assert tier.lookup(keys[2], ctx) is LookupResult.MISS
+        assert not bad.exists() and str(bad) not in tier._store_index
+        assert Path(tier.file_mapper.get_file_name(keys[2])).exists()
+        assert tier._store_bytes == 2 * FILE_BYTES
+        assert _removed_keys(tier) == [keys[1]]
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING" and str(bad) in r.getMessage()
+        ]
+        assert len(warnings) == 1 and "CRC32" in warnings[0]
+        assert tier.get_stats()._values[CORRUPT_BLOCKS_METRIC][()] == 1
+        assert CORRUPT_BLOCKS_METRIC not in tier.get_stats()._values
 
-        _store_keys(tier, [key], first_job_id=3)
-        assert _lookup(tier, key, ReqContext(req_id="r-4")) is LookupResult.HIT
+        _store_keys(tier, [keys[1]], first_job_id=2)
+        assert bad.is_file() and tier._store_bytes == 3 * FILE_BYTES
+        assert tier.lookup(keys[1], ctx) is LookupResult.HIT
+        tier.submit_load(_job(3, [keys[1]], 2, promotion=True))
+        assert _finish(tier, 3).success
+        np.testing.assert_array_equal(pool[2], pool[0])
     finally:
         tier.shutdown()
 
@@ -439,7 +483,7 @@ def test_store_emits_block_stored_event(tmp_path: Path) -> None:
         assert tier.events is not None
         key = _key(b"evented")
         tier.submit_store(_job(1, [key], 0))
-        assert _finish(tier) == [(1, True)]
+        assert _finish(tier, 1).success
         events = list(tier.take_events())
         assert events and key in events[0].keys
     finally:
@@ -462,22 +506,23 @@ def test_empty_jobs_complete_and_leave_no_bookkeeping(tmp_path: Path) -> None:
         assert done.wait(timeout=10), "drain_jobs() hung on a keyless job"
         assert len(list(tier.get_finished_jobs())) == 4
         assert tier._store_job_paths == {} and tier._load_job_paths == {}
-        assert tier._load_job_keys == {}
+        assert tier._load_job_keys == {} and tier._job_bytes == {}
     finally:
         tier.shutdown()
 
 
 def test_store_cap_evicts_oldest_before_a_store(tmp_path: Path) -> None:
-    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
+    # The third payload fits, but its header puts the store one byte over cap.
+    tier = _tier(tmp_path, max_size_gib=(3 * FILE_BYTES - 1) / (1 << 30))
     try:
         a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
         _store_keys(tier, [a, b])
-        assert tier._store_bytes == 2 * BLOCK
+        assert tier._store_bytes == 2 * FILE_BYTES
         _store_keys(tier, [c], first_job_id=200)
         pa, pb, pc = (Path(tier.file_mapper.get_file_name(k)) for k in (a, b, c))
         assert not pa.exists()
         assert pb.exists() and pc.exists()
-        assert tier._store_bytes == 2 * BLOCK <= tier._max_store_bytes
+        assert tier._store_bytes == 2 * FILE_BYTES <= tier._max_store_bytes
         assert _lookup(tier, a, ReqContext(req_id="r-a")) is LookupResult.MISS
     finally:
         tier.shutdown()
@@ -489,7 +534,7 @@ def _removed_keys(tier) -> list[bytes]:
 
 def test_eviction_emits_block_removed_event(tmp_path: Path) -> None:
     """A KV-aware router must stop routing to this instance for evicted blocks."""
-    cap = 2.5 * BLOCK / (1 << 30)
+    cap = 2.5 * FILE_BYTES / (1 << 30)
     tier = _tier(tmp_path, max_size_gib=cap, enable_kv_events=True)
     try:
         a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
@@ -501,7 +546,7 @@ def test_eviction_emits_block_removed_event(tmp_path: Path) -> None:
 
 def test_eviction_overrides_cached_hit(tmp_path: Path) -> None:
     """A live request keeps A's HIT cached; eviction must turn it into a miss."""
-    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
+    tier = _tier(tmp_path, max_size_gib=2.5 * FILE_BYTES / (1 << 30))
     try:
         a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
         _store_keys(tier, [a])
@@ -514,7 +559,7 @@ def test_eviction_overrides_cached_hit(tmp_path: Path) -> None:
 
 
 def test_eviction_skips_files_of_in_flight_jobs(tmp_path: Path) -> None:
-    tier = _tier(tmp_path, max_size_gib=1.5 * BLOCK / (1 << 30))
+    tier = _tier(tmp_path, max_size_gib=1.5 * FILE_BYTES / (1 << 30))
     try:
         a, b = _key(b"A"), _key(b"B")
         _store_keys(tier, [a])
@@ -532,7 +577,9 @@ def test_eviction_keeps_index_entry_when_remove_fails(
     tmp_path: Path, monkeypatch
 ) -> None:
     """A failed remove leaves the file on disk, so the index entry stays."""
-    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30), enable_kv_events=True)
+    tier = _tier(
+        tmp_path, max_size_gib=2.5 * FILE_BYTES / (1 << 30), enable_kv_events=True
+    )
     try:
         a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
         _store_keys(tier, [a, b])
@@ -554,7 +601,7 @@ def test_eviction_keeps_index_entry_when_remove_fails(
         assert pa in tier._store_index
         assert not os.path.exists(pb)
         assert _removed_keys(tier) == [b]
-        assert tier._store_bytes == 2 * BLOCK
+        assert tier._store_bytes == 2 * FILE_BYTES
     finally:
         tier.shutdown()
 
@@ -570,10 +617,10 @@ def test_store_cap_seeds_from_a_previous_run(tmp_path: Path) -> None:
     finally:
         first.shutdown()
 
-    cap = 2 * BLOCK / (1 << 30)
+    cap = 2 * FILE_BYTES / (1 << 30)
     second = _tier(tmp_path, max_size_gib=cap, enable_kv_events=True)
     try:
-        assert second._store_bytes == 2 * BLOCK
+        assert second._store_bytes == 2 * FILE_BYTES
         assert not paths[0].exists(), "oldest by mtime should go first"
         assert paths[1].exists() and paths[2].exists()
         # The key comes back from the file name.
@@ -637,7 +684,7 @@ def test_store_cap_zero_is_unbounded(tmp_path: Path) -> None:
         keys = [_key(bytes([i])) for i in range(5)]
         _store_keys(tier, keys)
         assert all(Path(tier.file_mapper.get_file_name(k)).exists() for k in keys)
-        assert tier._store_bytes == 5 * BLOCK
+        assert tier._store_bytes == 5 * FILE_BYTES
     finally:
         tier.shutdown()
 
@@ -661,7 +708,7 @@ def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
     try:
         assert not stale.exists()
         assert fresh.exists()
-        assert second._store_bytes == BLOCK
+        assert second._store_bytes == FILE_BYTES
     finally:
         second.shutdown()
 
@@ -669,45 +716,47 @@ def test_only_stale_temp_files_are_reaped(tmp_path: Path) -> None:
 def test_partial_store_failure_counts_written_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real_store = upstream_io._store_block
-    calls = 0
-
-    def fail_second(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise OSError("disk full")
-        real_store(*args, **kwargs)
-
-    monkeypatch.setattr(upstream_io, "_HAS_FSIO_C", False)
-    monkeypatch.setattr(upstream_io, "_store_block", fail_second)
     tier = _tier(tmp_path, max_size_gib=0)
     try:
         a, b = _key(b"A"), _key(b"B")
+        failed = tier.file_mapper.get_file_name(b)
+        real_replace = os.replace
+
+        def fail_on_b(src, dst):
+            if dst == failed:
+                raise OSError("disk full")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_on_b)
         tier.submit_store(_job(1, [a, b], 0))
-        assert _finish(tier) == [(1, False)]
+        assert not _finish(tier, 1).success
+        assert not list(Path(failed).parent.glob("*.tmp"))
         assert list(tier._store_index) == [tier.file_mapper.get_file_name(a)]
-        assert tier._store_bytes == BLOCK
+        assert tier._store_bytes == FILE_BYTES
     finally:
         tier.shutdown()
 
 
 def test_store_metrics_are_defined_and_reported(tmp_path: Path) -> None:
     definitions = MetalFileSystemTierManager.build_metric_definitions({})
-    assert STORE_BYTES_METRIC in definitions and EVICTED_BLOCKS_METRIC in definitions
+    assert {
+        STORE_BYTES_METRIC,
+        EVICTED_BLOCKS_METRIC,
+        CORRUPT_BLOCKS_METRIC,
+    } <= definitions.keys()
 
-    tier = _tier(tmp_path, max_size_gib=2.5 * BLOCK / (1 << 30))
+    tier = _tier(tmp_path, max_size_gib=2.5 * FILE_BYTES / (1 << 30))
     try:
         _store_keys(tier, [_key(b"A"), _key(b"B")])
         stats = tier.get_stats()
         assert stats is not None
-        assert stats._values[STORE_BYTES_METRIC][()] == 2 * BLOCK
+        assert stats._values[STORE_BYTES_METRIC][()] == 2 * FILE_BYTES
         assert EVICTED_BLOCKS_METRIC not in stats._values
 
         _store_keys(tier, [_key(b"C")], first_job_id=300)
         stats = tier.get_stats()
         assert stats is not None
-        assert stats._values[STORE_BYTES_METRIC][()] == 2 * BLOCK
+        assert stats._values[STORE_BYTES_METRIC][()] == 2 * FILE_BYTES
         assert stats._values[EVICTED_BLOCKS_METRIC][()] == 1
         # Counters are deltas: nothing new since the last report.
         assert EVICTED_BLOCKS_METRIC not in tier.get_stats()._values

@@ -104,13 +104,17 @@ Block files are named by content hash. With the default
 so a restarted server finds the blocks written before. Stores are not shared
 with vLLM on other platforms.
 
-Hybrid block files omit trailing padding. The disk tier uses a new directory
-and leaves previously padded files untouched, outside the new store's cap.
+Each block file starts with a 32-byte header containing a CRC32 checksum
+of the payload. The disk tier deletes corrupt or truncated files on load
+and the server recomputes those blocks. Headerless files from earlier
+releases are never reused. You can delete them or leave them for eviction
+under the disk cap.
+
+Hybrid block files omit trailing padding. Files from the older padded layout
+live in a separate directory outside the current store's cap.
 
 When restarting with a different GGUF quantization, you can keep the same
 tokenizer and disk directory. Each weight file has its own KV blocks.
-After upgrading from the old layout, the first request for each prefix
-recomputes its blocks. Old files still count toward the disk cap and can be evicted.
 
 With `xxhash` or `xxhash_cbor` the seed is random per process, so a restarted
 server cannot find earlier blocks unless `PYTHONHASHSEED` is set; the server
@@ -128,8 +132,8 @@ the tier would publish nothing.
 ## Operational notes
 
 - **Disk cap.** When a store would cross the cap, the least recently stored or
-  restored blocks are deleted first. Files with a load or store in flight are
-  never deleted. The cap is per process, so give each server its own
+  restored blocks are deleted first. Eviction skips files with a load or
+  store in flight. The cap is per process, so give each server its own
   `root_dir`. A Time Machine local snapshot can hold deleted block files until
   macOS reclaims the space, which it does when the disk runs low.
 - **Changed weights.** GGUF cache identity uses the resolved file path and
