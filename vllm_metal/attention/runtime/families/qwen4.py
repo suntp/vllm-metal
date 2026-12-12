@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -34,13 +35,69 @@ _PLE_FAMILY = StateFamilySpec(
     mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     supported_cache_modes=("none", "align"),
     layer_name="ple",
+    tp_replicated=True,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class Qwen4TPLayout:
+    """Local attention dimensions and the replicated QSA indexer."""
+
+    attention_dims: tuple[int, int, int]
+    gdn: GDNHybridConfig
+    indexer_heads: int
+    indexer_dim: int
+    compress_ratio: int
+
+    @classmethod
+    def from_model_args(cls, args: Mapping[str, Any], tp_size: int) -> Qwen4TPLayout:
+        gdn = GDNHybridConfig.from_model_args(args).for_tp(tp_size)
+        q, kv, dim = (
+            args["num_attention_heads"],
+            args["num_key_value_heads"],
+            args["head_dim"],
+        )
+        if min(q, kv, dim) < 1 or q % kv or q % tp_size or kv % tp_size:
+            raise ValueError(
+                f"Cannot split QSA heads ({q}, {kv}, {dim}) at TP={tp_size}"
+            )
+        if args["indexer_kv_heads"] != 1:
+            raise ValueError("Paged QSA requires one replicated indexer KV head")
+        return cls(
+            (q // tp_size, kv // tp_size, dim),
+            gdn,
+            args["indexer_n_heads"],
+            args["indexer_head_dim"],
+            args["indexer_compress_ratio"],
+        )
+
+    def validate_layers(self, layers: Sequence[Any], plan: HybridLayerPlan) -> None:
+        self.gdn.validate_layers(layers, plan.layer_roles)
+        for i in plan.attention_indices:
+            attn = layers[i].self_attn
+            if (
+                attn.num_attention_heads,
+                attn.num_key_value_heads,
+                attn.head_dim,
+            ) != self.attention_dims:
+                raise ValueError(f"QSA layer {i} local heads do not match the plan")
+            indexer = attn.indexer
+            if (
+                indexer.n_heads,
+                indexer.kv_heads,
+                indexer.head_dim,
+                indexer.compress_ratio,
+            ) != (self.indexer_heads, 1, self.indexer_dim, self.compress_ratio):
+                raise ValueError(f"QSA layer {i} must retain the replicated indexer")
 
 
 def build_qwen4_hybrid_plan(
     model_args: Mapping[str, Any],
     num_layers: int,
     state_dtypes: tuple[torch.dtype, ...],
+    *,
+    tp_size: int = 1,
+    local_layers: Sequence[Any] | None = None,
 ) -> HybridRuntimePlan:
     layer_types = model_args["layer_types"]
     if len(layer_types) != num_layers:
@@ -55,6 +112,14 @@ def build_qwen4_hybrid_plan(
     )
     if not layers.num_state or not layers.num_attention:
         raise ValueError("Qwen4 MoE requires both GDN and QSA layers")
+
+    if tp_size == 1 and local_layers is None:
+        gdn = GDNHybridConfig.from_model_args(model_args)
+    else:
+        layout = Qwen4TPLayout.from_model_args(model_args, tp_size)
+        if local_layers is not None:
+            layout.validate_layers(local_layers, layers)
+        gdn = layout.gdn
 
     # The checkpoint names PLE layers with one-based indices.
     ple_indices = tuple(int(i) - 1 for i in model_args.get("ple_layer_ids", ()))
@@ -89,7 +154,7 @@ def build_qwen4_hybrid_plan(
     return HybridRuntimePlan(
         layers=layers,
         family=GDN_FAMILY,
-        geometry=GDNHybridConfig.from_model_args(model_args).state_geometry(),
+        geometry=gdn.state_geometry(),
         state_dtypes=state_dtypes,
         auxiliary_states=auxiliary_states,
         ngram_context_len=ngram_context_len,

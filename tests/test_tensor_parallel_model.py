@@ -26,7 +26,10 @@ from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.runtime.families.gdn import build_gdn_hybrid_plan
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.config import non_affine_quantization_paths
-from vllm_metal.distributed.models import tensor_parallel_model_adapter
+from vllm_metal.distributed.models import (
+    tensor_parallel_model_adapter,
+    validate_tp_quantization,
+)
 from vllm_metal.distributed.tensor_parallel import TensorParallelGroup
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
@@ -540,6 +543,35 @@ def test_admission_rejects_quantization_group_split():
     with pytest.raises(ValueError, match="down_proj.scales"):
         tensor_parallel_model_adapter(model, _tp(_Group(0, 4))).shard()
     assert model.layers[0].linear_attn.sharding_group is None
+
+
+def test_tp_mixed_affine_checks_local_weight_and_group_alignment():
+    def projection(bits, groups):
+        def tensor(width):
+            return SimpleNamespace(shape=(2, 8, width))
+
+        return SimpleNamespace(
+            mode="affine",
+            group_size=32,
+            bits=bits,
+            weight=tensor(bits * groups),
+            scales=tensor(groups),
+            biases=tensor(groups),
+        )
+
+    expert = projection(4, 4)
+    model = SimpleNamespace(
+        named_modules=lambda: [
+            ("switch_mlp.down_proj", expert),
+            ("self_attn.o_proj", projection(8, 2)),
+            ("lm_head", projection(6, 1)),
+        ]
+    )
+    validate_tp_quantization(model, 2)
+    # Still divisible by two, but the scale groups no longer cover the input.
+    expert.scales.shape = expert.biases.shape = (2, 8, 2)
+    with pytest.raises(ValueError, match="down_proj.*affine groups"):
+        validate_tp_quantization(model, 2)
 
 
 def test_admission_rejects_mismatched_identity_and_double_sharding():

@@ -30,6 +30,41 @@ def validate_tensor_parallel_model_type(
         )
 
 
+def validate_tp_quantization(model: Any, tp_size: int) -> None:
+    """Check packed row-parallel projections before slicing any weights."""
+    import mlx.nn as nn
+
+    for path, module in model.named_modules():
+        if isinstance(module, nn.QQLinear):
+            raise NotImplementedError(f"Metal TP does not support QQLinear: {path}")
+        mode = getattr(module, "mode", None)
+        if mode is not None and mode != "affine":
+            raise NotImplementedError(
+                f"Metal TP requires affine quantized modules; {path} uses mode={mode!r}"
+            )
+        if not path.endswith((".o_proj", ".out_proj", ".down_proj")):
+            continue
+        if not hasattr(module, "scales"):
+            continue
+        for name in ("weight", "scales", "biases"):
+            parameter = getattr(module, name, None)
+            if (
+                parameter is None
+                or not parameter.shape[-1]
+                or parameter.shape[-1] % tp_size
+            ):
+                raise ValueError(
+                    f"{path}.{name} packed input width must split evenly at TP={tp_size}"
+                )
+        weight, scales = module.weight.shape, module.scales.shape
+        if (
+            weight[:-1] != scales[:-1]
+            or module.biases.shape != scales
+            or weight[-1] * 32 != scales[-1] * module.group_size * module.bits
+        ):
+            raise ValueError(f"{path} packed weight and affine groups disagree")
+
+
 class TensorParallelModelAdapter(Protocol):
     """One loaded model's native sharding, local layout and output contract."""
 
@@ -112,8 +147,6 @@ class _QwenTensorParallelModelAdapter:
 
     def shard(self) -> None:
         """Validate before native parameter mutation; never evaluate full weights."""
-        import mlx.nn as nn
-
         tp = self.tp
         if (
             tp.size < 1
@@ -134,25 +167,7 @@ class _QwenTensorParallelModelAdapter:
         if tp.size == 1:
             return
         self._validate_dimensions()
-        for path, module in self.model.named_modules():
-            if isinstance(module, nn.QQLinear):
-                raise NotImplementedError(f"Metal TP does not support QQLinear: {path}")
-            mode = getattr(module, "mode", None)
-            if mode is not None and mode != "affine":
-                raise NotImplementedError(
-                    "Metal TP requires affine quantized modules; "
-                    f"{path} uses mode={mode!r}"
-                )
-            if not path.endswith((".o_proj", ".out_proj", ".down_proj")):
-                continue
-            if not hasattr(module, "scales"):
-                continue
-            for name in ("weight", "scales", "biases"):
-                parameter = getattr(module, name, None)
-                if parameter is not None:
-                    self._require_divisible(
-                        f"{path}.{name} packed input width", parameter.shape[-1]
-                    )
+        validate_tp_quantization(self.model, tp.size)
         self.model.shard(group=tp.group)
 
     def _checked_attention_dims(

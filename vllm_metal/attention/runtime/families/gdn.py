@@ -84,10 +84,29 @@ class GDNHybridConfig:
             for i in range(num_layers)
         )
 
-    def with_local_heads(self, layers: Sequence[Any], tp_size: int) -> GDNHybridConfig:
-        """Validate sharded modules against global args, then retain local heads."""
-        roles = self.layer_roles(len(layers))
-        global_dims = (
+    def for_tp(self, tp_size: int) -> GDNHybridConfig:
+        """Resolve local geometry even before worker modules exist."""
+        if (
+            tp_size < 1
+            or self.num_key_heads % tp_size
+            or self.num_value_heads % tp_size
+        ):
+            raise ValueError(
+                f"GDN key and value heads must divide evenly at TP={tp_size}"
+            )
+        return replace(
+            self,
+            num_key_heads=self.num_key_heads // tp_size,
+            num_value_heads=self.num_value_heads // tp_size,
+        )
+
+    def validate_layers(
+        self, layers: Sequence[Any], roles: Sequence[LayerRole]
+    ) -> None:
+        """Check actual local weights against the planner's explicit topology."""
+        if len(layers) != len(roles):
+            raise ValueError("GDN local layer count does not match num_layers")
+        expected = (
             self.num_key_heads,
             self.num_value_heads,
             self.key_head_dim,
@@ -104,21 +123,16 @@ class GDNHybridConfig:
                 continue
             attn = layer.linear_attn
             if (
-                attn.num_k_heads * tp_size,
-                attn.num_v_heads * tp_size,
+                attn.num_k_heads,
+                attn.num_v_heads,
                 attn.head_k_dim,
                 attn.head_v_dim,
                 attn.conv_kernel_size,
-                attn.conv_dim * tp_size,
-            ) != global_dims:
+                attn.conv_dim,
+            ) != expected:
                 raise ValueError(
-                    f"GDN layer {index} local geometry does not match global args "
-                    f"at TP={tp_size}"
+                    f"GDN layer {index} local geometry does not match the plan"
                 )
-        first = layers[roles.index(STATE_LAYER)].linear_attn
-        return replace(
-            self, num_key_heads=first.num_k_heads, num_value_heads=first.num_v_heads
-        )
 
     def state_geometry(self) -> RecurrentStateGeometry:
         return RecurrentStateGeometry(
@@ -168,12 +182,12 @@ def build_gdn_hybrid_plan(
     gdn_config = GDNHybridConfig.from_model_args(model_args)
     if tp_size < 1 or (tp_size > 1 and local_layers is None):
         raise ValueError("GDN TP planning requires a positive size and local layers")
+    roles = gdn_config.layer_roles(num_layers)
     if local_layers is not None:
-        if len(local_layers) != num_layers:
-            raise ValueError("GDN local layer count does not match num_layers")
-        gdn_config = gdn_config.with_local_heads(local_layers, tp_size)
+        gdn_config = gdn_config.for_tp(tp_size)
+        gdn_config.validate_layers(local_layers, roles)
     return HybridRuntimePlan(
-        layers=HybridLayerPlan(layer_roles=gdn_config.layer_roles(num_layers)),
+        layers=HybridLayerPlan(layer_roles=roles),
         family=GDN_FAMILY,
         geometry=gdn_config.state_geometry(),
         state_dtypes=state_dtypes,

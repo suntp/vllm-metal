@@ -46,6 +46,7 @@ from vllm_metal.attention.runtime.families.gdn import build_gdn_hybrid_plan
 from vllm_metal.attention.runtime.families.nemotron_h import (
     build_nemotron_h_hybrid_plan,
 )
+from vllm_metal.attention.runtime.families.qwen4 import build_qwen4_hybrid_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import (
     ATTENTION_LAYER,
@@ -77,8 +78,14 @@ GDN_ARGS = {
 }
 
 
-def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
-    args = GDN_ARGS | {
+def _qwen4_args():
+    return GDN_ARGS | {
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
         "model_type": "qwen4_moe",
         # The declared QSA position can differ from full_attention_interval.
         "layer_types": [
@@ -94,6 +101,10 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
         "indexer_head_dim": 16,
         "indexer_compress_ratio": 4,
     }
+
+
+def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
+    args = _qwen4_args()
     plan = build_hybrid_runtime_plan(args, 3, STATE_DTYPES)
     runner = make_stub_runner(
         is_hybrid=True,
@@ -130,6 +141,61 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
     assert (
         raw.page_size_bytes == compressed.page_size_bytes == attention.page_size_bytes
     )
+
+
+def test_qwen4_tp_planner_and_local_layers_agree(monkeypatch):
+    from vllm_metal.patches.qwen4_model import Qwen4MoeForConditionalGeneration as Model
+
+    args = _qwen4_args()
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=3, to_dict=lambda: args)
+        ),
+        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+    )
+    monkeypatch.setattr(
+        Model, "get_mamba_state_dtype_from_config", lambda _: STATE_DTYPES
+    )
+    gdn, ple = Model.get_mamba_specs_from_config(config)
+    assert gdn.shapes == ((2, 96), (2, 16, 32)) and not gdn.tp_replicated
+    assert ple.shapes == ((9, 128),) and ple.tp_replicated
+
+    linear = SimpleNamespace(
+        is_linear=True,
+        linear_attn=SimpleNamespace(
+            num_k_heads=1,
+            num_v_heads=2,
+            head_k_dim=32,
+            head_v_dim=16,
+            conv_kernel_size=3,
+            conv_dim=96,
+        ),
+    )
+    indexer = SimpleNamespace(n_heads=4, kv_heads=1, head_dim=16, compress_ratio=4)
+    attn = SimpleNamespace(
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32, indexer=indexer
+    )
+    layers = [linear, SimpleNamespace(is_linear=False, self_attn=attn), linear]
+
+    def worker_plan():
+        return build_qwen4_hybrid_plan(
+            args, 3, STATE_DTYPES, tp_size=2, local_layers=layers
+        )
+
+    plan = worker_plan()
+    assert [c.geometry.state_shapes for c in plan.state_components] == [
+        gdn.shapes,
+        ple.shapes,
+    ]
+    assert plan.ngram_context_len == 2
+    indexer.n_heads //= 2
+    with pytest.raises(ValueError, match="replicated indexer"):
+        worker_plan()
+    indexer.n_heads *= 2
+    attn.num_key_value_heads = 2
+    with pytest.raises(ValueError, match="QSA layer 1"):
+        worker_plan()
 
 
 class _FakeSDPA(nn.Module):

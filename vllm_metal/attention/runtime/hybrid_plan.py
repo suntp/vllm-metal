@@ -143,6 +143,7 @@ class StateFamilySpec:
     mamba_type: MambaAttentionBackendEnum
     supported_cache_modes: tuple[str, ...]
     layer_name: str
+    tp_replicated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +176,7 @@ class StateCachePlan:
             block_size=mamba_block_size,
             page_size_padded=page_size_padded,
             mamba_type=self.family.mamba_type,
+            tp_replicated=self.family.tp_replicated,
             mamba_cache_mode=mamba_cache_mode,
         )
 
