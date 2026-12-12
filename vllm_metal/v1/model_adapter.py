@@ -14,6 +14,7 @@ import mlx.core as mx
 from vllm.logger import init_logger
 
 from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.affine_q6 import affine_q6_verify
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -1068,9 +1069,13 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 and hidden_states.ndim == 3
                 and ctx.num_decode_tokens == hidden_states.shape[1]
             ):
-                logits = project_verify_decode_rows(
-                    lm_head, hidden_states, [0, ctx.num_decode_tokens], 1
-                )
+                logits = affine_q6_verify(lm_head, hidden_states)
+                if logits is None:
+                    logits = project_verify_decode_rows(
+                        lm_head, hidden_states, [0, ctx.num_decode_tokens], 1
+                    )
+                else:
+                    logger.info_once("Qwen4 shared Q6 verification head active")
             else:
                 logits = lm_head(hidden_states)
             return self._apply_target_logit_postprocessing(text_model, logits)
