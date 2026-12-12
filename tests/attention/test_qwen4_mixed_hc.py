@@ -159,6 +159,8 @@ def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypat
 
 
 def test_singleton_hc_rejects_four_rows(monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
     ctx = PagedAttentionContext(
         slot_mapping=[],
