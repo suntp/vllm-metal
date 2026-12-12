@@ -129,7 +129,8 @@ def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypat
     )
     monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "0")
     monkeypatch.delenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", raising=False)
-    assert not hc._packed_hc_eligible(ctx, hidden, tokens)
+    # Plain one-row decode fuses without MTP; verify windows still need it.
+    assert hc._packed_hc_eligible(ctx, hidden, tokens) == (width == 1)
     monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     assert not hc.hc_rows_eligible(ctx, hidden)
     assert not hc._packed_hc_eligible(ctx, hidden, None)

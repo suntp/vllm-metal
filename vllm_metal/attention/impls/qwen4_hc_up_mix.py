@@ -104,7 +104,7 @@ def hc_rows_eligible(
     *,
     allow_singleton: bool = False,
 ) -> bool:
-    """Only residual fusion admits short singleton steps in the MTP experiment."""
+    """Only residual fusion admits singleton decode and short MTP verify steps."""
     if ctx is None or not ctx.cu_seqlens:
         return False
     decode_rows = ctx.num_decode_tokens
@@ -115,7 +115,9 @@ def hc_rows_eligible(
     )
     single = (
         allow_singleton
-        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        # One-row decode is the same packed shape with or without MTP; the
+        # two- and three-row verification windows stay with the experiment.
+        and (envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or decode_rows == 1)
         and ctx.num_decode_requests == len(ctx.offsets) == 1
         and decode_rows in (1, 2, 3)
         and ctx.cu_seqlens == [0, decode_rows]
