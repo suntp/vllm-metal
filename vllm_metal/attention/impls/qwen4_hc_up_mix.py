@@ -14,6 +14,13 @@ from mlx_vlm.models.qwen4_exp.language import (
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qwen4_hc_decode import (
+    DECODE_EPS,
+    DecodeUp,
+    take_transition,
+    try_decode_down,
+    try_decode_up,
+)
 from vllm_metal.attention.impls.qwen4_hc_projection import (
     _HIDDEN,
     _RANK,
@@ -31,7 +38,6 @@ from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_wind
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _ROWS = 4
-_EPS = 1e-6
 _prefill_ready: bool | None = None
 _decode_mix_ready: bool | None = None
 _decode_norm_ready: bool | None = None
@@ -57,7 +63,7 @@ def _decode_norm(x: mx.array, weight: mx.array) -> mx.array:
     # For 2048 BF16 inputs both MLX reductions use 512 threads, four
     # consecutive FP32 squares per thread. Each stream has its own scale.
     grouped = x.reshape(-1, _HIDDEN).astype(mx.float32)
-    y = mx.fast.rms_norm(grouped, None, _EPS)
+    y = mx.fast.rms_norm(grouped, None, DECODE_EPS)
     return (y.reshape(x.shape) * (1.0 + weight.astype(mx.float32))).astype(x.dtype)
 
 
@@ -77,7 +83,7 @@ def _normalize_decode(
     if (
         type(norm) is not Qwen4ExpRMSNorm
         or norm.group_size != _HIDDEN
-        or norm.eps != _EPS
+        or norm.eps != DECODE_EPS
         or norm.weight.shape != (_WIDTH,)
         or norm.weight.dtype != x.dtype
     ):
@@ -299,6 +305,10 @@ def mix_normalized(
     activate, mix_streams, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
     if low is None:
         low = activate(hc.input_mix_weight_down(normed))
+    if decode_rows == 1 and type(hc) is FusedHCUpMix and hc._decode_up is not None:
+        mixed = try_decode_up(hc, get_context(), low, normed)
+        if mixed is not None:
+            return mixed
     if (
         decode_rows in (2, 3)
         and type(hc) is FusedHCUpMix
@@ -363,18 +373,38 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
     """Select HC kernels independently for the current packed step."""
 
     _hc_projection: HCProjection | None = None
+    _decode_down: bool = False
+    _decode_up: DecodeUp | None = None
 
     def __call__(self, hyper_input: mx.array):
         ctx = get_context()
         if self.training or ctx is None:
             return super().__call__(hyper_input)
+        if self._decode_down and ctx.is_single_text_decode:
+            if "block_inject_weight" in self:
+                # First layer or a PLE addition: no pending residual write.
+                prepared = try_decode_down(self, ctx, hyper_input)
+                if prepared is not None:
+                    raw, normed, gate, low = prepared
+                    mixed = mix_normalized(self, normed, decode_rows=1, low=low)
+                    return mixed, raw, gate
+            else:
+                # A layer capture can call the final mixer while an attention
+                # transition is pending. Only consume our own last-layer state.
+                pending = ctx.qwen4_mixed_hc_transition
+                if pending is not None and pending[0] is self:
+                    carried = take_transition(ctx, self, hyper_input)
+                    if carried is not None:
+                        normed, _, low = carried
+                        return mix_normalized(self, normed, decode_rows=1, low=low)
         if (
             ctx.is_single_text_decode
             and hyper_input.shape == (1, 1, _WIDTH)
             and hyper_input.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and (
-                envs.VLLM_METAL_QWEN4_COMPILED_HC
+                self._decode_up is not None
+                or envs.VLLM_METAL_QWEN4_COMPILED_HC
                 or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
             )
         ):

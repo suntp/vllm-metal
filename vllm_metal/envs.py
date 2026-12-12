@@ -174,6 +174,8 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_QK_FUSION: bool = True
     VLLM_METAL_QWEN4_MIXED_HC: bool = True
     VLLM_METAL_QWEN4_STAGED_SUBMIT: bool = True
+    VLLM_METAL_QWEN4_SUBMIT_WARMUP: int = 6
+    VLLM_METAL_QWEN4_SUBMIT_INTERVAL: int = 3
     VLLM_METAL_QWEN4_GDN_DECODE_PREWORK: bool = True
     VLLM_METAL_QWEN4_GDN_DECODE_COMPACT: bool = True
     VLLM_METAL_QWEN4_QSA_DECODE_INDICES: bool = True
@@ -182,6 +184,9 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_QSA_DECODE_GATE: bool = True
     VLLM_METAL_QWEN4_COMPILED_HC: bool = True
     VLLM_METAL_QWEN4_HC_DECODE_NORM: bool = True
+    VLLM_METAL_QWEN4_HC_DECODE_DOWN: bool = True
+    VLLM_METAL_QWEN4_HC_DECODE_UP_MIX: bool = True
+    VLLM_METAL_QWEN4_HC_FINAL: bool = True
     VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION: bool = True
     VLLM_METAL_QWEN4_PREFILL_HC: bool = True
     VLLM_METAL_QWEN4_HC_UP_MIX: bool = True
@@ -256,6 +261,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_MIXED_HC": _bool("VLLM_METAL_QWEN4_MIXED_HC", True),
     # Submit early Qwen4 decoder layers during small-step graph construction.
     "VLLM_METAL_QWEN4_STAGED_SUBMIT": _bool("VLLM_METAL_QWEN4_STAGED_SUBMIT", True),
+    "VLLM_METAL_QWEN4_SUBMIT_WARMUP": _int(
+        "VLLM_METAL_QWEN4_SUBMIT_WARMUP", 6, minimum=0
+    ),
+    "VLLM_METAL_QWEN4_SUBMIT_INTERVAL": _int(
+        "VLLM_METAL_QWEN4_SUBMIT_INTERVAL", 3, minimum=1
+    ),
     # Fuse Qwen4 GDN decode conv, Q/K L2 norm and the gated output norm.
     "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK": _bool(
         "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK", True
@@ -274,6 +285,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_QSA_DECODE_GATE": _bool("VLLM_METAL_QWEN4_QSA_DECODE_GATE", True),
     "VLLM_METAL_QWEN4_COMPILED_HC": _bool("VLLM_METAL_QWEN4_COMPILED_HC", True),
     "VLLM_METAL_QWEN4_HC_DECODE_NORM": _bool("VLLM_METAL_QWEN4_HC_DECODE_NORM", True),
+    "VLLM_METAL_QWEN4_HC_DECODE_DOWN": _bool("VLLM_METAL_QWEN4_HC_DECODE_DOWN", True),
+    "VLLM_METAL_QWEN4_HC_DECODE_UP_MIX": _bool(
+        "VLLM_METAL_QWEN4_HC_DECODE_UP_MIX", True
+    ),
+    "VLLM_METAL_QWEN4_HC_FINAL": _bool("VLLM_METAL_QWEN4_HC_FINAL", True),
     "VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION": _bool(
         "VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION", True
     ),

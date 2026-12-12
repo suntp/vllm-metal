@@ -21,7 +21,13 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_QSA_DECODE_GATE` | `1` | Compile the QSA sigmoid and output multiplication together for single-token BF16 text decode. |
 | `VLLM_METAL_QWEN4_COMPILED_HC` | `1` | Compile the four-stream BF16 hyper-connection mix for single-token text decode. Check the result against mlx-vlm on first use. |
 | `VLLM_METAL_QWEN4_HC_DECODE_NORM` | `1` | Use FP32 RMSNorm with a separate centered weight per 2,048-channel stream for single-token BF16 text decode. Check the result against mlx-vlm on first use. |
-| `VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION` | `1` | Project Qwen4-35B BF16 inputs through the affine8 HC down and injection weights in one dispatch for one-request decode and two- or three-row verification. When residual fusion already computed the gate, fuse down with SiLU instead. Check bitwise equality on first use. Set to `0` to restore the original projections. |
+| `VLLM_METAL_QWEN4_HC_DECODE_DOWN` | `1` | Fuse the Qwen4-35B grouped norm, affine8 down projection, SiLU and injection gate. Include residual writeback when mixed HC is active. |
+| `VLLM_METAL_QWEN4_HC_DECODE_UP_MIX` | `1` | Fuse the Qwen4-35B affine8 up projection, sigmoid and four-stream BF16 mean, including the final mixer. |
+| `VLLM_METAL_QWEN4_HC_FINAL` | `1` | With mixed HC active, fuse the last residual write with the final mixer's grouped norm, down projection and SiLU. The Q6 LM head consumes the same BF16 stream. |
+| `VLLM_METAL_QWEN4_STAGED_SUBMIT` | `1` | Submit intermediate Qwen4 layer outputs asynchronously on steps of up to 64 rows. Set to `0` to disable staging. The last layer is never submitted early. |
+| `VLLM_METAL_QWEN4_SUBMIT_WARMUP` | `6` | Submit after each of the first N layers. Accepts nonnegative integers. |
+| `VLLM_METAL_QWEN4_SUBMIT_INTERVAL` | `3` | After warmup submit when the zero-based layer index is a multiple of this positive integer. With zero warmup, layer 0 still qualifies. |
+| `VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION` | `1` | Project Qwen4-35B BF16 inputs through the affine8 HC down and injection weights in one dispatch for one-request decode and two- or three-row verification. When residual fusion already computed the gate, fuse down with SiLU instead. Check bitwise equality on first use. Set to `0` to disable this path when the fused decode kernel does not handle the projection. |
 | `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and injection in eligible mixed batches and single-token Qwen4 text decode. With `VLLM_METAL_EXPERIMENT_QWEN4_MTP=1`, also fuse single-request verification windows of two or three rows. Decode and verification check all three outputs bitwise on first use for each window size. Set to `0` to disable this fusion independently of the hybrid projection. |
 | `VLLM_METAL_QWEN4_PREFILL_HC` | `1` | Fuse Qwen4 hyper-connection residual writeback, grouped normalization and injection on eligible pure text prefills of 2,048–8,192 packed rows. |
 | `VLLM_METAL_EXPERIMENT_QWEN4_MTP` | `0` | Allow [embedded Qwen4 MTP](speculative_decoding.md#qwen4-moe) for text, with a single sequence by default. |
@@ -65,6 +71,19 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 See [sampling and request admission](speculative_decoding.md#sampling-and-request-admission)
 for the API limits that apply when speculative decoding is configured.
 
+## Qwen4 one-row HC decode
+
+`VLLM_METAL_QWEN4_HC_DECODE_DOWN`, `VLLM_METAL_QWEN4_HC_DECODE_UP_MIX`
+and `VLLM_METAL_QWEN4_HC_FINAL` default to `1`. Together they use two HC
+dispatches per eligible block for single-request, single-token BF16 text
+decode with MTP disabled. On first use of each shape, each fusion checks
+its outputs bitwise against mlx-vlm and falls back to the stock path for
+that shape on mismatch. Set any switch to `0` before loading the model to
+disable that fusion independently. The down kernel takes precedence over
+`VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION`. The final mixer uses
+`VLLM_METAL_QWEN4_HC_FINAL` for writeback and down projection and
+`VLLM_METAL_QWEN4_HC_DECODE_UP_MIX` for its up projection and stream mix.
+
 ## Adaptive prefill chunks
 
 Set `VLLM_METAL_ADAPTIVE_PREFILL_CHUNK=1` to limit how long a prompt can
@@ -93,6 +112,12 @@ for eligible N-gram servers. vLLM handles unsplittable multimodal inputs
 and retains control of KV admission and preemption.
 
 ## MLX Command-Buffer Defaults
+
+Staged submits and MLX's automatic commits are independent. MLX 0.32.5
+commits when either the dispatch count or the total size of distinct input
+buffers in MiB exceeds its limit. A large MoE weight buffer can trigger the
+size limit even with few dispatches. Set both MLX limits before startup when
+comparing submit schedules.
 
 On macOS the plugin defaults `MLX_MAX_OPS_PER_BUFFER` to `2000` via
 `setdefault`, so a value you export yourself always wins. MLX's own default is

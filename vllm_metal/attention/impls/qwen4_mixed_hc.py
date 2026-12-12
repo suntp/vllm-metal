@@ -10,12 +10,18 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpGatedResidual,
     Qwen4ExpModel,
-    Qwen4ExpRMSNorm,
 )
 from vllm.logger import init_logger
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qwen4_hc_decode import (
+    epsilon,
+    has_hc_norm,
+    take_transition,
+    try_decode_down,
+    write_residual,
+)
 from vllm_metal.attention.impls.qwen4_hc_projection import (
     _HIDDEN,
     _STREAMS,
@@ -38,14 +44,13 @@ _ready: dict[int, bool] = {}
 # Submit early decoder layers while the host still builds later ones, as oMLX
 # does: one layer at a time for the first few, then every third layer. Small
 # steps only; prefill chunks are long enough to keep the GPU busy anyway.
-_SUBMIT_WARMUP_LAYERS = 6
-_SUBMIT_INTERVAL = 3
 _SUBMIT_MAX_ROWS = 64
 
 
 def _submits_after(index: int, count: int) -> bool:
     return index + 1 < count and (
-        index < _SUBMIT_WARMUP_LAYERS or index % _SUBMIT_INTERVAL == 0
+        index < envs.VLLM_METAL_QWEN4_SUBMIT_WARMUP
+        or index % envs.VLLM_METAL_QWEN4_SUBMIT_INTERVAL == 0
     )
 
 
@@ -70,28 +75,8 @@ def _kernel():
     )
 
 
-@cache
-def _epsilon(eps: float) -> mx.array:
-    return mx.array([eps], dtype=mx.float32)
-
-
-def _write_residual(residual: mx.array, branch: mx.array, gate: mx.array) -> mx.array:
-    injection = branch[..., None, :] * gate[..., None]
-    return residual + injection.reshape(residual.shape)
-
-
 def _can_fuse(hc: Qwen4ExpGatedResidual) -> bool:
-    if type(hc) not in (Qwen4ExpGatedResidual, FusedHCUpMix):
-        return False
-    norm = hc.get("hc_norm")
-    if (
-        type(norm) is not Qwen4ExpRMSNorm
-        or norm.group_size != _HIDDEN
-        or hc.hidden_size != _HIDDEN
-        or hc.hc_count != _STREAMS
-        or norm.weight.shape != (_WIDTH,)
-        or norm.weight.dtype != mx.bfloat16
-    ):
+    if type(hc) not in (Qwen4ExpGatedResidual, FusedHCUpMix) or not has_hc_norm(hc):
         return False
     inject = hc.get("block_inject_weight")
     plan = hc.__dict__.get("_hc_projection")
@@ -126,7 +111,7 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
                 residual,
                 branch,
                 gate,
-                _epsilon(norm.eps),
+                epsilon(norm.eps),
                 norm.weight,
                 inject.weight,
                 inject.scales,
@@ -148,7 +133,7 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
         return None
     if ready is None:
         if key:
-            written = _write_residual(residual, branch, gate)
+            written = write_residual(residual, branch, gate)
             normalized = norm(written)
             if not (
                 same_bf16_bits(raw, written)
@@ -172,19 +157,21 @@ def _packed_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) ->
     )
 
 
-def _from_normalized(hc, raw, normed, gate, *, ctx=None):
+def _prepare_transition(ctx, hc, residual, branch, gate):
+    if type(hc) is FusedHCUpMix and hc._decode_down:
+        prepared = try_decode_down(hc, ctx, residual, branch, gate)
+        if prepared is not None:
+            return prepared
+    base = _try_hc_norm_inject(hc, residual, branch, gate)
+    return (*base, None) if base is not None else None
+
+
+def _from_normalized(hc, raw, normed, gate, low=None, *, ctx=None):
     # Writeback already produced the injection gate, including carried layers.
     decode_rows = ctx.num_decode_tokens if ctx is not None else 0
-    low, gate = try_hc_projection(hc, normed, ctx, gate) or (None, gate)
+    if low is None:
+        low, gate = try_hc_projection(hc, normed, ctx, gate) or (None, gate)
     return mix_normalized(hc, normed, decode_rows=decode_rows, low=low), raw, gate
-
-
-def _take_transition(ctx, hc, hidden):
-    pending = ctx.qwen4_mixed_hc_transition
-    ctx.qwen4_mixed_hc_transition = None
-    if pending is not None and pending[0] is hc and pending[1] is hidden:
-        return pending[2], pending[3]
-    return None
 
 
 class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
@@ -210,7 +197,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
             # moves, so the GPU starts while later layers are still built.
             pending = ctx.qwen4_mixed_hc_transition
             if pending is not None and pending[1] is out:
-                mx.async_eval(out, pending[2], pending[3])
+                mx.async_eval(out, *(x for x in pending[2:] if x is not None))
             else:
                 mx.async_eval(out)
         return out
@@ -221,7 +208,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
                 hidden_states, input_ids, cache, mask
             )
         attn_hc = self.attn_hyper_connection
-        carried = _take_transition(ctx, attn_hc, hidden_states)
+        carried = take_transition(ctx, attn_hc, hidden_states)
         if carried is None:
             mixed, residual, gate = attn_hc(hidden_states)
         else:
@@ -236,20 +223,19 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
             )
 
         mlp_hc = self.mlp_hyper_connection
-        prepared = _try_hc_norm_inject(mlp_hc, residual, branch, gate)
+        prepared = _prepare_transition(ctx, mlp_hc, residual, branch, gate)
         if prepared is None:
-            mixed, residual, gate = mlp_hc(_write_residual(residual, branch, gate))
+            mixed, residual, gate = mlp_hc(write_residual(residual, branch, gate))
         else:
             mixed, residual, gate = _from_normalized(mlp_hc, *prepared, ctx=ctx)
         branch = self.mlp(mixed)
         next_hc = self._next_mixed_hc
         if next_hc is not None:
-            prepared = _try_hc_norm_inject(next_hc, residual, branch, gate)
+            prepared = _prepare_transition(ctx, next_hc, residual, branch, gate)
             if prepared is not None:
-                raw, normed, gate = prepared
-                ctx.qwen4_mixed_hc_transition = next_hc, raw, normed, gate
-                return raw
-        return _write_residual(residual, branch, gate)
+                ctx.qwen4_mixed_hc_transition = (next_hc, *prepared)
+                return prepared[0]
+        return write_residual(residual, branch, gate)
 
 
 def install_qwen4_mixed_hc(body: Qwen4ExpModel) -> None:
@@ -268,6 +254,16 @@ def install_qwen4_mixed_hc(body: Qwen4ExpModel) -> None:
             and _can_fuse(following.attn_hyper_connection)
         ):
             object.__setattr__(layer, "_next_mixed_hc", following.attn_hyper_connection)
+    if (
+        body.layers
+        and type(body.layers[-1]) is _MixedHCDecoderLayer
+        and envs.VLLM_METAL_QWEN4_HC_FINAL
+        and not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        and "block_inject_weight" not in body.hyper_connection_mixer
+    ):
+        object.__setattr__(
+            body.layers[-1], "_next_mixed_hc", body.hyper_connection_mixer
+        )
     if envs.VLLM_METAL_QWEN4_STAGED_SUBMIT:
         count = len(body.layers)
         for index, layer in enumerate(body.layers):

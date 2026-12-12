@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Admission and first-use checks for Qwen4's short MTP windows."""
+"""Admission and first-use checks for Qwen4 decode and short MTP windows."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ class VerifyFusion:
             return fused() if ready else reference()
 
         expected = reference()
+        phase = "decode" if rows == 1 else "verify"
         refs = expected if isinstance(expected, tuple) else (expected,)
         # Keep the reference (including GDN rollback state) independent of
         # a failed lazy dispatch, and surface errors in the reference itself.
@@ -61,11 +62,18 @@ class VerifyFusion:
             ]
             if mx.all(mx.stack(matches)).item():
                 self.ready[rows] = True
-                logger.info("Qwen4 verify %s active for q=%d", self.name, rows)
+                logger.info("Qwen4 %s %s active for q=%d", phase, self.name, rows)
                 return actual
             reason = "bitwise mismatch"
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
+            # MLX reports a device-specific threadgroup limit as invalid_argument.
+            if isinstance(
+                exc, ValueError
+            ) and "maximum allowed threads per threadgroup" not in str(exc):
+                raise
             reason = str(exc)
         self.ready[rows] = False
-        logger.warning("Qwen4 verify %s disabled for q=%d: %s", self.name, rows, reason)
+        logger.warning(
+            "Qwen4 %s %s disabled for q=%d: %s", phase, self.name, rows, reason
+        )
         return expected

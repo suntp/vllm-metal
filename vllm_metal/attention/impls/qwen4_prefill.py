@@ -19,6 +19,7 @@ from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
 from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
+from vllm_metal.attention.impls.qwen4_hc_decode import DecodeUp
 from vllm_metal.attention.impls.qwen4_hc_projection import prepare_hc_projection
 from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
@@ -483,8 +484,17 @@ def install_qwen4_prefill(model: nn.Module) -> None:
         ):
             mlp.__class__ = _PrefillMoE
     install_qwen4_mixed_hc(body)
+    # The single-row kernels bind immutable operands at model setup. Keep
+    # their switches and the MTP exclusion off the per-layer hot path.
+    decode = not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+    decode_down = decode and envs.VLLM_METAL_QWEN4_HC_DECODE_DOWN
+    decode_up = decode and envs.VLLM_METAL_QWEN4_HC_DECODE_UP_MIX
+    decode_final = decode and envs.VLLM_METAL_QWEN4_HC_FINAL
     if (
-        envs.VLLM_METAL_QWEN4_HC_UP_MIX
+        decode_down
+        or decode_up
+        or decode_final
+        or envs.VLLM_METAL_QWEN4_HC_UP_MIX
         or envs.VLLM_METAL_QWEN4_COMPILED_HC
         or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
         or (
@@ -505,12 +515,18 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                 and supports_hc_up_mix(linear)
             ):
                 object.__setattr__(hc, "_up_mix_linear", linear)
+                if decode_up and type(up) is _PackedProjection and up._verify_by_depth:
+                    object.__setattr__(hc, "_decode_up", DecodeUp.bind(up, linear))
                 down = hc.input_mix_weight_down
                 if (
                     type(down) is _PrefillLinear
                     and down._verify_by_depth
-                    and "block_inject_weight" in hc
+                    and ("block_inject_weight" in hc or decode_final)
                 ):
-                    plan = prepare_hc_projection(down, hc.block_inject_weight)
+                    plan = prepare_hc_projection(down, hc.get("block_inject_weight"))
                     object.__setattr__(hc, "_hc_projection", plan)
+                    if plan is not None:
+                        hc._decode_down = (
+                            decode_down if plan.inject is not None else decode_final
+                        )
                 hc.__class__ = FusedHCUpMix

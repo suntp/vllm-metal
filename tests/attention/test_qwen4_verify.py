@@ -49,14 +49,20 @@ def test_admit_only_the_complete_single_text_window(monkeypatch, width):
     assert not is_verify_window(ctx, x)
 
 
-@pytest.mark.parametrize("runtime_error", [False, True])
-def test_first_use_checks_all_outputs_and_disables_only_the_failed_width(runtime_error):
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        RuntimeError("compilation failed"),
+        ValueError("maximum allowed threads per threadgroup exceeded"),
+    ],
+)
+def test_first_use_checks_all_outputs_and_disables_only_the_failed_width(failure):
     check = VerifyFusion("test")
     zero = mx.array([0.0], dtype=mx.bfloat16)
     # A mismatch in the second output, visible only through its sign bit.
     candidate = Mock(return_value=(zero, mx.array([-0.0], dtype=mx.bfloat16)))
-    if runtime_error:
-        candidate.side_effect = RuntimeError("compilation failed")
+    candidate.side_effect = failure
     reference = Mock(return_value=(zero, zero))
     for _ in range(2):
         assert check.run(2, candidate, reference) is reference.return_value
@@ -69,3 +75,11 @@ def test_first_use_checks_all_outputs_and_disables_only_the_failed_width(runtime
         assert check.run(3, candidate, reference) is candidate.return_value
     assert reference.call_count == 3
     assert check.ready == {2: False, 3: True}
+
+
+def test_first_use_surfaces_invalid_arguments_without_disabling_fusion():
+    check = VerifyFusion("test")
+    candidate = Mock(side_effect=ValueError("incorrect shape"))
+    with pytest.raises(ValueError, match="incorrect shape"):
+        check.run(1, candidate, lambda: mx.zeros((1,), dtype=mx.bfloat16))
+    assert check.ready == {}

@@ -162,8 +162,9 @@ class PagedAttentionContext:
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every
     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)
-    # The next HC module, returned raw tensor, and its precomputed norm and gate.
-    qwen4_mixed_hc_transition: tuple[Any, Any, Any, Any] | None = None
+    # Next HC, raw state, norm, injection gate (absent for the final mixer),
+    # and optional activated down projection.
+    qwen4_mixed_hc_transition: tuple[Any, Any, Any, Any, Any] | None = None
 
     @property
     def is_single_text_decode(self) -> bool:

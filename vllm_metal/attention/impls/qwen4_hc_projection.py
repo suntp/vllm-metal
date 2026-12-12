@@ -34,11 +34,28 @@ class HCProjection(NamedTuple):
 
     wrapper: nn.Module
     down: nn.QuantizedLinear
-    inject: nn.QuantizedLinear
+    inject: nn.QuantizedLinear | None
     operands: tuple[mx.array, ...]
 
     def matches_injector(self, bank: nn.Module | None) -> bool:
-        return bank is self.inject and _unchanged(self.inject, self.operands, 3)
+        return (
+            self.inject is not None
+            and bank is self.inject
+            and _unchanged(self.inject, self.operands, 3)
+        )
+
+    def matches(self, hc: Qwen4ExpGatedResidual) -> bool:
+        return (
+            hc.get("input_mix_weight_down") is self.wrapper
+            and self.wrapper.get("inner") is self.down
+            and self.wrapper._verify_by_depth
+            and _unchanged(self.down, self.operands, 0)
+            and (
+                self.matches_injector(hc["block_inject_weight"])
+                if "block_inject_weight" in hc
+                else self.inject is None
+            )
+        )
 
 
 def has_hc_weights(
@@ -56,7 +73,11 @@ def prepare_hc_projection(
     wrapper: nn.Module, inject: nn.Module | None
 ) -> HCProjection | None:
     down = wrapper.get("inner")
-    if not has_hc_weights(down, _RANK) or not has_hc_weights(inject, _STREAMS):
+    if not has_hc_weights(down, _RANK):
+        return None
+    if inject is None:
+        return HCProjection(wrapper, down, None, tuple(down[k] for k in _PARAMETERS))
+    if not has_hc_weights(inject, _STREAMS):
         return None
     return HCProjection(
         wrapper,
@@ -173,6 +194,7 @@ def _matches_reference(
         activate, _, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
         reference = [activate(down)]
     else:
+        assert plan.inject is not None
         reference = [down, _row_invariant_quantized_projection(plan.inject, x)]
     return all(
         same_bf16_bits(got, want) for got, want in zip(result, reference, strict=True)
@@ -189,14 +211,11 @@ def try_hc_projection(
     plan = hc.__dict__.get("_hc_projection")
     if (
         plan is None
+        or plan.inject is None
         or ctx is None
         or hc.training
         or not can_project_hc(ctx, x)
-        or hc.get("input_mix_weight_down") is not plan.wrapper
-        or plan.wrapper.get("inner") is not plan.down
-        or not plan.wrapper._verify_by_depth
-        or not _unchanged(plan.down, plan.operands, 0)
-        or not plan.matches_injector(hc.get("block_inject_weight"))
+        or not plan.matches(hc)
         or (
             gate is not None
             and (
