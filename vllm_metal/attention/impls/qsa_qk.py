@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from functools import cache
+from typing import NamedTuple
 
 import mlx.core as mx
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpRMSNorm
@@ -17,12 +18,19 @@ logger = logging.getLogger(__name__)
 _ready: bool | None = None
 _decode_ready: bool | None = None
 _verify_qk = VerifyFusion("QSA Q/K norm and RoPE")
+_packed_qk = VerifyFusion("QSA packed K/V and gate")
+
+
+class PackedDecodeQK(NamedTuple):
+    query: mx.array
+    kv: mx.array
+    gate: mx.array
 
 
 @cache
-def _qk_kernel():
+def _qk_kernel(packed: bool = False):
     return mx.fast.metal_kernel(
-        name="qwen4_qsa_prefill_qk",
+        name="qwen4_qsa_packed_qk" if packed else "qwen4_qsa_prefill_qk",
         input_names=[
             "q_proj",
             "k_proj",
@@ -31,9 +39,12 @@ def _qk_kernel():
             "eps",
             "position_ids",
             "inv_freq",
-        ],
-        output_names=["queries", "keys"],
+        ]
+        + (["v_proj"] if packed else []),
+        output_names=["queries", "keys", "gate"] if packed else ["queries", "keys"],
+        header="#define PACK_DECODE 1\n" if packed else "",
         source=_read_v2_metal_source("qwen4_qsa_qk_prefill.metal"),
+        compile_options={"math_mode": "safe"},
     )
 
 
@@ -50,17 +61,27 @@ def _normalize_and_rotate(
     eps: float,
     positions: mx.array,
     inv_freq: mx.array,
-) -> tuple[mx.array, mx.array]:
+    *,
+    pack_value: mx.array | None = None,
+) -> tuple[mx.array, mx.array] | PackedDecodeQK:
     rows = query.shape[1]
-    q, k = _qk_kernel()(
-        inputs=[query, key, q_weight, k_weight, _epsilon(eps), positions, inv_freq],
+    inputs = [query, key, q_weight, k_weight, _epsilon(eps), positions, inv_freq]
+    shapes: list[tuple[int, ...]] = [(1, 16, rows, 256), (1, 2, rows, 256)]
+    if pack_value is not None:
+        assert rows == 1
+        inputs.append(pack_value)
+        shapes[1:] = [(1, 2, 512), (1, 1, 4096)]
+    result = _qk_kernel(pack_value is not None)(
+        inputs=inputs,
         template=[("T", query.dtype)],
         grid=(32 * 18, rows, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(1, 16, rows, 256), (1, 2, rows, 256)],
-        output_dtypes=[query.dtype, key.dtype],
+        output_shapes=shapes,
+        output_dtypes=[query.dtype] * len(shapes),
     )
-    return q, k
+    if pack_value is not None:
+        return PackedDecodeQK(*result)
+    return result[0], result[1]
 
 
 def _supports_text_qk(
@@ -80,6 +101,7 @@ def _supports_text_qk(
         or (inner.head_dim, inner.num_attention_heads, inner.num_key_value_heads)
         != (256, 16, 2)
         or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
     ):
         return False
     q_norm, k_norm = inner.q_norm, inner.k_norm
@@ -100,16 +122,39 @@ def _supports_text_qk(
     )
 
 
-def _text_qk(inner, query, key, positions):
+def _text_qk(inner, query, key, positions, *, pack_value=None):
     return _normalize_and_rotate(
         query,
         key,
         inner.q_norm.weight,
         inner.k_norm.weight,
         inner.q_norm.eps,
-        positions[0, 0],
+        positions[0, 0] if pack_value is None else positions,
         inner.rotary_emb.inv_freq,
+        pack_value=pack_value,
     )
+
+
+def _pack_decode(inner, query, key, value, positions) -> PackedDecodeQK:
+    def stock():
+        q, k, v, gate, _ = inner._prepare_projected_qkv(
+            query, key, value, None, positions, None, None
+        )
+        return PackedDecodeQK(
+            q, mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2), gate
+        )
+
+    return _packed_qk.run(
+        1, lambda: _text_qk(inner, query, key, positions, pack_value=value), stock
+    )
+
+
+def _nax_supported() -> bool:
+    try:
+        return get_ops().nax_supported()
+    except RuntimeError as exc:
+        logger.warning("Qwen4 Q/K capability check failed: %s", exc)
+        return False
 
 
 def try_decode_qk(
@@ -120,7 +165,8 @@ def try_decode_qk(
     positions: mx.array,
     *,
     verify: bool = False,
-) -> tuple[mx.array, mx.array] | None:
+    pack: bool = False,
+) -> tuple[mx.array, mx.array] | PackedDecodeQK | None:
     """Reuse the text kernel with independent checks for each decode width."""
     global _decode_ready  # noqa: PLW0603
     if verify:
@@ -133,12 +179,7 @@ def try_decode_qk(
             return None
         if _verify_qk.ready.get(rows):
             return _text_qk(inner, query, key, positions)
-        try:
-            supported = get_ops().nax_supported()
-        except RuntimeError as exc:
-            logger.warning("Qwen4 verify Q/K capability check failed: %s", exc)
-            supported = False
-        if not supported:
+        if not _nax_supported():
             _verify_qk.ready[rows] = False
             return None
         return _verify_qk.run(
@@ -155,11 +196,19 @@ def try_decode_qk(
         or not _supports_text_qk(inner, query, key, positions)
     ):
         return None
-    if _decode_ready:
-        return _text_qk(inner, query, key, positions)
-    if not get_ops().nax_supported():
+    if _decode_ready is None and 1 not in _packed_qk.ready and not _nax_supported():
         _decode_ready = False
         return None
+    if (
+        pack
+        and envs.VLLM_METAL_QWEN4_QSA_DECODE_PACKED_QK
+        and value.shape == key.shape
+        and value.dtype == key.dtype
+        and _packed_qk.ready.get(1) is not False
+    ):
+        return _pack_decode(inner, query, key, value, positions)
+    if _decode_ready:
+        return _text_qk(inner, query, key, positions)
     # Check the installed singleton reduction and MRoPE before trusting it.
     ref_q, ref_k, *_ = inner._prepare_projected_qkv(
         query, key, value, None, positions, None, None
@@ -192,7 +241,7 @@ def try_prefill_qk(
         or not _supports_text_qk(inner, query, key, positions)
     ):
         return None
-    if _ready is None and not get_ops().nax_supported():
+    if _ready is None and not _nax_supported():
         _ready = False
         return None
     try:

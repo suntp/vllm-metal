@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
 // MLX 0.32.5 row_reduce_simple for 256 FP32 squares: a single SIMD group,
 // four adjacent values per lane in each of two 128-element blocks.
+#ifdef PACK_DECODE
+#pragma clang fp reassociate(off)
+#endif
     constexpr int D = 256, ROT = 64, QH = 16;
     const uint lid = thread_index_in_simdgroup;
     const int h = threadgroup_position_in_grid.x;
@@ -37,9 +40,19 @@
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // mlx-vlm's MRoPE kernel over [1, heads, q_len, D].
     const int half_dim = ROT / 2;
+#ifdef PACK_DECODE
+    // One row. Each group also copies its adjacent query gate or value
+    // head, so the cache write and output gate consume dense buffers.
+    device T* x_out = is_q ? queries + h * D : keys + (h - QH) * 2 * D;
+    for (int i = int(lid); i < D; i += 32) {
+        if (is_q) gate[h * D + i] = x[D + i];
+        else x_out[D + i] = v_proj[(h - QH) * D + i];
+    }
+#else
     device T* x_out = is_q
         ? queries + ((size_t)h * q_len + t) * D
         : keys + ((size_t)(h - QH) * q_len + t) * D;
+#endif
     for (int slot = int(lid); slot < half_dim + D - ROT; slot += 32) {
         if (slot >= half_dim) {
             const int pass_d = ROT + slot - half_dim;

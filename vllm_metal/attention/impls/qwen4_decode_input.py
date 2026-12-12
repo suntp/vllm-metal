@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-row affine Q8 input projections for Qwen4-35B attention."""
+
+from __future__ import annotations
+
+from itertools import accumulate
+from typing import NamedTuple
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpGatedDeltaNet
+
+from vllm_metal import envs
+from vllm_metal.attention.impls.qwen4_hc_projection import (
+    _PARAMETERS,
+    _unchanged,
+    has_hc_weights,
+)
+from vllm_metal.attention.impls.qwen4_prefill import _unwrap_projection
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
+
+_qsa = VerifyFusion("QSA input bank")
+_gdn = VerifyFusion("GDN input bank")
+
+
+class _InputBank(NamedTuple):
+    arrays: tuple[mx.array, ...]
+    cuts: list[int]
+    views: tuple[mx.array, ...]
+
+    def project(self, x: mx.array) -> tuple[mx.array, ...]:
+        # MLX 0.32.5 dispatch_qmm_t: M=1, K=2048 and affine8 always use
+        # qmv_fast. Each SIMD group owns four rows and every cut aligns to
+        # a whole eight-row threadgroup, including the two 32-row gates.
+        result = mx.quantized_matmul(
+            x, *self.arrays, transpose=True, group_size=64, bits=8, mode="affine"
+        )
+        return tuple(mx.split(result, self.cuts, axis=-1))
+
+
+def _pack(linears, widths) -> _InputBank:
+    cuts = list(accumulate(widths[:-1]))
+    arrays = tuple(
+        mx.concatenate([linear[name] for linear in linears], axis=0)
+        for name in _PARAMETERS
+    )
+    # Split::eval aliases the concatenation with a row offset. Evaluate now
+    # to release the old allocations layer by layer as we rebind the views.
+    columns = [mx.split(array, cuts, axis=0) for array in arrays]
+    views = tuple(view for row in zip(*columns, strict=True) for view in row)
+    mx.eval(*views)
+    return _InputBank(arrays, cuts, views)
+
+
+def supports_decode_input(inner: nn.Module, x: mx.array) -> bool:
+    return (
+        x.shape == (1, 1, 2048)
+        and x.dtype == mx.bfloat16
+        and not inner.training
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    )
+
+
+def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None:
+    """Project an eligible decode row. Keep parameter names and wrappers."""
+    if type(inner) is Qwen4ExpAttention:
+        if not envs.VLLM_METAL_QWEN4_QSA_DECODE_INPUT_BANK:
+            return None
+        projections = (
+            inner.q_proj,
+            inner.k_proj,
+            inner.v_proj,
+            inner.indexer.index_qk_proj,
+        )
+        widths = (8192, 512, 512, 640)
+        check = _qsa
+    elif type(inner) is Qwen4ExpGatedDeltaNet:
+        if not envs.VLLM_METAL_QWEN4_GDN_DECODE_INPUT_BANK:
+            return None
+        # mlx-vlm's _project_gates delegates singleton rows to the two
+        # ordinary linears. Return a before b as required by _project_inputs.
+        projections = (
+            inner.in_proj_qkv,
+            inner.in_proj_z,
+            inner.in_proj_a,
+            inner.in_proj_b,
+        )
+        widths = (8192, 4096, 32, 32)
+        check = _gdn
+    else:
+        return None
+
+    if check.ready.get(1) is False:
+        return None
+    linears = tuple(_unwrap_projection(p) for p in projections)
+    bank = inner.__dict__.get("_decode_input_bank")
+    if bank is not None:
+        if all(_unchanged(p, bank.views, i * 3) for i, p in enumerate(linears)):
+            return bank.project(x)
+        # A weight reload, adapter or format change invalidates the binding.
+        object.__delattr__(inner, "_decode_input_bank")
+        return None
+    if not all(
+        has_hc_weights(p, n, 2048) and not p.training
+        for p, n in zip(linears, widths, strict=True)
+    ):
+        return None
+
+    def project():
+        nonlocal bank
+        bank = _pack(linears, widths)
+        return bank.project(x)
+
+    def stock():
+        if type(inner) is Qwen4ExpGatedDeltaNet:
+            b, a = inner._project_gates(x)
+            return inner.in_proj_qkv(x), inner.in_proj_z(x), a, b
+        return tuple(p(x) for p in projections)
+
+    outputs = check.run(1, project, stock)
+    if check.ready[1]:
+        for i, linear in enumerate(linears):
+            for j, name in enumerate(_PARAMETERS):
+                linear[name] = bank.views[3 * i + j]
+        # Do not register the full arrays a second time in Module.parameters().
+        object.__setattr__(inner, "_decode_input_bank", bank)
+    return outputs

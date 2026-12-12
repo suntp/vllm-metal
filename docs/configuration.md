@@ -19,9 +19,14 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_GDN_DECODE_COMPACT` | `1` | Pass one GDN state row directly between single-token text decode steps. Flush pending state when the slot changes. |
 | `VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK` | `1` | Fuse Qwen4 GDN prework for multi-request verification and short mixed batches. Pack eligible fallback convolutions across requests. |
 | `VLLM_METAL_QWEN4_PLE_VARLEN` | `1` | Gather Qwen4 PLE n-gram and convolution histories in packed request order. Set to `0` for per-request slicing. |
+| `VLLM_METAL_QWEN4_GDN_DECODE_INPUT_BANK` | `1` | Run the GDN QKV, Z, A and B projections in one affine Q8 matmul for single-request BF16 text decode. The original linears share row views of the packed weights. Set to `0` for separate projections. |
+| `VLLM_METAL_QWEN4_GDN_DECODE_GATES` | `1` | Compute FP32 decay and BF16 beta together for one Qwen4-35B text decode row. Check both outputs bitwise on first use. Set to `0` for separate gates. |
+| `VLLM_METAL_QWEN4_QSA_DECODE_INPUT_BANK` | `1` | Run QSA Q, K, V and index Q/K in one affine Q8 matmul for single-request BF16 text decode. Both input banks check against the original linears before rebinding their weight views. Set to `0` for separate projections. |
 | `VLLM_METAL_QWEN4_QSA_DECODE_INDICES` | `1` | Reuse QSA page and position indices for single-token BF16 text decode. Translate each selected block once and append only the visible tail. |
+| `VLLM_METAL_QWEN4_QSA_DECODE_INDEX_FUSED` | `1` | With decode indices enabled, score one rotated BF16 query directly against paged keys. Check FP32 scores and ordered MLX argpartition results once per kernel variant, page layout and tile alignment class. A mismatch keeps that class on gathered scoring. Set to `0` to always gather. |
 | `VLLM_METAL_QWEN4_QSA_PAGED_DECODE` | `1` | Read packed K/V pages directly for single-row QSA decode. Set to `0` to gather K/V and use MLX SDPA. Paired attention and multi-token verification keep their own routes. |
 | `VLLM_METAL_QWEN4_QSA_DECODE_QK` | `1` | Fuse Q/K normalization and RoPE for single-token BF16 text decode on supported GPUs. Check both outputs against mlx-vlm on first use. |
+| `VLLM_METAL_QWEN4_QSA_DECODE_PACKED_QK` | `1` | With decode indices and Q/K fusion enabled, also emit packed K/V rows and the contiguous output gate. Check all three outputs bitwise on first use. Set to `0` to pack separately. |
 | `VLLM_METAL_QWEN4_QSA_DECODE_GATE` | `1` | Compile the QSA sigmoid and output multiplication together for single-token BF16 text decode. |
 | `VLLM_METAL_QWEN4_COMPILED_HC` | `1` | Compile the four-stream BF16 hyper-connection mix for single-token text decode. Check the result against mlx-vlm on first use. |
 | `VLLM_METAL_QWEN4_HC_DECODE_NORM` | `1` | Use FP32 RMSNorm with a separate centered weight per 2,048-channel stream for single-token BF16 text decode. Check the result against mlx-vlm on first use. |
