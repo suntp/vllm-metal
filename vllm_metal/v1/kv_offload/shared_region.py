@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import mmap
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
+from operator import index
 
 import numpy as np
 import torch
@@ -31,6 +33,11 @@ class _RegionState:
 
 _registry: dict[str, _RegionState] = {}
 _registry_lock = threading.Lock()
+
+
+def _can_release_pages() -> bool:
+    # Never release a page unless we can take it back before the next write.
+    return hasattr(mmap, "MADV_FREE_REUSABLE") and hasattr(mmap, "MADV_FREE_REUSE")
 
 
 class MetalSharedOffloadRegion(SharedOffloadRegion):
@@ -112,6 +119,39 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         self.mmap_path = None
         self._creator = False
 
+    def _advise_chunks(self, chunk_ids: Iterable[int], advice: int) -> None:
+        state = self._state
+        if state is None:
+            return
+        ids = sorted(set(map(index, chunk_ids)))
+        if not ids:
+            return
+        if ids[0] < 0 or ids[-1] >= self.num_chunks:
+            raise ValueError("offload chunk id out of range")
+
+        stride = state.row_stride
+        i = 0
+        while i < len(ids):
+            start = ids[i]
+            i += 1
+            while i < len(ids) and ids[i] == ids[i - 1] + 1:
+                i += 1
+            length = (ids[i - 1] + 1 - start) * stride
+            state.mapping.madvise(advice, start * stride, length)
+
+    def release_chunks(self, chunk_ids: Iterable[int]) -> None:
+        """Discard complete rows once their last reader has finished."""
+        if _can_release_pages():
+            try:
+                self._advise_chunks(chunk_ids, mmap.MADV_FREE_REUSABLE)
+            except OSError as exc:
+                logger.warning_once("Could not free KV offloading chunks: %s", str(exc))
+
+    def reuse_chunks(self, chunk_ids: Iterable[int]) -> None:
+        """Reclaim rows before handing them to a writer. Failure is fatal."""
+        if _can_release_pages():
+            self._advise_chunks(chunk_ids, mmap.MADV_FREE_REUSE)
+
     def release_pages(self) -> None:
         """Return the pool's pages to the OS. Their contents are lost.
 
@@ -121,7 +161,7 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         writes. Best effort: a failure keeps the pages, so sleep still
         completes.
         """
-        if self._state is None:
+        if self._state is None or not _can_release_pages():
             return
         try:
             self._state.mapping.madvise(mmap.MADV_FREE_REUSABLE)
@@ -139,7 +179,7 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         Raises on failure, unlike ``release_pages``: the kernel can drop
         writes to pages not taken back, so wake must not go on.
         """
-        if self._state is not None:
+        if self._state is not None and _can_release_pages():
             self._state.mapping.madvise(mmap.MADV_FREE_REUSE)
 
     def cleanup(self) -> None:

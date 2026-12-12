@@ -23,3 +23,18 @@ def test_full_fraction_still_warns(monkeypatch, ram):
 
     assert len(warnings) == 1
     assert warnings[0].startswith("--memory-fraction 1.0 projects to")
+
+
+def test_staging_pool_does_not_add_disk_capacity(monkeypatch):
+    args = Namespace(
+        no_disk_tier=False,
+        offload_size_gib=8,
+        num_prompts=16,
+        prefix_len=2048,
+        suffix_len=0,
+    )
+    free = (bench.DISK_HEADROOM_GB + 10) * (1 << 30)
+    monkeypatch.setattr(bench.shutil, "disk_usage", lambda _: Namespace(free=free))
+    # Each prompt consumes 1 GiB on disk.
+    assert bench.affordable_no_reuse(args, 1 << 19)[0] == 10
+    assert bench.affordable_spill(args, 10 * 2048, 1 << 19)[0] == 1.0

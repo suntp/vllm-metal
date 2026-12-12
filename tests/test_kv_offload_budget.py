@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host pools share automatic KV budgets but sit outside explicit cache budgets."""
+"""KV budgets for transient staging, RAM caches and user-sized host pools."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from vllm_metal.v1.worker import MetalWorker  # noqa: E402
 _GB = 1_000_000_000
 _PER_BLOCK = 1_000_000
 _POOL = 2 * _GB
+_HYBRID_CHUNK = 544 * 2048
 
 
 def _planner(
@@ -49,10 +50,10 @@ def _planner(
     return WorkerCachePlanner(worker)
 
 
-def _offload(connector: str | None, pool: int = _POOL) -> SimpleNamespace:
+def _offload(connector: str | None, pool: int | None = _POOL) -> SimpleNamespace:
     return SimpleNamespace(
         kv_connector=connector,
-        kv_connector_extra_config={"cpu_bytes_to_use": pool},
+        kv_connector_extra_config={} if pool is None else {"cpu_bytes_to_use": pool},
     )
 
 
@@ -83,30 +84,43 @@ def _chunk_bytes(blocks_per_chunk: int = 1) -> int:
     return -(-_PER_BLOCK * blocks_per_chunk // align) * align
 
 
-def test_hybrid_pool_counts_boundary_groups_and_preserves_prefill_floor():
+@pytest.mark.parametrize(
+    "disk,full_groups,max_model_len,kv_bytes,expected_chunks",
+    [
+        (False, 2, 33024, 2 << 30, 342),  # Two prefixes of 2 * 61 + 49 chunks.
+        (False, 2, 33024, 512 << 20, 204),  # Prefill exceeds the quarter cap.
+        (True, 2, 33024, 1_500_000_000, 204),  # Prefill exceeds one prefix.
+        (True, 20, 33024, 1_500_000_000, 1251),  # 20 * 61 + 31 Mamba boundaries.
+        (True, 20, 33024, 1000 * _HYBRID_CHUNK + 1, 1001),  # Round up the cap.
+        (True, 20, 16384, None, 651),  # 20 * 31 + 31 Mamba boundaries.
+    ],
+)
+def test_hybrid_pool_counts_boundary_groups_and_preserves_prefill_floor(
+    disk, full_groups, max_model_len, kv_bytes, expected_chunks
+):
     from vllm.v1.kv_offload.config import OffloadingCacheConfig, OffloadingGroupConfig
 
-    from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, hybrid_pool_bytes
-
-    connector = _offload("MetalOffloadingConnector")
-    connector.kv_connector_extra_config = {AUTO_POOL_KEY: True}
-    planner = _planner(connector, max_model_len=32768)
+    connector = _auto_pool(disk=disk)
+    planner = _planner(connector, max_model_len=max_model_len)
     config = planner._worker.vllm_config
     config.model_config.is_hybrid = True
-    config.cache_config.kv_cache_memory_bytes = 1 << 30
+    config.cache_config.kv_cache_memory_bytes = kv_bytes
     config.scheduler_config = SimpleNamespace(max_num_batched_tokens=2048)
     normalized = SimpleNamespace(
-        worker_kv_bytes_per_block=1 << 20,
+        worker_kv_bytes_per_block=_HYBRID_CHUNK - 1,  # One byte of alignment padding.
         cache=OffloadingCacheConfig(tokens_per_hash=544, blocks_per_chunk=1),
         groups=tuple(
-            OffloadingGroupConfig(544, (f"layer{i}",), i, None if i < 2 else 1)
+            OffloadingGroupConfig(
+                544, (f"layer{i}",), i, None if i < full_groups else 1
+            )
             for i in range(51)
         ),
     )
     planner._hybrid_offload_geometry = (normalized, None)
-    assert hybrid_pool_bytes(config, normalized) == 2 * (2 * 61 + 49) * (1 << 20)
-    # The 128 MiB quarter-cap is below the 204 MiB prefill floor.
-    assert planner._resolve_kv_offload_pool(512 << 20, _PER_BLOCK) == 204 << 20
+
+    assert planner.determine_available_memory() == (kv_bytes or 3 * _GB)
+    extra = connector.kv_connector_extra_config
+    assert extra["cpu_bytes_to_use"] == expected_chunks * _HYBRID_CHUNK
 
 
 @pytest.fixture(autouse=True)
@@ -235,17 +249,22 @@ def test_pool_larger_than_budget_fails_with_the_mitigation() -> None:
         planner.determine_available_memory()
 
 
-def _auto_pool(pool: int) -> SimpleNamespace:
+def _auto_pool(pool: int | None = None, *, disk: bool = False) -> SimpleNamespace:
     from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY
 
     config = _offload("MetalOffloadingConnector", pool=pool)
     config.kv_connector_extra_config[AUTO_POOL_KEY] = True
+    if disk:
+        config.kv_connector_extra_config["secondary_tiers"] = [{"type": "fs"}]
     return config
 
 
-def test_automatic_pool_is_capped_to_fit_the_budget() -> None:
+@pytest.mark.parametrize("disk", [False, True])
+def test_automatic_pool_is_capped_to_fit_the_budget(disk) -> None:
     """A long max_model_len must not stop the server from starting."""
-    kv_transfer_config = _auto_pool(4 * _GB)
+    kv_transfer_config = _auto_pool(4 * _GB, disk=disk)
+    if disk:
+        kv_transfer_config.kv_connector_extra_config["keep_host_cache"] = True
     planner = _planner(kv_transfer_config)
 
     # A quarter of the 3GB budget left after weights and overhead.
@@ -253,6 +272,43 @@ def test_automatic_pool_is_capped_to_fit_the_budget() -> None:
     # The scheduler sizes its pool from the same config after this.
     extra = kv_transfer_config.kv_connector_extra_config
     assert extra["cpu_bytes_to_use"] == 750_000_000
+
+
+@pytest.mark.parametrize(
+    "blocks,room,expected_chunks",
+    [
+        (1025, None, 513),
+        (1749, None, 875),  # The request and its host copy cannot both fit.
+        (2999, None, -(-3 * _GB // _chunk_bytes(2))),  # KV fits, padding exceeds it.
+        (1025, 1_800_000_000, 513),
+        (1025, 400 * _chunk_bytes(2) + 1, 401),
+    ],
+    ids=["whole-chunks", "tight", "budget-cap", "paging", "paging-cap"],
+)
+def test_staging_pool_uses_the_full_auto_budget_without_reducing_it(
+    monkeypatch, blocks, room, expected_chunks
+) -> None:
+    connector = _auto_pool(4 * _GB, disk=True)
+    extra = connector.kv_connector_extra_config
+    extra["block_size"] = 32  # Two GPU blocks per chunk.
+    max_model_len = 16 * blocks - 1
+    planner = _planner(connector, max_model_len)
+    if room is not None:
+        _paging_probe(monkeypatch, free=_RESERVE + room)
+
+    budget = planner.determine_available_memory()
+
+    assert budget == _planner(None, max_model_len).determine_available_memory()
+    assert budget == (room or 3 * _GB)
+    assert extra["cpu_bytes_to_use"] == expected_chunks * _chunk_bytes(2)
+
+
+def test_staging_pool_is_reported_as_transient() -> None:
+    plan = _planner(_auto_pool(disk=True))._paged_attention_plan(overhead=_GB)
+    assert plan.kv_offload_pool == 256 * _chunk_bytes()
+    assert "kv_offload_pool=0.26GB (transient), kv_budget=3.00GB" in (
+        plan.format_breakdown()
+    )
 
 
 def test_automatic_pool_under_the_cap_is_kept() -> None:
@@ -323,24 +379,24 @@ def test_offload_pool_is_held_back_from_the_paging_cap(monkeypatch) -> None:
     assert plan.kv_budget == free - (1 << 30) - pool
 
 
-def test_auto_fit_max_model_len_does_not_reserve_a_full_request() -> None:
-    """--max-model-len -1: vLLM fits the length after planning."""
-    kv_transfer_config = _auto_pool(4 * _GB)
+@pytest.mark.parametrize("disk", [False, True])
+@pytest.mark.parametrize("sizing", ["auto-fit", "block-override"])
+def test_unfixed_length_keeps_quarter_cap_without_reserving_a_request(
+    disk, sizing
+) -> None:
+    kv_transfer_config = _auto_pool(4 * _GB, disk=disk)
     planner = _planner(kv_transfer_config, max_model_len=16 * 3000)
-    planner._worker.vllm_config.model_config.original_max_model_len = -1
+    if sizing == "auto-fit":
+        planner._worker.vllm_config.model_config.original_max_model_len = -1
+    else:
+        planner._worker.cache_config.num_gpu_blocks_override = 100
 
-    assert planner.determine_available_memory() == 3 * _GB - 750_000_000
+    budget = planner.determine_available_memory()
 
-
-def test_block_override_does_not_reserve_a_full_request() -> None:
-    """vLLM sizes the cache from num_gpu_blocks_override, not this budget."""
-    kv_transfer_config = _auto_pool(4 * _GB)
-    planner = _planner(kv_transfer_config, max_model_len=16 * 3000)
-    planner._worker.cache_config.num_gpu_blocks_override = 100
-
-    plan = planner._paged_attention_plan(overhead=_GB)
-
-    assert plan.kv_offload_pool == 750_000_000
+    assert budget == (3 * _GB if disk else 2_250_000_000)
+    assert kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] == (
+        750_000_000
+    )
 
 
 def test_pool_below_one_host_chunk_fails_with_the_fix() -> None:
@@ -354,11 +410,12 @@ def test_pool_below_one_host_chunk_fails_with_the_fix() -> None:
         planner.determine_available_memory()
 
 
-def test_no_budget_at_all_reports_the_breakdown(monkeypatch) -> None:
+@pytest.mark.parametrize("disk", [False, True])
+def test_no_budget_at_all_reports_the_breakdown(monkeypatch, disk) -> None:
     """With no room even before the pool, the planner's own error explains it,
     without the automatic pool or advice about a flag the user never set."""
     monkeypatch.setattr(WorkerCachePlanner, "get_model_memory_usage", lambda _: 5 * _GB)
-    planner = _planner(_auto_pool(4 * _GB))
+    planner = _planner(_auto_pool(4 * _GB, disk=disk))
     with pytest.raises(ValueError, match="not enough Metal memory") as error:
         planner.determine_available_memory()
     assert "kv_offload_pool" not in str(error.value)
@@ -531,6 +588,15 @@ def test_user_pool_with_no_kv_room_advises_its_size(monkeypatch) -> None:
     )
 
 
+def test_paging_with_no_kv_room_does_not_blame_staging(monkeypatch) -> None:
+    _paging_probe(monkeypatch, free=_RESERVE)
+    planner = _planner(_auto_pool(disk=True))
+    with pytest.raises(ValueError, match="close other applications") as error:
+        planner.determine_available_memory()
+    assert "kv_offload_pool" not in str(error.value)
+    assert "offloading" not in str(error.value)
+
+
 def test_auto_pool_mitigations_leave_out_the_pool_size() -> None:
     """Without the probe too, for example when too few KV blocks are left."""
     plan = _planner(_auto_pool(_POOL))._paged_attention_plan(overhead=_GB)
@@ -545,6 +611,7 @@ def test_auto_pool_mitigations_leave_out_the_pool_size() -> None:
 def test_user_pool_is_never_recapped(monkeypatch, past_reserve) -> None:
     """--kv-offloading-size is the user's choice: the probe shrinks KV only."""
     kv_transfer_config = _offload("MetalOffloadingConnector", pool=_AUTO)
+    kv_transfer_config.kv_connector_extra_config["secondary_tiers"] = [{"type": "fs"}]
     planner = _planner(kv_transfer_config, max_model_len=_MML)
     _paging_probe(monkeypatch, free=_RESERVE + past_reserve)
 
@@ -723,7 +790,7 @@ def test_explicit_budget_survives_probe_when_the_sample_fits(monkeypatch):
 
 
 @pytest.mark.parametrize("free_delta", [0, -1])
-@pytest.mark.parametrize("pool_mode", ["none", "explicit", "automatic"])
+@pytest.mark.parametrize("pool_mode", ["none", "explicit", "automatic", "staging"])
 def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
     monkeypatch, free_delta, pool_mode
 ):
@@ -732,6 +799,7 @@ def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
         "none": None,
         "explicit": _offload("MetalOffloadingConnector"),
         "automatic": _auto_pool(4 * _GB),
+        "staging": _auto_pool(disk=True),
     }[pool_mode]
     planner = _planner(config)
     planner._worker.cache_config.kv_cache_memory_bytes = 3 * _GB
@@ -741,7 +809,12 @@ def test_explicit_budget_probe_accounts_for_host_pool_and_workspace(
         "vllm_metal.v1.cache_policy.get_config",
         lambda: MetalConfig(mlx_device="gpu", turboquant=True),
     )
-    pool = {"none": 0, "explicit": 2 * _GB, "automatic": 750_000_000}[pool_mode]
+    pool = {
+        "none": 0,
+        "explicit": 2 * _GB,
+        "automatic": 750_000_000,
+        "staging": 256 * _chunk_bytes(),
+    }[pool_mode]
     _paging_probe(monkeypatch, free=_RESERVE + 3 * _GB + pool + workspace + free_delta)
 
     if free_delta < 0:

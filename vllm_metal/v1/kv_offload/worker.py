@@ -40,6 +40,22 @@ logger = init_logger(__name__)
 _SLICE_BYTES = 256 << 20
 
 
+def _gather_host_rows(
+    host: np.ndarray, chunks: np.ndarray, subs: np.ndarray, page_bytes: int
+) -> np.ndarray:
+    width = host.shape[2]
+    if width == page_bytes:
+        return host[chunks, subs]
+
+    # Indexing the packed rows as a batch would allocate another full prefix
+    # buffer. Copy each prefix directly into the scatter input instead.
+    rows = np.empty((len(chunks), page_bytes), dtype=np.uint8)
+    for row, chunk, sub in zip(rows[:, :width], chunks, subs, strict=True):
+        row[:] = host[chunk, sub]
+    rows[:, width:] = 0
+    return rows
+
+
 class MetalKVOffloadWorker(OffloadingWorker):
     """Moves KV chunks between the MLX-backed KV storage and the host pool."""
 
@@ -268,14 +284,19 @@ class MetalKVOffloadWorker(OffloadingWorker):
         if self._before_gather is not None:
             self._before_gather(gpu_ids.tolist())
         src = mx.array(gpu_ids, dtype=mx.int32)
-        rows = [self.storage.pages[i][src] for i in hosts]
+        rows = []
+        for i, host in hosts.items():
+            width = host.shape[2]
+            if width < self._host[i].shape[2]:
+                # A narrow prefix can still have a multi-GiB address span.
+                rows.append(self.storage.pages.gather_rows(i, src, width=width))
+            else:
+                rows.append(self.storage.pages[i][src])
         mx.eval(*rows)
         moved = 0
         for host, page_rows in zip(hosts.values(), rows, strict=True):
-            width = host.shape[2]
             data = np.frombuffer(memoryview(page_rows), dtype=np.uint8)
-            data = data.reshape(page_rows.shape)[:, :width]
-            host[chunks, subs] = data
+            host[chunks, subs] = data.reshape(page_rows.shape)
             moved += data.nbytes
         return moved
 
@@ -290,13 +311,9 @@ class MetalKVOffloadWorker(OffloadingWorker):
         moved = 0
         rows = []
         for i, host in hosts.items():
-            # Fancy indexing copies, so the pool row is free once this returns.
-            host_rows = host[chunks, subs]
-            moved += host_rows.nbytes
-            padding = self._host[i].shape[2] - host.shape[2]
-            if padding:
-                host_rows = np.pad(host_rows, ((0, 0), (0, padding)))
-            rows.append(mx.array(host_rows))
+            page_bytes = self._host[i].shape[2]
+            rows.append(mx.array(_gather_host_rows(host, chunks, subs, page_bytes)))
+            moved += len(chunks) * host.shape[2]
         page_indices = list(hosts)
         self.storage.scatter_rows(rows, gpu_ids, page_indices=page_indices)
         mx.eval(*(self.storage.pages[i] for i in page_indices))

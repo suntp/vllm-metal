@@ -135,11 +135,18 @@ class CacheViews(Sequence[mx.array]):
         self.storage.buffers[region] = mx.depends(self.storage.buffers[region], [value])
 
     def gather_rows(
-        self, index: int, ids: mx.array, *, paged: bool = False
+        self,
+        index: int,
+        ids: mx.array,
+        *,
+        paged: bool = False,
+        width: int | None = None,
     ) -> mx.array:
-        """Read selected rows from a layer's shared-pool view."""
+        """Read selected rows, optionally just a prefix of the last dimension."""
         _, _, strides, _, _ = self.descriptors[index]
         rows = self[index]
+        if width is not None:
+            rows = rows[..., :width]
         return gather_cache_rows(rows if paged else rows[:, None], ids, strides[0])
 
 

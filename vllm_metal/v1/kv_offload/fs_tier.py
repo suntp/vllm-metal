@@ -221,7 +221,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._payload_sizes = _hybrid_payload_sizes(
             extra.get(HYBRID_PAGE_BYTES_KEY), offloading_spec.blocks_per_chunk
         )
-        self._job_bytes: dict[int, int] = {}
+        self._job_payloads: dict[int, tuple[int, list[OffloadKey]]] = {}
+        self.persisted_staging_keys: set[OffloadKey] | None = None
         # Workers update the prefix and its failure reason together before
         # the pool publishes completion to the scheduler.
         self._load_failure_lock = threading.Lock()
@@ -421,9 +422,11 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         return seen
 
     def _on_removed(self, keys: list[OffloadKey]) -> None:
-        """Report removed blocks to KV event consumers and the lookup cache."""
+        """Invalidate staging reports, KV events and cached hits."""
         if not keys:
             return
+        if self.persisted_staging_keys is not None:
+            self.persisted_staging_keys.difference_update(keys)
         if self.events is not None:
             self.events.append(
                 OffloadingEvent(
@@ -592,7 +595,14 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results = list(super().get_finished_jobs())
         for result in results:
-            result.transfer_bytes = self._job_bytes.pop(result.job_id) or None
+            size, keys = self._job_payloads.pop(result.job_id)
+            result.transfer_bytes = size or None
+            if self.persisted_staging_keys is not None:
+                # Only submitted keys count. The cap may trim a store before
+                # submission or revoke a report during eviction below.
+                self.persisted_staging_keys.update(
+                    keys if result.success else result.successful_keys or ()
+                )
             store_paths = self._store_job_paths.pop(result.job_id, None)
             if store_paths is not None:
                 self._account_store(store_paths, result.success)
@@ -720,7 +730,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         n_tasks = min(self._io_tasks_per_job, max(1, len(keys) // _MIN_BLOCKS_PER_TASK))
         bounds = [i * len(keys) // n_tasks for i in range(n_tasks + 1)]
         tasks = [partial(task, start, stop) for start, stop in pairwise(bounds)]
-        self._job_bytes[job_id] = sum(sizes)
+        self._job_payloads[job_id] = sum(sizes), keys
         if parents is not None:
             self._store_jobs[job_id] = job
             self._pool.enqueue_store(job_id, n_tasks, tasks)

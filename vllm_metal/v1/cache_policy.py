@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 import mlx.core as mx
 import torch
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
@@ -49,7 +50,13 @@ from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
 from vllm_metal.utils import CommitProbe, probe_commit
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
-from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, hybrid_pool_bytes
+from vllm_metal.v1.kv_offload.config import (
+    AUTO_POOL_KEY,
+    aligned_chunk_bytes,
+    hybrid_pool_bytes,
+    request_chunk_count,
+    uses_staging,
+)
 from vllm_metal.v1.model_adapter import ModelAdapter
 from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
 
@@ -185,31 +192,29 @@ def _build_turboquant_attention_spec(
     )
 
 
-# Max share of the KV budget for an automatic host pool. See #1037: pool size
-# did not change TTFT.
+# RAM caches and pools without a fixed request length retain the #1037 cap.
 _AUTO_POOL_MAX_SHARE = 0.25
 
 
-def _offload_chunk_bytes(
-    extra: dict, per_block_bytes: int, block_size: int | None
-) -> int:
-    """Bytes of one aligned host-pool chunk, as vLLM's offloading spec sizes it.
-
-    Approximate for non-dense layouts, where vLLM's per-block bytes can differ
-    from Metal's estimate; a pool below one real chunk still fails at startup.
-    """
-    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-
-    blocks_per_chunk = max(1, int(extra.get("blocks_per_chunk") or 1))
+def _offload_blocks_per_chunk(extra: dict, block_size: int | None) -> int:
     if extra.get("block_size") and block_size:
-        blocks_per_chunk = max(1, int(extra["block_size"]) // block_size)
-    align = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    return -(-per_block_bytes * blocks_per_chunk // align) * align
+        return max(1, int(extra["block_size"]) // block_size)
+    return max(1, int(extra.get("blocks_per_chunk") or 1))
 
 
-def _bounded_pool(pool: int, cap: int, min_pool: int) -> int:
-    """Clamp an automatic pool to between one host chunk and max(cap, one chunk)."""
-    return min(max(pool, min_pool), max(cap, min_pool))
+@dataclass(frozen=True)
+class _AutoPoolLimits:
+    target: int
+    minimum: int
+    request: int = 0
+    staging_chunk_bytes: int = 0
+
+    def size(self, kv_budget: int) -> int:
+        target = max(self.target, self.minimum)
+        if self.staging_chunk_bytes:
+            return min(target, round_up(kv_budget, self.staging_chunk_bytes))
+        cap = min(kv_budget - self.request, int(kv_budget * _AUTO_POOL_MAX_SHARE))
+        return min(target, max(cap, self.minimum))
 
 
 def _no_room_message(kv_budget: int, request: int, min_pool: int) -> str:
@@ -263,10 +268,10 @@ class _PagedAttentionPlan:
     overhead: int
     per_block_bytes: int
     kv_budget: int
-    # KV offload host pool. Pageable, but the same physical RAM as the wired
-    # cache on unified memory. Additional to an explicit cache byte budget.
+    # The staging limit is reported even when it reserves no resident memory.
     kv_offload_pool: int = 0
     kv_offload_pool_auto: bool = False
+    kv_offload_pool_transient: bool = False
     sized_down_by_probe: bool = False
     explicit_kv_budget: int | None = None
 
@@ -296,7 +301,8 @@ class _PagedAttentionPlan:
             f"overhead={self.overhead / 1e9:.2f}GB",
         ]
         if self.kv_offload_pool:
-            parts.append(f"kv_offload_pool={self.kv_offload_pool / 1e9:.2f}GB")
+            suffix = " (transient)" if self.kv_offload_pool_transient else ""
+            parts.append(f"kv_offload_pool={self.kv_offload_pool / 1e9:.2f}GB{suffix}")
         parts.append(f"kv_budget={self.kv_budget / 1e9:.2f}GB")
         return ", ".join(parts)
 
@@ -368,8 +374,8 @@ def kv_pool_bytes_after_probe(
     what is free, less ``reserve_bytes`` and less ``future_reserved_bytes``.
 
     ``future_reserved_bytes`` is memory the engine will allocate later out of
-    the same free pool -- the TurboQuant prefill workspace, the KV offload host
-    pool -- so it is *not* reflected in ``probe.available_before`` yet and
+    the same free pool -- the TurboQuant prefill workspace, reserved offload
+    pools -- so it is *not* reflected in ``probe.available_before`` yet and
     subtracting it is not double counting. Memory already allocated (the
     weights, the profiling buffers) is inside that measurement already and must
     not be subtracted again.
@@ -1023,12 +1029,23 @@ class WorkerCachePlanner:
                 overhead,
             )
         )
-        kv_offload_pool = self._resolve_kv_offload_pool(kv_budget, per_block_bytes)
-        # Explicit bytes budget the paged storage alone. The offload host pool
-        # and other future allocations still count in the physical commit probe.
+        # Size automatic staging once, after the probe. Its pages are released
+        # between transfers, so they need no reservation against automatic KV.
+        # Explicit KV bytes retain the probe's check for the full host pool.
+        extra = self._kv_offload_extra()
+        automatic_pool = extra.get(AUTO_POOL_KEY) is True
+        transient = automatic_pool and explicit is None and uses_staging(extra)
+        if transient:
+            reserved_pool = 0
+        elif automatic_pool:
+            reserved_pool = self._resolve_kv_offload_pool(
+                extra, kv_budget, per_block_bytes
+            )
+        else:
+            reserved_pool = max(0, int(extra.get("cpu_bytes_to_use", 0)))
         if explicit is None:
-            kv_budget -= kv_offload_pool
-        if explicit is not None:
+            kv_budget -= reserved_pool
+        else:
             logger.info(
                 "Paged attention: using --kv-cache-memory-bytes=%d (%.2fGB), overriding "
                 "--gpu-memory-utilization. Weights, activations and the offload "
@@ -1045,19 +1062,25 @@ class WorkerCachePlanner:
                 overhead=overhead,
                 per_block_bytes=per_block_bytes,
                 kv_budget=kv_budget,
-                kv_offload_pool=kv_offload_pool,
-                kv_offload_pool_auto=self._auto_pool_extra() is not None,
+                kv_offload_pool=reserved_pool,
+                kv_offload_pool_auto=automatic_pool,
+                kv_offload_pool_transient=transient,
                 explicit_kv_budget=explicit,
             ),
             future_reserved_bytes=future_reserved_bytes,
         )
-        if room is not None and plan.kv_offload_pool:
+        if transient:
+            pool = self._resolve_kv_offload_pool(
+                extra, plan.kv_budget, per_block_bytes, transient=True
+            )
+            return replace(plan, kv_offload_pool=pool)
+        if automatic_pool and room is not None and reserved_pool:
             # The probe shrank only the KV cache. Re-cap an automatic pool
             # against the room the probe sees for KV cache and pool.
             pool = self._recap_kv_offload_pool(
-                room, plan.kv_offload_pool, per_block_bytes
+                extra, room, reserved_pool, per_block_bytes
             )
-            if pool < plan.kv_offload_pool:
+            if pool < reserved_pool:
                 plan = replace(
                     plan,
                     kv_budget=room - pool,
@@ -1065,58 +1088,70 @@ class WorkerCachePlanner:
                 )
         return plan
 
-    def _auto_pool_extra(self) -> dict | None:
-        """Connector config of an automatic Metal host pool, else None."""
+    def _kv_offload_extra(self) -> dict:
+        """Connector config of a Metal host pool, empty for other connectors."""
         vllm_config = self._worker.vllm_config
         if not uses_metal_offloading(vllm_config):
-            return None
+            return {}
         assert vllm_config.kv_transfer_config is not None
-        extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
-        return extra if extra.get(AUTO_POOL_KEY) is True else None
+        return vllm_config.kv_transfer_config.kv_connector_extra_config or {}
 
-    def _auto_pool_limits(
-        self, kv_budget: int, per_block_bytes: int
-    ) -> tuple[int, int, int, dict] | None:
-        """Cap, floor, request bytes and connector config for an automatic pool.
-
-        None for a user-set size, which is never capped.
-        """
-        extra = self._auto_pool_extra()
-        if extra is None:
-            return None
+    def _auto_pool_limits(self, extra: dict, per_block_bytes: int) -> _AutoPoolLimits:
+        """Size the host pool and the separate GPU reservation for one request."""
         vllm_config = self._worker.vllm_config
         cache_config = vllm_config.cache_config
         block_size = cache_config.block_size
-        cap = int(kv_budget * _AUTO_POOL_MAX_SHARE)
-        # Leave room for one full-length request, plus the null block vLLM's
-        # pool holds back. Not when vLLM auto-fits the length later
-        # (--max-model-len -1), or sizes the cache from a block override.
-        request = 0
         model_config = vllm_config.model_config
-        hybrid = self._hybrid_offload_geometry if model_config.is_hybrid else None
-        if hybrid is not None:
-            per_block_bytes = hybrid[0].worker_kv_bytes_per_block
-        if (
+        if model_config.is_hybrid:
+            offload, layout = self._hybrid_offload_geometry
+            per_block_bytes = offload.worker_kv_bytes_per_block
+            blocks_per_chunk = offload.cache.blocks_per_chunk
+        else:
+            offload = None
+            blocks_per_chunk = _offload_blocks_per_chunk(extra, block_size)
+        chunk_bytes = aligned_chunk_bytes(per_block_bytes, blocks_per_chunk)
+        min_pool = (
+            hybrid_pool_bytes(vllm_config, offload, prefill_only=True)
+            if offload is not None
+            else chunk_bytes
+        )
+
+        fixed_length = (
             getattr(model_config, "original_max_model_len", None) != -1
             and cache_config.num_gpu_blocks_override is None
-            and getattr(cache_config, "kv_cache_memory_bytes", None) is None
-        ):
-            request_blocks = -(-model_config.max_model_len // block_size) + 1
-            if hybrid is not None:
+        )
+        if fixed_length and uses_staging(extra):
+            # A restore promotes the entire prefix before the worker can read it.
+            chunks = (
+                request_chunk_count(offload, model_config.max_model_len)
+                if offload is not None
+                else cdiv(model_config.max_model_len, block_size * blocks_per_chunk)
+            )
+            return _AutoPoolLimits(
+                chunks * chunk_bytes, min_pool, staging_chunk_bytes=chunk_bytes
+            )
+
+        # Only a shared budget needs room for a request and vLLM's null block.
+        request = 0
+        explicit = getattr(cache_config, "kv_cache_memory_bytes", None)
+        if fixed_length and explicit is None:
+            if offload is not None:
                 request_blocks = 1 + sum(
-                    -(
-                        -group.kv_cache_spec.max_memory_usage_bytes(vllm_config)
-                        // group.kv_cache_spec.page_size_bytes
+                    cdiv(
+                        group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
+                        group.kv_cache_spec.page_size_bytes,
                     )
-                    for group in hybrid[1].kv_cache_groups
+                    for group in layout.kv_cache_groups
                 )
+            else:
+                request_blocks = cdiv(model_config.max_model_len, block_size) + 1
             request = request_blocks * per_block_bytes
-            cap = min(cap, kv_budget - request)
-        # The host pool holds whole chunks, each aligned in the shared region.
-        min_pool = _offload_chunk_bytes(extra, per_block_bytes, block_size)
-        if hybrid is not None:
-            min_pool = hybrid_pool_bytes(vllm_config, hybrid[0], prefill_only=True)
-        return cap, min_pool, request, extra
+
+        if offload is not None and "cpu_bytes_to_use" not in extra:
+            target = hybrid_pool_bytes(vllm_config, offload)
+        else:
+            target = int(extra.get("cpu_bytes_to_use", 0))
+        return _AutoPoolLimits(target, min_pool, request)
 
     @cached_property
     def _hybrid_offload_geometry(self):
@@ -1143,54 +1178,47 @@ class WorkerCachePlanner:
         )
         return build_offloading_config(config, layout), layout
 
-    def _resolve_kv_offload_pool(self, kv_budget: int, per_block_bytes: int) -> int:
-        """Host pool bytes of the Metal offloading connector, else 0.
-
-        The pool shares physical RAM with the cache. It comes out of an
-        automatic budget, but is additional to explicit cache bytes. An
-        automatic pool is at most a quarter of the budget, floored at one host
-        chunk (one prefill step for hybrids). It also leaves room for one full-length
-        request. Writes a changed size back to cpu_bytes_to_use.
-        Offloading uses the uni executor, so the connector and scheduler share
-        this config and read it after planning.
-        """
-        vllm_config = self._worker.vllm_config
-        if not uses_metal_offloading(vllm_config):
-            return 0
-        assert vllm_config.kv_transfer_config is not None
-        extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
-        if vllm_config.model_config.is_hybrid and extra.get(AUTO_POOL_KEY) is True:
-            extra.setdefault(
-                "cpu_bytes_to_use",
-                hybrid_pool_bytes(vllm_config, self._hybrid_offload_geometry[0]),
-            )
-        pool = max(0, int(extra.get("cpu_bytes_to_use", 0)))
-        limits = self._auto_pool_limits(kv_budget, per_block_bytes)
-        if limits is None:
-            return pool
+    def _resolve_kv_offload_pool(
+        self,
+        extra: dict,
+        kv_budget: int,
+        per_block_bytes: int,
+        *,
+        transient: bool = False,
+    ) -> int:
+        """Write the automatic size to the config shared by worker and scheduler."""
+        limits = self._auto_pool_limits(extra, per_block_bytes)
         if kv_budget <= 0:
-            # No room even before the pool: plan validation reports it with
-            # the full breakdown, so leave the automatic pool out of it.
+            # Leave the pool out of the error breakdown. A block override
+            # can still start and needs the deferred hybrid default.
+            extra.setdefault("cpu_bytes_to_use", limits.target)
             return 0
-        cap, min_pool, request, extra = limits
-        new_pool = _bounded_pool(pool, cap, min_pool)
-        # Fail only where offloading is the cause. A request larger than the
-        # whole budget fails without it too, and vLLM's own check reports that.
-        if kv_budget - new_pool < request <= kv_budget:
-            raise ValueError(_no_room_message(kv_budget, request, min_pool))
-        if new_pool != pool:
+        new_pool = limits.size(kv_budget)
+        if limits.staging_chunk_bytes:
+            logger.info(
+                "KV offloading host pool has a transient staging limit of %.2f GiB "
+                "(%d chunks). Persisted pages are released after each transfer.",
+                new_pool / 2**30,
+                new_pool // limits.staging_chunk_bytes,
+            )
+        elif not transient and kv_budget - new_pool < limits.request <= kv_budget:
+            # vLLM reports a request too large even without offloading.
+            raise ValueError(
+                _no_room_message(kv_budget, limits.request, limits.minimum)
+            )
+        elif new_pool != limits.target:
             logger.info(
                 "KV offloading host pool set to %.2f GiB (default %.2f GiB) to "
                 "fit the KV budget and host chunk size; pass --kv-offloading-size "
                 "to set it",
                 new_pool / 2**30,
-                pool / 2**30,
+                limits.target / 2**30,
             )
-            extra["cpu_bytes_to_use"] = new_pool
+        extra["cpu_bytes_to_use"] = new_pool
         return new_pool
 
     def _recap_kv_offload_pool(
-        self, total: int, pool: int, per_block_bytes: int
+        self, extra: dict, total: int, pool: int, per_block_bytes: int
     ) -> int:
         """Cap an automatic pool again after the commit probe shrank the budget.
 
@@ -1198,13 +1226,10 @@ class WorkerCachePlanner:
         The pool only shrinks. If one request and the smallest pool do not
         fit, startup fails and says the machine is paging.
         """
-        limits = self._auto_pool_limits(total, per_block_bytes)
-        if limits is None:
-            return pool
-        cap, min_pool, request, extra = limits
-        new_pool = min(pool, _bounded_pool(pool, cap, min_pool))
-        if request and total - new_pool < request:
-            raise ValueError(_paging_message(total, request, min_pool))
+        limits = self._auto_pool_limits(extra, per_block_bytes)
+        new_pool = min(pool, limits.size(total))
+        if limits.request and total - new_pool < limits.request:
+            raise ValueError(_paging_message(total, limits.request, limits.minimum))
         if total < new_pool:
             # No request reserved (--max-model-len -1 or a block override) and
             # not even one chunk fits. Plan validation, or vLLM with the
@@ -1242,9 +1267,7 @@ class WorkerCachePlanner:
         if not envs.VLLM_METAL_KV_COMMIT_PROBE or plan.kv_budget <= 0:
             return plan, None
 
-        # The offload host pool is allocated later, is pageable, and shares the
-        # same physical RAM, so it is held back from the cap exactly as the KV
-        # budget holds it back from the Metal budget.
+        # Automatic staging is sized after this check and reserves zero here.
         other_reserved_bytes = future_reserved_bytes
         future_reserved_bytes += plan.kv_offload_pool
 
