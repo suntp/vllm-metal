@@ -418,6 +418,32 @@ def test_qwen4_rejects_a_bad_last_expert_before_mutation():
     assert body.layers[0].mlp.switch_mlp.gate_proj.weight is first
 
 
+def test_qwen4_gdn_splits_each_conv_segment_and_reduces_once(monkeypatch):
+    body = _qwen4_body()
+    full = body.layers[0].linear_attn
+    nn.quantize(
+        full, group_size=32, bits=8, class_predicate=lambda _, m: type(m) is nn.Linear
+    )
+    world = _Collectives(monkeypatch, 2)
+    shards = _qwen4_shards(body, world)
+    x = mx.random.normal((1, 3, 64))
+    parts = mx.split(full.in_proj_qkv(x), [full.key_dim, 2 * full.key_dim], axis=-1)
+    kernels = mx.split(full.conv1d.weight, [full.key_dim, 2 * full.key_dim])
+    for rank, shard in enumerate(shards):
+        local = shard.layers[0].linear_attn
+        _close(
+            local.in_proj_qkv(x),
+            mx.concatenate([mx.split(p, 2, axis=-1)[rank] for p in parts], axis=-1),
+        )
+        _close(
+            local.conv1d.weight, mx.concatenate([mx.split(k, 2)[rank] for k in kernels])
+        )
+        _close(local.A_log, mx.split(full.A_log, 2)[rank])
+        assert local.conv1d.groups == full.conv_dim // 2
+
+    _check_paged_gdn_projection(full, shards, world)
+
+
 def test_quantized_experts_and_projections_match_unsharded(monkeypatch):
     reference = _model(
         moe=True,
@@ -483,7 +509,10 @@ def test_paged_gdn_projection_reduces_head_shards_once(monkeypatch):
     reference = _model()
     world = _Collectives(monkeypatch, 2)
     shards = _shards(reference, world)
-    inner = reference.layers[0].linear_attn
+    _check_paged_gdn_projection(reference.layers[0].linear_attn, shards, world)
+
+
+def _check_paged_gdn_projection(inner, shards, world):
     y = mx.random.normal((1, 3, inner.num_v_heads, inner.head_v_dim))
     z = mx.random.normal(y.shape)
     expected = inner.out_proj(inner.norm(y, z).reshape(1, 3, -1))
