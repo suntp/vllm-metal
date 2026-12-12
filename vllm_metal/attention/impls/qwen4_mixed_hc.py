@@ -13,12 +13,15 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpGatedResidual,
     Qwen4ExpModel,
     Qwen4ExpRMSNorm,
-    _qwen4_hyper_pointwise,
 )
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
-from vllm_metal.attention.impls.qwen4_hc_up_mix import DecodeHCUpMix
+from vllm_metal.attention.impls.qwen4_hc_up_mix import (
+    FusedHCUpMix,
+    mix_normalized,
+    prefill_hc_eligible,
+)
 from vllm_metal.metal import _read_v2_metal_source
 
 logger = logging.getLogger(__name__)
@@ -59,7 +62,7 @@ def _write_residual(residual: mx.array, branch: mx.array, gate: mx.array) -> mx.
 
 def _can_fuse(hc: Qwen4ExpGatedResidual) -> bool:
     if (
-        type(hc) not in (Qwen4ExpGatedResidual, DecodeHCUpMix)
+        type(hc) not in (Qwen4ExpGatedResidual, FusedHCUpMix)
         or type(hc.hc_norm) is not Qwen4ExpRMSNorm
         or hc.hc_norm.group_size != _HIDDEN
         or hc.hidden_size != _HIDDEN
@@ -132,33 +135,15 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
 
 
 def _prefill_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) -> bool:
-    if ctx is None or not ctx.cu_seqlens:
-        return False
-    decode_rows = ctx.num_decode_tokens
-    enabled = (
-        envs.VLLM_METAL_QWEN4_MIXED_HC
-        if decode_rows
-        else envs.VLLM_METAL_QWEN4_PREFILL_HC
-    )
     return (
-        enabled
-        and not envs.VLLM_METAL_DISABLE_NAX
-        and not ctx.all_rows_consumed
-        and ctx.segment_positions is None
-        and ctx.verify_window_q == 1
-        and decode_rows == ctx.num_decode_requests < len(ctx.offsets)
-        and hidden.shape == (1, ctx.cu_seqlens[-1], _WIDTH)
+        prefill_hc_eligible(ctx, hidden)
+        and input_ids is not None
         and input_ids.shape == hidden.shape[:2]
-        and 2048 <= hidden.shape[1] - decode_rows <= 8192
-        and hidden.dtype == mx.bfloat16
-        and mx.default_device() == mx.gpu
     )
 
 
-def _from_normalized(hc, raw, normed, gate):
-    activate, mix_streams, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
-    mix = activate(hc.input_mix_weight_down(normed))
-    return mix_streams(hc.input_mix_weight_up(mix), normed), raw, gate
+def _from_normalized(hc, raw, normed, gate, *, decode_rows=0):
+    return mix_normalized(hc, normed, decode_rows=decode_rows), raw, gate
 
 
 def _take_transition(ctx, hc, hidden):
@@ -186,7 +171,9 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
         if carried is None:
             mixed, residual, gate = attn_hc(hidden_states)
         else:
-            mixed, residual, gate = _from_normalized(attn_hc, hidden_states, *carried)
+            mixed, residual, gate = _from_normalized(
+                attn_hc, hidden_states, *carried, decode_rows=ctx.num_decode_tokens
+            )
         if self.is_linear:
             branch = self.linear_attn(mixed, mask=mask, cache=cache)
         else:
@@ -199,7 +186,9 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
         if prepared is None:
             mixed, residual, gate = mlp_hc(_write_residual(residual, branch, gate))
         else:
-            mixed, residual, gate = _from_normalized(mlp_hc, *prepared)
+            mixed, residual, gate = _from_normalized(
+                mlp_hc, *prepared, decode_rows=ctx.num_decode_tokens
+            )
         branch = self.mlp(mixed)
         next_hc = self._next_mixed_hc
         if next_hc is not None:
