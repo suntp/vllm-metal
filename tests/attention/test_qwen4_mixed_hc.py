@@ -15,7 +15,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(monkeypatch):
+@pytest.mark.parametrize("rows", [1, 2, 3, 5])
+def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
+    monkeypatch, rows
+):
     monkeypatch.setattr(hc, "_ready", None)
     mx.random.seed(2026)
     module = Qwen4ExpGatedResidual(
@@ -28,9 +31,11 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(monkeypat
     module.hc_norm.weight = mx.linspace(-0.125, 0.125, 8192).astype(mx.bfloat16)
     assert hc._can_fuse(module)
 
-    branch = np.full((1, 5, 2048), 0.5, dtype=np.float32)
-    residual = (np.arange(5 * 8192, dtype=np.float32) % 47 / 64).reshape(1, 5, 8192)
-    gate = np.full((1, 5, 4), 1.0078125, dtype=np.float32)
+    branch = np.full((1, rows, 2048), 0.5, dtype=np.float32)
+    residual = (np.arange(rows * 8192, dtype=np.float32) % 47 / 64).reshape(
+        1, rows, 8192
+    )
+    gate = np.full((1, rows, 4), 1.0078125, dtype=np.float32)
     branch[0, 0, 0] = 1.0078125
     residual[0, 0, 0] = -1.015625
     branch, residual, gate = (
@@ -62,15 +67,15 @@ def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
         num_decode_requests=2,
         num_decode_tokens=2,
     )
-    assert hc._prefill_hc_eligible(ctx, hidden, tokens)
-    assert not hc._prefill_hc_eligible(
+    assert hc._packed_hc_eligible(ctx, hidden, tokens)
+    assert not hc._packed_hc_eligible(
         replace(ctx, num_decode_requests=0), hidden, tokens
     )
-    assert not hc._prefill_hc_eligible(replace(ctx, verify_window_q=2), hidden, tokens)
-    assert not hc._prefill_hc_eligible(
+    assert not hc._packed_hc_eligible(replace(ctx, verify_window_q=2), hidden, tokens)
+    assert not hc._packed_hc_eligible(
         replace(ctx, all_rows_consumed=True), hidden, tokens
     )
-    assert not hc._prefill_hc_eligible(
+    assert not hc._packed_hc_eligible(
         replace(ctx, segment_positions=[]), hidden, tokens
     )
     pure = replace(
@@ -81,13 +86,13 @@ def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
         num_decode_tokens=0,
     )
     monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "0")
-    assert not hc._prefill_hc_eligible(pure, hidden, tokens)
-    assert hc._prefill_hc_eligible(ctx, hidden, tokens)
+    assert not hc._packed_hc_eligible(pure, hidden, tokens)
+    assert hc._packed_hc_eligible(ctx, hidden, tokens)
     monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "0")
-    assert not hc._prefill_hc_eligible(ctx, hidden, tokens)
-    assert hc._prefill_hc_eligible(pure, hidden, tokens)
-    assert not hc._prefill_hc_eligible(replace(pure, cu_seqlens=[]), hidden, tokens)
+    assert not hc._packed_hc_eligible(ctx, hidden, tokens)
+    assert hc._packed_hc_eligible(pure, hidden, tokens)
+    assert not hc._packed_hc_eligible(replace(pure, cu_seqlens=[]), hidden, tokens)
 
 
 @pytest.mark.parametrize(
@@ -106,3 +111,65 @@ def test_transition_checks_exact_source_and_consumes_once(same_hc, same_tensor):
     else:
         assert pulled is None
     assert ctx.qwen4_mixed_hc_transition is None
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
+    tokens = mx.zeros((1, width), dtype=mx.int32)
+    hidden = mx.zeros((1, width, 8192), dtype=mx.bfloat16)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[17],
+        cu_seqlens=[0, width],
+        num_decode_requests=1,
+        num_decode_tokens=width,
+        verify_window_q=width,
+    )
+    monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "0")
+    monkeypatch.delenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", raising=False)
+    assert not hc._packed_hc_eligible(ctx, hidden, tokens)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    assert not hc.hc_rows_eligible(ctx, hidden)
+    assert not hc._packed_hc_eligible(ctx, hidden, None)
+    assert hc._packed_hc_eligible(ctx, hidden, tokens)
+    assert not hc._packed_hc_eligible(replace(ctx, offsets=[17, 0]), hidden, tokens)
+    assert not hc._packed_hc_eligible(
+        replace(ctx, num_decode_requests=0, num_decode_tokens=0), hidden, tokens
+    )
+    if width > 1:
+        assert not hc._packed_hc_eligible(
+            replace(ctx, verify_window_q=1), hidden, tokens
+        )
+    if width == 2:
+        assert not hc._packed_hc_eligible(
+            replace(
+                ctx,
+                offsets=[17, 19],
+                cu_seqlens=[0, 1, 2],
+                num_decode_requests=2,
+                verify_window_q=1,
+            ),
+            hidden,
+            tokens,
+        )
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "0")
+    assert not hc._packed_hc_eligible(ctx, hidden, tokens)
+
+
+def test_singleton_hc_rejects_four_rows(monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[17],
+        cu_seqlens=[0, 4],
+        num_decode_requests=1,
+        num_decode_tokens=4,
+        verify_window_q=4,
+    )
+    assert not hc._packed_hc_eligible(
+        ctx, mx.zeros((1, 4, 8192), dtype=mx.bfloat16), mx.zeros((1, 4), dtype=mx.int32)
+    )

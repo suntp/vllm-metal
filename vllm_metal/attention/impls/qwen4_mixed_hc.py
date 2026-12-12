@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fuse Qwen4 HC residual, normalization and injection on prefill rows."""
+"""Fuse Qwen4 HC residual, normalization and injection on packed rows."""
 
 from __future__ import annotations
 
-import logging
 from functools import cache
 
 import mlx.core as mx
@@ -14,17 +13,18 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpModel,
     Qwen4ExpRMSNorm,
 )
+from vllm.logger import init_logger
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.qwen4_hc_up_mix import (
     FusedHCUpMix,
+    hc_rows_eligible,
     mix_normalized,
-    prefill_hc_eligible,
 )
 from vllm_metal.metal import _read_v2_metal_source
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 _HIDDEN = 2048
 _STREAMS = 4
 _WIDTH = _HIDDEN * _STREAMS
@@ -131,14 +131,16 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
         logger.warning("Qwen4 HC uses the stock path: %s", exc)
         return None
     _ready = True
+    if rows in (1, 2, 3):
+        logger.info_once("Qwen4 singleton HC fusion active, rows=%d", rows)
     return raw, normed, injection
 
 
-def _prefill_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) -> bool:
+def _packed_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) -> bool:
     return (
-        prefill_hc_eligible(ctx, hidden)
-        and input_ids is not None
+        input_ids is not None
         and input_ids.shape == hidden.shape[:2]
+        and hc_rows_eligible(ctx, hidden, allow_singleton=True)
     )
 
 
@@ -159,7 +161,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
 
     def __call__(self, hidden_states, input_ids, mask, cache, position_ids):
         ctx = get_context()
-        if self.training or not _prefill_hc_eligible(ctx, hidden_states, input_ids):
+        if self.training or not _packed_hc_eligible(ctx, hidden_states, input_ids):
             return super().__call__(hidden_states, input_ids, mask, cache, position_ids)
         assert ctx is not None
         if "ple" in self:
