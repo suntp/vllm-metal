@@ -9,10 +9,12 @@ from threading import Lock
 from typing import Any, ClassVar
 
 import mlx.core as mx
+from mlx_lm.models.gated_delta import compute_g
 
 import vllm_metal.envs as envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import CacheViews
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _RECURRENT_PREFILL_INPUTS = [
@@ -50,6 +52,52 @@ def _single_decode_indices(tokens: int) -> tuple[mx.array, mx.array]:
 @cache
 def _norm_eps(eps: float) -> mx.array:
     return mx.array(eps, dtype=mx.float32)
+
+
+@cache
+def _decode_gate_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_gdn_decode_gates",
+        input_names=["a_log", "a", "dt_bias", "b"],
+        output_names=["g", "beta"],
+        source=_read_v2_metal_source("qwen4_gdn_decode_gates.metal"),
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@cache
+def _gate_check(log_dtype: mx.Dtype, bias_dtype: mx.Dtype) -> VerifyFusion:
+    return VerifyFusion(f"GDN gates ({log_dtype}, {bias_dtype})")
+
+
+def qwen4_decode_gates(
+    a_log: mx.array, a: mx.array, dt_bias: mx.array, b: mx.array
+) -> tuple[mx.array, mx.array] | None:
+    """Compute decay and beta for one BF16 row without broadcasting the weights."""
+    if not (
+        a.shape == b.shape == (1, 1, 32)
+        and a.dtype == b.dtype == mx.bfloat16
+        and a_log.shape == dt_bias.shape == (32,)
+        and a_log.dtype in (mx.bfloat16, mx.float32)
+        and dt_bias.dtype in (mx.bfloat16, mx.float32)
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    ):
+        return None
+    check = _gate_check(a_log.dtype, dt_bias.dtype)
+
+    def fused():
+        g, beta = _decode_gate_kernel()(
+            inputs=[a_log, a, dt_bias, b],
+            template=[("S", dt_bias.dtype)],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[a.shape, b.shape],
+            output_dtypes=[mx.float32, mx.bfloat16],
+        )
+        return g, beta
+
+    return check.run(1, fused, lambda: (compute_g(a_log, a, dt_bias), mx.sigmoid(b)))
 
 
 def _single_decode_state(

@@ -1,9 +1,95 @@
 # SPDX-License-Identifier: Apache-2.0
 """Score one Qwen4 decode row without gathering the index key bank."""
 
+import math
 from functools import cache
 
 import mlx.core as mx
+
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
+from vllm_metal.metal import _read_v2_metal_source
+
+
+def _decode_tile(nax: bool) -> int:
+    return 32 if nax else 8
+
+
+@cache
+def _decode_kernel(nax: bool):
+    header = f"#define QSA_NAX {int(nax)}\n#define QSA_TILE {_decode_tile(nax)}\n"
+    if nax:
+        header += (
+            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+            "using namespace mpp::tensor_ops;\n"
+        )
+    return mx.fast.metal_kernel(
+        name="qwen4_qsa_decode_index_nax" if nax else "qwen4_qsa_decode_index",
+        input_names=["query", "keys", "pages", "padding", "divisor"],
+        output_names=["scores"],
+        ensure_row_contiguous=False,
+        header=header,
+        source=_read_v2_metal_source("qwen4_qsa_decode_index.metal"),
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@cache
+def _score_parameters(tile: int) -> tuple[tuple[mx.array, ...], mx.array]:
+    # The grid gives the padded length. Only the final tile's padding varies.
+    padding = tuple(mx.array(i, mx.uint32) for i in range(tile))
+    return padding, mx.array(math.sqrt(128), mx.float32)
+
+
+@cache
+def _score_check(
+    nax: bool,
+    layout: tuple[int, int, int],
+    tail: int,
+    alignment: int,
+    large: bool,
+    constant_pages: bool,
+) -> VerifyFusion:
+    return VerifyFusion(
+        f"QSA index scores and blocks (NAX={nax}, {layout=}, {tail=}, "
+        f"{alignment=}, {large=}, {constant_pages=})"
+    )
+
+
+def decode_score_check(
+    length: int, page_rows: int, page_stride: int, row_stride: int, nax: bool
+) -> VerifyFusion:
+    # MLX 0.32.5 flattens the heads to M=4. FP32, K=128 and N>512 select
+    # regular Steel GEMM, never GEMV or split-K. Keep its 32/64 (SIMD)
+    # and 64/128 (NAX) column alignment, plus NAX's 32-column subgroup.
+    # Padding is a runtime input. Separate full tiles from partial ones,
+    # and partial NAX tiles whose first 16 columns are all valid.
+    remainder = length % _decode_tile(nax)
+    tail = 0 if not remainder else 1 + remainder // 16
+    alignment = math.gcd(length, 128 if nax else 64) if length % 32 == 0 else 0
+    return _score_check(
+        nax,
+        (page_rows, page_stride, row_stride),
+        tail,
+        alignment,
+        large=not nax and 4 * length >= 1 << 20,  # Large-device SIMD tiling.
+        constant_pages=length <= 7 * page_rows,  # MLX passes <8 IDs as constant.
+    )
+
+
+def score_decode_index(
+    query: mx.array, keys: mx.array, pages: mx.array, length: int, nax: bool
+) -> mx.array:
+    """Score one rotated query with the same FP32 GEMM as the gathered prefix."""
+    tile = _decode_tile(nax)
+    padding, divisor = _score_parameters(tile)
+    return _decode_kernel(nax)(
+        inputs=[query, keys, pages, padding[-length % tile], divisor],
+        grid=(32, (length + tile - 1) // tile, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, 1, length)],
+        output_dtypes=[mx.float32],
+    )[0]
+
 
 _ONE_ROW = r"""
         uint lane = thread_index_in_simdgroup;

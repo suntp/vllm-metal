@@ -29,6 +29,7 @@ from vllm_metal.attention.impls.gdn_lazy import (
     GDNLazyKernels,
     GDNRecurrentDecodeRequest,
     GDNRecurrentPrefillRequest,
+    qwen4_decode_gates,
 )
 from vllm_metal.attention.impls.gdn_spec import (
     GDNSpecVerifyStep,
@@ -36,6 +37,10 @@ from vllm_metal.attention.impls.gdn_spec import (
     stash_spec_verify_layer,
 )
 from vllm_metal.attention.impls.ple_batch import conv_tail_indices, gather_with_prefixes
+from vllm_metal.attention.impls.qwen4_decode_input import (
+    supports_decode_input,
+    try_input_bank,
+)
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
@@ -77,6 +82,7 @@ class _GDNForwardState:
     fused_verify: bool = False
     varlen_prework: bool = False
     slim_qwen4: bool = False
+    single_decode: bool = False
 
 
 @dataclass(frozen=True)
@@ -402,6 +408,12 @@ class GDNPagedAttentionWrapper(nn.Module):
             and cu_seqlens[-1] == x.shape[1]
             and all(lo < hi for lo, hi in pairwise(cu_seqlens))
         )
+        single = (
+            not verify
+            and type(inner) is Qwen4ExpGatedDeltaNet
+            and x.shape[:2] == (1, 1)
+            and ctx.is_single_text_decode
+        )
         return _GDNForwardState(
             x=x,
             cu_seqlens=cu_seqlens,
@@ -417,12 +429,11 @@ class GDNPagedAttentionWrapper(nn.Module):
             slim_qwen4=fused_verify and ctx.qwen4_verify_graph is not None,
             varlen_prework=varlen,
             compact_decode=(
-                type(self._inner) is Qwen4ExpGatedDeltaNet
-                and x.shape[:2] == (1, 1)
+                single
                 and x.dtype in (mx.bfloat16, mx.float16)
-                and ctx.is_single_text_decode
                 and envs.VLLM_METAL_QWEN4_GDN_DECODE_COMPACT
             ),
+            single_decode=single and supports_decode_input(inner, x),
         )
 
     def _project_inputs(
@@ -432,6 +443,11 @@ class GDNPagedAttentionWrapper(nn.Module):
         inner = self._inner
         total_tokens = state.total_tokens
         x = state.x
+
+        if state.single_decode:
+            projected = try_input_bank(inner, x)
+            if projected is not None:
+                return projected
 
         if hasattr(inner, "in_proj_qkvz"):
             # Qwen3-Next style: combined projections
@@ -623,6 +639,10 @@ class GDNPagedAttentionWrapper(nn.Module):
         # precision, even when the recurrent cache is half. The lazy kernels
         # read g as float; only the single-dtype fallback casts it.
         # beta keeps the activation dtype.
+        if state.single_decode and envs.VLLM_METAL_QWEN4_GDN_DECODE_GATES:
+            gates = qwen4_decode_gates(self._inner.A_log, a, self._inner.dt_bias, b)
+            if gates is not None:
+                return gates
         g = compute_g(self._inner.A_log, a, self._inner.dt_bias)
         beta = mx.sigmoid(b)
         if beta.dtype != state.x.dtype:
@@ -814,14 +834,15 @@ class GDNPagedAttentionWrapper(nn.Module):
     ) -> mx.array:
         # === Step 6: Output norm + projection ===
         inner = self._inner
-        # The fused gate reads y and z by flat row/head offsets. Keep their
-        # native contiguous layouts unless the stock grouped norm needs 4D.
+        # Both slim verification and the decode input bank return flat Z.
+        # Metal consumes it directly. MLX's grouped norm needs both inputs in 4D.
+        flat_z = z.ndim == 3
         out = y_flat
-        if not (state.slim_qwen4 and fused_prework):
+        if not (flat_z and fused_prework):
             out = y_flat.reshape(
                 1, state.total_tokens, inner.num_v_heads, inner.head_v_dim
             )
-            if state.slim_qwen4:
+            if flat_z:
                 z = z.reshape(out.shape)
         if fused_prework:
             out = self._gdn_lazy.qwen4_prefill_norm_gate(

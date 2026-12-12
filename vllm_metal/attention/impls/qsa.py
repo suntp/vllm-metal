@@ -16,13 +16,19 @@ from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 from vllm.logger import init_logger
 
 from vllm_metal import envs
-from vllm_metal.attention.caches.qsa import QSAPagedLayerCache, QSARawVerifyTail
+from vllm_metal.attention.caches.qsa import (
+    QSAPagedLayerCache,
+    QSAPageView,
+    QSARawVerifyTail,
+)
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
 from vllm_metal.attention.impls.qsa_paged_decode import try_paged_decode
 from vllm_metal.attention.impls.qsa_paged_scores import (
+    decode_score_check,
+    score_decode_index,
     score_paged_index,
     score_paged_index_batch,
 )
@@ -33,7 +39,11 @@ from vllm_metal.attention.impls.qsa_prefill_scores import (
     try_qsa_nax_index_scores,
 )
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
-from vllm_metal.attention.impls.qsa_qk import try_decode_qk, try_prefill_qk
+from vllm_metal.attention.impls.qsa_qk import (
+    PackedDecodeQK,
+    try_decode_qk,
+    try_prefill_qk,
+)
 from vllm_metal.attention.impls.qsa_varlen import (
     decode_tokens,
     plan_decode,
@@ -42,12 +52,17 @@ from vllm_metal.attention.impls.qsa_varlen import (
     supports_packed_qsa,
     update_index,
 )
+from vllm_metal.attention.impls.qwen4_decode_input import (
+    supports_decode_input,
+    try_input_bank,
+)
 from vllm_metal.attention.impls.qwen4_prefill import (
     _unwrap_projection,
     project_prefill_tile,
     supports_qsa_tail,
 )
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
+from vllm_metal.metal import get_ops
 
 logger = init_logger(__name__)
 _verify_inputs = VerifyFusion("QSA input projections")
@@ -780,8 +795,14 @@ class QSAPagedAttentionWrapper(nn.Module):
 
         index_projection = None
         projected_qkv = None
+        single_decode = projected is None and length == 1 and ctx.is_single_text_decode
+        decode_input = single_decode and supports_decode_input(inner, x)
         if projected is not None:
             *projected_qkv, index_projection = projected
+        elif decode_input:
+            bank_outputs = try_input_bank(inner, x)
+            if bank_outputs is not None:
+                *projected_qkv, index_projection = bank_outputs
         elif fused_verify:
             linears = (
                 inner.q_proj,
@@ -832,12 +853,18 @@ class QSAPagedAttentionWrapper(nn.Module):
             query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
         prepared = None
         if (
-            (fused_verify or (length == 1 and ctx.is_single_text_decode))
+            (fused_verify or single_decode)
             and value.shape == key.shape
             and value.dtype == key.dtype
         ):
             prepared = try_decode_qk(
-                inner, query, key, value, positions, verify=fused_verify
+                inner,
+                query,
+                key,
+                value,
+                positions,
+                verify=fused_verify,
+                pack=decode_indices and decode_input,
             )
         elif (
             _prefill_qk_candidate(ctx, row, length, end)
@@ -845,20 +872,24 @@ class QSAPagedAttentionWrapper(nn.Module):
             and value.dtype == key.dtype
         ):
             prepared = try_prefill_qk(inner, query, key, positions)
-        if prepared is None:
-            q, k, v, gate, _ = inner._prepare_projected_qkv(
-                query, key, value, None, positions, None, None
-            )
+        if isinstance(prepared, PackedDecodeQK):
+            q, kv_rows, gate = prepared
         else:
-            q, k = prepared
-            v = value.reshape(1, length, 2, 256).transpose(0, 2, 1, 3)
-            gate = query.reshape(1, length, 16, 2, 256)[:, :, :, 1].reshape(
-                1, length, -1
-            )
+            if prepared is None:
+                q, k, v, gate, _ = inner._prepare_projected_qkv(
+                    query, key, value, None, positions, None, None
+                )
+            else:
+                q, k = prepared
+                v = value.reshape(1, length, 2, 256).transpose(0, 2, 1, 3)
+                gate = query.reshape(1, length, 16, 2, 256)[:, :, :, 1].reshape(
+                    1, length, -1
+                )
+            kv_rows = mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2)
         pool.kv.write(
             kv_table,
             past,
-            mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2),
+            kv_rows,
             single_decode=decode_indices or fused_verify,
         )
 
@@ -870,12 +901,10 @@ class QSAPagedAttentionWrapper(nn.Module):
             if complete > indexer.block_topk:
                 # A single query sees every key in this exact prefix. Skip
                 # both all-true masks without changing score or tie order.
-                keys = pool.compressed_keys.read_prefix(
-                    compressed_table, complete, single_decode=True
-                )
                 rotated = _rotate_index_query(indexer, index_query, positions)
-                scores = _index_scores(rotated, keys) / math.sqrt(indexer.head_dim)
-                blocks = _index_topk(scores, indexer.block_topk, single_decode=True)
+                blocks = _decode_index_blocks(
+                    indexer, rotated, pool.compressed_keys, compressed_table, complete
+                )
             return project(
                 self._gather_decode(
                     _DecodeRow(q, gate, kv_table, end, blocks),
@@ -1231,6 +1260,52 @@ def _try_windowed_topk(
 def _index_scores(query: mx.array, keys: mx.array) -> mx.array:
     dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
     return mx.sum(mx.maximum(dots, 0), axis=1)
+
+
+def _decode_index_blocks(
+    indexer: Qwen4ExpQSAIndexer,
+    rotated: mx.array,
+    cache: QSAPageView,
+    table: list[int],
+    length: int,
+) -> mx.array:
+    # The paged attention kernel partitions the selected blocks by rank,
+    # so changing even the order of equal scores can change its FP32 sums.
+    def select(scores):
+        return scores, _index_topk(scores, indexer.block_topk, single_decode=True)
+
+    def stock():
+        keys = cache.read_prefix(table, length, single_decode=True)
+        return select(_index_scores(rotated, keys) / math.sqrt(indexer.head_dim))
+
+    if (
+        not envs.VLLM_METAL_QWEN4_QSA_DECODE_INDEX_FUSED
+        or rotated.shape != (1, 4, 1, 128)
+        or rotated.dtype != mx.bfloat16
+        or (indexer.compress_ratio, indexer.block_topk, indexer.head_dim)
+        != (4, 512, 128)
+        or not 512 < length < 2**31
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+    ):
+        return stock()[1]
+    try:
+        nax = bool(mx.config.get("MLX_ENABLE_TF32", 1)) and get_ops().nax_supported()
+    except RuntimeError as exc:
+        logger.warning_once("Qwen4 index capability check failed: %s", str(exc))
+        return stock()[1]
+    if nax and envs.VLLM_METAL_DISABLE_NAX:
+        return stock()[1]
+    bank = cache.index_prefix_view(table, length, single_decode=True)
+    if bank is None:
+        return stock()[1]
+    keys, pages, page_stride, row_stride = bank
+    check = decode_score_check(length, keys.shape[1], page_stride, row_stride, nax)
+
+    def fused():
+        return select(score_decode_index(rotated, keys, pages, length, nax))
+
+    return check.run(1, fused, stock)[1]
 
 
 def _select_blocks(

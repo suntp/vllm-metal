@@ -94,6 +94,79 @@ def _tiny_qwen4_config() -> TextConfig:
     )
 
 
+@pytest.mark.parametrize("kind", ["QSA", "GDN"])
+def test_decode_input_bank_preserves_linears_and_shares_each_row(monkeypatch, kind):
+    from vllm_metal.attention.impls import qwen4_decode_input as bank
+
+    cfg = TextConfig(indexer_head_dim=128, output_gate_type="sigmoid")
+    if kind == "QSA":
+        inner = Qwen4ExpAttention(cfg)
+        targets = [(inner, name) for name in ("q_proj", "k_proj", "v_proj")]
+        targets.append((inner.indexer, "index_qk_proj"))
+        check = bank._qsa
+    else:
+        inner = Qwen4ExpGatedDeltaNet(cfg)
+        targets = [(inner, f"in_proj_{name}") for name in ("qkv", "z", "a", "b")]
+        check = bank._gdn
+    monkeypatch.setattr(check, "ready", {})
+    rng = np.random.default_rng(34)
+    linears = []
+    for module, name in targets:
+        # Sample packed rows directly, avoiding a full FP32 quantization.
+        rows, width = module[name].weight.shape
+        linear = nn.QuantizedLinear(64, 8, bias=False, bits=8, group_size=64)
+        linear.weight = mx.array(
+            rng.integers(2**32, size=(rows, width // 4), dtype=np.uint32)
+        )
+        linear.scales = mx.random.uniform(0, 0.001, (rows, width // 64), mx.bfloat16)
+        linear.biases = mx.random.uniform(-0.1, 0, linear.scales.shape, mx.bfloat16)
+        if name in ("in_proj_qkv", "in_proj_z"):
+            module[name] = _PackedProjection(linear)
+        elif name in ("k_proj", "v_proj", "index_qk_proj"):
+            module[name] = _PrefillLinear(linear)
+        else:
+            module[name] = linear
+        linears.append(linear)
+    inner.eval()
+    x = mx.random.normal((1, 1, 2048), dtype=mx.bfloat16)
+    pair = mx.concatenate([x, -x], axis=1)
+    flag = f"VLLM_METAL_QWEN4_{kind}_DECODE_INPUT_BANK"
+    monkeypatch.setenv(flag, "0")
+    assert bank.try_input_bank(inner, x) is None
+    monkeypatch.setenv(flag, "1")
+    assert not bank.supports_decode_input(inner, pair)
+    assert not bank.supports_decode_input(inner, x.astype(mx.float16))
+    linears[-1].bits = 4
+    assert bank.try_input_bank(inner, x) is None
+    linears[-1].bits = 8
+    expected = [linear(x) for linear in linears]
+    expected_pair = [linear(pair) for linear in linears]
+    mx.eval(*expected, *expected_pair)
+
+    # The bank itself uses only native MLX operations and can run on CPU.
+    result = bank.try_input_bank(inner, x)
+    assert result is not None and check.ready[1]
+    for got, want in zip(result, expected, strict=True):
+        np.testing.assert_array_equal(got.view(mx.uint16), want.view(mx.uint16))
+    packed = inner._decode_input_bank
+    for name, array in zip(("weight", "scales", "biases"), packed.arrays, strict=True):
+        storage = np.asarray(array.view(mx.uint16))
+        row = 0
+        for linear in linears:
+            part = np.asarray(linear[name].view(mx.uint16))
+            assert part.ctypes.data == storage[row:].ctypes.data
+            row += part.shape[0]
+        assert row == storage.shape[0]
+    for linear, want in zip(linears, expected_pair, strict=True):
+        np.testing.assert_array_equal(
+            linear(pair).view(mx.uint16), want.view(mx.uint16)
+        )
+    assert bank.try_input_bank(inner, x) is not None
+    assert inner._decode_input_bank is packed
+    linears[-1].scales = mx.zeros_like(linears[-1].scales)
+    assert bank.try_input_bank(inner, x) is None
+
+
 def test_qwen4_mtp_target_capture_leaves_target_logits_unchanged() -> None:
     mx.random.seed(49)
     cfg = _tiny_qwen4_config()
@@ -966,19 +1039,220 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(monkeypatch) -> No
     np.testing.assert_array_equal(selected.query_ends, ends)
 
 
-def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
+def _index_pages(raw: torch.Tensor) -> QSAPageView:
     from vllm_metal.attention.caches.storage import CacheViews
-    from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
     from vllm_metal.tensor_bridge import torch_to_mlx
 
-    torch.manual_seed(13)
-    raw = torch.randn((9, 8, 144), dtype=torch.bfloat16)
     pages = QSAPageView.__new__(QSAPageView)
     pages._views = CacheViews(
         SimpleNamespace(region_offsets=[0], buffers=[torch_to_mlx(raw)]),
         [raw[:, :, :128]],
     )
-    pages._rows_per_page = 8
+    pages._rows_per_page = raw.shape[1]
+    return pages
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+@pytest.mark.parametrize("length,tf32", [(513, 0), (2048, 1), (2049, 1)])
+def test_decode_index_scores_and_ordered_topk_are_bit_exact(monkeypatch, length, tf32):
+    from vllm_metal.metal import get_ops
+
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_INDEX_FUSED", "1")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    nax = bool(tf32) and get_ops().nax_supported()
+    indexer = SimpleNamespace(head_dim=128, compress_ratio=4, block_topk=512)
+    pages = _index_pages(torch.randn((length // 32 + 3, 32, 144), dtype=torch.bfloat16))
+    table = list(range(1 + length // 32, 0, -1))
+    bank, ids, stride, row_stride = pages.index_prefix_view(
+        table, length, single_decode=True
+    )
+    check = qsa.decode_score_check(length, 32, stride, row_stride, nax)
+    monkeypatch.setattr(check, "ready", {})
+    with mx.config.scoped_update(MLX_ENABLE_TF32=tf32):
+        keys = pages.read_prefix(table, length, single_decode=True)
+        # Make every score equal on the second use. Ties must have the
+        # same order even at the first sparse group and across a page tail.
+        query = mx.random.normal((1, 4, 1, 128), dtype=mx.bfloat16)
+        for q in (query, mx.zeros_like(query)):
+            expected = qsa._index_scores(q, keys) / (128**0.5)
+            scores = qsa.score_decode_index(q, bank, ids, length, nax)
+            np.testing.assert_array_equal(
+                scores.view(mx.uint32), expected.view(mx.uint32)
+            )
+            blocks = qsa._decode_index_blocks(indexer, q, pages, table, length)
+            np.testing.assert_array_equal(
+                blocks, mx.argpartition(expected, kth=-512)[..., -512:]
+            )
+            assert check.ready[1]
+
+
+def test_decode_index_bounds_first_use_checks_from_2k_to_8k():
+    def check(length, nax, stride=128, rows=32):
+        return qsa.decode_score_check(length, rows, rows * stride, stride, nax)
+
+    # A cold 128-token decode crosses up to 32 compressed lengths.
+    for nax in (False, True):
+        assert len({check(n, nax) for n in range(513, 545)}) <= 3
+        checks = {check(n, nax) for n in range(513, 2049)}
+        assert len(checks) == (5 if nax else 4)
+        assert check(513, nax) is check(515, nax)
+        assert check(544, nax) is not check(576, nax)  # Different GEMM alignment.
+        assert check(513, nax, 144) not in checks
+        # Seven vs eight page IDs change the Metal address space.
+        assert check(896, nax, rows=128) is not check(1024, nax, rows=128)
+    assert check(513, False) is not check(513, True)
+    assert check(527, True) is not check(528, True)
+    assert check(576, True) is not check(640, True)
+
+
+def test_decode_index_declines_inexact_scores_even_if_the_blocks_match(monkeypatch):
+    indexer = SimpleNamespace(head_dim=128, compress_ratio=4, block_topk=512)
+    query = mx.zeros((1, 4, 1, 128), mx.bfloat16)
+    keys = mx.zeros((1024, 128), mx.bfloat16)
+    pages = Mock()
+    pages.read_prefix.side_effect = lambda table, length, **kw: keys[:length]
+    pages.index_prefix_view.return_value = (keys[None], mx.array([0]), keys.size, 128)
+    check = qsa.decode_score_check(513, keys.shape[0], keys.size, 128, False)
+    monkeypatch.setattr(check, "ready", {})
+    # The sign of zero changes the FP32 bits but leaves argpartition unchanged.
+    scored = Mock(return_value=mx.full((1, 1, 513), -0.0))
+    monkeypatch.setattr(qsa, "score_decode_index", scored)
+    flag = "VLLM_METAL_QWEN4_QSA_DECODE_INDEX_FUSED"
+    monkeypatch.setenv(flag, "1")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
+    qsa._decode_index_blocks(indexer, query, pages, [0], 513)
+    # Exercise the Metal admission path with a CPU scorer stub.
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    with (
+        mx.config.scoped_update(MLX_ENABLE_TF32=1),
+        patch.object(qsa, "get_ops") as ops,
+    ):
+        monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "1")
+        ops.return_value.nax_supported.return_value = True
+        qsa._decode_index_blocks(indexer, query, pages, [0], 513)
+        monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+        ops.side_effect = RuntimeError("Metal unavailable")
+        qsa._decode_index_blocks(indexer, query, pages, [0], 513)
+    with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+        qsa._decode_index_blocks(indexer, query.astype(mx.float16), pages, [0], 513)
+        pages.index_prefix_view.assert_not_called()
+        # The failed class must stay on stock as the prefix grows.
+        for length in (513, 515):
+            monkeypatch.setenv(flag, "0")
+            expected = qsa._decode_index_blocks(indexer, query, pages, [0], length)
+            monkeypatch.setenv(flag, "1")
+            actual = qsa._decode_index_blocks(indexer, query, pages, [0], length)
+            np.testing.assert_array_equal(actual, expected)
+    assert check.ready[1] is False
+    scored.assert_called_once()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_decode_packed_qk_writes_the_same_cache_and_gate(monkeypatch):
+    from vllm_metal.attention.impls import qsa_qk
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("Requires the Qwen4 decode Q/K path")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_QK", "1")
+    monkeypatch.setattr(qsa_qk, "_decode_ready", None)
+    monkeypatch.setattr(qsa_qk._packed_qk, "ready", {})
+    cfg = replace(
+        _tiny_qwen4_config(),
+        head_dim=256,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        indexer_head_dim=128,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
+    )
+    inner = Qwen4ExpAttention(cfg).eval()
+    inner.set_dtype(mx.bfloat16)
+    q, k, v = [mx.random.normal((1, 1, n), dtype=mx.bfloat16) for n in (8192, 512, 512)]
+    positions = qsa._decode_position(8192)
+    args = (inner, q, k, v, positions)
+    flag = "VLLM_METAL_QWEN4_QSA_DECODE_PACKED_QK"
+    monkeypatch.setenv(flag, "0")
+    ref_q, ref_k = qsa_qk.try_decode_qk(*args, pack=True)
+    expected = (
+        ref_q,
+        mx.concatenate([ref_k.reshape(1, 2, 256), v.reshape(1, 2, 256)], axis=-1),
+        q.reshape(1, 1, 16, 2, 256)[:, :, :, 1].reshape(1, 1, -1),
+    )
+    monkeypatch.setenv(flag, "1")
+    actual = qsa_qk.try_decode_qk(*args, pack=True)
+    assert qsa_qk._packed_qk.ready[1]
+    for got, want in zip(actual, expected, strict=True):
+        _assert_same_bits(got, want)
+    # A bad packed gate must return the stock result and retire only packing.
+    qsa_qk._packed_qk.ready.clear()
+    bad = actual._replace(gate=-actual.gate)
+    with patch.object(qsa_qk, "_text_qk", return_value=bad):
+        fallback = qsa_qk.try_decode_qk(*args, pack=True)
+    for got, want in zip(fallback, expected, strict=True):
+        _assert_same_bits(got, want)
+    assert not qsa_qk._packed_qk.ready[1] and qsa_qk._decode_ready
+
+
+def test_gdn_flat_decode_gate_keeps_metal_layout_and_restores_grouped_norm():
+    y = mx.arange(8).reshape(1, 2, 4)
+    z = mx.arange(8).reshape(1, 1, 8)
+    grouped = (1, 1, 2, 4)
+
+    def norm(out, gate):
+        assert out.shape == gate.shape == grouped
+        return out + gate
+
+    def fused(out, gate, weight, *, compact_decode):
+        assert out is y and gate is z and compact_decode
+        return out.reshape(z.shape) + gate
+
+    wrapper = SimpleNamespace(
+        _inner=SimpleNamespace(num_v_heads=2, head_v_dim=4, norm=norm, out_proj=None),
+        _gdn_lazy=SimpleNamespace(qwen4_prefill_norm_gate=fused),
+        _project=lambda proj, x, state: x,
+    )
+    state = SimpleNamespace(total_tokens=1, compact_decode=True)
+    for prework in (True, False):
+        result = GDNPagedAttentionWrapper._project_output(
+            wrapper, y, z, state, fused_prework=prework
+        )
+        np.testing.assert_array_equal(result, z * 2)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_decode_gates_preserve_fp32_decay_and_bf16_beta(monkeypatch):
+    from vllm_metal.attention.impls import gdn_lazy
+
+    a, b = [mx.random.normal((1, 1, 32), dtype=mx.bfloat16) for _ in range(2)]
+    a[..., :4] = mx.array([-16.0, -8.0, 0.0, 16.0], mx.bfloat16)
+    b[..., :4] = a[..., :4]
+    for dtype in (mx.bfloat16, mx.float32):
+        log = mx.random.normal((32,), dtype=mx.float32)
+        bias = mx.random.normal((32,), dtype=dtype)
+        check = gdn_lazy._gate_check(log.dtype, dtype)
+        monkeypatch.setattr(check, "ready", {})
+        assert gdn_lazy.qwen4_decode_gates(log, a.astype(mx.float16), bias, b) is None
+        assert gdn_lazy.qwen4_decode_gates(log, a, bias[:16], b) is None
+        wrapper = SimpleNamespace(_inner=SimpleNamespace(A_log=log, dt_bias=bias))
+        state = SimpleNamespace(single_decode=True, x=a)
+        flag = "VLLM_METAL_QWEN4_GDN_DECODE_GATES"
+        monkeypatch.setenv(flag, "0")
+        ref_g, ref_beta = GDNPagedAttentionWrapper._compute_gates(wrapper, a, b, state)
+        assert not check.ready
+        monkeypatch.setenv(flag, "1")
+        g, beta = GDNPagedAttentionWrapper._compute_gates(wrapper, a, b, state)
+        assert check.ready[1]
+        np.testing.assert_array_equal(g.view(mx.uint32), ref_g.view(mx.uint32))
+        np.testing.assert_array_equal(beta.view(mx.uint16), ref_beta.view(mx.uint16))
+
+
+def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
+    from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
+
+    torch.manual_seed(13)
+    pages = _index_pages(torch.randn((9, 8, 144), dtype=torch.bfloat16))
     table = [6, 2, 5]
     length = 21
     bank = pages.index_prefix_view(table, length)

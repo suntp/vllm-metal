@@ -203,7 +203,7 @@ class QSAPageView:
         return self.read_bank(first, stop), ids
 
     def index_prefix_view(
-        self, table: list[int], length: int
+        self, table: list[int], length: int, *, single_decode: bool = False
     ) -> tuple[mx.array, mx.array, int, int] | None:
         _, shape, strides, _, dtype = self._views.descriptors[0]
         if (
@@ -217,6 +217,12 @@ class QSAPageView:
         pages = table[:pages_needed]
         if not pages or len(pages) != pages_needed:
             return None
+        if single_decode:
+            span = _decode_pages(tuple(pages), shape[0])
+            if span is None:
+                return None
+            first, stop, ids = span
+            return self.read_bank(first, stop), ids, strides[0], strides[1]
         first, last = min(pages), max(pages)
         if first < 0 or last >= shape[0]:
             return None
