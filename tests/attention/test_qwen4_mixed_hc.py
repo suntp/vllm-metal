@@ -10,11 +10,12 @@ from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls import qwen4_mixed_hc as hc
 
-pytestmark = pytest.mark.skipif(
+requires_metal = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Requires a Metal GPU"
 )
 
 
+@requires_metal
 @pytest.mark.parametrize("rows", [1, 2, 3, 5])
 def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
     monkeypatch, rows
@@ -41,7 +42,7 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
     branch, residual, gate = (
         mx.array(x, dtype=mx.bfloat16) for x in (branch, residual, gate)
     )
-    expected_raw = hc._write_residual(residual, branch, gate)
+    expected_raw = hc.write_residual(residual, branch, gate)
     assert expected_raw[0, 0, 0].item() == 0
     expected_mix, _, expected_gate = module(expected_raw)
     raw, norm, actual_gate = hc._try_hc_norm_inject(module, residual, branch, gate)
@@ -55,6 +56,7 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
         np.testing.assert_array_equal(got.view(mx.uint16), expected.view(mx.uint16))
 
 
+@requires_metal
 def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
     monkeypatch.delenv("VLLM_METAL_QWEN4_MIXED_HC", raising=False)
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
@@ -102,17 +104,20 @@ def test_transition_checks_exact_source_and_consumes_once(same_hc, same_tensor):
     ctx = PagedAttentionContext(slot_mapping=[])
     owner = object()
     raw, norm, gate = (mx.array([x]) for x in range(3))
-    ctx.qwen4_mixed_hc_transition = (owner, raw, norm, gate)
-    pulled = hc._take_transition(
+    low = mx.array([3])
+    ctx.qwen4_mixed_hc_transition = (owner, raw, norm, gate, low)
+    pulled = hc.take_transition(
         ctx, owner if same_hc else object(), raw if same_tensor else mx.array([0])
     )
     if same_hc and same_tensor:
         assert pulled is not None and pulled[0] is norm and pulled[1] is gate
+        assert pulled[2] is low
     else:
         assert pulled is None
     assert ctx.qwen4_mixed_hc_transition is None
 
 
+@requires_metal
 @pytest.mark.parametrize("width", [1, 2, 3])
 def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypatch):
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
@@ -176,12 +181,17 @@ def test_singleton_hc_rejects_four_rows(monkeypatch):
     )
 
 
-def test_staged_submit_schedule_matches_warmup_then_every_third_layer():
+def test_staged_submit_schedule_matches_warmup_then_every_third_layer(monkeypatch):
+    monkeypatch.delenv("VLLM_METAL_QWEN4_SUBMIT_WARMUP", raising=False)
+    monkeypatch.delenv("VLLM_METAL_QWEN4_SUBMIT_INTERVAL", raising=False)
     picked = [i for i in range(40) if hc._submits_after(i, 40)]
     assert (
         picked == [0, 1, 2, 3, 4, 5, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39][:-1]
     )
     assert not hc._submits_after(39, 40)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_SUBMIT_WARMUP", "2")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_SUBMIT_INTERVAL", "4")
+    assert [i for i in range(9) if hc._submits_after(i, 9)] == [0, 1, 4]
 
 
 def test_staged_submit_keeps_layer_output_exact(monkeypatch):
@@ -199,6 +209,9 @@ def test_staged_submit_keeps_layer_output_exact(monkeypatch):
     )
     assert layer(mx.zeros((1, 1, 8)), None, None, None, None) is out
     assert calls == [1]
+    ctx.qwen4_mixed_hc_transition = (layer, out, out, out, out)
+    assert layer(mx.zeros((1, 1, 8)), None, None, None, None) is out
+    assert calls == [1, 4]
     calls.clear()
     assert layer(mx.zeros((1, 65, 8)), None, None, None, None) is out
     assert calls == []

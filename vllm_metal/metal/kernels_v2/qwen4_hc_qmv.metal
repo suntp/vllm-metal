@@ -23,7 +23,7 @@
 // MLX 0.32.5, BF16 affine8 gs64. Aligned K selects qmv_fast even for
 // N=4 (partial_rows). Only gather_qmv requires N divisible by 8 for fast.
 // Input points into device memory or the residual kernel's threadgroup.
-template <int K, bool GATHER, int ROWS, typename Input>
+template <int K, bool GATHER, int ROW_STRIDE = 1, int ROWS, typename Input>
 METAL_FUNC void hc_qmv(
     Input x,
     const device uint* weights,
@@ -49,7 +49,7 @@ METAL_FUNC void hc_qmv(
         }
         #pragma clang loop unroll(full)
         for (int r = 0; r < ROWS; ++r) {
-            const uint pos = (first_row + r) * K + col;
+            const uint pos = (first_row + r * ROW_STRIDE) * K + col;
             const device uchar* w = (const device uchar*)weights + pos;
             float dot = 0.0f;
             #pragma clang loop unroll(full)

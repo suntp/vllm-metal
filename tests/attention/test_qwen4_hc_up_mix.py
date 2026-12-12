@@ -19,6 +19,7 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
+from vllm_metal.attention.impls import qwen4_hc_decode as decode
 from vllm_metal.attention.impls import qwen4_hc_projection as projection
 from vllm_metal.attention.impls import qwen4_hc_up_mix as up_mix
 from vllm_metal.attention.impls import qwen4_mixed_hc as mixed_hc
@@ -78,6 +79,129 @@ def _assert_hc_bits(actual, expected):
         np.testing.assert_array_equal(got.view(mx.uint16), want.view(mx.uint16))
 
 
+def _set_decode_fusions(monkeypatch, value):
+    for flag in ("HC_DECODE_DOWN", "HC_DECODE_UP_MIX", "HC_FINAL"):
+        monkeypatch.setenv(f"VLLM_METAL_QWEN4_{flag}", value)
+
+
+@pytest.fixture
+def decode_ctx(monkeypatch):
+    _set_decode_fusions(monkeypatch, "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+    for check in (*decode._down_checks.values(), decode._up_check):
+        monkeypatch.setattr(check, "ready", {})
+    ctx = _single_request(1)
+    set_context(ctx)
+    try:
+        yield ctx
+    finally:
+        clear_context()
+
+
+def test_decode_transition_preserves_bf16_intermediates_and_100k_channels(decode_ctx):
+    mx.random.seed(341)
+    body, hc = _affine8_hc(True)
+    # Bring the initialized Q8 scales near the checkpoint's RMS (down and
+    # injection ~0.001, up ~0.003), without loading a checkpoint in CI.
+    for bank, factor in (
+        (hc.input_mix_weight_down, 16),
+        (hc.input_mix_weight_up, 6),
+        (hc.block_inject_weight, 16),
+    ):
+        bank.scales = bank.scales * factor
+        bank.biases = bank.biases * factor
+    install_qwen4_prefill(body)
+    activate, mix, _ = _qwen4_hyper_pointwise(4, 2048)
+    gate = mx.full((1, 1, 4), 1.0078125, dtype=mx.bfloat16)
+    # Keep each QMV at M=1. Compare 50 * 2048 independently mixed channels.
+    for scale in (0.001, 0.25, 1.0, 4.0, 16.0):
+        residuals = mx.random.normal((1, 10, 8192), dtype=mx.bfloat16) * scale
+        branch = mx.random.normal((1, 1, 2048), dtype=mx.bfloat16)
+        branch[..., 0] = 1.0078125
+        residuals[..., 0] = -1.015625
+        comparisons = []
+        for residual in mx.split(residuals, 10, axis=1):
+            raw = decode.write_residual(residual, branch, gate)
+            normed = hc.hc_norm(raw)
+            low = activate(hc.input_mix_weight_down(normed))
+            expected = (
+                raw,
+                normed,
+                projection.stock_injection_gate(hc, normed),
+                low,
+                mix(hc.input_mix_weight_up(low), normed),
+            )
+            prepared = decode.try_decode_down(hc, decode_ctx, residual, branch, gate)
+            assert prepared is not None
+            mixed, _, _ = mixed_hc._from_normalized(hc, *prepared, ctx=decode_ctx)
+            comparisons.extend(zip((*prepared, mixed), expected, strict=True))
+        # The injected product must round before cancellation with the residual.
+        assert comparisons[0][0][0, 0, 0].item() == 0
+        actual, expected = zip(*comparisons, strict=True)
+        _assert_hc_bits((mx.concatenate(actual, -1),), (mx.concatenate(expected, -1),))
+    assert decode._down_checks[True, True].ready == {1: True}
+    assert decode._up_check.ready == {1: True}
+
+
+def test_decode_final_mixer_consumes_last_write_and_preserves_raw_state(decode_ctx):
+    # Exercise a complete HC layer without allocating GDN or MoE weights.
+    body, final = _affine8_hc(False)
+    layer = mixed_hc.Qwen4ExpDecoderLayer.__new__(mixed_hc.Qwen4ExpDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.is_linear = True
+    layer.linear_attn = lambda x, **kwargs: x
+    layer.mlp = nn.Identity()
+    layer.attn_hyper_connection = _affine8_hc(True)[1]
+    layer.mlp_hyper_connection = _affine8_hc(True)[1]
+    body.layers = [layer]
+    body.eval()
+    x = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
+    ids = mx.zeros((1, 1), dtype=mx.int32)
+    raw = layer(x, ids, None, None, None)
+    expected = final(raw)
+    install_qwen4_prefill(body)
+    actual = layer(x, ids, None, None, None)
+    assert decode_ctx.qwen4_mixed_hc_transition is not None
+    _assert_hc_bits((actual, final(actual)), (raw, expected))
+    assert decode_ctx.qwen4_mixed_hc_transition is None
+    assert all(check.ready == {1: True} for check in decode._down_checks.values())
+    assert decode._up_check.ready == {1: True}
+
+
+def test_decode_up_rounds_each_stream_sum_and_rejects_stale_weights(decode_ctx):
+    body, hc = _affine8_hc(False)
+    install_qwen4_prefill(body)
+    low = mx.zeros((1, 1, 256), dtype=mx.bfloat16)
+    # sigmoid(0) = 1/2. The first addition ties at 1 + 2^-8 and rounds
+    # back to 1 before cancellation. An FP32 accumulation doubles the result.
+    streams = mx.array([2, 2**-7, -2, 2**-7], dtype=mx.bfloat16)
+    normed = mx.repeat(streams, 2048).reshape(1, 1, 8192)
+    _, mix, _ = _qwen4_hyper_pointwise(4, 2048)
+    expected = mix(hc.input_mix_weight_up(low), normed)
+    assert expected[0, 0, 0].item() == 2**-10
+    actual = decode.try_decode_up(hc, decode_ctx, low, normed)
+    _assert_hc_bits((actual,), (expected,))
+    assert decode._up_check.ready == {1: True}
+    hc.input_mix_weight_up.inner.biases = mx.zeros((8192, 4), dtype=mx.bfloat16)
+    assert decode.try_decode_up(hc, decode_ctx, low, normed) is None
+
+
+def test_decode_up_bit_mismatch_disables_only_this_stage(decode_ctx):
+    body, hc = _affine8_hc(True)
+    x = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
+    expected = hc(x)
+    install_qwen4_prefill(body)
+    bad = mx.zeros((1, 1, 2048), dtype=mx.bfloat16)
+    with patch.object(decode, "_up_kernel", return_value=lambda **kw: [bad]) as kernel:
+        _assert_hc_bits(hc(x), expected)
+        _assert_hc_bits(hc(x), expected)
+        kernel.assert_called_once()
+    assert decode._up_check.ready == {1: False}
+    assert decode._down_checks[False, True].ready == {1: True}
+
+
 @pytest.mark.parametrize("inject", [False, True], ids=["mixer", "attention"])
 def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, inject):
     mx.random.seed(705)
@@ -91,6 +215,7 @@ def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, i
     monkeypatch.delenv(mix_key, raising=False)
     monkeypatch.delenv(norm_key, raising=False)
     monkeypatch.setenv("VLLM_METAL_QWEN4_HC_UP_MIX", "0")
+    _set_decode_fusions(monkeypatch, "0")
     install_qwen4_prefill(body)
     try:
         for mix, norm in ((True, True), (True, False), (False, True), (False, False)):
@@ -290,6 +415,7 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
 
 @pytest.fixture
 def hybrid_hc(monkeypatch):
+    _set_decode_fusions(monkeypatch, "0")
     monkeypatch.delenv(_HYBRID, raising=False)
     monkeypatch.setattr(projection, "_ready", {})
     monkeypatch.setattr(mixed_hc, "_ready", {})
@@ -336,8 +462,8 @@ def test_hybrid_raw_banks_match_singleton_down_and_row_invariant_injection(seed)
 
 
 @pytest.mark.parametrize("q", [1, 2, 3])
-def test_injection_cancellation_changes_the_rounded_gate(hybrid_hc, q):
-    hc = hybrid_hc
+def test_injection_cancellation_changes_the_rounded_gate(monkeypatch, q):
+    body, hc = _affine8_hc(True)
     inject = hc.block_inject_weight
     hc.hc_norm.weight = mx.zeros_like(hc.hc_norm.weight)
     # Four values/lane lose -2^-20 between -32 and +32 in lane 0. Eight
@@ -351,6 +477,10 @@ def test_injection_cancellation_changes_the_rounded_gate(hybrid_hc, q):
     inject.weight = mx.array(packed)
     inject.scales = mx.array(scales, dtype=mx.bfloat16)
     inject.biases = mx.zeros_like(inject.biases)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_HC_DECODE_DOWN", "1")
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+    monkeypatch.setattr(mixed_hc, "_ready", {})
+    install_qwen4_prefill(body)
 
     residual = mx.ones((1, q, 8192), dtype=mx.bfloat16)
     branch = mx.zeros((1, q, 2048), dtype=mx.bfloat16)
@@ -361,10 +491,16 @@ def test_injection_cancellation_changes_the_rounded_gate(hybrid_hc, q):
     _, _, injection_gate = _qwen4_hyper_pointwise(4, 2048)
     prepared = mixed_hc._try_hc_norm_inject(hc, residual, branch, gate)
     assert prepared is not None
-    plan = projection.prepare_hc_projection(hc.input_mix_weight_down, inject)
+    plan = hc._hc_projection
     assert plan is not None
     _, actual = projection._project(plan, normed, gate_ready=False)
     _assert_hc_bits((actual, prepared[2]), (expected, injection_gate(expected)))
+    if q == 1:
+        check = decode._down_checks[True, True]
+        monkeypatch.setattr(check, "ready", {})
+        deep = decode.try_decode_down(hc, _single_request(1), residual, branch, gate)
+        assert deep is not None and check.ready == {1: True}
+        _assert_hc_bits((deep[2],), (injection_gate(expected),))
 
 
 def test_hybrid_preserves_affine_contraction_in_last_pack(hybrid_hc):
@@ -434,7 +570,7 @@ def test_hybrid_switch_preserves_full_hc_and_uses_one_dispatch(
         monkeypatch.setenv(_HYBRID, "0")
         expected = run()
         if carried:
-            _assert_hc_bits(expected, hc(mixed_hc._write_residual(x, branch, gate)))
+            _assert_hc_bits(expected, hc(mixed_hc.write_residual(x, branch, gate)))
         launch.assert_not_called()
         monkeypatch.setenv(_HYBRID, "1")
         first = run()
