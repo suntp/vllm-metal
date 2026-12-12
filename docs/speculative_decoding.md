@@ -52,8 +52,10 @@ VLLM_METAL_EXPERIMENT_QWEN4_MTP=1 vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
 ```
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.
-This initial path requires one sequence and one draft token. It can run
-slower than ordinary decoding.
+Use `num_speculative_tokens=2` to chain the same head twice. The second
+draft uses the raw hyper-connection state. Verification replaces speculative
+history with committed target rows and retains only complete index groups.
+Both depths require a single sequence and can run slower than ordinary decoding.
 
 ## Hybrid GDN targets
 

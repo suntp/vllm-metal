@@ -134,6 +134,8 @@ class _RequestDraftState:
     # Last row of an intermediate prompt chunk, waiting for the next chunk's
     # first token.
     pending_hidden: mx.array | None = None
+    # Qwen4 draft feedback is the wider HC state, not its LM-head input.
+    draft_feedback_hc: mx.array | None = None
 
 
 @dataclass(slots=True)
@@ -410,6 +412,9 @@ class QwenMTPProposer(NoOwnKVProposer):
         self._states[req_id] = state
         return state
 
+    def _trim_draft_cache(self, cache: Any, count: int) -> None:
+        cache.trim(count)
+
     def _ingest_verified(
         self,
         state: _RequestDraftState,
@@ -425,7 +430,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         """
         if state.round_appended:
             for layer_cache in state.cache:
-                layer_cache.trim(state.round_appended)
+                self._trim_draft_cache(layer_cache, state.round_appended)
             state.next_position -= state.round_appended
             state.round_appended = 0
         accepted = len(sampled) - 1
@@ -512,7 +517,9 @@ class QwenMTPProposer(NoOwnKVProposer):
                 token = step_tokens[j : j + 1]
                 tokens[state.req_id].append(token)
                 if step + 1 < k:
-                    out = self._forward(state, token, hidden[i])
+                    out = self._forward(
+                        state, token, self._draft_feedback(state, hidden[i])
+                    )
                     if out is not None:
                         hidden[i] = out
                         state.round_appended += 1
@@ -528,6 +535,10 @@ class QwenMTPProposer(NoOwnKVProposer):
             for req_id, parts in tokens.items()
             if req_id not in self._over_budget
         }
+
+    @staticmethod
+    def _draft_feedback(state: _RequestDraftState, head_input: mx.array) -> mx.array:
+        return head_input
 
     def _draft_length(self, req_id: str, ctx: ProposeContext) -> int:
         request_state = ctx.request_states[req_id]
@@ -545,7 +556,7 @@ class QwenMTPProposer(NoOwnKVProposer):
 
 
 class Qwen4MTPProposer(QwenMTPProposer):
-    """Single-draft native MTP using the model's QSA-aware request caches."""
+    """Embedded native MTP using the model's QSA-aware request caches."""
 
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
@@ -554,8 +565,8 @@ class Qwen4MTPProposer(QwenMTPProposer):
         from vllm_metal.v1.qwen4_mtp import load_qwen4_mtp_head
 
         spec = runner.vllm_config.speculative_config
-        if spec is None or spec.num_speculative_tokens != 1:
-            raise ValueError("Qwen4 MTP currently requires exactly one draft token")
+        if spec is None or spec.num_speculative_tokens not in (1, 2):
+            raise ValueError("Qwen4 MTP requires a supported draft depth")
         checkpoint = runner._model_lifecycle.checkpoint_dir
         if checkpoint is None:
             raise ValueError("Qwen4 MTP requires the local target checkpoint")
@@ -568,6 +579,38 @@ class Qwen4MTPProposer(QwenMTPProposer):
             raise ValueError("Qwen4 target and draft HC geometry do not match")
         drafter.bind(runner.model)
         return cls(drafter=drafter, controller=runner._spec_decode_controller)
+
+    def _trim_draft_cache(self, cache: Any, count: int) -> None:
+        # Pinned mlx-vlm invalidates every index block on trim. A native
+        # Qwen4 text draft cache has no left padding: whole groups ending
+        # before the new offset retain identical raw keys and positions.
+        before = cache.nbytes
+        keys = cache.index_block_keys
+        ratio = cache.index_block_ratio
+        cache.trim(count)
+        if isinstance(keys, mx.array) and keys.ndim == 4 and ratio:
+            keep = min(keys.shape[2], cache.offset // ratio)
+            if keep:
+                cache.index_block_keys = keys[:, :, :keep]
+                cache.index_block_ratio = ratio
+        # QSA trims the index tensors even when the KV backing stays allocated.
+        self.cache_budget.used_bytes += cache.nbytes - before
+
+    def _propose(self, ctx: ProposeContext) -> DraftTokenIds | None:
+        try:
+            return super()._propose(ctx)
+        finally:
+            # Feedback is consumed within a single round. A slice of the last
+            # prompt row must not pin an entire prefill tensor across rounds.
+            for state in self._states.values():
+                state.draft_feedback_hc = None
+
+    @staticmethod
+    def _draft_feedback(state: _RequestDraftState, head_input: mx.array) -> mx.array:
+        del head_input
+        if state.draft_feedback_hc is None:
+            raise RuntimeError("Qwen4 MTP has no draft feedback HC state")
+        return state.draft_feedback_hc
 
     def _new_request_cache(self) -> list[Any]:
         return self._drafter.make_cache()
@@ -618,7 +661,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         try:
             cache.prefix_cache_reserve(end)
             embed = self._drafter._input_embed(ids)
-            mixed, _ = forward_qwen4_mtp_head(
+            mixed, feedback = forward_qwen4_mtp_head(
                 self._drafter,
                 embed,
                 hidden.reshape(1, n, -1),
@@ -632,4 +675,5 @@ class Qwen4MTPProposer(QwenMTPProposer):
         if cache.nbytes > upper_bytes:
             raise RuntimeError("Qwen4 MTP cache exceeded its profiled reservation")
         state.next_position += n
+        state.draft_feedback_hc = feedback[0, -1:]
         return mixed[0, -1:]
