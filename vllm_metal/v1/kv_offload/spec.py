@@ -23,7 +23,11 @@ from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
-from vllm_metal.v1.kv_offload.config import AUTO_POOL_KEY, request_chunk_count
+from vllm_metal.v1.kv_offload.config import (
+    AUTO_POOL_KEY,
+    request_chunk_count,
+    uses_staging,
+)
 from vllm_metal.v1.kv_offload.fs_tier import HYBRID_PAGE_BYTES_KEY
 from vllm_metal.v1.kv_offload.primary_tier import MetalCPUPrimaryTierOffloadingManager
 
@@ -77,12 +81,9 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
     _before_gather: Callable[[Sequence[int]], None] | None = None
 
     def __init__(self, config: OffloadingConfig):
-        keep_host_cache = config.extra_config.get("keep_host_cache", False)
-        if not isinstance(keep_host_cache, bool):
-            raise ValueError("keep_host_cache must be a boolean")
+        self._staging = uses_staging(config.extra_config)
         route_fs_tiers_to_metal(config.extra_config)
         super().__init__(config)
-        self._staging = bool(self.secondary_tier_configs) and not keep_host_cache
 
     def _make_region(self, rank: int | None) -> MetalSharedOffloadRegion:
         from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion

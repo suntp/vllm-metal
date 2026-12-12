@@ -9,10 +9,12 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import vllm.envs as vllm_envs
 from vllm.logger import init_logger
+from vllm.utils.math_utils import round_up
 
 import vllm_metal.envs as envs
 
@@ -48,7 +50,7 @@ def _kv_dtype_bytes(cache_dtype: str, model_dtype: Any) -> int:
     return int(STR_DTYPE_TO_TORCH_DTYPE[cache_dtype].itemsize)
 
 
-# Measured in #1037: two full-length requests is the smallest pool with no
+# Measured in #1037: two full-length requests is the smallest RAM cache with no
 # store retries on Mistral-7B and Qwen3-32B at concurrency 4. A store that
 # does not fit is retried on the next step. In a pool smaller than one request
 # every retry can fail, so the tiering spec warns at startup.
@@ -65,6 +67,7 @@ AUTO_POOL_KEY = "_metal_auto_pool"
 # False preserves an explicit zero after vLLM's size flag has been cleared.
 AUTO_OFFLOAD_KEY = "_metal_auto_offload"
 _OFFLOAD_CONNECTORS = ("OffloadingConnector", "MetalOffloadingConnector")
+_FS_TIER_TYPES = ("fs", "MetalFileSystemTierManager")
 
 # Bound SSD use on both large and nearly full volumes, and skip tiny stores.
 _GIB = 1 << 30
@@ -72,6 +75,26 @@ _AUTO_MAX_BYTES = 32 * _GIB
 _AUTO_VOLUME_SHARE = 0.10
 _AUTO_FREE_SHARE = 0.50
 _AUTO_MIN_BYTES = 2 * _GIB
+
+
+def uses_staging(extra: Mapping[str, Any]) -> bool:
+    """Whether the host pool releases persisted chunks after transfer."""
+    keep_host_cache = extra.get("keep_host_cache", False)
+    if not isinstance(keep_host_cache, bool):
+        raise ValueError("keep_host_cache must be a boolean")
+    return not keep_host_cache and any(
+        isinstance(tier, dict) and tier.get("type") in _FS_TIER_TYPES
+        for tier in extra.get("secondary_tiers") or ()
+    )
+
+
+def aligned_chunk_bytes(per_block_bytes: int, blocks_per_chunk: int) -> int:
+    """Match the shared offload region's per-chunk padding."""
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+    return round_up(
+        per_block_bytes * blocks_per_chunk, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    )
 
 
 def request_chunk_count(config: OffloadingConfig, tokens: int) -> int:
@@ -87,29 +110,23 @@ def hybrid_pool_bytes(
     vllm_config: VllmConfig, config: OffloadingConfig, *, prefill_only: bool = False
 ) -> int:
     """Two prefixes floored at one prefill step, or just that floor."""
-    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-
-    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    size = config.worker_kv_bytes_per_block * config.cache.blocks_per_chunk
     tokens_per_chunk = config.groups[0].tokens_per_block * config.cache.blocks_per_chunk
     tokens = vllm_config.scheduler_config.max_num_batched_tokens
     chunks = -(-tokens // tokens_per_chunk) * len(config.groups)
     if not prefill_only:
         prefix = request_chunk_count(config, vllm_config.model_config.max_model_len)
         chunks = max(chunks, _DEFAULT_POOL_REQUESTS * prefix)
-    return chunks * -(-size // alignment) * alignment
+    return chunks * aligned_chunk_bytes(
+        config.worker_kv_bytes_per_block, config.cache.blocks_per_chunk
+    )
 
 
 def default_host_pool_bytes(vllm_config: VllmConfig) -> int:
-    """Host pool bytes for two ``max_model_len`` requests of KV.
+    """Initial estimate for two ``max_model_len`` requests of KV.
 
-    The pool stages blocks for the disk tier. A store that does not fit is
-    retried on the next step. Two full-length requests is the smallest pool
-    with no retries at concurrency 4 in the #1037 measurements, where every
-    size from half a request to four stored the same bytes. Prompts there
-    were shorter than each pool. Full-attention models use
-    ``2 * kv_heads * head_size`` elements
-    per token and layer. MLA keeps one latent row of
+    The planner sizes staging separately once it knows the chunk layout.
+    Full-attention models use ``2 * kv_heads * head_size`` elements per token
+    and layer. MLA keeps one latent row of
     ``kv_lora_rank + qk_rope_head_dim``. A compressed layout only lets the
     same bytes hold more blocks. The token count rounds up to whole blocks
     once the block size is known.
@@ -314,7 +331,7 @@ def _configure_connector(
     elif "cpu_bytes_to_use" not in extra:
         extra["cpu_bytes_to_use"] = default_host_pool_bytes(vllm_config)
         extra[AUTO_POOL_KEY] = True
-        if AUTO_OFFLOAD_KEY not in extra:
+        if not uses_staging(extra):
             logger.info_once(
                 "KV offloading on Metal: no --kv-offloading-size given, so the host "
                 "pool defaults to %.2f GiB, two --max-model-len requests (%d tokens "
@@ -328,7 +345,7 @@ def _configure_connector(
     tiers = extra.get("secondary_tiers") or []
     for tier in tiers:
         tier_type = tier.get("type") if isinstance(tier, dict) else None
-        if tier_type not in ("fs", "MetalFileSystemTierManager"):
+        if tier_type not in _FS_TIER_TYPES:
             raise NotImplementedError(
                 f"Secondary KV tier type '{tier_type}' is not "
                 "supported on Metal; only 'fs' (filesystem) is "

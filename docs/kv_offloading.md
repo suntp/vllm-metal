@@ -26,9 +26,8 @@ weights. The disk cap is the smallest of **32 GiB, 10% of the volume and
 50% of free space** at startup. The probe uses free space alone to avoid
 scanning existing blocks twice.
 
-The automatic host pool comes out of the KV budget. With an explicit
-`--kv-cache-memory-bytes` budget the pool uses additional RAM. See
-[pool sizing](#options) below.
+The default host pool uses additional RAM during disk transfers. The Metal
+KV cache keeps its full budget. See [pool sizing](#pool-sizing) below.
 
 To disable automatic offloading, set `VLLM_METAL_KV_OFFLOAD=0` or pass
 `--kv-offloading-size 0`. A positive size alone selects a host pool only.
@@ -59,8 +58,8 @@ vllm serve Qwen/Qwen3-8B \
 Requires prefix caching, `mamba_cache_mode=align`, executor `uni`, TP=1,
 and no DFlash/DSpark. Hybrid loads force `sync_load_budget_bytes=0` (vLLM #72696)
 and `kv_load_failure_policy="fail"`; explicit `"recompute"` is refused.
-The automatic pool defaults to two prefixes across offloaded groups (one chunk per
-Mamba group), with a minimum of one prefill step, including when budget-capped.
+Each prefix needs chunks for all full-attention groups and one boundary chunk
+per Mamba group. The automatic pool targets at least one prefill step.
 
 ```bash
 vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
@@ -112,19 +111,40 @@ Explicit `fs` tiers accept the following keys.
 
 ### Pool sizing
 
-Staging leaves the default size and KV budget accounting unchanged. The
-pool's virtual size bounds temporary host memory use, the longest prefix
-that can be restored, and how many disk restores can run concurrently.
+Metal sizes the host pool automatically unless you set `--kv-offloading-size`
+or `cpu_bytes_to_use` in `kv_connector_extra_config`. The minimum target is one
+aligned host chunk, or one prefill step for hybrids.
 
-Without `--kv-offloading-size`, the pool defaults to the KV of two
-`--max-model-len` requests, rounded up to whole blocks. A store that does not fit
-is retried on the next step; two requests is the smallest pool with no retries
-at concurrency 4 in the #1037 measurements. The default is capped at a quarter
-of the KV budget (after weights and activations), or one host chunk if that is
-larger, and leaves room for one `--max-model-len` request. With `--max-model-len -1`,
-`--num-gpu-blocks-override` or `--kv-cache-memory-bytes` no request is
-reserved. The startup log says when the pool is changed. Pass the flag to size
-it yourself.
+- **Staging** (the default with a disk tier) targets one `--max-model-len`
+  request across all offloaded groups, rounded up to whole aligned chunks.
+  The cap is the final KV budget rounded up to a whole chunk.
+  A full-length restore can briefly hold the entire prefix in host memory.
+  Metal releases each persisted chunk's pages after its last reader finishes.
+- **RAM cache** (host only or `"keep_host_cache": true`) targets two
+  full-length requests. The cap is a quarter of the KV budget or the minimum
+  pool size, whichever is larger. In #1037, a two-request cache was the
+  smallest that avoided store retries at concurrency 4.
+
+With `--gpu-memory-utilization`, automatic staging uses **additional
+transient memory**. Metal sizes the KV cache as it would with offloading
+disabled, then sizes the staging pool from that budget. If the startup
+probe reduces the KV budget because of paging, the staging cap follows
+the reduced budget. Leave enough free RAM for transfers.
+
+A RAM cache or a pool you size yourself comes out of the automatic KV
+budget, even if you use a disk tier. For an automatic RAM cache, Metal
+reserves room for one full-length KV request first. If the request fits
+only without the minimum pool, startup fails with guidance on adjusting
+the budget or context length.
+
+With `--kv-cache-memory-bytes`, the cache keeps its full budget and the host
+pool uses **additional memory**. The startup probe checks whether both
+fit and rejects an explicit KV budget that would need shrinking. With
+Qwen MTP enabled, the explicit KV budget covers both the target and the
+request-local draft cache.
+
+With `--max-model-len -1` or `--num-gpu-blocks-override`, both modes keep
+the two-request default and quarter-budget cap without reserving a request.
 
 A pool smaller than one `--max-model-len` request logs a warning at startup
 with the size to use. The default pool can be that small when the KV budget
@@ -132,23 +152,11 @@ caps it. Prompts longer than the pool may not be stored, and with a disk tier
 a request that restores a longer prompt can stall. Related:
 [vllm#62931](https://github.com/vllm-project/vllm/issues/62931).
 
-By default the host pool comes out of `--gpu-memory-utilization` (see
-[Configuration](configuration.md#kv-cache-memory-settings)), which is the total
-Metal budget including weights. A larger pool means a smaller KV cache, not
-extra memory. The startup memory breakdown shows it as `kv_offload_pool=`. A
-pool set with `--kv-offloading-size` that is larger than the budget fails at
-startup, after the weights load, with the breakdown and the fix. 8 GiB was
-enough for the Qwen3-32B benchmark in #737.
-
-With `--kv-cache-memory-bytes` the KV cache keeps that size and the pool is
-extra memory on top of it. With Qwen MTP enabled, the explicit KV budget
-covers both the target and the request-local draft cache. The default pool is at most a quarter of the KV
-cache, or one host chunk if that is larger. For example, an 8 GiB KV cache with
-the default chunk size gets a pool of up to 2 GiB, so the two need up to 10 GiB
-plus weights and activations.
-
-The pool takes memory as chunks are stored or restored. Level 1 sleep frees it (see
-[Sleep mode](configuration.md#sleep-mode)).
+The [startup memory breakdown](configuration.md#kv-cache-memory-settings)
+shows the pool as `kv_offload_pool=`. With automatic KV sizing,
+`(transient)` marks the additional staging limit. If a user-set pool leaves
+no room in the shared budget, startup fails after loading the weights. Level 1
+[sleep](configuration.md#sleep-mode) frees the pool.
 
 ## Limits
 
