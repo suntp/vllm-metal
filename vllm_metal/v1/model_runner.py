@@ -2071,7 +2071,8 @@ class MetalModelRunner:
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
                 decode_params.append(state.sampling_params)
-                decode_output_lengths.append(len(state.token_ids) - state.prompt_len)
+                # Match the sampler's count, including any token awaiting backfill.
+                decode_output_lengths.append(state.generated_tokens)
 
         adapter = self._multimodal_adapter
         mm_forward_forced = self._mm_forward_forced(adapter)

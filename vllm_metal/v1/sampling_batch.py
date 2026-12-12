@@ -360,7 +360,7 @@ class SamplingBatch:
         LM-head columns. The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
         random row needs a draw.
-        Apply allowlists and logit bias before selecting a token.
+        Apply eligible masks and logit bias before selecting a token.
         With ``return_processed_logits`` the result also carries the scores
         after those controls, temperature and candidate filters from the same draw.
         Raises when neither native path admits the batch.
@@ -387,17 +387,19 @@ class SamplingBatch:
                     f"{random_eligible}) — gate desync."
                 )
 
-        allowlisted = any(sp.allowed_token_ids for sp in sampling_params_list)
+        constrained = any(map(has_token_constraints, sampling_params_list)) or (
+            any_min_tokens_pending(sampling_params_list, output_lengths)
+        )
         biased = any(map(has_logit_bias, sampling_params_list))
-        if allowlisted or biased or not native_greedy:
+        if constrained or biased or not native_greedy:
             logits_2d = logits_2d[..., :vocab_size]
-        if allowlisted:
+        if constrained:
             masked_logits = apply_native_constraints(
-                logits_2d, sampling_params_list, None
+                logits_2d, sampling_params_list, None, output_lengths=output_lengths
             )
             if masked_logits is None:
                 raise RuntimeError(
-                    "Deferred allowlist does not fit logits — gate desync."
+                    "Deferred token mask does not fit logits — gate desync."
                 )
             logits_2d = masked_logits
         if biased:
