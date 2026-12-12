@@ -35,12 +35,13 @@ def test_qwen4_mtp_preserves_ingestion_and_only_pauses_for_prefill(monkeypatch):
     assert observed[2] is two_drafts
 
 
-def test_qwen4_pauses_for_unable_peer_but_not_finished_peer(monkeypatch):
+def test_qwen4_common_prefix_pauses_for_unable_peer_but_not_finished_peer(monkeypatch):
     from types import SimpleNamespace
 
     from vllm_metal.v1.proposer import DraftEligibility
 
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "common_prefix")
     proposer = object.__new__(Qwen4MTPProposer)
     proposer._controller = SimpleNamespace(draft_eligibility=lambda state, _: state)
     seeds = [(SimpleNamespace(req_id="a"), None, 1)]

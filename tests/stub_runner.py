@@ -161,11 +161,13 @@ def make_cache_config(**kwargs: Any) -> CacheConfig:
     return cache_config
 
 
-def qwen_mtp_spec_config() -> SimpleNamespace:
+def qwen_mtp_spec_config(*, qwen4: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
         method="mtp",
         draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
+            hf_config=SimpleNamespace(
+                model_type="qwen4_exp_mtp" if qwen4 else "qwen3_5_mtp"
+            )
         ),
     )
 

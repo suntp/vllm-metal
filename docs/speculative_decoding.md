@@ -57,15 +57,23 @@ draft uses the raw hyper-connection state. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
 Both depths default to a single sequence and can run slower than ordinary decoding.
 
-For experiments with a fixed group of two to four greedy requests, keep
+For experiments with two to four concurrent requests, keep
 `num_speculative_tokens=1`, set `VLLM_METAL_QWEN4_MTP_LOCKSTEP=1` in
 addition to the MTP flag, and set `--max-num-seqs` to the group size.
 On prefill steps the drafter updates its cache without issuing drafts.
-During decode, peers commit the same number of tokens per step. A rejected
-draft or a peer stopping on the first token limits progress to one token.
-This preserves the order of exits for a fixed group. Dynamic arrivals and
-client-side string stops can still change the batch schedule.
 Keep the flag off for single-request use.
+
+With the default `VLLM_METAL_QWEN4_MTP_COMMIT=per_row`, each eligible
+request drafts independently. A request that accepts its draft can emit
+two tokens while another rejects its draft or decodes one token without
+drafting. A token stop or output limit truncates only that request.
+
+Set `VLLM_METAL_QWEN4_MTP_COMMIT=common_prefix` to reproduce the original
+exit order for a fixed group. Drafting waits until every live peer can
+draft, and all requests advance by the shortest verified length. A peer
+without a draft or stopping on its first token limits the group to one
+token. Dynamic arrivals and client-side string stops can still change the
+batch schedule.
 
 ## Hybrid GDN targets
 

@@ -12,6 +12,7 @@ import numpy as np
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists
 
+from vllm_metal import envs
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
@@ -28,6 +29,7 @@ from vllm_metal.v1.sampling_policy import (
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
+    from vllm.sampling_params import SamplingParams
 
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.sampling import Sampler
@@ -48,6 +50,28 @@ class _SpecDecodePrefillLike(Protocol):
     token_ids: Sequence[int]
     block_ids: Sequence[Sequence[int]]
     start_pos: int
+
+
+def _reached_stop(
+    params: SamplingParams, generated_tokens: int, sampled_ids: Sequence[int]
+) -> bool:
+    # vLLM leaves eos_token_id unset for ignore_eos. Explicit stops still apply.
+    return (
+        (params.max_tokens is not None and generated_tokens >= params.max_tokens)
+        or params.eos_token_id in sampled_ids
+        or any(token in (params.stop_token_ids or ()) for token in sampled_ids)
+    )
+
+
+def _truncate_at_stop(state: RequestState, ids: list[int]) -> list[int]:
+    # Verification precedes the runner's output-count update. Keep the stop
+    # token itself, but never commit a following draft or bonus row.
+    for count in range(1, len(ids)):
+        if _reached_stop(
+            state.sampling_params, state.generated_tokens + count, ids[:count]
+        ):
+            return ids[:count]
+    return ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,7 +426,11 @@ class SpeculativeDecodeController:
                 [decode_reqs[i] for i in greedy],
                 [decode_segments[i] for i in greedy],
             )
-            if self._qwen4_mtp and (batch_decode_count or len(greedy_ids)) > 1:
+            commit_mode = envs.VLLM_METAL_QWEN4_MTP_COMMIT if self._qwen4_mtp else None
+            if (
+                commit_mode == "common_prefix"
+                and (batch_decode_count or len(greedy_ids)) > 1
+            ):
                 # Equal progress keeps exits in the same order as plain greedy
                 # decoding. A non-speculating peer advances by exactly one.
                 # Clip before collecting scores or committing hybrid state.
@@ -422,8 +450,11 @@ class SpeculativeDecodeController:
                 greedy_ids = [ids[:committed] for ids in greedy_ids]
             greedy_spans = {}
             for i, ids in zip(greedy, greedy_ids, strict=True):
+                state = decode_reqs[i][1]
+                if commit_mode == "per_row":
+                    ids = _truncate_at_stop(state, ids)
                 emitted[i] = ids
-                k = decode_reqs[i][1].sampling_params.logprobs
+                k = state.sampling_params.logprobs
                 if k is not None:
                     greedy_spans[i] = (decode_segments[i].start_row, ids, k)
             if greedy_spans:
@@ -601,16 +632,8 @@ class SpeculativeDecodeController:
     ) -> DraftEligibility:
         """Classify terminal requests separately from sampling restrictions."""
         # Sampling updates the output count before the scheduler retires a request.
-        sampling_params = request_state.sampling_params
-        max_tokens = sampling_params.max_tokens
-        if max_tokens is not None and request_state.generated_tokens >= max_tokens:
-            return DraftEligibility.FINISHED
-        # Match the scheduler's token-stop rules, including ignore_eos. A stop
-        # can occur before the last accepted token in a verification window.
-        if sampling_params.eos_token_id in sampled_ids:
-            return DraftEligibility.FINISHED
-        if any(
-            token in (sampling_params.stop_token_ids or ()) for token in sampled_ids
+        if _reached_stop(
+            request_state.sampling_params, request_state.generated_tokens, sampled_ids
         ):
             return DraftEligibility.FINISHED
         if not self._allows_sampling(request_state):

@@ -22,6 +22,7 @@ from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.v1.proposer import PendingDraftIds, ProposeContext
 from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
 from vllm_metal.v1.qwen_mtp_proposer import (
+    Qwen4MTPProposer,
     QwenMTPProposer,
     drafter_source,
     is_qwen_mtp,
@@ -695,22 +696,17 @@ def test_wrong_split_drafter_fails_before_binding(
 
 
 def test_qwen4_skips_random_requests():
-    spec = qwen_mtp_spec_config()
-    spec.draft_model_config.hf_config.model_type = "qwen4_exp_mtp"
-    control = SpeculativeDecodeController(spec)
+    control = SpeculativeDecodeController(qwen_mtp_spec_config(qwen4=True))
     assert control._allows_sampling(_request_state())
     assert not control._allows_sampling(_request_state(temperature=0.6))
 
 
-@pytest.mark.parametrize(
-    ("depth", "accepted"), [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
-)
-def test_qwen4_drafts_match_committed_history(depth, accepted):
+@pytest.fixture
+def make_qwen4_proposer():
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
 
     from tests.attention.test_qwen4_paged_state import _tiny_qwen4_config
-    from vllm_metal.v1.qwen_mtp_proposer import Qwen4MTPProposer
 
     mx.random.seed(37)
     cfg = _tiny_qwen4_config()
@@ -721,11 +717,22 @@ def test_qwen4_drafts_match_committed_history(depth, accepted):
 
     def make():
         proposer = Qwen4MTPProposer(
-            drafter=head, controller=SpeculativeDecodeController(qwen_mtp_spec_config())
+            drafter=head,
+            controller=SpeculativeDecodeController(qwen_mtp_spec_config(qwen4=True)),
         )
         proposer._kv_bytes_per_token()
         proposer.cache_budget.limit_bytes = 1 << 20
         return proposer
+
+    return make
+
+
+@pytest.mark.parametrize(
+    ("depth", "accepted"), [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+)
+def test_qwen4_drafts_match_committed_history(make_qwen4_proposer, depth, accepted):
+    incremental, reference = make_qwen4_proposer(), make_qwen4_proposer()
+    cfg = incremental._drafter.args
 
     def propose(proposer, ctx):
         out = proposer.propose(replace(ctx, num_speculative_tokens=depth))
@@ -739,7 +746,6 @@ def test_qwen4_drafts_match_committed_history(depth, accepted):
         return drafts
 
     hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
-    incremental, reference = make(), make()
     prompt = [1, 2, 3, 4, 5, 6, 7]
     drafts = propose(incremental, _prefill_ctx("r", prompt, 0, hidden[:7], 8))
     last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < depth else 9
@@ -757,3 +763,68 @@ def test_qwen4_drafts_match_committed_history(depth, accepted):
         assert proposer.cache_budget.used_bytes == proposer._states["r"].cache[0].nbytes
         proposer.release_requests({"r"})
         assert proposer.cache_budget.used_bytes == 0
+
+
+@pytest.mark.parametrize("mode", ["per_row", "common_prefix"])
+def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
+    monkeypatch, make_qwen4_proposer, mode
+):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
+    proposer = make_qwen4_proposer()
+    cfg = proposer._drafter.args
+    hidden = mx.random.normal((5, cfg.hidden_size * cfg.hc_count))
+    # The middle request has no draft and is at a state-block boundary.
+    rows = [
+        _verify_ctx("reject", 5, [6], [7], 6, hidden[:2]),
+        _verify_ctx("plain", 8, [], [9], 7, hidden[2:3]),
+        _verify_ctx("accept", 10, [11], [11, 12], 6, hidden[3:]),
+    ]
+    requests = [row.decode_reqs[0] for row in rows]
+    ctx = replace(
+        rows[0],
+        target_hidden_states=hidden,
+        decode_reqs=requests,
+        request_states=dict(requests),
+        decode_segments=[
+            replace(row.decode_segments[0], start_row=start)
+            for row, start in zip(rows, (0, 2, 3), strict=True)
+        ],
+        decode_token_ids=[row.decode_token_ids[0] for row in rows],
+        cu_seqlens=[0, 2, 3, 5],
+        num_decode_segments=3,
+        num_speculative_tokens=1,
+        draft_caps={"plain": 0},
+    )
+    serial = make_qwen4_proposer()
+    expected = {}
+    for row in rows:
+        rid, _ = row.decode_reqs[0]
+        segment = row.decode_segments[0]
+        n = segment.cache_start_pos
+        prefix = mx.random.normal((n, hidden.shape[-1]))
+        prompt = _prefill_ctx(rid, range(n), 0, prefix, segment.input_token_ids[0])
+        for worker in (proposer, serial):
+            assert worker.propose(replace(prompt, num_speculative_tokens=1)) is None
+        single = replace(row, num_speculative_tokens=1, draft_caps=ctx.draft_caps)
+        expected.update(_drafts(serial.propose(single)))
+
+    drafts = _drafts(proposer.propose(ctx))
+    for rid, reference in serial._states.items():
+        actual = proposer._states[rid]
+        assert (
+            actual.next_position
+            == reference.next_position
+            == (7 if rid == "reject" else 8)
+        )
+        assert actual.draft_feedback_hc is None
+        assert actual.cache[0].offset == reference.cache[0].offset
+        for value, target in zip(
+            actual.cache[0].state, reference.cache[0].state, strict=True
+        ):
+            if isinstance(target, mx.array):
+                assert mx.array_equal(value, target).item()
+            else:
+                assert value == target
+    assert set(expected) == {"reject", "accept"}
+    assert drafts == (expected if mode == "per_row" else {})
