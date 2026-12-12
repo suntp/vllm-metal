@@ -719,6 +719,7 @@ class _PagedRoutingOpsSpy(_NoNaxOps):
         nax_split_hint: int = -1,
         nax_prefill_split_hint: int = -1,
         nax_max_prefill_kv: int = 0,
+        nax_prefill_q_blocks: tuple[int, int] | None = None,
     ) -> mx.array:
         del window_seqlen_q, sinks
         self.calls[-1].block_tables = block_tables.tolist()
@@ -732,6 +733,7 @@ class _PagedRoutingOpsSpy(_NoNaxOps):
         self.calls[-1].nax_split_hint = nax_split_hint
         self.calls[-1].nax_prefill_split_hint = nax_prefill_split_hint
         self.calls[-1].nax_max_prefill_kv = nax_max_prefill_kv
+        self.calls[-1].nax_prefill_q_blocks = nax_prefill_q_blocks
         return mx.zeros_like(_query)
 
 
@@ -1076,11 +1078,15 @@ class TestSDPAForward:
         counted = forwarded and ready
         # The long decode prefix only outweighs the prefill tiles without a window.
         expected_kv = 256 if subset else max(ctx.context_lens)
+        # Expanded verification contributes one query segment per verify row.
+        decode_blocks = 0 if subset else ctx.num_decode_tokens
+        expected_q_blocks = (4 + decode_blocks, 16 + decode_blocks) if counted else None
         for window, call in zip(windows, spy.calls, strict=True):
             whole_hint = int(counted and (kind == "prefill" or window == 128))
             assert call.nax_split_hint == (whole_hint if forwarded else -1)
             assert call.nax_prefill_split_hint == (1 if subset else -1)
             assert call.nax_max_prefill_kv == (expected_kv if counted else 0)
+            assert call.nax_prefill_q_blocks == expected_q_blocks
         assert work.call_count == (len(set(windows)) if counted else 0)
         if not forwarded:
             nax_ready.assert_not_called()
