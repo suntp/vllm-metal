@@ -207,6 +207,8 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     runner._draw_paged_samples = draw
 
     def sample():
+        if not state.decode_reqs:
+            return "intermediate"
         (ids,), _ = runner._draw_paged_samples()
         req.token_ids.extend(ids)
         probe.model_runner.apply_spec_decode_acceptance(None, None, [len(ids)])
@@ -226,7 +228,13 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
         worker.start_hybrid_verify_trace()
     runner._start_paged_forward()
     assert runner._sample_paged_batch() == "sampled"
+    state.decode_reqs = []
+    state.decode_segments = []
+    state.scheduler_output.scheduled_new_reqs = []
+    runner._start_paged_forward()
+    assert runner._sample_paged_batch() == "intermediate"
     observed = worker.finish_hybrid_verify_trace()
+    assert observed["steps"][1]["draw_samples_ms"] == 0.0
     assert runner._draw_paged_samples is draw
     assert runner._sample_paged_batch is sample
     assert runner._spec_decode_controller.verify is verify
@@ -430,6 +438,9 @@ def test_hybrid_regression_gates_serial_controls_and_reports_batch_drift(
         == 1
     )
     assert (drift["concurrency"], drift["run"]) == (4, 4)
+    for run in runs:
+        del run["batches"][4]
+    assert set(compare_runs(runs, 2)["comparisons"]) == {1}
 
 
 def test_hybrid_batched_coverage_needs_simultaneous_prefill_and_verify():
@@ -457,6 +468,8 @@ def test_hybrid_replay_uses_only_the_requested_history():
     assert replay_prompt(row, 0)["input_ids"] == [5, 6]
     with pytest.raises(ValueError, match="recorded completion"):
         replay_prompt(row, 3)
+    with pytest.raises(ValueError, match="nonnegative"):
+        replay_prompt({"input_ids": [5]}, -1)
 
 
 def test_hybrid_depth_counts_stop_after_first_rejection():
@@ -474,3 +487,44 @@ def test_hybrid_depth_counts_stop_after_first_rejection():
         1: {"reached": 3, "accepted": 2},
         2: {"reached": 2, "accepted": 1},
     }
+
+
+def test_hybrid_single_prompt_cli_limits_text_admission(tmp_path, monkeypatch):
+    import sys
+
+    from tools.benchmark import hybrid_verify as bench
+
+    prompts = tmp_path / "prompts.json"
+    prompts.write_text('[{"input_ids":[5,6],"tokens":[7,8]}]')
+    argv = [
+        "hybrid_verify",
+        "--model",
+        "local",
+        "--inputs",
+        str(prompts),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--text-only",
+        "--trust-remote-code",
+        "--replay-prefix-tokens",
+        "1",
+        "--concurrency",
+        "1",
+    ]
+    monkeypatch.setattr(sys, "argv", argv + ["1"])
+    with pytest.raises(SystemExit) as error:
+        bench.main()
+    assert error.value.code == 2
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(bench, "machine_state", lambda: {})
+    serve = Mock(side_effect=RuntimeError("server arguments captured"))
+    monkeypatch.setattr(bench, "serving", serve)
+    with pytest.raises(RuntimeError, match="server arguments captured"):
+        bench.main()
+    args, kwargs = serve.call_args
+    assert args[1:3] == (3 + 64, 1)
+    assert kwargs["trust_remote_code"]
+    options = kwargs["extra_args"]
+    assert (
+        options[options.index("--limit-mm-per-prompt") + 1] == '{"image":0,"video":0}'
+    )

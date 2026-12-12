@@ -81,6 +81,7 @@ class HybridVerifyProbe:
                     "draft_widths": widths,
                     "accepted": [],
                     "target_forward_ms": ms,
+                    "draw_samples_ms": 0.0,
                     "verify_tokens_ms": 0.0,
                     "rollback_ms": 0.0,
                     "rescanned": False,

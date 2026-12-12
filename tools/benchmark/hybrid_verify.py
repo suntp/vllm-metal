@@ -34,9 +34,11 @@ PHASES = ("target_forward_ms", "verify_tokens_ms", "rollback_ms", "propose_ms")
 def replay_prompt(row, prefix_tokens):
     """Append the same recorded history to each arm's cold input."""
     ids = token_ids(row.get("input_ids"), name="input_ids")
+    if prefix_tokens < 0:
+        raise ValueError("Replay prefix must be nonnegative")
     if prefix_tokens:
         history = token_ids(row.get("tokens"), name="tokens")
-        if not 0 < prefix_tokens <= len(history):
+        if prefix_tokens > len(history):
             raise ValueError("Replay prefix must fit the recorded completion")
         ids.extend(history[:prefix_tokens])
         return {"input_ids": ids}
@@ -326,8 +328,6 @@ def main():
     args = parser.parse_args()
     if len(set(args.concurrency)) != len(args.concurrency):
         parser.error("duplicate concurrency")
-    if args.replay_prefix_tokens < 0:
-        parser.error("replay prefix must be nonnegative")
     inputs = json.loads(args.inputs.read_text())
     if not isinstance(inputs, list) or any(not isinstance(row, dict) for row in inputs):
         parser.error("--inputs must contain an array of tokenized prompts")

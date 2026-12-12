@@ -92,7 +92,7 @@ a recorded generation prefix, provide `tokens` beside each `input_ids` and set
 `--replay-prefix-tokens N`. All arms start from the same extended cold prompt.
 This replays a history as prefill, not as cached decode. Use `--text-only` on
 vision models to disable media and `--trust-remote-code` only for a trusted
-checkpoint. The summary counts drafts reaching each depth and those accepted
+checkpoint. Each traced arm’s `run.json` counts drafts reaching each depth and those accepted
 there. Per-step `draw_samples_ms` includes `verify_tokens_ms`.
 
 The three fresh servers run target-only with async scheduling, target-only with
@@ -111,7 +111,7 @@ coverage. Phase times include host work and synchronized MLX execution. Target
 forward covers the entire packed batch, including any prefill rows. Sampling
 and rank collection run outside its timer. Use the uninstrumented pass for
 serving performance. The forward-to-sample duration includes all four phases and ordinary
-sampling. It ends before rank collection and the later state-pool write-back. The report checks traced parity and coverage at both concurrencies.
+sampling. It ends before rank collection and the later state-pool write-back. The report checks traced parity and coverage at each selected concurrency.
 At concurrency 1, scheduler controls, same-policy repeats and traced/untraced
 tokens must also match exactly. At concurrency 4 these exact comparisons report
 timing-dependent batch differences and their first divergent tokens. The profile is installed only on these loopback workers.
