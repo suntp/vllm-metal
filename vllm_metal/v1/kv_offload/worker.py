@@ -87,7 +87,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
             self._host.append(host)
 
         page_sizes = [host.shape[2] for host in self._host]
-        self._group_hosts: list[list[np.ndarray]] = []
+        self._group_hosts: list[dict[int, np.ndarray]] = []
         if page_layout is not None:
             # DevicePointers and group_data_refs follow the selected group order.
             group_ids = [str(i) for i in get_offloading_group_ids(storage.config)]
@@ -119,15 +119,17 @@ class MetalKVOffloadWorker(OffloadingWorker):
             len(self._host),
         )
 
-    def _packed_views(self, valid_bytes: list[int]) -> list[np.ndarray]:
-        """Pack sub-slots within each page segment, keeping its chunk stride."""
-        views = []
-        for host, width in zip(self._host, valid_bytes, strict=True):
+    def _packed_views(self, valid_bytes: list[int]) -> dict[int, np.ndarray]:
+        """Pack sub-slots only for pages with a layer in this group."""
+        views = {}
+        for i, (host, width) in enumerate(zip(self._host, valid_bytes, strict=True)):
             chunks, blocks, page_bytes = host.shape
             if not 0 <= width <= page_bytes:
                 raise ValueError(f"invalid prefix {width} for {page_bytes}-byte page")
+            if not width:
+                continue
             flat = host.reshape(chunks, -1)
-            views.append(flat[:, : blocks * width].reshape(chunks, blocks, width))
+            views[i] = flat[:, : blocks * width].reshape(chunks, blocks, width)
         return views
 
     def submit_store(
@@ -214,7 +216,9 @@ class MetalKVOffloadWorker(OffloadingWorker):
             cpu_ids = cpu_spec.block_ids[cpu_offset : cpu_offset + group.n_chunks]
             cpu_offset += group.n_chunks
             hosts = (
-                self._group_hosts[group.group_idx] if self._group_hosts else self._host
+                self._group_hosts[group.group_idx]
+                if self._group_hosts
+                else dict(enumerate(self._host))
             )
             for batch in self._group_slices(gpu_ids, cpu_ids, group.skip, store=store):
                 yield hosts, *batch
@@ -264,13 +268,11 @@ class MetalKVOffloadWorker(OffloadingWorker):
         if self._before_gather is not None:
             self._before_gather(gpu_ids.tolist())
         src = mx.array(gpu_ids, dtype=mx.int32)
-        rows = [page[src] for page in self.storage.pages]
+        rows = [self.storage.pages[i][src] for i in hosts]
         mx.eval(*rows)
         moved = 0
-        for host, page_rows in zip(hosts, rows, strict=True):
+        for host, page_rows in zip(hosts.values(), rows, strict=True):
             width = host.shape[2]
-            if not width:
-                continue
             data = np.frombuffer(memoryview(page_rows), dtype=np.uint8)
             data = data.reshape(page_rows.shape)[:, :width]
             host[chunks, subs] = data
@@ -283,18 +285,21 @@ class MetalKVOffloadWorker(OffloadingWorker):
         The scatter reads the current page view, so it runs after any pending
         native write to these blocks, including stale zeroing.
         """
+        if not hosts:
+            return 0
         moved = 0
         rows = []
-        for host, full in zip(hosts, self._host, strict=True):
+        for i, host in hosts.items():
             # Fancy indexing copies, so the pool row is free once this returns.
             host_rows = host[chunks, subs]
             moved += host_rows.nbytes
-            padding = full.shape[2] - host.shape[2]
+            padding = self._host[i].shape[2] - host.shape[2]
             if padding:
                 host_rows = np.pad(host_rows, ((0, 0), (0, padding)))
             rows.append(mx.array(host_rows))
-        self.storage.scatter_rows(rows, gpu_ids)
-        mx.eval(*self.storage.pages)
+        page_indices = list(hosts)
+        self.storage.scatter_rows(rows, gpu_ids, page_indices=page_indices)
+        mx.eval(*(self.storage.pages[i] for i in page_indices))
         return moved
 
     def get_finished(self) -> list[TransferResult]:

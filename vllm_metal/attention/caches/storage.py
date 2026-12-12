@@ -284,23 +284,28 @@ class KVCacheStorage:
         for i, page in enumerate(self.pages):
             self.pages[i] = get_ops().gdn_state_scatter(page, page, indices, zero=True)
 
-    def scatter_rows(self, rows: Sequence[mx.array], block_ids: Sequence[int]) -> None:
-        """Scatter ``rows[i]`` into page ``i`` at the ``block_ids`` slots.
+    def scatter_rows(
+        self,
+        rows: Sequence[mx.array],
+        block_ids: Sequence[int],
+        page_indices: Sequence[int] | None = None,
+    ) -> None:
+        """Scatter one row array per selected page, defaulting to all pages.
 
-        One entry in ``rows`` per page, as the KV offloading worker's loads
-        provide. An MLX index-assign on a page view would never reach the
-        backing buffer, so the write goes through the native scatter like
-        ``copy_blocks`` does.
+        An MLX index-assign on a page view would never reach the backing
+        buffer, so use the native scatter as in ``copy_blocks``.
         """
-        if len(rows) != len(self.pages):
+        if page_indices is None:
+            page_indices = range(len(self.pages))
+        if len(rows) != len(page_indices):
             raise ValueError(
                 f"scatter_rows takes one row array per page: got {len(rows)} "
-                f"for {len(self.pages)} pages"
+                f"for {len(page_indices)} pages"
             )
         if not rows:
             return
         from vllm_metal.metal import get_ops
 
         dst = mx.array(block_ids, dtype=mx.int32)
-        for i, page_rows in enumerate(rows):
+        for i, page_rows in zip(page_indices, rows, strict=True):
             self.pages[i] = get_ops().gdn_state_scatter(self.pages[i], page_rows, dst)
