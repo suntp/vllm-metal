@@ -16,8 +16,9 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Iterable
-from dataclasses import asdict
+from collections.abc import Iterable, Iterator, Reversible
+from copy import copy
+from dataclasses import asdict, replace
 from itertools import accumulate, groupby
 from typing import TYPE_CHECKING, TypedDict
 
@@ -44,12 +45,14 @@ from vllm_metal.config import get_config
 from vllm_metal.v1.kv_offload import block_io
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_offload.base import ReqContext
     from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 
 logger = init_logger(__name__)
 
 NOINDEX_DIRNAME = "blocks.noindex"
-FORMAT_DIRNAME = f"framed-v{block_io.FORMAT_VERSION}"
+# Both frame versions share a namespace so v1 blocks remain reusable.
+FORMAT_DIRNAME = "framed-v1"
 HYBRID_LAYOUT_KEY = "_metal_hybrid_layout_signature"
 HYBRID_PAGE_BYTES_KEY = "_metal_hybrid_page_valid_bytes"
 
@@ -179,13 +182,17 @@ def _weights_namespace(gguf_weights_path: str | None) -> str:
     return "gguf-" + hashlib.sha256(identity).hexdigest()
 
 
+def _block_hash(path: str) -> bytes:
+    return bytes.fromhex(os.path.splitext(os.path.basename(path))[0])
+
+
 class MetalFileSystemTierManager(FileSystemTierManager):
     """``FileSystemTierManager`` with a store cap and LRU eviction.
 
     Upstream's store grows with the working set. ``max_size_gib`` caps it
     (default 10% of the volume, 0 disables).
-    Oldest blocks go first, by store order with a touch on each load. Files
-    an in-flight job reads or writes are never evicted.
+    Touching a prefix block also touches its ancestors so eviction trims
+    the tail first. In-flight transfers pin their own files.
     """
 
     def __init__(
@@ -216,6 +223,11 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         _make_private_dir(store_dir)
         if store_dir != root_dir:
             logger.info("KV store blocks live under %s (Spotlight-excluded)", store_dir)
+        if getattr(offloading_spec.config, "groups", None) is None:
+            # FileMapper needs an iterable even when group metadata is absent.
+            offloading_spec = copy(offloading_spec)
+            offloading_spec.config = copy(offloading_spec.config)
+            offloading_spec.config.groups = ()
         super().__init__(
             offloading_spec,
             primary_kv_view,
@@ -231,8 +243,19 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             str, tuple[int, OffloadKey | None]
         ] = collections.OrderedDict()
         self._store_bytes = 0
-        self._store_job_paths: dict[int, dict[str, OffloadKey]] = {}
+        self._store_job_paths: dict[int, dict[str, tuple[int, OffloadKey]]] = {}
         self._load_job_paths: dict[int, list[str]] = {}
+        self._load_req_ids: dict[int, str] = {}
+        # The scheduler uses original group IDs, which can be sparse on hybrids.
+        self._prefix_groups = {
+            getattr(group, "group_id", i)
+            for i, group in enumerate(offloading_spec.config.groups)
+            if getattr(group, "sliding_window_size_in_chunks", ...) is None
+        }
+        self._last_paths: dict[str, dict[int, str]] = {}
+        self._parents: dict[str, str] = {}
+        self._children: dict[str, set[str]] = {}
+        self._orphans: set[str] = set()
         self._cap_announced = False
         self._evicted_since_stats = 0
         self._corrupt_since_stats = 0
@@ -240,7 +263,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._max_store_bytes = self._resolve_store_cap(
             store_dir, max_size_gib, self._store_bytes
         )
-        self._evict_to(self._max_store_bytes)
+        if self._max_store_bytes:
+            self._evict_to(self._max_store_bytes)
 
     @staticmethod
     def _resolve_store_cap(
@@ -279,7 +303,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
 
     def _index_existing_store(self, store_dir: str) -> None:
         """Seed the LRU from files on disk and reap stale temp files."""
-        found: list[tuple[float, str, int]] = []
+        framed_dir = os.path.join(store_dir, FORMAT_DIRNAME, "")
+        found: list[tuple[bool, int, str, int]] = []
         reaped = 0
         cutoff = time.time() - TMP_REAP_AGE_S
         for dirpath, _dirnames, filenames in os.walk(store_dir):
@@ -295,15 +320,44 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 except OSError:
                     continue
                 if name.endswith(".bin"):
-                    found.append((st.st_mtime, path, st.st_size))
+                    found.append(
+                        (path.startswith(framed_dir), st.st_mtime_ns, path, st.st_size)
+                    )
         found.sort()
-        for _mtime, path, size in found:
+        for _framed, _mtime, path, size in found:
             self._store_index[path] = (size, self._key_from_path(path))
             self._store_bytes += size
+        for path, (_, key) in self._store_index.items():
+            if (
+                key is None
+                or (group := get_offload_group_idx(key)) not in self._prefix_groups
+            ):
+                continue
+            try:
+                parent_hash = block_io.read_parent(path)
+            except OSError as exc:
+                logger.warning("KV store could not read header of %s: %s", path, exc)
+                continue
+            if parent_hash is not None:
+                parent = self.file_mapper.get_file_name(
+                    make_offload_key(parent_hash, group)
+                )
+                if parent in self._store_index:
+                    self._link(path, parent)
+                else:
+                    self._orphans.add(path)
+        if self._orphans:
+            self._evict_to(self._store_bytes)
+            logger.info(
+                "KV store: removed %d orphaned prefix blocks", self._evicted_since_stats
+            )
+        # Replay mtime order, giving ancestors the newest touch in their subtree.
+        if self._parents:
+            self._touch(self._store_index)
         if found:
             logger.info(
                 "KV store holds %d block files, %.1f GiB",
-                len(found),
+                len(self._store_index),
                 self._store_bytes / (1 << 30),
             )
         if reaped:
@@ -311,13 +365,51 @@ class MetalFileSystemTierManager(FileSystemTierManager):
 
     def _key_from_path(self, path: str) -> OffloadKey | None:
         """Invert ``FileMapper.get_file_name``. None for another layout's file."""
-        stem = os.path.splitext(os.path.basename(path))[0]
         group = os.path.basename(os.path.dirname(path)).rpartition("_g")[2]
         try:
-            key = make_offload_key(bytes.fromhex(stem), int(group))
+            key = make_offload_key(_block_hash(path), int(group))
         except (ValueError, OverflowError):
             return None
         return key if self.file_mapper.get_file_name(key) == path else None
+
+    def _link(self, path: str, parent: str) -> None:
+        if path != parent and path not in self._parents:
+            self._parents[path] = parent
+            self._children.setdefault(parent, set()).add(path)
+
+    def _job_blocks(self, job: TransferJob) -> Iterator[tuple[str, OffloadKey]]:
+        """Record prefix order at submission, before workers can finish out of order."""
+        for key in job.keys:
+            path = self.file_mapper.get_file_name(key)
+            group = get_offload_group_idx(key)
+            if group in self._prefix_groups:
+                last = self._last_paths.setdefault(job.req_context.req_id, {})
+                if group in last:
+                    self._link(path, last[group])
+                last[group] = path
+            yield path, key
+
+    def on_request_finished(self, req_context: ReqContext) -> None:
+        self._last_paths.pop(req_context.req_id, None)
+        super().on_request_finished(req_context)
+
+    def _touch(self, paths: Reversible[str]) -> set[str]:
+        """Build MRU-first order, walking each shared ancestor only once."""
+        seen: set[str] = set()
+        newest: list[str] = []
+        for path in reversed(paths):
+            chain = []
+            while path not in seen:
+                seen.add(path)
+                if path in self._store_index:
+                    chain.append(path)
+                if path not in self._parents:
+                    break
+                path = self._parents[path]
+            newest.extend(reversed(chain))
+        for path in reversed(newest):
+            self._store_index.move_to_end(path)
+        return seen
 
     def _on_removed(self, keys: list[OffloadKey]) -> None:
         """Report removed blocks to KV event consumers and the lookup cache."""
@@ -347,41 +439,71 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             pinned.update(paths)
         return pinned
 
-    def _evict_to(self, target_bytes: int) -> None:
-        """Delete oldest block files until the store is at or under target."""
-        if not self._max_store_bytes or self._store_bytes <= target_bytes:
-            return
-        pinned = self._pinned_paths()
-        evicted = 0
-        removed: list[OffloadKey] = []
-        skipped: list[tuple[str, tuple[int, OffloadKey | None]]] = []
-        while self._store_bytes > target_bytes and self._store_index:
-            path, entry = self._store_index.popitem(last=False)
-            if path in pinned:
-                skipped.append((path, entry))
-                continue
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.warning("KV store eviction of %s failed: %s", path, exc)
-                # The file still occupies the store; keep it indexed so the
-                # accounting stays honest and a later pass retries it.
-                skipped.append((path, entry))
-                continue
+    def _unlink(self, path: str) -> None:
+        parent = self._parents.pop(path, None)
+        if parent is not None:
+            siblings = self._children[parent]
+            siblings.remove(path)
+            if not siblings:
+                del self._children[parent]
+        for child in self._children.pop(path, ()):
+            del self._parents[child]
+            self._orphans.add(child)
+
+    def _forget(self, path: str, removed: list[OffloadKey]) -> None:
+        self._orphans.discard(path)
+        self._unlink(path)
+        entry = self._store_index.pop(path, None)
+        if entry is not None:
             size, key = entry
             self._store_bytes -= size
-            evicted += 1
             if key is not None:
                 removed.append(key)
+
+    def _evict_to(self, target_bytes: int, protected: set[str] | None = None) -> None:
+        """Trim the LRU and drain unreachable subtrees, even below the cap."""
+        over_cap = self._store_bytes > target_bytes
+        if not over_cap and not self._orphans:
+            return
+        pinned = self._pinned_paths()
+        if protected:
+            pinned.update(protected)
+        evicted = 0
+        removed: list[OffloadKey] = []
+        skipped: list[str] = []
+        deferred: set[str] = set()
+        while self._orphans or (
+            self._store_bytes > target_bytes and len(skipped) < len(self._store_index)
+        ):
+            orphan = bool(self._orphans)
+            path = self._orphans.pop() if orphan else next(iter(self._store_index))
+            if path not in pinned:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    logger.warning("KV store eviction of %s failed: %s", path, exc)
+                    # Keep counting the file and retry on a later pass.
+                    pinned.add(path)
+            if path in pinned:
+                if orphan:
+                    # Its children can go now. Retry this file after the job.
+                    self._unlink(path)
+                    deferred.add(path)
+                else:
+                    self._store_index.move_to_end(path)
+                    skipped.append(path)
+                continue
+            self._forget(path, removed)
+            evicted += 1
+        self._orphans = deferred
         self._evicted_since_stats += evicted
         self._on_removed(removed)
         # Pinned files go back at the head, still the oldest.
-        for path, entry in reversed(skipped):
-            self._store_index[path] = entry
+        for path in reversed(skipped):
             self._store_index.move_to_end(path, last=False)
-        if evicted and not self._cap_announced:
+        if evicted and over_cap and not self._cap_announced:
             self._cap_announced = True
             logger.info(
                 "KV store reached its %.1f GiB cap; evicting oldest blocks "
@@ -400,7 +522,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             documentation="Bytes of KV block files in the fs tier store."
         )
         definitions[EVICTED_BLOCKS_METRIC] = OffloadingCounterMetadata(
-            documentation="KV block files evicted from the fs tier store by its cap."
+            documentation="KV block files evicted by the fs tier, including orphaned blocks."
         )
         definitions[CORRUPT_BLOCKS_METRIC] = OffloadingCounterMetadata(
             documentation="Corrupt KV block files detected on fs tier loads."
@@ -423,22 +545,40 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             return self._payload_sizes[get_offload_group_idx(key)]
         return self.block_size_bytes
 
-    def _file_size(self, key: OffloadKey) -> int:
-        return block_io.HEADER_BYTES + self._payload_size(key)
+    def _file_size(self, key: OffloadKey, parent: bytes | None) -> int:
+        return block_io.HEADER_BYTES + len(parent or b"") + self._payload_size(key)
 
-    def _account_store(self, paths: dict[str, OffloadKey]) -> None:
-        for path, key in paths.items():
-            if path in self._store_index:
-                self._store_index.move_to_end(path)
-            else:
-                size = self._file_size(key)
-                self._store_index[path] = (size, key)
-                self._store_bytes += size
+    def _account_store(
+        self, paths: dict[str, tuple[int, OffloadKey]], success: bool
+    ) -> None:
+        removed: list[OffloadKey] = []
+        for path, entry in paths.items():
+            # A failed batch stops at the first bad block.
+            if not success and not os.path.exists(path):
+                self._forget(path, removed)
+            elif path not in self._store_index:
+                self._store_index[path] = entry
+                self._store_bytes += entry[0]
+        self._on_removed(removed)
+        self._touch(paths)
 
-    def _on_loaded(self, paths: list[str]) -> None:
+    def _on_load_failure(self, req_id: str, paths: list[str]) -> None:
+        # Recomputed chunks must extend the verified prefix.
+        last = self._last_paths.get(req_id, {})
+        failed = set(paths)
+        for group, path in list(last.items()):
+            while path in failed:
+                failed.remove(path)
+                if path not in self._parents:
+                    del last[group]
+                    break
+                path = self._parents[path]
+                last[group] = path
+        removed: list[OffloadKey] = []
         for path in paths:
-            if path in self._store_index:
-                self._store_index.move_to_end(path)
+            if not os.path.exists(path):
+                self._forget(path, removed)
+        self._on_removed(removed)
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results = list(super().get_finished_jobs())
@@ -446,17 +586,12 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             result.transfer_bytes = self._job_bytes.pop(result.job_id) or None
             store_paths = self._store_job_paths.pop(result.job_id, None)
             if store_paths is not None:
-                if not result.success:
-                    # A failed batch stops at the first bad block. Count the
-                    # files it did write so they stay under the cap.
-                    store_paths = {
-                        p: k for p, k in store_paths.items() if os.path.exists(p)
-                    }
-                self._account_store(store_paths)
+                self._account_store(store_paths, result.success)
                 continue
             load_paths = self._load_job_paths.pop(result.job_id, None)
             if load_paths is None:
                 continue
+            req_id = self._load_req_ids.pop(result.job_id)
             # Upstream keeps the blocks loaded before a failure
             # (successful_keys); the rest are a miss.
             n_loaded = len(load_paths)
@@ -468,35 +603,71 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                     logger.warning(
                         "Corrupt KV block %s: %s", load_paths[n_loaded], reason
                     )
-                # Stop counting missing files, including corrupt blocks we deleted.
-                removed: list[OffloadKey] = []
-                for path in load_paths[n_loaded:]:
-                    if path in self._store_index and not os.path.exists(path):
-                        size, key = self._store_index.pop(path)
-                        self._store_bytes -= size
-                        if key is not None:
-                            removed.append(key)
-                self._on_removed(removed)
-            self._on_loaded(load_paths[:n_loaded])
+                self._on_load_failure(req_id, load_paths[n_loaded:])
+            self._touch(load_paths[:n_loaded])
+        if results:
+            # Reservations may have been blocked by pins or a job larger than the cap.
+            self._evict_to(self._max_store_bytes or self._store_bytes)
         return results
 
+    def _stored_or_pending(self, path: str) -> bool:
+        return path in self._store_index or any(
+            path in job for job in self._store_job_paths.values()
+        )
+
     def submit_store(self, job_metadata: TransferJob) -> None:
-        paths = [self.file_mapper.get_file_name(key) for key in job_metadata.keys]
-        by_path = dict(zip(paths, job_metadata.keys, strict=True))
+        paths = []
+        parents = []
+        by_path = {}
+        indices = []
+        for i, (path, key) in enumerate(self._job_blocks(job_metadata)):
+            parent = self._parents.get(path)
+            # Once an earlier job's tail has been trimmed, writing its extension
+            # would evict useful blocks to make room for an unreachable file.
+            if (
+                parent is not None
+                and parent not in by_path
+                and (parent in self._orphans or not self._stored_or_pending(parent))
+            ):
+                if self._stored_or_pending(path):
+                    self._orphans.add(path)
+                else:
+                    self._unlink(path)
+                continue
+            parent_hash = _block_hash(parent) if parent is not None else None
+            indices.append(i)
+            paths.append(path)
+            parents.append(parent_hash)
+            by_path[path] = (self._file_size(key, parent_hash), key)
+        if len(paths) != len(job_metadata.keys):
+            # Only publish stored events and lookup hits for the retained keys.
+            job_metadata = replace(
+                job_metadata,
+                keys=[by_path[path][1] for path in paths],
+                chunk_ids=job_metadata.chunk_ids[indices],
+            )
         self._store_job_paths[job_metadata.job_id] = by_path
-        # Make room first so the store never crosses the cap. Deduped files
-        # over-reserve by their size for one step.
         if self._max_store_bytes:
-            reserve = sum(self._file_size(key) for key in by_path.values())
-            self._evict_to(self._max_store_bytes - reserve)
-        self._submit_io(job_metadata, paths, store=True)
+            reserve = sum(size for size, _ in by_path.values())
+            target = self._max_store_bytes - reserve
+            if self._store_bytes > target:
+                # Don't evict the prefix to make room for its own extension.
+                self._evict_to(target, protected=self._touch(paths))
+        self._submit_io(job_metadata, paths, parents=parents)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
-        paths = [self.file_mapper.get_file_name(key) for key in job_metadata.keys]
+        paths = [path for path, _ in self._job_blocks(job_metadata)]
         self._load_job_paths[job_metadata.job_id] = paths
-        self._submit_io(job_metadata, paths, store=False)
+        self._load_req_ids[job_metadata.job_id] = job_metadata.req_context.req_id
+        self._submit_io(job_metadata, paths)
 
-    def _submit_io(self, job: TransferJob, paths: list[str], *, store: bool) -> None:
+    def _submit_io(
+        self,
+        job: TransferJob,
+        paths: list[str],
+        *,
+        parents: list[bytes | None] | None = None,
+    ) -> None:
         """Mirror upstream's job tracking so it still handles completion and misses.
 
         Its block count assumes fixed-size files, so track transfer bytes directly.
@@ -506,21 +677,19 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         keys = list(job.keys)
         sizes = [self._payload_size(key) for key in keys]
         offsets = [int(cid) * self.block_size_bytes for cid in job.chunk_ids]
-        transfer = block_io.store_blocks if store else block_io.load_blocks
 
         def task() -> None:
             start = 0
             for size, run in groupby(sizes):
                 end = start + len(list(run))
+                args = paths[start:end], self._primary_kv_view, offsets[start:end], size
                 try:
-                    transfer(
-                        paths[start:end],
-                        self._primary_kv_view,
-                        offsets[start:end],
-                        size,
-                    )
+                    if parents is not None:
+                        block_io.store_blocks(*args, parents=parents[start:end])
+                    else:
+                        block_io.load_blocks(*args)
                 except OSError as exc:
-                    if not store:
+                    if parents is None:
                         succeeded = getattr(exc, "num_succeeded", 0)
                         self._load_progress[job_id] = start + succeeded
                         if isinstance(exc, block_io.CorruptBlockError):
@@ -529,7 +698,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 start = end
 
         self._job_bytes[job_id] = sum(sizes)
-        if store:
+        if parents is not None:
             self._store_jobs[job_id] = job
             self._pool.enqueue_store(job_id, 1, [task])
         else:

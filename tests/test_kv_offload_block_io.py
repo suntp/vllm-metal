@@ -14,6 +14,7 @@ from vllm_metal.v1.kv_offload.block_io import (
     HEADER_BYTES,
     CorruptBlockError,
     load_blocks,
+    read_parent,
     store_blocks,
 )
 
@@ -41,10 +42,52 @@ def test_round_trip_uses_byte_offsets(block: Path) -> None:
     assert data == b"." + PAYLOAD + b"..."
 
 
-def test_v1_header(block: Path) -> None:
-    assert FORMAT_VERSION == 1 and HEADER_BYTES == 32
+def test_v2_parent_round_trip(tmp_path: Path) -> None:
+    assert FORMAT_VERSION == 2 and HEADER_BYTES == 32
+    paths = [str(tmp_path / f"{i}.bin") for i in range(2)]
+    parent = bytes(range(32))
+    store_blocks(paths, memoryview(PAYLOAD), [0, 0], SIZE, parents=[None, parent])
+    for path, extension in zip(paths, (b"", parent), strict=True):
+        header = struct.pack(
+            "<4sHHQIB11x",
+            b"VMKV",
+            2,
+            32 + len(extension),
+            SIZE,
+            zlib.crc32(PAYLOAD),
+            len(extension),
+        )
+        assert Path(path).read_bytes() == header + extension + PAYLOAD
+        assert read_parent(path) == (extension or None)
+    data = bytearray(2 * SIZE)
+    load_blocks(paths, memoryview(data), [0, SIZE], SIZE)
+    assert data == PAYLOAD * 2
+
+
+def test_v1_block_remains_readable(block: Path) -> None:
     header = struct.pack("<4sHHQI12x", b"VMKV", 1, 32, SIZE, zlib.crc32(PAYLOAD))
-    assert block.read_bytes() == header + PAYLOAD
+    block.write_bytes(header + PAYLOAD)
+    assert read_parent(str(block)) is None
+    data = bytearray(SIZE)
+    load_blocks([str(block)], memoryview(data), [0], SIZE)
+    assert data == PAYLOAD
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [4, 6, 8, 20, 21],
+    ids=["v1_with_parent", "header_len", "payload_len", "parent_len", "reserved"],
+)
+def test_bad_parent_header_is_only_removed_on_load(tmp_path: Path, offset: int) -> None:
+    path = tmp_path / "block.bin"
+    store_blocks([str(path)], memoryview(PAYLOAD), [0], SIZE, parents=[b"parent"])
+    data = bytearray(path.read_bytes())
+    data[offset] = 1
+    path.write_bytes(data)
+    assert read_parent(str(path)) is None and path.exists()
+    with pytest.raises(CorruptBlockError):
+        load_blocks([str(path)], memoryview(bytearray(SIZE)), [0], SIZE)
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("delta", [-1, 1], ids=["truncated", "oversized"])
@@ -59,7 +102,15 @@ def test_wrong_file_size_is_removed(block: Path, delta: int) -> None:
 @pytest.mark.parametrize(
     "offset",
     [0, 4, 6, 8, 16, 20, HEADER_BYTES],
-    ids=["magic", "version", "header_len", "payload_len", "crc", "reserved", "payload"],
+    ids=[
+        "magic",
+        "version",
+        "header_len",
+        "payload_len",
+        "crc",
+        "parent_len",
+        "payload",
+    ],
 )
 def test_bit_flip_is_detected_and_removed(block: Path, offset: int) -> None:
     _flip_bit(block, offset)
@@ -123,7 +174,7 @@ def test_short_writes_resume_in_header_and_payload(tmp_path: Path) -> None:
 
     paths = [str(tmp_path / "block.bin")]
     with patch("os.writev", short_write):
-        store_blocks(paths, memoryview(PAYLOAD), [0], SIZE)
+        store_blocks(paths, memoryview(PAYLOAD), [0], SIZE, parents=[bytes(32)])
     data = bytearray(SIZE)
     load_blocks(paths, memoryview(data), [0], SIZE)
     assert data == PAYLOAD
