@@ -174,6 +174,7 @@ class TestGDNPagedAttentionWrapperLazyKernels:
         assert fake_lazy.prefill_called
         assert fake_lazy.prefill_request is not None
         assert fake_lazy.prefill_request.cu_seqlens == [0, 1, 3]
+        assert fake_lazy.prefill_request.num_decode_requests == 1
         assert fake_lazy.prefill_request.slot_ids == [0, 1]
 
     def test_all_one_token_mixed_batch_does_not_try_decode_lazy_path(

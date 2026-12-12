@@ -491,9 +491,9 @@ class GDNPagedAttentionWrapper(nn.Module):
                 defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
                 qwen4_prefill=(
                     type(self._inner) is Qwen4ExpGatedDeltaNet
-                    and state.num_decode_requests == 0
                     and not state.is_spec_verify
                 ),
+                num_decode_requests=state.num_decode_requests,
             )
             y_flat = self._gdn_lazy.try_recurrent_prefill(request)
             if y_flat is not None:

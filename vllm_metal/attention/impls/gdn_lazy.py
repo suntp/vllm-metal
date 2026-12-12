@@ -90,6 +90,7 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     compute_dtype: mx.Dtype | None = None
     defer_state_scatter: bool = False
     qwen4_prefill: bool = False
+    num_decode_requests: int = 0
 
 
 class GDNLazyKernels:
@@ -592,8 +593,7 @@ class GDNLazyKernels:
         pipeline = None
         if (
             request.qwen4_prefill
-            and num_requests == 1
-            and 2048 <= total_tokens <= 8192
+            and 2048 <= total_tokens - request.num_decode_requests <= 8192
             and (n_hk, n_hv, d_k, d_v) == (16, 32, 128, 128)
             and state_dtype == kernel_dtype == request.g.dtype == mx.float32
             and request.q.dtype == request.k.dtype == request.v.dtype
@@ -603,11 +603,12 @@ class GDNLazyKernels:
             == mx.bfloat16
             and not envs.VLLM_METAL_DISABLE_NAX
         ):
-            pipeline = self._qwen4_pipelined_kernel()
-        # The pipeline widens its BF16 operands inside the kernel. The
-        # packed and generic kernels read inputs in their computation dtype.
-        if pipeline is not None:
-            kernel_dtype = request.output_dtype
+            if num_requests == 1:
+                pipeline = self._qwen4_pipelined_kernel()
+            # Both shaders widen BF16 loads to float and keep the recurrence
+            # in FP32. Mixed steps still need the packed grid for slot routing.
+            if pipeline is not None or 0 < request.num_decode_requests < num_requests:
+                kernel_dtype = request.output_dtype
 
         kernel_inputs = [
             request.q.reshape(total_tokens, n_hk, d_k).astype(kernel_dtype),
