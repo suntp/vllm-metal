@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_MIXED_HC: bool = True
     VLLM_METAL_QWEN4_PREFILL_HC: bool = True
     VLLM_METAL_QWEN4_HC_UP_MIX: bool = True
+    VLLM_METAL_QWEN4_MOE_PREFILL: bool = True
     VLLM_METAL_EXPERIMENT_QWEN4_MTP: bool = False
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_NGRAM_INTERLEAVE: bool = False
@@ -229,6 +230,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_QK_FUSION": _bool("VLLM_METAL_QWEN4_QK_FUSION", True),
     "VLLM_METAL_QWEN4_MIXED_HC": _bool("VLLM_METAL_QWEN4_MIXED_HC", True),
     "VLLM_METAL_QWEN4_PREFILL_HC": _bool("VLLM_METAL_QWEN4_PREFILL_HC", True),
+    "VLLM_METAL_QWEN4_MOE_PREFILL": _bool("VLLM_METAL_QWEN4_MOE_PREFILL", True),
     "VLLM_METAL_QWEN4_HC_UP_MIX": _bool("VLLM_METAL_QWEN4_HC_UP_MIX", True),
     "VLLM_METAL_EXPERIMENT_QWEN4_MTP": _bool("VLLM_METAL_EXPERIMENT_QWEN4_MTP", False),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode

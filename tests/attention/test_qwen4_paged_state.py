@@ -230,6 +230,32 @@ def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
         clear_context()
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_qwen4_segmented_experts_preserve_quantized_topk_sum(monkeypatch) -> None:
+    from mlx_vlm.models.switch_layers import SwitchGLU
+
+    from vllm_metal.attention.impls import qwen4_moe as moe
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("Requires Metal tensor units")
+    monkeypatch.setattr(moe, "_ready", None)
+    mx.random.seed(123)
+    experts = SwitchGLU(2048, 512, 10)
+    experts.set_dtype(mx.bfloat16)
+    nn.quantize(experts, group_size=64, bits=4)
+    experts.eval()
+    # Experts 1–7 cross both the 96- and 128-row tile boundaries. Expert 9
+    # is empty. Reverse the top-k order to exercise the inverse permutation.
+    x = mx.random.normal((1, 129, 2048), dtype=mx.bfloat16)
+    indices = mx.arange(7, -1, -1) + mx.arange(129)[None, :, None] % 2
+    scores = mx.softmax(mx.random.normal(indices.shape, dtype=mx.bfloat16), axis=-1)
+    reference = (experts(x, indices) * scores[..., None]).sum(axis=-2)
+    actual = moe.try_fused_experts(experts, x, indices, scores)
+    assert actual is not None
+    np.testing.assert_array_equal(actual.view(mx.uint16), reference.view(mx.uint16))
+
+
 def test_qwen4_final_moe_crops_only_the_marked_layer(monkeypatch) -> None:
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
 
