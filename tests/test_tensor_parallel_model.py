@@ -348,6 +348,76 @@ def test_sharded_forward_and_states_match_unsharded(
     ) * 2
 
 
+def _qwen4_body():
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpModel
+    from mlx_vlm.models.qwen4_moe.config import TextConfig
+
+    args = TextConfig(
+        hidden_size=64,
+        vocab_size=16,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "qwen_sparse_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        rope_parameters={"partial_rotary_factor": 1.0, "mrope_section": [6, 5, 5]},
+        indexer_head_dim=32,
+        indexer_n_heads=2,
+        indexer_budget=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        hc_lowrank=8,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+    )
+    body = Qwen4ExpModel(args)
+    body.eval()
+    return body
+
+
+def _qwen4_shards(body, world):
+    from vllm_metal.distributed.qwen4 import shard_qwen4_layers
+
+    shards = [copy.deepcopy(body) for _ in world.groups]
+    for shard, group in zip(shards, world.groups, strict=True):
+        shard_qwen4_layers(shard, _tp(group))
+    return shards
+
+
+def test_qwen4_reduces_shared_and_routed_experts_together(monkeypatch):
+    body = _qwen4_body()
+    mlp = body.layers[0].mlp
+    nn.quantize(mlp.switch_mlp, bits=4, group_size=32)
+    nn.quantize(mlp.shared_expert, bits=8, group_size=32)
+    world = _Collectives(monkeypatch, 2)
+    shards = _qwen4_shards(body, world)
+    x = mx.random.normal((1, 3, 64))
+    for model in shards:
+        local = model.layers[0].mlp
+        assert local.switch_mlp.gate_proj.weight.shape[:2] == (4, 32)
+        assert local.shared_expert.down_proj.scales.shape == (64, 1)
+        _close(local.gate(x), mlp.gate(x))
+    expected = mlp(x)
+    for output in world.run(lambda rank: shards[rank].layers[0].mlp(x)):
+        _close(output, expected)
+    assert [r["kind"] for r in world.rounds.values()] == ["sum"]
+
+
+def test_qwen4_rejects_a_bad_last_expert_before_mutation():
+    from vllm_metal.distributed.qwen4 import shard_qwen4_layers
+
+    body = _qwen4_body()
+    first = body.layers[0].mlp.switch_mlp.gate_proj.weight
+    body.layers[-1].mlp.shared_expert.down_proj = nn.Linear(32, 64, bias=False)
+    with pytest.raises(ValueError, match="shared_expert.down_proj"):
+        shard_qwen4_layers(body, _tp(_Group(0, 2)))
+    assert body.layers[0].mlp.switch_mlp.gate_proj.weight is first
+
+
 def test_quantized_experts_and_projections_match_unsharded(monkeypatch):
     reference = _model(
         moe=True,
