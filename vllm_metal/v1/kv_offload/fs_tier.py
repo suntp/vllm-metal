@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Upstream's fs tier with a disk cap, a private root and Spotlight exclusion.
+"""Metal fs tier with checksummed blocks, a disk cap and a private root.
 
-Block IO, file naming and dedup are upstream's. KV blocks are
+Upstream maps keys to filenames and tracks job completion. KV blocks are
 conversation-derived, and with the sha256 default (fixed seed) their filenames
 are predictable, so the store lives under a 0o700 root that other users cannot
 list. Blocks sit under a ``.noindex`` directory so Spotlight skips them.
@@ -38,10 +38,10 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.fs.io import batch_load_block, batch_store_block
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
 from vllm_metal.config import get_config
+from vllm_metal.v1.kv_offload import block_io
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
@@ -49,12 +49,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 NOINDEX_DIRNAME = "blocks.noindex"
+FORMAT_DIRNAME = f"framed-v{block_io.FORMAT_VERSION}"
 HYBRID_LAYOUT_KEY = "_metal_hybrid_layout_signature"
 HYBRID_PAGE_BYTES_KEY = "_metal_hybrid_page_valid_bytes"
 
 # Reported through upstream's tier stats, beside the CPU tier's metrics.
 STORE_BYTES_METRIC = "vllm:kv_offload_fs_store_bytes"
 EVICTED_BLOCKS_METRIC = "vllm:kv_offload_fs_evicted_blocks"
+CORRUPT_BLOCKS_METRIC = "vllm:kv_offload_fs_corrupt_blocks"
 
 # A block write takes milliseconds. A younger temp file may belong to another
 # live instance sharing the store, so only older ones are reaped.
@@ -122,7 +124,7 @@ def hybrid_page_layout(config: KVCacheConfig) -> HybridPageLayout:
     )
 
 
-def _hybrid_file_sizes(
+def _hybrid_payload_sizes(
     layout: HybridPageLayout | None, blocks_per_chunk: int
 ) -> dict[int, int]:
     """End of each group's last packed segment, including any earlier gaps."""
@@ -180,8 +182,8 @@ def _weights_namespace(gguf_weights_path: str | None) -> str:
 class MetalFileSystemTierManager(FileSystemTierManager):
     """``FileSystemTierManager`` with a store cap and LRU eviction.
 
-    Upstream never deletes a block file, so the store grows with the working
-    set. ``max_size_gib`` caps it (default 10% of the volume, 0 disables).
+    Upstream's store grows with the working set. ``max_size_gib`` caps it
+    (default 10% of the volume, 0 disables).
     Oldest blocks go first, by store order with a touch on each load. Files
     an in-flight job reads or writes are never evicted.
     """
@@ -201,10 +203,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
         extra = offloading_spec.config.extra_config
-        self._file_sizes = _hybrid_file_sizes(
+        self._payload_sizes = _hybrid_payload_sizes(
             extra.get(HYBRID_PAGE_BYTES_KEY), offloading_spec.blocks_per_chunk
         )
         self._job_bytes: dict[int, int] = {}
+        # Like _load_progress, written before the worker publishes completion
+        # and read only for finished jobs on the scheduler thread.
+        self._corrupt_loads: dict[int, str] = {}
         signature = extra.get(HYBRID_LAYOUT_KEY, layout_signature())
         if signature:
             store_dir = os.path.join(store_dir, signature)
@@ -215,7 +220,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             offloading_spec,
             primary_kv_view,
             tier_type,
-            os.path.join(store_dir, _weights_namespace(gguf_weights_path)),
+            os.path.join(
+                store_dir, FORMAT_DIRNAME, _weights_namespace(gguf_weights_path)
+            ),
             **kwargs,
         )
         # Scheduler-thread bookkeeping. Paths of in-flight jobs pin their files.
@@ -228,6 +235,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._load_job_paths: dict[int, list[str]] = {}
         self._cap_announced = False
         self._evicted_since_stats = 0
+        self._corrupt_since_stats = 0
         self._index_existing_store(store_dir)
         self._max_store_bytes = self._resolve_store_cap(
             store_dir, max_size_gib, self._store_bytes
@@ -394,6 +402,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         definitions[EVICTED_BLOCKS_METRIC] = OffloadingCounterMetadata(
             documentation="KV block files evicted from the fs tier store by its cap."
         )
+        definitions[CORRUPT_BLOCKS_METRIC] = OffloadingCounterMetadata(
+            documentation="Corrupt KV block files detected on fs tier loads."
+        )
         return definitions
 
     def get_stats(self) -> OffloadingConnectorStats | None:
@@ -402,12 +413,18 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         if self._evicted_since_stats:
             stats.increase_counter(EVICTED_BLOCKS_METRIC, self._evicted_since_stats)
             self._evicted_since_stats = 0
+        if self._corrupt_since_stats:
+            stats.increase_counter(CORRUPT_BLOCKS_METRIC, self._corrupt_since_stats)
+            self._corrupt_since_stats = 0
         return stats
 
-    def _file_size(self, key: OffloadKey) -> int:
-        if self._file_sizes:
-            return self._file_sizes[get_offload_group_idx(key)]
+    def _payload_size(self, key: OffloadKey) -> int:
+        if self._payload_sizes:
+            return self._payload_sizes[get_offload_group_idx(key)]
         return self.block_size_bytes
+
+    def _file_size(self, key: OffloadKey) -> int:
+        return block_io.HEADER_BYTES + self._payload_size(key)
 
     def _account_store(self, paths: dict[str, OffloadKey]) -> None:
         for path, key in paths.items():
@@ -426,8 +443,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results = list(super().get_finished_jobs())
         for result in results:
-            if self._file_sizes:
-                result.transfer_bytes = self._job_bytes.pop(result.job_id) or None
+            result.transfer_bytes = self._job_bytes.pop(result.job_id) or None
             store_paths = self._store_job_paths.pop(result.job_id, None)
             if store_paths is not None:
                 if not result.success:
@@ -446,7 +462,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             n_loaded = len(load_paths)
             if not result.success:
                 n_loaded = len(result.successful_keys or ())
-                # Upstream deletes a short-read file; stop counting it.
+                reason = self._corrupt_loads.pop(result.job_id, None)
+                if reason is not None:
+                    self._corrupt_since_stats += 1
+                    logger.warning(
+                        "Corrupt KV block %s: %s", load_paths[n_loaded], reason
+                    )
+                # Stop counting missing files, including corrupt blocks we deleted.
                 removed: list[OffloadKey] = []
                 for path in load_paths[n_loaded:]:
                     if path in self._store_index and not os.path.exists(path):
@@ -465,28 +487,16 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # Make room first so the store never crosses the cap. Deduped files
         # over-reserve by their size for one step.
         if self._max_store_bytes:
-            reserve = (
-                sum(self._file_size(key) for key in by_path.values())
-                if self._file_sizes
-                else len(by_path) * self.block_size_bytes
-            )
+            reserve = sum(self._file_size(key) for key in by_path.values())
             self._evict_to(self._max_store_bytes - reserve)
-        if self._file_sizes:
-            self._submit_trimmed(job_metadata, paths, store=True)
-        else:
-            super().submit_store(job_metadata)
+        self._submit_io(job_metadata, paths, store=True)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
         paths = [self.file_mapper.get_file_name(key) for key in job_metadata.keys]
         self._load_job_paths[job_metadata.job_id] = paths
-        if self._file_sizes:
-            self._submit_trimmed(job_metadata, paths, store=False)
-        else:
-            super().submit_load(job_metadata)
+        self._submit_io(job_metadata, paths, store=False)
 
-    def _submit_trimmed(
-        self, job: TransferJob, paths: list[str], *, store: bool
-    ) -> None:
+    def _submit_io(self, job: TransferJob, paths: list[str], *, store: bool) -> None:
         """Mirror upstream's job tracking so it still handles completion and misses.
 
         Its block count assumes fixed-size files, so track transfer bytes directly.
@@ -494,9 +504,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         """
         job_id = job.job_id
         keys = list(job.keys)
-        sizes = [self._file_size(key) for key in keys]
+        sizes = [self._payload_size(key) for key in keys]
         offsets = [int(cid) * self.block_size_bytes for cid in job.chunk_ids]
-        transfer = batch_store_block if store else batch_load_block
+        transfer = block_io.store_blocks if store else block_io.load_blocks
 
         def task() -> None:
             start = 0
@@ -508,12 +518,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                         self._primary_kv_view,
                         offsets[start:end],
                         size,
-                        self._use_o_direct,
                     )
                 except OSError as exc:
                     if not store:
                         succeeded = getattr(exc, "num_succeeded", 0)
                         self._load_progress[job_id] = start + succeeded
+                        if isinstance(exc, block_io.CorruptBlockError):
+                            self._corrupt_loads[job_id] = str(exc)
                     raise
                 start = end
 

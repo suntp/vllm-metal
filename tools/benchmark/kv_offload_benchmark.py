@@ -321,7 +321,7 @@ def evict_from_page_cache(root: Path) -> int:
     """Drop the store's files from the buffer cache, without root.
 
     The restart pass reads blocks the previous process wrote moments ago.
-    Upstream's fs tier writes through the buffer cache, so without this the
+    The Metal fs tier writes through the buffer cache, so without this the
     "disk" restore is served from RAM. Returns bytes invalidated.
     """
     if sys.platform != "darwin":

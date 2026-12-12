@@ -65,7 +65,7 @@ def test_memoryview_round_trips_chunk_rows(turboquant: bool) -> None:
             1, device_ptrs(worker, [3, 4]), CPULoadStoreSpec([1])
         )
 
-        # Address rows as tiering/fs/io.py does. Move chunk 1 to chunk 3, so
+        # Address rows as the fs tier does. Move chunk 1 to chunk 3, so
         # a carve that disagrees with the view cannot cancel out.
         assert view.strides is not None
         row = view.strides[0]
