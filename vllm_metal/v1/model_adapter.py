@@ -14,7 +14,12 @@ import mlx.core as mx
 from vllm.logger import init_logger
 
 from vllm_metal.distributed.models import tensor_parallel_model_adapter
-from vllm_metal.patches.qwen4_registry import QWEN4_MOE_ARCHITECTURE, is_qwen4_moe
+from vllm_metal.v1.model_provider import (
+    QWEN4_MOE_ARCHITECTURE,
+    GenerationModelProvider,
+    generation_model_provider,
+    is_qwen4_moe,
+)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -280,7 +285,7 @@ class ModelAdapter(Protocol):
 
     def generation_model_provider(
         self, hf_config: Any, *, is_multimodal: bool
-    ) -> Literal["mlx-lm", "mlx-vlm"]:
+    ) -> GenerationModelProvider:
         """Choose model definitions independently of accepted input modalities."""
 
     def multimodal_backbone_mode(
@@ -500,16 +505,7 @@ class DefaultModelAdapter(ModelAdapter):
             raise ValueError("TP model adapter is bound to a different loaded model")
         return contract
 
-    def generation_model_provider(
-        self, hf_config: Any, *, is_multimodal: bool
-    ) -> Literal["mlx-lm", "mlx-vlm"]:
-        if (
-            is_multimodal
-            or getattr(hf_config, "model_type", None) == "lfm3"
-            or is_qwen4_moe(hf_config)
-        ):
-            return "mlx-vlm"
-        return "mlx-lm"
+    generation_model_provider = staticmethod(generation_model_provider)
 
     def _multimodal_mode(self) -> str:
         from vllm_metal.config import get_config

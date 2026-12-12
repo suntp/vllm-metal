@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +26,7 @@ from vllm_metal.compat import (
 )
 from vllm_metal.compiled_mlp import CompiledMLPBlocks
 from vllm_metal.config import get_config
+from vllm_metal.distributed.models import validate_tensor_parallel_model_type
 from vllm_metal.gguf.source import GGUFLoadSource
 from vllm_metal.moe_offload import ExpertStore
 from vllm_metal.multimodal.gemma4 import Gemma4VisionSidecar
@@ -62,6 +63,7 @@ from vllm_metal.v1.pooling.contract import LoadedEncoderBackend
 apply_compat_patches()
 
 if TYPE_CHECKING:
+    from vllm_metal.v1.model_provider import GenerationModelProvider
     from vllm_metal.v1.model_runner import MetalModelRunner
 
 logger = init_logger(__name__)
@@ -112,6 +114,7 @@ class GenerationLoadRequest:
     target_dtype: Any
     gguf_source: GGUFLoadSource | None
     lazy_weights: bool
+    provider: GenerationModelProvider
     backbone_mode: str = "native"
     sidecar_checkpoint: Path | None = None
     """Directory the vision sidecar loads from; set for ``text_sidecar`` only."""
@@ -187,6 +190,9 @@ class GenerationLoadRequest:
             target_dtype=TORCH_TO_MLX_DTYPE[model_config.dtype],
             gguf_source=gguf_source,
             lazy_weights=lazy_weights,
+            provider=model_adapter.generation_model_provider(
+                hf_config, is_multimodal=is_vlm and backbone_mode != "text_sidecar"
+            ),
             backbone_mode=backbone_mode,
             sidecar_checkpoint=sidecar_checkpoint,
         )
@@ -334,6 +340,7 @@ class ModelLifecycle:
             model_config=request.model_config,
             target_dtype=request.target_dtype,
             gguf_source=request.gguf_source,
+            provider=request.provider,
             lazy_weights=request.lazy_weights,
         )
         return LoadedGenerationModel(
@@ -375,6 +382,7 @@ class ModelLifecycle:
             model_config=request.model_config,
             target_dtype=request.target_dtype,
             gguf_source=None,
+            provider=request.provider,
             lazy_weights=request.lazy_weights,
         )
         backbone = getattr(getattr(model, "language_model", None), "model", None)
@@ -415,15 +423,18 @@ class ModelLifecycle:
         target_dtype: Any | None = None,
         gguf_source: GGUFLoadSource | None = None,
         lazy_weights: bool = False,
+        provider: GenerationModelProvider | None = None,
     ) -> Any:
         """Load a text or VLM generation model."""
 
         model_config = (
             self._runner.model_config if model_config is None else model_config
         )
-        provider = self._model_adapter.generation_model_provider(
-            getattr(model_config, "hf_config", None), is_multimodal=is_vlm
-        )
+        hf_config = getattr(model_config, "hf_config", None)
+        if provider is None:
+            provider = self._model_adapter.generation_model_provider(
+                hf_config, is_multimodal=is_vlm
+            )
         use_mlx_vlm = provider == "mlx-vlm"
         if not is_vlm and target_dtype is None:
             target_dtype = TORCH_TO_MLX_DTYPE[model_config.dtype]
@@ -456,21 +467,17 @@ class ModelLifecycle:
 
         expert_cache_bytes = metal_config.moe_expert_cache_bytes
         tp = self._runner.tp
-        if (
-            tp is not None
-            and tp.size > 1
-            and (
-                is_gguf
-                or is_vlm
-                or use_mlx_vlm
-                or awq_loader is not None
-                or expert_cache_bytes
-            )
-        ):
-            raise NotImplementedError(
-                "Metal TP requires lazy mlx-lm text weights without GGUF, AWQ "
-                "or expert offloading"
-            )
+        shard_weights = tp is not None and tp.size > 1
+        if shard_weights:
+            if is_gguf or is_vlm or awq_loader is not None or expert_cache_bytes:
+                raise NotImplementedError(
+                    "Metal TP requires lazy text weights without GGUF, AWQ "
+                    "or expert offloading"
+                )
+            if use_mlx_vlm:
+                validate_tensor_parallel_model_type(
+                    getattr(hf_config, "model_type", None), provider=provider
+                )
         if expert_cache_bytes and (is_gguf or use_mlx_vlm or awq_loader is not None):
             raise NotImplementedError(
                 "MoE expert offloading supports mlx-lm text checkpoints only, "
@@ -488,6 +495,15 @@ class ModelLifecycle:
             load_label = "MLX-VLM model"
             model_path = mlx_vlm_model_path(model_name, revision=revision)
             ple_facts = ple_offload.inspect_ple_checkpoint(model_path)
+            if shard_weights:
+                if (
+                    ple_options.mode == "on"
+                    or ple_facts.external_storage is not None
+                    or ple_facts.kind == "float"
+                ):
+                    raise NotImplementedError("Metal TP requires resident PLE weights")
+                # Auto budgets use whole checkpoints and can differ across hosts.
+                ple_options = replace(ple_options, mode="off")
             with ple_offload.ple_offload_config(
                 model_path,
                 ple_options,
@@ -505,7 +521,9 @@ class ModelLifecycle:
                 max_model_len=model_config.max_model_len,
                 moe_expert_cache_bytes=expert_cache_bytes,
             ) as ple_manifest:
-                model = mlx_vlm_load_model(model_path, lazy=lazy_weights)
+                model = mlx_vlm_load_model(
+                    model_path, lazy=lazy_weights or shard_weights
+                )
                 ple_offload.log_ple_offload(model, ple_manifest)
                 if ple_options.io == "parallel":
                     count = install_parallel_ple_readers(
@@ -529,7 +547,7 @@ class ModelLifecycle:
                             logger.info(
                                 "PLE gather-ahead active: staging next prefill chunk rows"
                             )
-                if ple_options.windowed_lookup:
+                if ple_options.windowed_lookup and not shard_weights:
                     count = install_windowed_ple_lookup(model)
                     if count:
                         logger.info(
@@ -649,10 +667,8 @@ class ModelLifecycle:
             if request.is_vlm
             else None
         )
-        # TP admission selects mlx-lm. Publish the binding only once the new
-        # model and its metadata are ready to replace the current model.
         self._model_adapter.configure_tensor_parallel(
-            loaded_model.model, runner.tp, provider="mlx-lm"
+            loaded_model.model, runner.tp, provider=request.provider
         )
         runner.model = loaded_model.model
         runner._is_vlm = request.is_vlm

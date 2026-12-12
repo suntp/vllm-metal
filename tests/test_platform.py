@@ -1209,6 +1209,7 @@ print("admission_without_mlx_core")
             ("offload_config.uva.cpu_offload_gb", 1, "weight offload"),
             ("model_config.runner_type", "pooling", "text generation only"),
             ("model_config.multimodal_config", MultiModalConfig(), "multimodal inputs"),
+            ("model_config.hf_config.model_type", "qwen4_moe", "mlx-vlm.*qwen4_moe"),
             ("model_config.hf_config.model_type", "llama", "Qwen3 and Qwen3.5"),
         ],
     )
