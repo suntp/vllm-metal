@@ -104,8 +104,10 @@ Block files are named by content hash. With the default
 so a restarted server finds the blocks written before. Stores are not shared
 with vLLM on other platforms.
 
-Each block file starts with a 32-byte header containing a CRC32 checksum
-of the payload. The disk tier deletes corrupt or truncated files on load
+Each block file starts with a 32-byte fixed header containing a CRC32 checksum
+of the payload. Full-attention blocks also record the preceding block's hash
+when known, so the disk tier can rebuild prefix chains on restart.
+The disk tier deletes corrupt or truncated files on load
 and the server recomputes those blocks. Headerless files from earlier
 releases are never reused. You can delete them or leave them for eviction
 under the disk cap.
@@ -131,9 +133,10 @@ the tier would publish nothing.
 
 ## Operational notes
 
-- **Disk cap.** When a store would cross the cap, the least recently stored or
-  restored blocks are deleted first. Eviction skips files with a load or
-  store in flight. The cap is per process, so give each server its own
+- **Disk cap.** The tier evicts the least recently stored or restored blocks
+  first. It trims full-attention prefix chains from the tail and removes
+  blocks that a prefix lookup can no longer reach. Eviction skips files with
+  a load or store in flight. The cap is per process, so give each server its own
   `root_dir`. A Time Machine local snapshot can hold deleted block files until
   macOS reclaims the space, which it does when the disk runs low.
 - **Changed weights.** GGUF cache identity uses the resolved file path and

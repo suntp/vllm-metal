@@ -14,10 +14,12 @@ from collections.abc import Iterator
 from contextlib import suppress
 
 _MAGIC = b"VMKV"
-FORMAT_VERSION = 1
-_HEADER = struct.Struct("<4sHHQI12s")
+FORMAT_VERSION = 2
+# v2 uses the first reserved byte of v1 for the trailing parent hash length.
+_HEADER = struct.Struct("<4sHHQIB11s")
 HEADER_BYTES = _HEADER.size
-_RESERVED = bytes(12)
+_RESERVED = bytes(11)
+_MAX_PARENT_BYTES = 255
 _local = threading.local()
 
 
@@ -40,21 +42,24 @@ def _blocks(
         yield path, data[offset : offset + size]
 
 
-def _write_frame(fd: int, payload: memoryview) -> None:
+def _write_frame(fd: int, payload: memoryview, parent: bytes) -> None:
+    header_len = HEADER_BYTES + len(parent)
     header = _HEADER.pack(
         _MAGIC,
         FORMAT_VERSION,
-        HEADER_BYTES,
+        header_len,
         len(payload),
         zlib.crc32(payload),
+        len(parent),
         _RESERVED,
     )
+    header += parent
     written = 0
-    while written < HEADER_BYTES + len(payload):
-        if written < HEADER_BYTES:
+    while written < header_len + len(payload):
+        if written < header_len:
             buffers = [header[written:], payload]
         else:
-            buffers = [payload[written - HEADER_BYTES :]]
+            buffers = [payload[written - header_len :]]
         count = os.writev(fd, buffers)
         if not count:
             raise OSError("KV block write made no progress")
@@ -62,12 +67,23 @@ def _write_frame(fd: int, payload: memoryview) -> None:
 
 
 def store_blocks(
-    paths: list[str], view: memoryview, offsets: list[int], size: int
+    paths: list[str],
+    view: memoryview,
+    offsets: list[int],
+    size: int,
+    parents: list[bytes | None] | None = None,
 ) -> None:
     """Publish each block atomically, skipping existing content hashes."""
+    if parents is None:
+        parents = [None] * len(paths)
+    if len(parents) != len(paths):
+        raise ValueError("expected one parent per block")
+    if any(parent and len(parent) > _MAX_PARENT_BYTES for parent in parents):
+        raise ValueError("parent hash exceeds 255 bytes")
     if not hasattr(_local, "suffix"):
         _local.suffix = f"_{os.urandom(8).hex()}.tmp"
-    for path, payload in _blocks(paths, view, offsets, size):
+    blocks = _blocks(paths, view, offsets, size)
+    for (path, payload), parent in zip(blocks, parents, strict=True):
         if os.path.exists(path):
             continue
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -76,7 +92,7 @@ def store_blocks(
         published = False
         try:
             try:
-                _write_frame(fd, payload)
+                _write_frame(fd, payload, parent or b"")
             finally:
                 os.close(fd)
             # Another writer may have published the same hash first.
@@ -89,33 +105,63 @@ def store_blocks(
                     os.remove(tmp)
 
 
+def _parse_header(header: bytes | bytearray, file_size: int) -> tuple[int, int]:
+    """Validate the fixed header and return the full header length and CRC."""
+    if len(header) < HEADER_BYTES:
+        raise CorruptBlockError("truncated header")
+    magic, version, header_len, payload_len, crc, parent_len, reserved = (
+        _HEADER.unpack_from(header)
+    )
+    if magic != _MAGIC:
+        raise CorruptBlockError("invalid magic")
+    if version not in (1, FORMAT_VERSION):
+        raise CorruptBlockError(f"unsupported version {version}")
+    if reserved != _RESERVED or (version == 1 and parent_len):
+        raise CorruptBlockError("nonzero reserved bytes")
+    if header_len != HEADER_BYTES + parent_len:
+        raise CorruptBlockError(f"invalid header length {header_len}")
+    if file_size != header_len + payload_len:
+        raise CorruptBlockError(
+            f"expected {header_len + payload_len} bytes, found {file_size}"
+        )
+    return header_len, crc
+
+
+def read_parent(path: str) -> bytes | None:
+    """Read only the header. Leave corrupt files for load-time verification."""
+    with open(path, "rb", buffering=0) as file:
+        fd = file.fileno()
+        try:
+            header_len, _ = _parse_header(
+                os.pread(fd, HEADER_BYTES, 0), os.fstat(fd).st_size
+            )
+        except CorruptBlockError:
+            return None
+        parent_len = header_len - HEADER_BYTES
+        if not parent_len:
+            return None
+        parent = os.pread(fd, parent_len, HEADER_BYTES)
+        return parent if len(parent) == parent_len else None
+
+
 def _read_frame(path: str, payload: memoryview) -> None:
-    expected = HEADER_BYTES + len(payload)
-    header = bytearray(HEADER_BYTES)
     fd = os.open(path, os.O_RDONLY)
     try:
         size = os.fstat(fd).st_size
-        if size != expected:
-            raise CorruptBlockError(f"expected {expected} bytes, found {size}")
+        # Infer the header size for a single readv, then verify it below.
+        header_len = size - len(payload)
+        if not HEADER_BYTES <= header_len <= HEADER_BYTES + _MAX_PARENT_BYTES:
+            raise CorruptBlockError(f"invalid file size {size}")
+        header = bytearray(header_len)
         count = os.readv(fd, [header, payload])
-        if count != expected:
-            raise CorruptBlockError(
-                f"short read: expected {expected} bytes, got {count}"
-            )
+        if count != size:
+            raise CorruptBlockError(f"short read: expected {size} bytes, got {count}")
     finally:
         os.close(fd)
 
-    magic, version, header_len, payload_len, crc, reserved = _HEADER.unpack(header)
-    if magic != _MAGIC:
-        raise CorruptBlockError("invalid magic")
-    if version != FORMAT_VERSION:
-        raise CorruptBlockError(f"unsupported version {version}")
-    if header_len != HEADER_BYTES:
-        raise CorruptBlockError(f"invalid header length {header_len}")
-    if payload_len != len(payload):
-        raise CorruptBlockError(f"invalid payload length {payload_len}")
-    if reserved != _RESERVED:
-        raise CorruptBlockError("nonzero reserved bytes")
+    expected_header_len, crc = _parse_header(header, size)
+    if expected_header_len != header_len:
+        raise CorruptBlockError(f"invalid payload length {size - expected_header_len}")
     if zlib.crc32(payload) != crc:
         raise CorruptBlockError("CRC32 mismatch")
 
