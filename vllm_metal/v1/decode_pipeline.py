@@ -167,6 +167,18 @@ class PendingBackfillEntry:
     logprobs_row: int | None = None
 
 
+@dataclass
+class PreparedDecodeInput:
+    """Stateless work that can be discarded if the request is not rescheduled."""
+
+    ids: mx.array
+    host_token: Future[int] | None = None
+
+    @classmethod
+    def from_tokens(cls, tokens: mx.array) -> PreparedDecodeInput:
+        return cls(tokens.astype(mx.int32)[None, :])
+
+
 @dataclass(frozen=True)
 class PendingSampleStep:
     """One submitted-but-unresolved decode step."""
@@ -179,6 +191,7 @@ class PendingSampleStep:
     # next step runs. None when no KV connector is configured.
     kv_connector_output: KVConnectorOutput | None
     logprobs: NativeLogprobs | None = None
+    next_input: PreparedDecodeInput | None = None
 
 
 class MetalAsyncModelRunnerOutput(AsyncModelRunnerOutput):
@@ -367,6 +380,12 @@ class DecodePipeline:
                 )
             perm.append(row)
 
+        if pending.next_input is not None:
+            if perm != [0]:
+                raise RuntimeError(
+                    "Prepared decode input requires one matching request"
+                )
+            return pending.next_input.ids
         tokens = pending.tokens
         if perm == list(range(tokens.shape[0])):
             gathered = tokens
@@ -402,6 +421,12 @@ class DecodePipeline:
         return self._pending is not None
 
     @property
+    def prepared_input(self) -> PreparedDecodeInput | None:
+        return (
+            self._pending.next_input if self._pending and self._step_eligible else None
+        )
+
+    @property
     def step_eligible(self) -> bool:
         return self._step_eligible
 
@@ -413,12 +438,17 @@ class DecodePipeline:
         self._rows = {}
 
         scores = None
-        if pending.logprobs is not None:
-            # The score graph consumes the sampled token graph.
-            scores = pending.logprobs.tolists()
+        if pending.next_input is not None and pending.next_input.host_token is not None:
+            # The worker owns the submitted argmax until the read completes.
+            # It publishes the value before gathering any speculative rows.
+            token_values = [pending.next_input.host_token.result()]
         else:
-            mx.eval(pending.tokens)
-        token_values = pending.tokens.tolist()
+            if pending.logprobs is not None:
+                # The score graph consumes the sampled token graph.
+                scores = pending.logprobs.tolists()
+            else:
+                mx.eval(pending.tokens)
+            token_values = pending.tokens.tolist()
         for entry in pending.entries:
             value = int(token_values[entry.row])  # type: ignore[index]
             if entry.state.token_ids[entry.token_index] != PENDING_TOKEN_PLACEHOLDER:

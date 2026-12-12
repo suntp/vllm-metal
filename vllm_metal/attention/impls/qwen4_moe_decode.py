@@ -31,7 +31,7 @@ from vllm_metal.attention.impls.qwen4_moe import (
     has_affine_weights,
 )
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
-from vllm_metal.metal import _read_v2_metal_source
+from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 logger = logging.getLogger(__name__)
 _ready: bool | None = None
@@ -94,7 +94,17 @@ def _bindings(block: nn.Module, sources: list[dict]) -> tuple:
     return tuple(chain(block.values(), *map(dict.values, sources)))
 
 
-def _plan_for(block: Qwen4ExpSparseMoeBlock, unwrap: _Unwrap) -> _Plan | None:
+def _plan_for(
+    block: Qwen4ExpSparseMoeBlock, unwrap: _Unwrap, *, fast_host: bool = False
+) -> _Plan | None:
+    if fast_host:
+        cached = block.__dict__.get("_moe_host_plan")
+        if cached is not None and cached[0].matches(block):
+            return cached[1]
+        plan = _build_plan(block, unwrap)
+        bindings = get_ops().ModuleBindings(block, block.modules()[1:])
+        object.__setattr__(block, "_moe_host_plan", (bindings, plan))
+        return plan
     # Adapted from oMLX's module_cache. MLX stores arrays and child modules
     # in the module dict, but format attributes (bits, group_size) in vars().
     entry = block.__dict__.get("_moe_decode_plan")
@@ -200,6 +210,7 @@ def try_fused_moe_decode(
 ) -> mx.array | None:
     """Keep the one-token and verify checks and kill switches independent."""
     global _ready  # noqa: PLW0603
+    step = ctx.qwen4_decode
     if verify_reference is not None:
         policy = ctx.qwen4_verify_policy
         enabled = (
@@ -212,7 +223,7 @@ def try_fused_moe_decode(
     elif (
         _ready is False
         or not ctx.is_single_text_decode
-        or not envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
+        or not (step.moe if step else envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED)
     ):
         return None
     if (
@@ -223,10 +234,10 @@ def try_fused_moe_decode(
         or block.num_experts != _EXPERTS
         or block.top_k != _TOP_K
         or not block.norm_topk_prob
-        or (verify_reference is None and mx.default_device() != mx.gpu)
+        or (verify_reference is None and step is None and mx.default_device() != mx.gpu)
     ):
         return None
-    plan = _plan_for(block, unwrap)
+    plan = _plan_for(block, unwrap, fast_host=step is not None)
     if plan is None:
         return None
     if verify_reference is not None:

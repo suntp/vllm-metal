@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
     from vllm_metal.attention.impls.qwen4_verify import VerifyGraph, VerifyPolicy
     from vllm_metal.attention.nax_split import NaxTileWork
+    from vllm_metal.v1.decode_pipeline import PreparedDecodeInput
 
 # ---------------------------------------------------------------------------
 # Global context (thread-local)
@@ -41,6 +42,42 @@ if TYPE_CHECKING:
 # forward pass, each attention wrapper reads it via get_context(), and
 # clear_context() cleans up afterwards.
 _thread_local = threading.local()
+
+
+@dataclass(frozen=True, slots=True)
+class Qwen4Decode:
+    """Host decisions shared by every layer of one ordinary GPU decode row."""
+
+    mixed_hc: bool
+    project_hc: bool
+    compiled_hc: bool
+    hc_norm: bool
+    hc_up_mix: bool
+    moe: bool
+    gdn_prework: bool
+    gdn_compact: bool
+    qsa_indices: bool
+    qsa_gate: bool
+    qsa_qk: bool
+    qsa_paged: bool
+
+    @classmethod
+    def snapshot(cls) -> Qwen4Decode:
+        nax = not envs.VLLM_METAL_DISABLE_NAX
+        return cls(
+            mixed_hc=envs.VLLM_METAL_QWEN4_MIXED_HC and nax,
+            project_hc=envs.VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION,
+            compiled_hc=envs.VLLM_METAL_QWEN4_COMPILED_HC,
+            hc_norm=envs.VLLM_METAL_QWEN4_HC_DECODE_NORM,
+            hc_up_mix=envs.VLLM_METAL_QWEN4_HC_UP_MIX,
+            moe=envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED,
+            gdn_prework=envs.VLLM_METAL_QWEN4_GDN_DECODE_PREWORK,
+            gdn_compact=envs.VLLM_METAL_QWEN4_GDN_DECODE_COMPACT,
+            qsa_indices=envs.VLLM_METAL_QWEN4_QSA_DECODE_INDICES,
+            qsa_gate=envs.VLLM_METAL_QWEN4_QSA_DECODE_GATE,
+            qsa_qk=envs.VLLM_METAL_QWEN4_QSA_DECODE_QK and nax,
+            qsa_paged=envs.VLLM_METAL_QWEN4_QSA_PAGED_DECODE,
+        )
 
 
 @dataclass
@@ -171,11 +208,27 @@ class PagedAttentionContext:
     qwen4_verify_policy: VerifyPolicy | None = field(default=None, init=False)
     qwen4_verify_graph: VerifyGraph | None = field(default=None, init=False)
     qwen4_verify_index_ple: bool = field(default=False, init=False)
+    qwen4_decode: Qwen4Decode | None = field(default=None, init=False)
+    qwen4_input: PreparedDecodeInput | None = field(default=None, init=False)
+
+    def prepare_qwen4_decode(self) -> None:
+        """Called after the runner has finalized positions and row consumption."""
+        import mlx.core as mx
+
+        self.qwen4_decode = None
+        if (
+            self.is_single_text_decode
+            and not self.qwen4_final_tail_rows
+            and envs.VLLM_METAL_QWEN4_FAST_HOST
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            self.qwen4_decode = Qwen4Decode.snapshot()
 
     @property
     def is_single_text_decode(self) -> bool:
         """One ordinary text decode row, excluding prefill and verify windows."""
-        return (
+        return self.qwen4_decode is not None or (
             self.num_decode_requests == self.num_decode_tokens == len(self.offsets) == 1
             and self.cu_seqlens == [0, 1]
             and self.verify_window_q == 1

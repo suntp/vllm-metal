@@ -82,7 +82,9 @@ class _PackedProjection(nn.Module):
         if x.ndim != 3 or x.shape[0] != 1:
             return self.inner(x, *args)
         ctx = get_context()
-        if ctx is None:
+        # With at least one decode request a singleton cannot contain a
+        # short prefill tail, even for a projection isolated from a mixed batch.
+        if ctx is None or (x.shape[1] == 1 and ctx.num_decode_requests):
             return self.inner(x, *args)
         short_tail = self._pad_tail and _short_tail(ctx, x)
         if (x.shape[1] <= 1 or self._keep_packed) and not short_tail:

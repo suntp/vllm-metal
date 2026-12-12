@@ -230,8 +230,82 @@ static nb::dict take_nax_prefill_dispatch_trace_python() {
   return result;
 }
 
+// MLX stores children and arrays in dicts and format attributes in vars().
+// Compare keys and values by identity under the GIL. Python equality would
+// build tensor operations, and flattening each tree per token is expensive.
+class ModuleBindings {
+  struct Snapshot {
+    nb::object type;
+    std::vector<nb::object> items;
+
+    explicit Snapshot(nb::dict source) : type(nb::borrow(source.type())) {
+      items.reserve(2 * source.size());
+      for (auto [key, value] : source) {
+        items.emplace_back(nb::borrow(key));
+        items.emplace_back(nb::borrow(value));
+      }
+    }
+
+    bool matches(nb::handle source) const {
+      if (!source.type().is(type) ||
+          2 * PyDict_Size(source.ptr()) != static_cast<Py_ssize_t>(items.size()))
+        return false;
+      Py_ssize_t pos = 0;
+      size_t i = 0;
+      PyObject *key, *value;
+      while (PyDict_Next(source.ptr(), &pos, &key, &value)) {
+        if (items[i++].ptr() != key || items[i++].ptr() != value)
+          return false;
+      }
+      return true;
+    }
+  };
+
+  struct Child {
+    nb::dict module;
+    Snapshot parameters;
+    Snapshot attributes;
+  };
+  // The owner stores this guard in its own vars(). Never retain the owner
+  // or snapshot that dict. Check owner-level scalar policy at dispatch.
+  Snapshot owner_;
+  std::vector<Child> children_;
+
+ public:
+  ModuleBindings(nb::dict owner, nb::list children) : owner_(owner) {
+    for (nb::handle child : children) {
+      auto module = nb::cast<nb::dict>(child);
+      children_.push_back({module, Snapshot(module),
+                           Snapshot(nb::cast<nb::dict>(module.attr("__dict__")))});
+    }
+  }
+
+  bool matches(nb::dict owner) const {
+    if (!owner_.matches(owner)) return false;
+    for (const auto& child : children_) {
+      if (!child.parameters.matches(child.module) ||
+          !child.attributes.matches(child.module.attr("__dict__")))
+        return false;
+    }
+    return true;
+  }
+};
+
 NB_MODULE(_paged_ops, m) {
   register_mlx_patch(m);
+  nb::class_<ModuleBindings>(m, "ModuleBindings")
+      .def(nb::init<nb::dict, nb::list>())
+      .def("matches", &ModuleBindings::matches);
+  m.def("read_decode_token", [](array& token) {
+    // Only wait on a submitted argmax. Never schedule MLX work, touch
+    // another thread's stream or hold the GIL while waiting for the GPU.
+    if (token.size() != 1 || token.dtype() != uint32 ||
+        token.status() == array::Status::unscheduled)
+      throw std::invalid_argument("Expected one submitted uint32 token");
+    nb::gil_scoped_release release;
+    token.wait();
+    return *token.data<uint32_t>();
+  });
   nb::class_<KVCacheResidency>(m, "KVCacheResidency")
       .def(nb::init<std::vector<array>>(), nb::arg("regions"))
       .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count)

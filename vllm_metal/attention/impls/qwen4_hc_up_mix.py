@@ -13,7 +13,7 @@ from mlx_vlm.models.qwen4_exp.language import (
 )
 
 from vllm_metal import envs
-from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.context import PagedAttentionContext, Qwen4Decode, get_context
 from vllm_metal.attention.impls.qwen4_hc_decode import (
     DECODE_EPS,
     DecodeUp,
@@ -78,7 +78,11 @@ def _same_bits(candidate: mx.array, reference: mx.array, name: str) -> bool:
 
 
 def _normalize_decode(
-    norm: Qwen4ExpRMSNorm, x: mx.array, *, verify: bool = False
+    norm: Qwen4ExpRMSNorm,
+    x: mx.array,
+    *,
+    verify: bool = False,
+    step: Qwen4Decode | None = None,
 ) -> mx.array:
     global _decode_norm_ready  # noqa: PLW0603
     if (
@@ -93,7 +97,8 @@ def _normalize_decode(
         return _verify_norm.run(
             x.shape[1], lambda: _decode_norm(x, norm.weight), lambda: norm(x)
         )
-    if _decode_norm_ready is False or not envs.VLLM_METAL_QWEN4_HC_DECODE_NORM:
+    enabled = step.hc_norm if step else envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
+    if _decode_norm_ready is False or not enabled:
         return norm(x)
     candidate = _decode_norm(x, norm.weight)
     if _decode_norm_ready is None:
@@ -206,6 +211,13 @@ def hc_rows_eligible(
     """Eligibility for prefill up/mix and residual fusion."""
     if ctx is None or not ctx.cu_seqlens:
         return False
+    if (step := ctx.qwen4_decode) is not None:
+        return (
+            allow_singleton
+            and step.mixed_hc
+            and hidden.shape == (1, 1, _WIDTH)
+            and hidden.dtype == mx.bfloat16
+        )
     decode_rows = ctx.num_decode_tokens
     if (policy := ctx.qwen4_verify_policy) is not None:
         return allow_singleton and policy.mixed_hc and policy.matches(hidden, _WIDTH)
@@ -304,12 +316,13 @@ def mix_normalized(
     *,
     decode_rows: int,
     low: mx.array | None = None,
+    step: Qwen4Decode | None = None,
 ) -> mx.array:
     """Mix freshly normalized streams or the previous layer's fused residual."""
     global _decode_mix_ready  # noqa: PLW0603
     activate, mix_streams, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
     if low is None:
-        low = activate(hc.input_mix_weight_down(normed))
+        low = activate(hc["input_mix_weight_down"](normed))
     if decode_rows == 1 and type(hc) is FusedHCUpMix and hc._decode_up is not None:
         mixed = try_decode_up(hc, get_context(), low, normed)
         if mixed is not None:
@@ -348,9 +361,9 @@ def mix_normalized(
         and not hc.training
         and normed.dtype == mx.bfloat16
         and _decode_mix_ready is not False
-        and envs.VLLM_METAL_QWEN4_COMPILED_HC
+        and (step.compiled_hc if step else envs.VLLM_METAL_QWEN4_COMPILED_HC)
     ):
-        projected = hc.input_mix_weight_up(low)
+        projected = hc["input_mix_weight_up"](low)
         if projected.dtype != normed.dtype:
             return mix_streams(projected, normed)
         mixed = _decode_mix(projected, normed)
@@ -360,7 +373,11 @@ def mix_normalized(
             if not _decode_mix_ready:
                 return reference
         return mixed
-    if type(hc) is FusedHCUpMix and not hc.training and envs.VLLM_METAL_QWEN4_HC_UP_MIX:
+    if (
+        type(hc) is FusedHCUpMix
+        and not hc.training
+        and (step.hc_up_mix if step else envs.VLLM_METAL_QWEN4_HC_UP_MIX)
+    ):
         up = hc._up_mix_linear
         if decode_rows == normed.shape[1]:
             mixed = try_hc_up_mix(up, low, normed)
@@ -388,13 +405,16 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
         ctx = get_context()
         if self.training or ctx is None:
             return super().__call__(hyper_input)
+        step = ctx.qwen4_decode
         if self._decode_down and ctx.is_single_text_decode:
             if "block_inject_weight" in self:
                 # First layer or a PLE addition: no pending residual write.
                 prepared = try_decode_down(self, ctx, hyper_input)
                 if prepared is not None:
                     raw, normed, gate, low = prepared
-                    mixed = mix_normalized(self, normed, decode_rows=1, low=low)
+                    mixed = mix_normalized(
+                        self, normed, decode_rows=1, low=low, step=step
+                    )
                     return mixed, raw, gate
             else:
                 # A layer capture can call the final mixer while an attention
@@ -404,23 +424,30 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
                     carried = take_transition(ctx, self, hyper_input)
                     if carried is not None:
                         normed, _, low = carried
-                        return mix_normalized(self, normed, decode_rows=1, low=low)
-        if (
-            ctx.is_single_text_decode
-            and hyper_input.shape == (1, 1, _WIDTH)
-            and hyper_input.dtype == mx.bfloat16
+                        return mix_normalized(
+                            self, normed, decode_rows=1, low=low, step=step
+                        )
+        normalize = (
+            self._decode_up is not None or step.compiled_hc or step.hc_norm
+            if step
+            else ctx.is_single_text_decode
             and mx.default_device() == mx.gpu
             and (
                 self._decode_up is not None
                 or envs.VLLM_METAL_QWEN4_COMPILED_HC
                 or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
             )
+        )
+        if (
+            normalize
+            and hyper_input.shape == (1, 1, _WIDTH)
+            and hyper_input.dtype == mx.bfloat16
         ):
-            normed = _normalize_decode(self.hc_norm, hyper_input)
+            normed = _normalize_decode(self["hc_norm"], hyper_input, step=step)
         elif _verify_hc(ctx, hyper_input):
             normed = _normalize_decode(self.hc_norm, hyper_input, verify=True)
         elif (self._hc_projection is not None and can_project_hc(ctx, hyper_input)) or (
-            envs.VLLM_METAL_QWEN4_HC_UP_MIX
+            (step.hc_up_mix if step else envs.VLLM_METAL_QWEN4_HC_UP_MIX)
             and (
                 hc_rows_eligible(ctx, hyper_input)
                 or ("block_inject_weight" in self and _pure_c4(ctx, hyper_input))
@@ -430,7 +457,9 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
         else:
             return super().__call__(hyper_input)
         low, gate = try_hc_projection(self, normed, ctx) or (None, None)
-        mixed = mix_normalized(self, normed, decode_rows=ctx.num_decode_tokens, low=low)
+        mixed = mix_normalized(
+            self, normed, decode_rows=ctx.num_decode_tokens, low=low, step=step
+        )
         if "block_inject_weight" not in self:
             return mixed
         if gate is None:

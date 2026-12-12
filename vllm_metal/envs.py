@@ -178,6 +178,8 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_STAGED_SUBMIT: bool = True
     VLLM_METAL_QWEN4_SUBMIT_WARMUP: int = 6
     VLLM_METAL_QWEN4_SUBMIT_INTERVAL: int = 3
+    VLLM_METAL_QWEN4_FAST_HOST: bool = True
+    VLLM_METAL_QWEN4_PLE_ASYNC_ROWS: bool = True
     VLLM_METAL_QWEN4_GDN_DECODE_PREWORK: bool = True
     VLLM_METAL_QWEN4_GDN_DECODE_COMPACT: bool = True
     VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK: bool = True
@@ -288,6 +290,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_SUBMIT_INTERVAL": _int(
         "VLLM_METAL_QWEN4_SUBMIT_INTERVAL", 3, minimum=1
     ),
+    # Independent host optimizations for single-request Qwen4 text decode.
+    "VLLM_METAL_QWEN4_FAST_HOST": _bool("VLLM_METAL_QWEN4_FAST_HOST", True),
+    "VLLM_METAL_QWEN4_PLE_ASYNC_ROWS": _bool("VLLM_METAL_QWEN4_PLE_ASYNC_ROWS", True),
     # Fuse Qwen4 GDN decode conv, Q/K L2 norm and the gated output norm.
     "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK": _bool(
         "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK", True

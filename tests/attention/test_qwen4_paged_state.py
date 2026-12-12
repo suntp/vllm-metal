@@ -1473,6 +1473,7 @@ def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
 
     # Exercise the gather fallback and its decode-index optimization.
     monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_PAGED_DECODE", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", "1")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     mx.random.seed(173)
     cfg = replace(
@@ -1527,6 +1528,10 @@ def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
                     slotless_groups=runtime.slotless_kv_groups,
                 )
                 try:
+                    if enabled and start:
+                        ctx = get_context()
+                        assert ctx is not None
+                        ctx.prepare_qwen4_decode()
                     roots = [wrapper(hidden[:, start:end])]
                     runtime.extend_forward_eval_outputs(roots)
                     mx.eval(*roots)
@@ -1832,6 +1837,7 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
 def test_qwen4_compact_decode_chains_and_drains_the_right_slot(monkeypatch):
     mx.random.seed(190)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", "1")
     monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_GDN_DECODE_PREWORK", "1")
     cfg = replace(
@@ -1885,6 +1891,10 @@ def test_qwen4_compact_decode_chains_and_drains_the_right_slot(monkeypatch):
                     )
                 )
                 try:
+                    if compact:
+                        ctx = get_context()
+                        assert ctx is not None
+                        ctx.prepare_qwen4_decode()
                     y = wrapper(tokens[:, i : i + 1])
                     mx.eval(y, *cache.updated_state_arrays())
                     outputs.append(y)

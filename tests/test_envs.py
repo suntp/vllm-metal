@@ -295,6 +295,8 @@ def test_integer_defaults(
         ("VLLM_METAL_QWEN4_STAGED_SUBMIT", True),
         ("VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION", True),
         ("VLLM_METAL_QWEN4_MIXED_HC", True),
+        ("VLLM_METAL_QWEN4_FAST_HOST", True),
+        ("VLLM_METAL_QWEN4_PLE_ASYNC_ROWS", True),
         ("VLLM_METAL_KV_OFFLOAD", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", False),

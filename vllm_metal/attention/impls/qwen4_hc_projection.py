@@ -18,7 +18,7 @@ from mlx_vlm.models.qwen4_exp.language import (
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.qwen4_moe import has_affine_weights
-from vllm_metal.metal import _read_v2_metal_source
+from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 logger = logging.getLogger(__name__)
 _HIDDEN = 2048
@@ -44,8 +44,13 @@ class HCProjection(NamedTuple):
             and _unchanged(self.inject, self.operands, 3)
         )
 
-    def matches(self, hc: Qwen4ExpGatedResidual) -> bool:
-        return (
+    def matches(self, hc: Qwen4ExpGatedResidual, *, fast_host: bool = False) -> bool:
+        if fast_host:
+            cached = hc.__dict__.get("_decode_projection")
+            if cached is not None and cached[0] is self and cached[1].matches(hc):
+                return True
+            hc.__dict__.pop("_decode_projection", None)
+        valid = (
             hc.get("input_mix_weight_down") is self.wrapper
             and self.wrapper.get("inner") is self.down
             and self.wrapper._verify_by_depth
@@ -56,6 +61,13 @@ class HCProjection(NamedTuple):
                 else self.inject is None
             )
         )
+        if valid and fast_host:
+            banks = [self.wrapper, self.down]
+            if self.inject is not None:
+                banks.append(self.inject)
+            bindings = get_ops().ModuleBindings(hc, banks)
+            object.__setattr__(hc, "_decode_projection", (self, bindings))
+        return valid
 
 
 def has_hc_weights(
@@ -124,6 +136,8 @@ def can_project_hc(ctx: PagedAttentionContext, x: mx.array) -> bool:
     policy = ctx.qwen4_verify_policy
     if policy is not None:
         return policy.project_hc and policy.matches(x, _WIDTH)
+    if (step := ctx.qwen4_decode) is not None:
+        return step.project_hc and x.shape == (1, 1, _WIDTH) and x.dtype == mx.bfloat16
     return (
         single_hc_step(ctx)
         and not ctx.qwen4_final_tail_rows
@@ -211,21 +225,17 @@ def try_hc_projection(
     gate: mx.array | None = None,
 ) -> tuple[mx.array, mx.array] | None:
     """Return the activated low rank and gate, reusing a fused residual gate."""
+    if ctx is None or hc.training or not can_project_hc(ctx, x):
+        return None
+    if gate is not None and (
+        gate.shape != (1, ctx.num_decode_tokens, _STREAMS) or gate.dtype != x.dtype
+    ):
+        return None
     plan = hc.__dict__.get("_hc_projection")
     if (
         plan is None
         or plan.inject is None
-        or ctx is None
-        or hc.training
-        or not can_project_hc(ctx, x)
-        or not plan.matches(hc)
-        or (
-            gate is not None
-            and (
-                gate.shape != (1, ctx.num_decode_tokens, _STREAMS)
-                or gate.dtype != x.dtype
-            )
-        )
+        or not plan.matches(hc, fast_host=ctx.qwen4_decode is not None)
     ):
         return None
     gate_ready = gate is not None

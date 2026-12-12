@@ -100,6 +100,33 @@ def qwen4_decode_gates(
     return check.run(1, fused, lambda: (compute_g(a_log, a, dt_bias), mx.sigmoid(b)))
 
 
+def _prework_weight(inner, conv_dim, dtype, fast_host):
+    if fast_host:
+        cached = inner.__dict__.get("_decode_prework")
+        if (
+            cached is not None
+            and cached[0] == conv_dim
+            and cached[1].dtype == dtype
+            and cached[2].matches(inner)
+        ):
+            return cached[1]
+        inner.__dict__.pop("_decode_prework", None)
+    conv, norm = inner.conv1d, inner.norm
+    weight = conv.weight
+    if not (
+        dtype == weight.dtype == norm.weight.dtype
+        and norm.activation == "sigmoid"
+        and norm.weight.shape == (_QWEN4_PREFILL_HEAD_DIM,)
+        and weight.shape == (conv_dim, 4, 1)
+        and getattr(conv, "bias", None) is None
+    ):
+        return None
+    if fast_host:
+        bindings = get_ops().ModuleBindings(inner, [conv, norm])
+        object.__setattr__(inner, "_decode_prework", (conv_dim, weight, bindings))
+    return weight
+
+
 def _single_decode_state(
     cache: PagedStateCache, index: int, slots: list[int], *, conv: bool
 ) -> mx.array:
@@ -491,6 +518,7 @@ class GDNLazyKernels:
         *,
         compact_decode: bool = False,
         slim_verify: bool = False,
+        fast_host: bool = False,
     ) -> tuple[mx.array, mx.array, mx.array] | None:
         """Fuse Qwen4's four-tap causal convolution, SiLU, and Q/K L2 norm."""
         dtype = mixed_qkv.dtype
@@ -500,24 +528,25 @@ class GDNLazyKernels:
         heads = 2 * heads_k + heads_v
         conv_dim = heads * head_dim
         total_tokens = mixed_qkv.shape[1]
-        conv, norm = inner.conv1d, inner.norm
-        weight = conv.weight
-        pool = state_cache.conv_states
-        direct = slim_verify and isinstance(pool, CacheViews)
         if not (
             self._enabled
             and dtype in (mx.bfloat16, mx.float16)
-            and dtype == state_cache.dtype == weight.dtype == norm.weight.dtype
+            and dtype == state_cache.dtype
             and inner.head_k_dim == inner.head_v_dim == head_dim
             and inner.conv_kernel_size == 4
-            and norm.activation == "sigmoid"
-            and norm.weight.shape == (head_dim,)
-            and weight.shape == (conv_dim, 4, 1)
-            and getattr(conv, "bias", None) is None
             and mixed_qkv.shape == (1, total_tokens, conv_dim)
         ):
             return None
-        shape = pool.descriptors[cache_idx][1] if direct else pool[cache_idx].shape
+        weight = _prework_weight(inner, conv_dim, dtype, fast_host)
+        if weight is None:
+            return None
+        pool = state_cache.conv_states
+        direct = slim_verify and isinstance(pool, CacheViews)
+        shape = (
+            pool.shape(cache_idx)
+            if isinstance(pool, CacheViews)
+            else pool[cache_idx].shape
+        )
         if shape[1:] != (3, conv_dim):
             return None
         kernel, norm_gate = self._qwen4_prefill_kernels()
