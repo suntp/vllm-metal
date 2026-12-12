@@ -173,3 +173,31 @@ def test_singleton_hc_rejects_four_rows(monkeypatch):
     assert not hc._packed_hc_eligible(
         ctx, mx.zeros((1, 4, 8192), dtype=mx.bfloat16), mx.zeros((1, 4), dtype=mx.int32)
     )
+
+
+def test_staged_submit_schedule_matches_warmup_then_every_third_layer():
+    picked = [i for i in range(40) if hc._submits_after(i, 40)]
+    assert (
+        picked == [0, 1, 2, 3, 4, 5, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39][:-1]
+    )
+    assert not hc._submits_after(39, 40)
+
+
+def test_staged_submit_keeps_layer_output_exact(monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc.mx, "async_eval", lambda *a: calls.append(len(a)))
+    layer = hc._MixedHCDecoderLayer.__new__(hc._MixedHCDecoderLayer)
+    object.__setattr__(layer, "_training", False)
+    object.__setattr__(layer, "_submit_after", True)
+    out = mx.ones((1, 1, 8))
+    ctx = SimpleNamespace(qwen4_mixed_hc_transition=None)
+    monkeypatch.setattr(hc, "get_context", lambda: ctx)
+    monkeypatch.setattr(hc, "_packed_hc_eligible", lambda *a: False)
+    monkeypatch.setattr(
+        hc.Qwen4ExpDecoderLayer, "__call__", lambda self, *a: out, raising=True
+    )
+    assert layer(mx.zeros((1, 1, 8)), None, None, None, None) is out
+    assert calls == [1]
+    calls.clear()
+    assert layer(mx.zeros((1, 65, 8)), None, None, None, None) is out
+    assert calls == []

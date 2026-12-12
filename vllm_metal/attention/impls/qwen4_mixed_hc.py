@@ -30,6 +30,19 @@ _STREAMS = 4
 _WIDTH = _HIDDEN * _STREAMS
 _ready: bool | None = None
 
+# Submit early decoder layers while the host still builds later ones, as oMLX
+# does: one layer at a time for the first few, then every third layer. Small
+# steps only; prefill chunks are long enough to keep the GPU busy anyway.
+_SUBMIT_WARMUP_LAYERS = 6
+_SUBMIT_INTERVAL = 3
+_SUBMIT_MAX_ROWS = 64
+
+
+def _submits_after(index: int, count: int) -> bool:
+    return index + 1 < count and (
+        index < _SUBMIT_WARMUP_LAYERS or index % _SUBMIT_INTERVAL == 0
+    )
+
 
 @cache
 def _kernel():
@@ -158,12 +171,33 @@ def _take_transition(ctx, hc, hidden):
 
 class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
     _next_mixed_hc: Qwen4ExpGatedResidual | None = None
+    _submit_after: bool = False
 
     def __call__(self, hidden_states, input_ids, mask, cache, position_ids):
         ctx = get_context()
         if self.training or not _packed_hc_eligible(ctx, hidden_states, input_ids):
-            return super().__call__(hidden_states, input_ids, mask, cache, position_ids)
-        assert ctx is not None
+            out = super().__call__(hidden_states, input_ids, mask, cache, position_ids)
+        else:
+            assert ctx is not None
+            out = self._forward(
+                ctx, hidden_states, input_ids, mask, cache, position_ids
+            )
+        if (
+            self._submit_after
+            and ctx is not None
+            and not self.training
+            and hidden_states.shape[0] * hidden_states.shape[1] <= _SUBMIT_MAX_ROWS
+        ):
+            # Same stream and dependencies; only the command-buffer boundary
+            # moves, so the GPU starts while later layers are still built.
+            pending = ctx.qwen4_mixed_hc_transition
+            if pending is not None and pending[1] is out:
+                mx.async_eval(out, pending[2], pending[3])
+            else:
+                mx.async_eval(out)
+        return out
+
+    def _forward(self, ctx, hidden_states, input_ids, mask, cache, position_ids):
         if "ple" in self:
             hidden_states = hidden_states + self.ple(
                 hidden_states, input_ids, cache, mask
@@ -218,3 +252,8 @@ def install_qwen4_mixed_hc(body: Qwen4ExpModel) -> None:
             and _can_fuse(following.attn_hyper_connection)
         ):
             object.__setattr__(layer, "_next_mixed_hc", following.attn_hyper_connection)
+    if envs.VLLM_METAL_QWEN4_STAGED_SUBMIT:
+        count = len(body.layers)
+        for index, layer in enumerate(body.layers):
+            if type(layer) is _MixedHCDecoderLayer and _submits_after(index, count):
+                object.__setattr__(layer, "_submit_after", True)
