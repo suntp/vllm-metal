@@ -700,3 +700,52 @@ def test_qwen4_skips_random_requests():
     control = SpeculativeDecodeController(spec)
     assert control._allows_sampling(_request_state())
     assert not control._allows_sampling(_request_state(temperature=0.6))
+
+
+@pytest.mark.parametrize("accepted", [0, 1, 2])
+def test_qwen4_two_drafts_match_committed_history(accepted):
+    from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
+    from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
+
+    from tests.attention.test_qwen4_paged_state import _tiny_qwen4_config
+    from vllm_metal.v1.qwen_mtp_proposer import Qwen4MTPProposer
+
+    mx.random.seed(37)
+    cfg = _tiny_qwen4_config()
+    head = Qwen4ExpMTPDraftModel(Qwen4ExpMTPConfig(text_config=cfg))
+    head.eval()
+    head._input_embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+    head._lm_head_fn = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+
+    def make():
+        proposer = Qwen4MTPProposer(
+            drafter=head, controller=SpeculativeDecodeController(qwen_mtp_spec_config())
+        )
+        proposer._kv_bytes_per_token()
+        proposer.cache_budget.limit_bytes = 1 << 20
+        return proposer
+
+    def propose(proposer, ctx):
+        out = proposer.propose(replace(ctx, num_speculative_tokens=2))
+        assert proposer._states["r"].draft_feedback_hc is None
+        drafts = _drafts(out)["r"]
+        assert len(drafts) == 2
+        return drafts
+
+    hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
+    incremental, reference = make(), make()
+    prompt = [1, 2, 3, 4, 5, 6, 7]
+    drafts = propose(incremental, _prefill_ctx("r", prompt, 0, hidden[:7], 8))
+    last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < 2 else 9
+    result = propose(
+        incremental,
+        _verify_ctx("r", 8, drafts, [*drafts[:accepted], last], 7, hidden[7:]),
+    )
+    committed = [*prompt, 8, *drafts[:accepted]]
+    assert result == propose(
+        reference, _prefill_ctx("r", committed, 0, hidden[: len(committed)], last)
+    )
+    for proposer in (incremental, reference):
+        assert proposer.cache_budget.used_bytes == proposer._states["r"].cache[0].nbytes
+        proposer.release_requests({"r"})
+        assert proposer.cache_budget.used_bytes == 0

@@ -60,9 +60,12 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 raise NotImplementedError(
                     "Qwen4 MoE on Metal supports only opt-in native MTP speculation."
                 )
-            if spec.num_speculative_tokens != 1 or spec.model != model_config.model:
+            if (
+                spec.num_speculative_tokens not in (1, 2)
+                or spec.model != model_config.model
+            ):
                 raise NotImplementedError(
-                    "Qwen4 MTP requires one draft token from the embedded target head."
+                    "Qwen4 MTP requires one or two draft tokens from the embedded target head."
                 )
             if getattr(spec, "revision", None) not in (
                 None,

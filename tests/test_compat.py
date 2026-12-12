@@ -1663,7 +1663,8 @@ class TestD3WeightLayoutTransform:
     [
         (True, 1, False, 0, "target", None),
         (False, 1, False, 0, "target", "opt-in native"),
-        (True, 2, False, 0, "target", "one draft token"),
+        (True, 2, False, 0, "target", None),
+        (True, 3, False, 0, "target", "one or two draft tokens"),
         (True, 1, True, 0, "target", "prefix caching"),
         (True, 1, False, 1, "target", "text only"),
         (True, 1, False, 0, "other", "embedded target"),
