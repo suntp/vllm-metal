@@ -9,6 +9,7 @@ from functools import cache
 import mlx.core as mx
 
 from vllm_metal import envs
+from vllm_metal.attention.impls.qsa_prefill_scores import MAX_SCORE_ROWS, MIN_SCORE_ROWS
 from vllm_metal.metal import _read_v2_metal_source
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,7 @@ def try_qsa_radix_topk(
         or topk != 512
         or scores.ndim != 3
         or scores.shape[0] != 1
-        or not 64 <= scores.shape[1] <= 4096
+        or not MIN_SCORE_ROWS <= scores.shape[1] <= MAX_SCORE_ROWS
         or not 1024 <= scores.shape[2] <= 8192
         or scores.dtype != mx.float32
         or visible.shape != scores.shape[:2]

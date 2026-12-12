@@ -696,6 +696,43 @@ def test_qsa_radix_prefill_preserves_order_ties_and_invisible_blocks(monkeypatch
     np.testing.assert_array_equal(selected, mx.sort(expected, axis=-1))
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_qsa_windowed_topk_preserves_absolute_causal_boundary(monkeypatch) -> None:
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("QSA index scoring requires tensor units")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    # Shrink the window for this test. A one-row overflow splits into 65 + 64.
+    # The first query of the second window completes block 1023.
+    monkeypatch.setattr(qsa, "MAX_SCORE_ROWS", 128)
+    offset, rows = 4030, 129
+    end = offset + rows
+    indexer = SimpleNamespace(
+        head_dim=128,
+        block_topk=512,
+        compress_ratio=4,
+        q_layernorm=lambda x: x,
+        _apply_rope=lambda x, positions: x,
+    )
+    query = mx.ones((rows, 4, 128), dtype=mx.bfloat16)
+    keys = mx.ones((end // 4, 128), dtype=mx.bfloat16)
+    ends = mx.arange(offset + 1, end + 1, dtype=mx.int32)[None]
+    positions = qsa._positions(offset, end)
+    with (
+        mx.config.scoped_update(MLX_ENABLE_TF32=1),
+        patch.object(qsa, "try_qsa_radix_topk", wraps=qsa.try_qsa_radix_topk) as radix,
+    ):
+        selected = qsa._select_blocks(
+            indexer, query, keys, positions, ends, key_len=end, offset=offset
+        )
+    assert [call.args[0].shape[1] for call in radix.call_args_list] == [65, 64]
+    # Equal scores retain the last 512 complete blocks, in position order.
+    expected = (ends // 4)[..., None] + mx.arange(-512, 0, dtype=mx.int32)
+    np.testing.assert_array_equal(selected.selected_blocks, expected)
+    np.testing.assert_array_equal(selected.query_ends, ends)
+
+
 def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
     from vllm_metal.attention.caches.qsa import QSAPageView
     from vllm_metal.attention.caches.storage import CacheViews
