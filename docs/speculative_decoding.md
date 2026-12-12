@@ -55,7 +55,17 @@ Use the same FP32 recurrent state for both sides of a greedy comparison.
 Use `num_speculative_tokens=2` to chain the same head twice. The second
 draft uses the raw hyper-connection state. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
-Both depths require a single sequence and can run slower than ordinary decoding.
+Both depths default to a single sequence and can run slower than ordinary decoding.
+
+For experiments with a fixed group of two to four greedy requests, keep
+`num_speculative_tokens=1`, set `VLLM_METAL_QWEN4_MTP_LOCKSTEP=1` in
+addition to the MTP flag, and set `--max-num-seqs` to the group size.
+On prefill steps the drafter updates its cache without issuing drafts.
+During decode, peers commit the same number of tokens per step. A rejected
+draft or a peer stopping on the first token limits progress to one token.
+This preserves the order of exits for a fixed group. Dynamic arrivals and
+client-side string stops can still change the batch schedule.
+Keep the flag off for single-request use.
 
 ## Hybrid GDN targets
 

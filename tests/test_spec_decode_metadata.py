@@ -570,6 +570,57 @@ class TestGemma4MTPDraftSeeds:
         )
 
 
+@pytest.mark.parametrize(
+    "peers,second,stop,expect",
+    [
+        (2, 1, None, [[0, 2], [1, 2]]),
+        (2, 0, None, [[0], [0]]),
+        (3, 1, None, [[0], [1]]),
+        (2, 1, "eos", [[0], [1]]),
+        (2, 1, "stop", [[0], [1]]),
+        (2, 1, "ignore", [[0, 2], [1, 2]]),
+    ],
+)
+def test_qwen4_common_commit_keeps_verified_logprobs_in_step(
+    peers, second, stop, expect
+):
+    spec = qwen_mtp_spec_config()
+    spec.draft_model_config.hf_config.model_type = "qwen4_exp_mtp"
+    controller = SpeculativeDecodeController(spec)
+    state = SimpleNamespace(
+        sampling_params=SamplingParams(temperature=0.0, logprobs=0), generated_tokens=1
+    )
+    peer = SimpleNamespace(
+        sampling_params=SamplingParams(
+            temperature=0.0,
+            logprobs=0,
+            ignore_eos=stop == "ignore",
+            stop_token_ids=[1] if stop == "stop" else None,
+        ),
+        generated_tokens=1,
+    )
+    if stop in ("eos", "ignore"):
+        peer.sampling_params.update_from_generation_config({}, eos_token_id=1)
+    requests = [("a", state), ("b", peer)]
+    segments = [
+        PagedDecodeSegment(rid, (0, i), 2 * i, 2, (i,), 1, ((0,),))
+        for i, (rid, _) in enumerate(requests)
+    ]
+    logits = mx.eye(3)[mx.array([0, 2, second, 2])]
+    tokens, scores = controller.verify(
+        logits[None],
+        requests,
+        segments,
+        sampler=Sampler(),
+        vocab_size=3,
+        next_native_rng_key=None,
+        batch_decode_count=peers,
+    )
+    assert tokens == expect
+    for index, ids in enumerate(tokens):
+        assert scores[index].logprob_token_ids[:, 0].tolist() == ids
+
+
 class TestVerifySampledQwen:
     def test_sampled_qwen_acceptance_correction_and_bonus_follow_target_mass(self):
         spec = qwen_mtp_spec_config()

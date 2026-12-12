@@ -29,7 +29,7 @@ the drafter starts at the first available target row.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +37,7 @@ import mlx.core as mx
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
+from vllm_metal import envs
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
@@ -338,7 +339,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             if width > 0:
                 seeds.append((state, out, width))
 
-        drafts = self._draft(seeds)
+        drafts = self._draft(seeds) if self._can_issue_batch(ctx, seeds) else {}
         self._stats.num_draft_kv_fallback_request_steps += len(
             draft_requests & self._over_budget
         )
@@ -360,6 +361,13 @@ class QwenMTPProposer(NoOwnKVProposer):
         return DraftTokenIds(
             req_ids=list(drafts), draft_token_ids=[t.tolist() for t in drafts.values()]
         )
+
+    def _can_issue_batch(
+        self,
+        ctx: ProposeContext,
+        seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
+    ) -> bool:
+        return True
 
     def _next_draft_width(
         self,
@@ -601,9 +609,39 @@ class Qwen4MTPProposer(QwenMTPProposer):
         # QSA trims the index tensors even when the KV backing stays allocated.
         self.cache_budget.used_bytes += cache.nbytes - before
 
+    def _can_issue_batch(
+        self,
+        ctx: ProposeContext,
+        seeds: Sequence[tuple[_RequestDraftState, mx.array, int]],
+    ) -> bool:
+        if not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP or len(ctx.decode_reqs) < 2:
+            return True
+        # Don't force all peers through a verification and rollback when
+        # a surviving request cannot advance by more than one token.
+        issued = {state.req_id for state, _, _ in seeds}
+        return all(
+            rid in issued
+            or self._controller.draft_eligibility(request, sampled)
+            is DraftEligibility.FINISHED
+            for (rid, request), sampled in zip(
+                ctx.decode_reqs, ctx.decode_token_ids, strict=True
+            )
+        )
+
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
+        # A verification row would otherwise shrink the next prefill slice
+        # and change the target-only mix of prefill and decode work.
+        if (
+            envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+            and ctx.prefill_reqs
+            and ctx.num_speculative_tokens == 1
+        ):
+            ctx = replace(ctx, num_speculative_tokens=0)
         try:
-            return super()._propose(ctx)
+            result = super()._propose(ctx)
+            if isinstance(result, DraftTokenIds) and len(result.req_ids) > 1:
+                logger.info_once("Qwen4 lockstep multi-request drafts issued")
+            return result
         finally:
             # Feedback is consumed within a single round. A slice of the last
             # prompt row must not pin an entire prefill tensor across rounds.

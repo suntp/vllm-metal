@@ -72,8 +72,15 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 getattr(model_config, "revision", None),
             ):
                 raise NotImplementedError("Qwen4 MTP requires the target revision.")
-            if vllm_config.scheduler_config.max_num_seqs != 1:
-                raise NotImplementedError("Qwen4 MTP requires --max-num-seqs 1.")
+            seqs = vllm_config.scheduler_config.max_num_seqs
+            if seqs != 1 and not (
+                envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+                and 2 <= seqs <= 4
+                and spec.num_speculative_tokens == 1
+            ):
+                raise NotImplementedError(
+                    "Qwen4 MTP requires --max-num-seqs 1 or opt-in K=1 lockstep with 2–4 sequences."
+                )
             if cache_config.enable_prefix_caching:
                 raise NotImplementedError(
                     "Qwen4 MTP requires prefix caching to be off."

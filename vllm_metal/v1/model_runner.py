@@ -2211,6 +2211,7 @@ class MetalModelRunner:
                     logits,
                     [req for _, req, _ in spec_items],
                     [segment for _, _, segment in spec_items],
+                    batch_decode_count=len(decode_reqs),
                     sampler=self._sampler,
                     vocab_size=vocab_size,
                     next_native_rng_key=next_native_rng_key,

@@ -1064,15 +1064,20 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             ctx = get_context() if is_qwen4_moe(args) else None
             if (
                 ctx is not None
-                and ctx.num_decode_requests == len(ctx.offsets) == 1
-                and ctx.num_decode_tokens > 1
+                and ctx.cu_seqlens is not None
+                and ctx.num_decode_requests == len(ctx.offsets)
+                and ctx.num_decode_tokens > ctx.num_decode_requests
                 and hidden_states.ndim == 3
                 and ctx.num_decode_tokens == hidden_states.shape[1]
             ):
-                logits = affine_q6_verify(lm_head, hidden_states)
+                logits = (
+                    affine_q6_verify(lm_head, hidden_states)
+                    if ctx.num_decode_requests == 1
+                    else None
+                )
                 if logits is None:
                     logits = project_verify_decode_rows(
-                        lm_head, hidden_states, [0, ctx.num_decode_tokens], 1
+                        lm_head, hidden_states, ctx.cu_seqlens, ctx.num_decode_requests
                     )
                 else:
                     logger.info_once("Qwen4 shared Q6 verification head active")

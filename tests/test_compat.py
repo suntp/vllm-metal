@@ -1705,6 +1705,12 @@ def test_qwen4_mtp_limits_initial_admission(
         config.scheduler_config.max_num_seqs = 4
         with pytest.raises(NotImplementedError, match="max-num-seqs"):
             Qwen4MoeModelConfig.verify_and_update_config(config)
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
+        if width == 1:
+            Qwen4MoeModelConfig.verify_and_update_config(config)
+        config.scheduler_config.max_num_seqs = 5 if width == 1 else 4
+        with pytest.raises(NotImplementedError, match="max-num-seqs"):
+            Qwen4MoeModelConfig.verify_and_update_config(config)
     else:
         with pytest.raises(NotImplementedError, match=error):
             Qwen4MoeModelConfig.verify_and_update_config(config)

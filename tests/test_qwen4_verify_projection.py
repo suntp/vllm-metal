@@ -120,8 +120,37 @@ def test_verify_head_uses_single_row_reductions(monkeypatch):
     model = SimpleNamespace(
         lm_head=project, args=SimpleNamespace(model_type="qwen4_moe_text")
     )
-    ctx = SimpleNamespace(num_decode_requests=1, offsets=[12], num_decode_tokens=2)
+    ctx = SimpleNamespace(
+        num_decode_requests=1, offsets=[12], num_decode_tokens=2, cu_seqlens=[0, 2]
+    )
     monkeypatch.setattr(model_adapter, "get_context", lambda: ctx)
     x = mx.arange(8).reshape(1, 2, 4)
     assert mx.array_equal(adapter._compute_target_logits(model, x), x + 1).item()
     assert visited == [(1, 1, 4), (1, 1, 4)]
+
+
+def test_qwen4_verify_head_projects_equal_depths_in_request_order(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_metal.v1 import model_adapter
+
+    seen = []
+
+    def project(part):
+        seen.append(part.flatten().tolist())
+        return part + 1
+
+    adapter = model_adapter.DefaultModelAdapter()
+    model = SimpleNamespace(
+        lm_head=project, args=SimpleNamespace(model_type="qwen4_moe_text")
+    )
+    ctx = SimpleNamespace(
+        num_decode_requests=3,
+        offsets=[12, 15, 23],
+        num_decode_tokens=5,
+        cu_seqlens=[0, 2, 3, 5],
+    )
+    monkeypatch.setattr(model_adapter, "get_context", lambda: ctx)
+    x = mx.arange(5).reshape(1, 5, 1)
+    assert mx.array_equal(adapter._compute_target_logits(model, x), x + 1).item()
+    assert seen == [[0, 2, 3], [1, 4]]
