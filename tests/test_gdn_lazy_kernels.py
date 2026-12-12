@@ -1131,9 +1131,33 @@ class TestLazyRecurrentPrefill:
             assert pipeline.slot_mapping.tolist() == [2]
             assert cache.pending_recurrent_state(0, [2]) is pipeline.outputs[1]
             cache.clear_pending_recurrent_state(0)
-            ragged = replace(request, slot_ids=[2, 1], cu_seqlens=[0, 1, 2048])
+            ragged = replace(
+                request, slot_ids=[2, 1], cu_seqlens=[0, 1, 2048], num_decode_requests=1
+            )
             assert kernels.try_recurrent_prefill(ragged) is not None
             assert packed.grid == (32, 16, 64)
+            assert dict(packed.template or [])["T"] == mx.float32
+
+            # The threshold counts only prefill rows. One decode row followed
+            # by a full 8K chunk still fits, even with 8193 rows in the graph.
+            def extend(x: mx.array) -> mx.array:
+                return mx.broadcast_to(x[:, :1], (1, 8193, *x.shape[2:]))
+
+            mixed = replace(
+                ragged,
+                cu_seqlens=[0, 1, 8193],
+                q=extend(q),
+                k=extend(q),
+                v=extend(v),
+                g=extend(g),
+                beta=extend(request.beta),
+            )
+            packed.outputs = (mixed.v[0], state[:2])
+            cache.clear_pending_recurrent_state(0)
+            assert kernels.try_recurrent_prefill(mixed) is not None
+            assert dict(packed.template or [])["T"] == mx.bfloat16
+            assert dict(packed.template or [])["StT"] == mx.float32
+            assert cache.pending_recurrent_state(0, [2, 1]) is packed.outputs[1]
 
     def test_updates_only_active_prefill_slots(self) -> None:
         # Arrange
