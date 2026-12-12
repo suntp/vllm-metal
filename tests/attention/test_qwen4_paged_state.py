@@ -30,7 +30,7 @@ from tests.stub_runner import (
     make_state_cache,
     make_stub_runner,
 )
-from vllm_metal.attention.caches.qsa import QSAMRoPE
+from vllm_metal.attention.caches.qsa import QSAMRoPE, QSARawVerifyTail
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
@@ -896,7 +896,7 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
         np.testing.assert_array_equal(actual, reference)
 
 
-@pytest.mark.parametrize("accepted", [(1, 1), (2, 1)])
+@pytest.mark.parametrize("accepted", [(1, 1), (2, 1), (1, 2), (2, 2)])
 def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
     # 4n+2: only the draft closes a group. 4n+3: the anchor closes it.
     # The next step must use the same index keys as serial decode in both cases.
@@ -992,16 +992,18 @@ def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
             runtime.commit_verify_state([[0] * count for count in accepted])
         else:
             first = forward(anchors, past=lengths)
-            if accepted[0] == 2:
-                # Advance only request A; request B is not a peer in this step.
+            for row, count in enumerate(accepted):
+                if count == 1:
+                    continue
+                position = lengths[row] + 1
                 prepare_grouped(
-                    [(tables[0], lengths[0] + 1)],
+                    [(tables[row], position)],
                     [],
                     runtime.kv_group_block_sizes(),
                     slotless_groups=runtime.slotless_kv_groups,
                 )
                 try:
-                    roots = [wrapper(hidden[0][:, lengths[0] + 1 : lengths[0] + 2])]
+                    roots = [wrapper(hidden[row][:, position : position + 1])]
                     runtime.extend_forward_eval_outputs(roots)
                     mx.eval(*roots)
                 finally:
@@ -1024,3 +1026,44 @@ def test_qsa_verify_raw_tail_matches_serial_decode(accepted) -> None:
         ):
             np.testing.assert_allclose(observed, expected, atol=1e-3, rtol=2e-3)
         np.testing.assert_allclose(next_row, reference[3], atol=1e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_qsa_tail_refuses_an_invalid_prefix(count):
+    view = Mock()
+    tail = QSARawVerifyTail(0, view, [0], mx.zeros((5, 1)), 3, 4)
+    with pytest.raises(ValueError, match="within the verify span"):
+        tail.commit(count)
+    view.write.assert_not_called()
+
+
+@pytest.mark.parametrize("rescanned", [False, True])
+def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(rescanned):
+    from vllm_metal.attention.runtime import hybrid
+
+    cfg = _tiny_qwen4_config()
+    plan = build_hybrid_runtime_plan(
+        asdict(cfg), cfg.num_hidden_layers, (torch.float16, torch.float32)
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
+    initialize_hybrid_runtime(runtime, 16, block_size=16, head_dim=cfg.head_dim)
+    gdn, ple = runtime._state_caches
+    gdn.spec_verify_stash = Mock()
+    ple.ple_verify_stash.append(Mock())
+    tail = Mock(row=1)
+    runtime.kv_cache.verify_tails.append(tail)
+    counts = [2, 1 if rescanned else 2]
+    with (
+        patch.object(
+            hybrid, "apply_spec_decode_acceptance", return_value=rescanned
+        ) as commit_gdn,
+        patch.object(hybrid, "apply_ple_verify_acceptance") as commit_ple,
+        patch.object(mx, "async_eval", wraps=mx.async_eval) as submit,
+    ):
+        assert runtime.commit_verify_state([[0] * n for n in counts]) is rescanned
+        commit_gdn.assert_called_once_with(gdn, hybrid.GDNLazyKernels.shared(), counts)
+        commit_ple.assert_called_once_with(ple, counts)
+        tail.commit.assert_called_once_with(counts[1])
+        submit.assert_called_once_with(*runtime.storage.buffers)
+    assert gdn.spec_verify_stash is None
+    assert not ple.ple_verify_stash and not runtime.kv_cache.verify_tails

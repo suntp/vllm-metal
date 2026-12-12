@@ -328,6 +328,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 apply_ple_verify_acceptance(cache, counts)
             for tail in tails:
                 tail.commit(counts[tail.row])
+            if ple_caches or tails:
+                # Submit the accepted scatters now. Otherwise lazy pool writes
+                # retain the verify inputs and charge their time to the next step.
+                mx.async_eval(*self.storage.buffers)
             return rescanned
         finally:
             self.clear_verify_state()
