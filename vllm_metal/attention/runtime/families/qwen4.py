@@ -91,14 +91,7 @@ class Qwen4TPLayout:
                 raise ValueError(f"QSA layer {i} must retain the replicated indexer")
 
 
-def build_qwen4_hybrid_plan(
-    model_args: Mapping[str, Any],
-    num_layers: int,
-    state_dtypes: tuple[torch.dtype, ...],
-    *,
-    tp_size: int = 1,
-    local_layers: Sequence[Any] | None = None,
-) -> HybridRuntimePlan:
+def qwen4_layer_plan(model_args: Mapping[str, Any], num_layers: int) -> HybridLayerPlan:
     layer_types = model_args["layer_types"]
     if len(layer_types) != num_layers:
         raise ValueError("Qwen4 requires one layer type per decoder layer")
@@ -112,7 +105,18 @@ def build_qwen4_hybrid_plan(
     )
     if not layers.num_state or not layers.num_attention:
         raise ValueError("Qwen4 MoE requires both GDN and QSA layers")
+    return layers
 
+
+def build_qwen4_hybrid_plan(
+    model_args: Mapping[str, Any],
+    num_layers: int,
+    state_dtypes: tuple[torch.dtype, ...],
+    *,
+    tp_size: int = 1,
+    local_layers: Sequence[Any] | None = None,
+) -> HybridRuntimePlan:
+    layers = qwen4_layer_plan(model_args, num_layers)
     if tp_size == 1 and local_layers is None:
         gdn = GDNHybridConfig.from_model_args(model_args)
     else:
