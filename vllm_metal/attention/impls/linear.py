@@ -191,11 +191,11 @@ class GDNPagedAttentionWrapper(nn.Module):
     def _try_qwen4_packed_prework(
         self, mixed_qkv: mx.array, state: _GDNForwardState
     ) -> tuple[mx.array, mx.array, mx.array] | None:
-        # A single sequence contributes its anchor followed by K=1 or K=2 drafts.
+        # Use a single anchor and one draft. Keep wider windows on the reference path.
         verify = (
             state.is_spec_verify
             and state.num_decode_requests == state.num_requests == 1
-            and state.total_tokens in (2, 3)
+            and state.total_tokens == 2
         )
         prefill = (
             not state.is_spec_verify

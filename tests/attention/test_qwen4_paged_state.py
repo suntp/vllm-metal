@@ -595,7 +595,10 @@ def test_qwen4_fused_gdn_preserves_packed_rows_and_conv_tails(
             wraps=candidate._gdn_lazy.qwen4_prefill_norm_gate,
         ) as gate:
             actual = candidate(tokens)
-            gate.assert_called_once()
+            if window == 3:
+                gate.assert_not_called()
+            else:
+                gate.assert_called_once()
         if window and committed:
             for cache in caches:
                 rescanned = apply_spec_decode_acceptance(
