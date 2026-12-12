@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_QK_FUSION: bool = True
     VLLM_METAL_QWEN4_MIXED_HC: bool = True
     VLLM_METAL_QWEN4_STAGED_SUBMIT: bool = True
+    VLLM_METAL_QWEN4_GDN_DECODE_PREWORK: bool = True
     VLLM_METAL_QWEN4_PREFILL_HC: bool = True
     VLLM_METAL_QWEN4_HC_UP_MIX: bool = True
     VLLM_METAL_QWEN4_MOE_PREFILL: bool = True
@@ -242,6 +243,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_MIXED_HC": _bool("VLLM_METAL_QWEN4_MIXED_HC", True),
     # Submit early Qwen4 decoder layers during small-step graph construction.
     "VLLM_METAL_QWEN4_STAGED_SUBMIT": _bool("VLLM_METAL_QWEN4_STAGED_SUBMIT", True),
+    # Fuse Qwen4 GDN decode conv, Q/K L2 norm and the gated output norm.
+    "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK": _bool(
+        "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK", True
+    ),
     "VLLM_METAL_QWEN4_PREFILL_HC": _bool("VLLM_METAL_QWEN4_PREFILL_HC", True),
     "VLLM_METAL_QWEN4_MOE_PREFILL": _bool("VLLM_METAL_QWEN4_MOE_PREFILL", True),
     "VLLM_METAL_QWEN4_HC_UP_MIX": _bool("VLLM_METAL_QWEN4_HC_UP_MIX", True),

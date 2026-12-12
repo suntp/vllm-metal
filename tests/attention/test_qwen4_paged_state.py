@@ -1407,3 +1407,88 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(rescanned):
         submit.assert_called_once_with(*runtime.storage.buffers)
     assert gdn.spec_verify_stash is None
     assert not ple.ple_verify_stash and not runtime.kv_cache.verify_tails
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("slots", [[4], [4, 1, 3]], ids=["c1", "c3"])
+@pytest.mark.parametrize("pending", [False, True], ids=["pool", "pending"])
+def test_qwen4_fused_gdn_decode_matches_unfused_decode(
+    dtype: mx.Dtype, slots: list[int], pending: bool
+) -> None:
+    mx.random.seed(23)
+    inner = Qwen4ExpGatedDeltaNet(
+        replace(
+            _tiny_qwen4_config(),
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_value_heads=2,
+            output_gate_type="sigmoid",
+        )
+    )
+    inner.set_dtype(dtype)
+    inner.norm.weight = mx.random.normal(inner.norm.weight.shape).astype(dtype)
+    caches = [
+        make_state_cache(
+            num_layers=1,
+            max_seqs=5,
+            conv_kernel_dim=4,
+            conv_dim=inner.conv_dim,
+            num_v_heads=inner.num_v_heads,
+            value_head_dim=128,
+            key_head_dim=128,
+            dtype=dtype,
+        )
+        for _ in range(2)
+    ]
+    pool = mx.random.normal(caches[0].conv_states[0].shape).astype(dtype)
+    recurrent = mx.random.normal(caches[0].recurrent_states[0].shape).astype(
+        caches[0].recurrent_states[0].dtype
+    )
+    history = mx.random.normal((len(slots), 3, inner.conv_dim)).astype(dtype)
+    for cache in caches:
+        cache.conv_states[0] = pool
+        cache.recurrent_states[0] = recurrent
+        if pending:
+            # The previous step left compact rows for exactly these slots.
+            cache.set_pending_conv_state(0, slots, history)
+    reference, candidate = [GDNPagedAttentionWrapper(inner, 0, 0, c) for c in caches]
+    n = len(slots)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[5] * n,
+        state_slot_mapping=slots,
+        cu_seqlens=list(range(n + 1)),
+        num_decode_requests=n,
+        num_decode_tokens=n,
+    )
+    try:
+        for _step in range(3):
+            tokens = mx.random.normal((1, n, inner.hidden_size)).astype(dtype)
+            set_context(ctx)
+            with patch.object(
+                reference._gdn_lazy, "try_qwen4_prefill_prework", return_value=None
+            ):
+                expected = reference(tokens)
+            with patch.object(
+                candidate._gdn_lazy,
+                "qwen4_prefill_norm_gate",
+                wraps=candidate._gdn_lazy.qwen4_prefill_norm_gate,
+            ) as gate:
+                actual = candidate(tokens)
+                gate.assert_called_once()
+            clear_context()
+            np.testing.assert_array_equal(
+                actual.astype(mx.float32), expected.astype(mx.float32)
+            )
+            for cache in caches:
+                cache.apply_pending_conv_state(0)
+                cache.apply_pending_recurrent_state(0)
+            for name in ("conv_states", "recurrent_states"):
+                ref_state, cand_state = (getattr(c, name)[0] for c in caches)
+                np.testing.assert_array_equal(
+                    cand_state.astype(mx.float32), ref_state.astype(mx.float32)
+                )
+    finally:
+        clear_context()

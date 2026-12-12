@@ -20,6 +20,7 @@ from mlx_vlm.models.qwen4_exp.language import (
 )
 from vllm.logger import init_logger
 
+from vllm_metal import envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
@@ -41,6 +42,7 @@ from vllm_metal.metal import get_ops
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
 _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8
 _QWEN4_MIN_FUSED_PREFILL_TOKENS = 64
+_QWEN4_MAX_FUSED_DECODE_ROWS = 64
 
 
 logger = init_logger(__name__)
@@ -202,9 +204,26 @@ class GDNPagedAttentionWrapper(nn.Module):
             and state.total_tokens - state.cu_seqlens[state.num_decode_requests]
             >= _QWEN4_MIN_FUSED_PREFILL_TOKENS
         )
+        # Pure one-token decode: the same launch replaces the conv kernel, the
+        # Q/K split and both L2 norms, and its tail feeds the next decode.
+        decode = (
+            not state.is_spec_verify
+            and state.num_decode_requests
+            == state.num_requests
+            == state.total_tokens
+            <= _QWEN4_MAX_FUSED_DECODE_ROWS
+        )
+        if decode:
+            eligible = (
+                self._lazy_kernels_enabled()
+                and envs.VLLM_METAL_QWEN4_GDN_DECODE_PREWORK
+            )
+        else:
+            eligible = (verify or prefill) and (
+                self._should_try_conv_prefill_containing_lazy(state)
+            )
         if (
-            not (verify or prefill)
-            or not self._should_try_conv_prefill_containing_lazy(state)
+            not eligible
             or type(self._inner) is not Qwen4ExpGatedDeltaNet
             or type(self._inner.norm) is not Qwen4ExpRMSNormGated
             or mixed_qkv.dtype != state.x.dtype
@@ -221,6 +240,8 @@ class GDNPagedAttentionWrapper(nn.Module):
 
         if verify and result is not None:
             logger.info_once("Qwen4 fused GDN verification active")
+        if decode and result is not None:
+            logger.info_once("Qwen4 fused GDN decode prework active")
         return result
 
     def _stash_spec_verify(
