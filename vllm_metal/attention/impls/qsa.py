@@ -485,6 +485,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     selection.query_ends,
                     scale=inner.scale,
                     block_size=ratio,
+                    indices_in_position_order=selection.in_position_order,
                 )
                 if sparse is None:
                     sparse = dispatch_qsa_attention(
@@ -592,7 +593,11 @@ def _try_windowed_topk(
             return None
         parts.append(indices)
     return _make_selection(
-        mx.concatenate(parts, axis=1), query_ends, complete_counts, key_len
+        mx.concatenate(parts, axis=1),
+        query_ends,
+        complete_counts,
+        key_len,
+        in_position_order=True,
     )
 
 
@@ -633,7 +638,9 @@ def _pick_blocks(indexer, scores, query_ends, *, key_len):
     if scores.shape[1] >= MIN_SCORE_ROWS:
         selected = try_qsa_radix_topk(scores, complete_counts, topk=indexer.block_topk)
         if selected is not None:
-            return _make_selection(selected, query_ends, complete_counts, key_len)
+            return _make_selection(
+                selected, query_ends, complete_counts, key_len, in_position_order=True
+            )
     valid = mx.arange(scores.shape[-1], dtype=mx.int32) < complete_counts[..., None]
     scores = mx.where(valid, scores, -mx.inf)
     selected = _index_topk(scores, indexer.block_topk)
@@ -644,8 +651,11 @@ def _index_topk(scores, topk):
     return mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32)
 
 
-def _make_selection(selected, query_ends, complete_counts, key_len):
+def _make_selection(
+    selected, query_ends, complete_counts, key_len, *, in_position_order=False
+):
     return SimpleNamespace(
+        in_position_order=in_position_order,
         selected_blocks=mx.where(selected < complete_counts[..., None], selected, -1),
         query_ends=query_ends,
         complete_counts=complete_counts,
