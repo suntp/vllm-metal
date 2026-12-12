@@ -24,10 +24,13 @@ def test_q8_verify_matches_native_singletons(k: int, n: int, width: int, dtype) 
         [head(mx.contiguous(x[:, j : j + 1])) for j in range(width)], axis=1
     )
     actual = affine_q8_verify(head, x)
-    assert actual is not None
-    np.testing.assert_array_equal(
-        actual.astype(mx.float32), expected.astype(mx.float32)
-    )
+    if width == 3:
+        assert actual is not None
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), expected.astype(mx.float32)
+        )
+    else:
+        assert actual is None
     assert affine_q8_verify(head, x[:, :1]) is None
 
     from types import SimpleNamespace
@@ -44,9 +47,14 @@ def test_q8_verify_matches_native_singletons(k: int, n: int, width: int, dtype) 
     )
     with patch.object(gdn, "affine_q8_verify", wraps=affine_q8_verify) as use_q8:
         routed = gdn.GDNPagedAttentionWrapper._project(
-            (_PackedProjection if width == 2 else _PrefillLinear)(head), x, state
+            (_PackedProjection if dtype == mx.float16 else _PrefillLinear)(head),
+            x,
+            state,
         )
-        use_q8.assert_called_once_with(head, x)
+        if width == 3:
+            use_q8.assert_called_once_with(head, x)
+        else:
+            use_q8.assert_not_called()
     np.testing.assert_array_equal(
         routed.astype(mx.float32), expected.astype(mx.float32)
     )
@@ -64,4 +72,4 @@ def test_ineligible_affine_projection_falls_back(k, bits, bias):
     linear = nn.Linear(k, 128, bias=bias)
     linear.set_dtype(mx.bfloat16)
     layer = linear.to_quantized(group_size=64, bits=bits)
-    assert affine_q8_verify(layer, mx.zeros((1, 2, k), dtype=mx.bfloat16)) is None
+    assert affine_q8_verify(layer, mx.zeros((1, 3, k), dtype=mx.bfloat16)) is None

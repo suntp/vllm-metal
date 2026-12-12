@@ -103,7 +103,7 @@ def affine_q8_verify(linear: nn.Module, x: mx.array) -> mx.array | None:
         or "bias" in linear
         or x.ndim != 3
         or x.shape[0] != 1
-        or x.shape[1] not in (2, 3)
+        or x.shape[1] != 3
         or linear.weight.dtype != mx.uint32
         or linear.weight.ndim != 2
         or not mx.metal.is_available()

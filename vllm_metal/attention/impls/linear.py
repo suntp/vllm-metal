@@ -307,7 +307,8 @@ class GDNPagedAttentionWrapper(nn.Module):
     def _project(linear, x, state):
         if not state.exact_verify_projection:
             return linear(x)
-        if state.num_decode_requests == 1 and state.cu_seqlens == [0, x.shape[1]]:
+        # Only a full K=2 window amortizes the shared Q8 launch consistently.
+        if state.num_decode_requests == 1 and state.cu_seqlens == [0, 3]:
             from vllm_metal.attention.impls.qwen4_prefill import (
                 _PackedProjection,
                 _PrefillLinear,
