@@ -14,7 +14,13 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QSA_PAIRED_ATTN` | `1` | Share paged KV loads between adjacent heads in eligible four-row BF16 QSA text decode batches. Falls back to gather + MLX SDPA if the pipeline or rounding check fails. Set to `0` to disable. |
 | `VLLM_METAL_QSA_BATCH_INDEX` | `1` | Batch index scoring and Top-K for eligible QSA decode rows with the same compressed history length. Falls back to per-row indexing. Set to `0` to disable. |
 | `VLLM_METAL_QWEN4_QK_FUSION` | `1` | Fuse Qwen4 BF16 text prefill Q/K normalization and RoPE on supported GPUs. Set to `0` to use the stock path. |
-| `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and the injection projection in eligible mixed Qwen4 batches. With `VLLM_METAL_EXPERIMENT_QWEN4_MTP=1`, also fuse single-request decode and verification windows of one to three rows. Set to `0` to disable. |
+| `VLLM_METAL_QWEN4_GDN_DECODE_COMPACT` | `1` | Pass one GDN state row directly between single-token text decode steps. Flush pending state when the slot changes. |
+| `VLLM_METAL_QWEN4_QSA_DECODE_INDICES` | `1` | Reuse QSA page and position indices for single-token BF16 text decode. Translate each selected block once and append only the visible tail. |
+| `VLLM_METAL_QWEN4_QSA_DECODE_QK` | `1` | Fuse Q/K normalization and RoPE for single-token BF16 text decode on supported GPUs. Check both outputs against mlx-vlm on first use. |
+| `VLLM_METAL_QWEN4_QSA_DECODE_GATE` | `1` | Compile the QSA sigmoid and output multiplication together for single-token BF16 text decode. |
+| `VLLM_METAL_QWEN4_COMPILED_HC` | `1` | Compile the four-stream BF16 hyper-connection mix for single-token text decode. Keep the original quantized projections. |
+| `VLLM_METAL_QWEN4_HC_DECODE_NORM` | `1` | Use FP32 RMSNorm with a separate centered weight per 2,048-channel stream for single-token BF16 text decode. Both HC switches check their results against mlx-vlm on first use and fall back independently on a mismatch. |
+| `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and the injection projection in eligible mixed Qwen4 batches and single-token text decode. With `VLLM_METAL_EXPERIMENT_QWEN4_MTP=1`, also fuse single-request verification windows of two or three rows. |
 | `VLLM_METAL_QWEN4_PREFILL_HC` | `1` | Fuse Qwen4 hyper-connection residual writeback, grouped normalization and injection on eligible pure text prefills of 2,048–8,192 packed rows. |
 | `VLLM_METAL_EXPERIMENT_QWEN4_MTP` | `0` | Allow [embedded Qwen4 MTP](speculative_decoding.md#qwen4-moe) for text, with a single sequence by default. |
 | `VLLM_METAL_QWEN4_MTP_LOCKSTEP` | `0` | Allow two to four sequences in the [Qwen4 K=1 experiment](speculative_decoding.md#qwen4-moe). Pauses drafting on prefill steps. |

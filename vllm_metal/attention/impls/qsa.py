@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -29,7 +30,7 @@ from vllm_metal.attention.impls.qsa_prefill_scores import (
     try_qsa_nax_index_scores,
 )
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
-from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
+from vllm_metal.attention.impls.qsa_qk import try_decode_qk, try_prefill_qk
 from vllm_metal.attention.impls.qwen4_prefill import (
     project_prefill_tile,
     supports_qsa_tail,
@@ -43,6 +44,16 @@ def _positions(start: int, end: int) -> mx.array:
     return mx.broadcast_to(
         mx.arange(start, end, dtype=mx.int32)[None, None], (3, 1, end - start)
     )
+
+
+@lru_cache(maxsize=4)
+def _decode_position(position: int) -> mx.array:
+    return mx.array([[[position]]] * 3, dtype=mx.int32)
+
+
+@mx.compile
+def _decode_gate(output: mx.array, gate: mx.array) -> mx.array:
+    return output * mx.sigmoid(gate)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,13 +106,16 @@ def _verify_score_end(
     return min(length, (complete + 1) * ratio - past - 1)
 
 
+def _rotate_index_query(indexer, query, positions):
+    normalized = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
+    return indexer._apply_rope(normalized, positions)
+
+
 def _rotate_index_rows(
     indexer, queries: list[mx.array], pasts: list[int]
 ) -> list[mx.array]:
     return [
-        indexer._apply_rope(
-            indexer.q_layernorm(q).transpose(1, 0, 2)[None], _positions(p, p + 1)
-        )
+        _rotate_index_query(indexer, q, _positions(p, p + 1))
         for q, p in zip(queries, pasts, strict=True)
     ]
 
@@ -134,6 +148,26 @@ class QSAPagedAttentionWrapper(nn.Module):
             return self._inner(x, mask, cache, position_ids, position_embeddings)
         if ctx.kv_groups is None or ctx.cu_seqlens is None:
             raise RuntimeError("Paged QSA requires grouped KV block tables")
+        if (
+            ctx.is_single_text_decode
+            and x.shape[:2] == (1, 1)
+            and x.dtype == mx.bfloat16
+            and not self._inner.training
+            and mx.default_device() == mx.gpu
+        ):
+            decode_indices = envs.VLLM_METAL_QWEN4_QSA_DECODE_INDICES
+            compile_gate = envs.VLLM_METAL_QWEN4_QSA_DECODE_GATE
+            if decode_indices or compile_gate:
+                output = self._forward_row(
+                    x,
+                    ctx,
+                    0,
+                    ctx.offsets[0],
+                    decode_indices=decode_indices,
+                    compile_gate=compile_gate,
+                )
+                assert output is not None
+                return output
         if self._pairs_enabled(ctx, x):
             if ctx.verify_window_q == 1:
                 return self._forward_paired_decode(ctx, x)
@@ -364,19 +398,33 @@ class QSAPagedAttentionWrapper(nn.Module):
                     )
         return mx.concatenate([self._gather_decode(r) for r in deferred], axis=1)
 
-    def _project_decode(self, output: mx.array, gate: mx.array) -> mx.array:
+    def _project_decode(
+        self, output: mx.array, gate: mx.array, *, compile_gate: bool = False
+    ) -> mx.array:
         output = output.transpose(0, 2, 1, 3).reshape(gate.shape)
-        return self._inner.o_proj(output * mx.sigmoid(gate))
+        gated = (
+            _decode_gate(output, gate) if compile_gate else output * mx.sigmoid(gate)
+        )
+        return self._inner.o_proj(gated)
 
-    def _gather_decode(self, row: _SparseDecodeRow) -> mx.array:
+    def _gather_decode(
+        self, row: _SparseDecodeRow, *, compile_gate: bool = False
+    ) -> mx.array:
         packed = self._layer_cache.kv.read(row.table, row.tokens)
-        keys, values = mx.split(
-            packed.astype(row.query.dtype).transpose(1, 0, 2)[None], 2, axis=-1
+        return self._attend_decode(
+            row.query, row.gate, packed, compile_gate=compile_gate
         )
+
+    def _attend_decode(
+        self, query: mx.array, gate: mx.array, packed: mx.array, *, compile_gate: bool
+    ) -> mx.array:
+        if packed.dtype != query.dtype:
+            packed = packed.astype(query.dtype)
+        keys, values = mx.split(packed.transpose(1, 0, 2)[None], 2, axis=-1)
         output = mx.fast.scaled_dot_product_attention(
-            row.query, keys, values, scale=self._inner.scale
+            query, keys, values, scale=self._inner.scale
         )
-        return self._project_decode(output, row.gate)
+        return self._project_decode(output, gate, compile_gate=compile_gate)
 
     def _paged_decode_scores(
         self,
@@ -401,8 +449,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         bank = self._layer_cache.compressed_keys.index_prefix_view(table, complete)
         if bank is None:
             return None
-        normalized = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
-        rotated = indexer._apply_rope(normalized, positions)
+        rotated = _rotate_index_query(indexer, query, positions)
         return score_paged_index(rotated, *bank, complete)
 
     def _forward_row(
@@ -417,6 +464,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         verify_index_query: mx.array | None = None,
         verify_blocks: list[mx.array] | None = None,
         verify_deferred: list[list[_SparseDecodeRow]] | None = None,
+        decode_indices: bool = False,
+        compile_gate: bool = False,
     ) -> mx.array | None:
         inner: Qwen4ExpAttention = self._inner
         pool: QSAPagedLayerCache = self._layer_cache
@@ -434,7 +483,9 @@ class QSAPagedAttentionWrapper(nn.Module):
         )
         group_positions = None
         if positions is None:
-            positions = _positions(past, end)
+            positions = (
+                _decode_position(past) if decode_indices else _positions(past, end)
+            )
         else:
             if ctx.qsa_group_positions is None:
                 raise RuntimeError(
@@ -471,6 +522,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     compressed_table,
                     group_positions,
                     projected=index_projection,
+                    single_decode=decode_indices,
                     verify_row=row
                     if row < ctx.num_decode_requests and length > 1
                     else None,
@@ -491,6 +543,13 @@ class QSAPagedAttentionWrapper(nn.Module):
             query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
         prepared = None
         if (
+            length == 1
+            and ctx.is_single_text_decode
+            and value.shape == key.shape
+            and value.dtype == key.dtype
+        ):
+            prepared = try_decode_qk(inner, query, key, value, positions)
+        elif (
             length >= 2048
             and end <= 32768
             and ctx.segment_positions is None
@@ -512,12 +571,29 @@ class QSAPagedAttentionWrapper(nn.Module):
                 1, length, -1
             )
         pool.kv.write(
-            kv_table, past, mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2)
+            kv_table,
+            past,
+            mx.concatenate([k, v], axis=-1)[0].transpose(1, 0, 2),
+            single_decode=decode_indices,
         )
 
         indexer = inner.indexer
         ratio = indexer.compress_ratio
         complete = end // ratio
+        if decode_indices:
+            if complete > indexer.block_topk:
+                # A single query sees every key in this exact prefix. Skip
+                # both all-true masks without changing score or tie order.
+                keys = pool.compressed_keys.read_prefix(
+                    compressed_table, complete, single_decode=True
+                )
+                rotated = _rotate_index_query(indexer, index_query, positions)
+                scores = _index_scores(rotated, keys) / math.sqrt(indexer.head_dim)
+                blocks = _index_topk(scores, indexer.block_topk, single_decode=True)
+                packed = pool.kv.read_decode_blocks(kv_table, blocks, ratio, end)
+            else:
+                packed = pool.kv.read_prefix(kv_table, end, single_decode=True)
+            return self._attend_decode(q, gate, packed, compile_gate=compile_gate)
         # A chunk that straddles the budget must not switch its entire
         # dense prefix to the indexed kernel. At the first partial block the
         # selected complete blocks still cover the whole budget.
@@ -674,14 +750,13 @@ class QSAPagedAttentionWrapper(nn.Module):
             if deferred is not None:
                 deferred.append(selected)
                 return None
-            return self._gather_decode(selected)
+            return self._gather_decode(selected, compile_gate=compile_gate)
 
         packed = pool.kv.read_prefix(kv_table, end)
-
-        k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
         if decode:
-            output = mx.fast.scaled_dot_product_attention(q, k, v, scale=inner.scale)
+            return self._attend_decode(q, gate, packed, compile_gate=compile_gate)
         else:
+            k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
             parts = []
             if dense and not tail_only:
                 parts.append(
@@ -751,6 +826,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         *,
         verify_row: int | None = None,
         projected: mx.array | None = None,
+        single_decode: bool = False,
     ) -> mx.array:
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
@@ -765,10 +841,17 @@ class QSAPagedAttentionWrapper(nn.Module):
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
         first = past // ratio
         tail_length = past % ratio
+        if single_decode and tail_length + 1 < ratio:
+            # The previous raw keys are already in the ring. Read them only
+            # when this token closes the group and needs the pooled mean.
+            pool.raw_keys.write(raw_table, tail_length, raw_keys, single_decode=True)
+            return query
         if tail_length:
-            tail = pool.raw_keys.read_prefix(raw_table, tail_length).astype(
-                raw_keys.dtype
+            tail = pool.raw_keys.read_prefix(
+                raw_table, tail_length, single_decode=single_decode
             )
+            if tail.dtype != raw_keys.dtype:
+                tail = tail.astype(raw_keys.dtype)
             raw_keys = mx.concatenate([tail, raw_keys], axis=0)
 
         complete = raw_keys.shape[0] // ratio
@@ -778,9 +861,15 @@ class QSAPagedAttentionWrapper(nn.Module):
             mean = mx.mean(grouped.astype(mx.float32), axis=1).astype(raw_keys.dtype)
             normalized = indexer.k_layernorm(mean)
             if group_positions is None:
-                group_positions = _positions(first, first + complete) * ratio
+                group_positions = (
+                    _decode_position(first * ratio)
+                    if single_decode
+                    else _positions(first, first + complete) * ratio
+                )
             rotated = indexer._apply_rope(normalized[None, None], group_positions)[0, 0]
-            pool.compressed_keys.write(compressed_table, first, rotated)
+            pool.compressed_keys.write(
+                compressed_table, first, rotated, single_decode=single_decode
+            )
         if verify_row is None:
             pool.raw_keys.write(raw_table, 0, raw_keys[stop:])
         else:
@@ -836,6 +925,11 @@ def _try_windowed_topk(
     )
 
 
+def _index_scores(query: mx.array, keys: mx.array) -> mx.array:
+    dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
+    return mx.sum(mx.maximum(dots, 0), axis=1)
+
+
 def _select_blocks(
     indexer: Qwen4ExpQSAIndexer,
     query: mx.array,
@@ -847,8 +941,7 @@ def _select_blocks(
     offset: int | None = None,
     batch_single_queries: bool = False,
 ) -> SimpleNamespace:
-    query = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
-    query = indexer._apply_rope(query, positions)
+    query = _rotate_index_query(indexer, query, positions)
     if batch_single_queries:
         query = query.swapaxes(0, 2)
     scores = None
@@ -865,8 +958,7 @@ def _select_blocks(
                 query, keys, offset=offset, block_size=indexer.compress_ratio
             )
     if scores is None:
-        dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
-        scores = mx.sum(mx.maximum(dots, 0), axis=1)
+        scores = _index_scores(query, keys)
     scores = scores / math.sqrt(indexer.head_dim)
     if batch_single_queries:
         scores = scores.swapaxes(0, 1)
@@ -887,8 +979,10 @@ def _pick_blocks(indexer, scores, query_ends, *, key_len):
     return _make_selection(selected, query_ends, complete_counts, key_len)
 
 
-def _index_topk(scores, topk):
-    return mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32)
+def _index_topk(scores, topk, *, single_decode=False):
+    indices = mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:]
+    # MLX returns uint32. Valid compressed block indices fit in signed int32.
+    return indices.view(mx.int32) if single_decode else indices.astype(mx.int32)
 
 
 def _make_selection(

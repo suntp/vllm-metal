@@ -228,6 +228,12 @@ def test_integer_defaults(
     ("name", "expected"),
     [
         ("VLLM_METAL_GDN_LAZY_KERNELS", True),
+        ("VLLM_METAL_QWEN4_GDN_DECODE_COMPACT", True),
+        ("VLLM_METAL_QWEN4_QSA_DECODE_INDICES", True),
+        ("VLLM_METAL_QWEN4_QSA_DECODE_QK", True),
+        ("VLLM_METAL_QWEN4_QSA_DECODE_GATE", True),
+        ("VLLM_METAL_QWEN4_COMPILED_HC", True),
+        ("VLLM_METAL_QWEN4_HC_DECODE_NORM", True),
         ("VLLM_METAL_KV_OFFLOAD", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", False),

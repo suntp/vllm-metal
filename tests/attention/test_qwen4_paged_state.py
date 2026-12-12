@@ -16,6 +16,7 @@ from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.language import (
     LanguageModel,
     QSAKVCache,
+    Qwen4ExpAttention,
     Qwen4ExpDecoderLayer,
     Qwen4ExpGatedDeltaNet,
     Qwen4ExpModel,
@@ -33,7 +34,7 @@ from tests.stub_runner import (
     make_state_cache,
     make_stub_runner,
 )
-from vllm_metal.attention.caches.qsa import QSAMRoPE, QSARawVerifyTail
+from vllm_metal.attention.caches.qsa import QSAMRoPE, QSAPageView, QSARawVerifyTail
 from vllm_metal.attention.context import (
     PagedAttentionContext,
     clear_context,
@@ -965,7 +966,6 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(monkeypatch) -> No
 
 
 def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
-    from vllm_metal.attention.caches.qsa import QSAPageView
     from vllm_metal.attention.caches.storage import CacheViews
     from vllm_metal.attention.impls.qsa_paged_scores import score_paged_index
     from vllm_metal.tensor_bridge import torch_to_mlx
@@ -997,8 +997,37 @@ def test_qsa_paged_index_scores_keep_logical_order_and_partial_page() -> None:
     )
 
 
+def test_qsa_decode_gathers_512_blocks_in_selection_order_with_each_tail():
+    pages = QSAPageView.__new__(QSAPageView)
+    pages._rows_per_page = 16
+    # Observe the physical row ids supplied to the gather, including repeats
+    # of shared physical pages and negative displacements.
+    pages._views = SimpleNamespace(gather_rows=lambda _, ids, *, paged: ids)
+    table = [(31 * i + 7) % 131 for i in range(133)]
+    chosen = np.random.default_rng(8).choice(531, 512, replace=False)
+    blocks = mx.array(chosen[None, None], dtype=mx.int32)
+    tokens = (chosen[:, None] * 4 + np.arange(4)).reshape(-1)
+    for tail in range(4):
+        end = 531 * 4 + tail
+        positions = np.concatenate([tokens, np.arange(end - tail, end)])
+        expected = pages.read(table, mx.array(positions, dtype=mx.int32))
+        actual = pages.read_decode_blocks(table, blocks, 4, end)
+        np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions():
+def test_qsa_single_decode_gate_preserves_bf16_before_projection():
+    output = mx.random.normal((1, 1, 4096), dtype=mx.bfloat16)
+    gate = mx.linspace(-12, 12, 8192).astype(mx.bfloat16).reshape(1, 1, -1)
+    for x in (gate[..., ::2], gate[..., 1::2]):
+        expected = output * mx.sigmoid(x)
+        got = qsa._decode_gate(output, x)
+        np.testing.assert_array_equal(got.view(mx.uint16), expected.view(mx.uint16))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+@pytest.mark.parametrize("rows", [1, 16])
+def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions(rows):
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpRMSNorm
 
@@ -1013,7 +1042,6 @@ def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions():
     row = np.zeros(256, dtype=np.float32)
     row[:4] = [0.251953125, -0.73046875, -1.8359375, -0.12158203125]
     row[128:132] = [-0.9140625, 0.267578125, -0.42578125, 0.11376953125]
-    rows = 16
     x = mx.array(row, dtype=mx.bfloat16)
     q = mx.broadcast_to(x, (1, rows, 16, 2, 256))
     k = mx.broadcast_to(x, (1, rows, 2, 256))
@@ -1042,8 +1070,6 @@ def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions():
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
 def test_qsa_prefill_qk_fusion_defaults_on_with_explicit_rollback(monkeypatch):
-    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
-
     from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
     from vllm_metal.metal import get_ops
 
@@ -1083,6 +1109,7 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
     if not get_ops().nax_supported():
         pytest.skip("Requires Metal tensor units")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_QK", "0")
     monkeypatch.setattr(qsa_qk, "_ready", None)
     config = replace(
         _tiny_qwen4_config(),
@@ -1162,6 +1189,93 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
         fused.assert_called_once()
     for actual, reference in zip(candidate, baseline, strict=True):
         np.testing.assert_array_equal(actual, reference)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
+    from vllm_metal.attention.impls import qsa_qk
+    from vllm_metal.metal import get_ops
+
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    mx.random.seed(173)
+    cfg = replace(
+        _tiny_qwen4_config(),
+        head_dim=256,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
+    )
+    inner = Qwen4ExpAttention(cfg).eval()
+    inner.set_dtype(mx.bfloat16)
+    for norm in (inner.q_norm, inner.k_norm):
+        norm.weight = mx.random.normal((256,), dtype=mx.bfloat16)
+    hidden = mx.random.normal((1, 20, cfg.hidden_size), dtype=mx.bfloat16)
+    plan = build_hybrid_runtime_plan(asdict(cfg), 2, (torch.bfloat16, torch.float32))
+
+    def run(enabled):
+        for name in ("INDICES", "GATE", "QK"):
+            key = "VLLM_METAL_QWEN4_QSA_DECODE_" + name
+            if name in enabled:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, "0")
+        monkeypatch.setattr(qsa_qk, "_decode_ready", None)
+        runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
+        initialize_hybrid_runtime(
+            runtime, 16, block_size=16, num_kv_heads=2, head_dim=256
+        )
+        bank = runtime.kv_cache.layers[0]
+        wrapper = qsa.QSAPagedAttentionWrapper(inner, bank)
+        sizes = runtime.kv_group_block_sizes()
+        # Reverse physical pages so even a negative logical-to-physical
+        # displacement is exercised at the page boundary.
+        tables = [[9 + i, 3 + i] for i in range(len(sizes))]
+        tables[bank.kv.group_index][1] = 0
+        snapshots = []
+        with (
+            patch.object(qsa, "_decode_gate", wraps=qsa._decode_gate) as gate,
+            patch.object(
+                bank.kv, "read_decode_blocks", wraps=bank.kv.read_decode_blocks
+            ) as blocks,
+        ):
+            # Eight dense prefill rows, then all tail lengths on both sides
+            # of the sparse crossover (12) and a KV page boundary (16).
+            for start, end in [(0, 8), *((i, i + 1) for i in range(8, 20))]:
+                prepare_grouped(
+                    [(tables, start)] if start else [],
+                    [] if start else [(tables, end, 0)],
+                    sizes,
+                    slotless_groups=runtime.slotless_kv_groups,
+                )
+                try:
+                    roots = [wrapper(hidden[:, start:end])]
+                    runtime.extend_forward_eval_outputs(roots)
+                    mx.eval(*roots)
+                    state = [roots[0]]
+                    for cache, count in (
+                        (bank.kv, end),
+                        (bank.raw_keys, end % 4),
+                        (bank.compressed_keys, end // 4),
+                    ):
+                        if count:
+                            state.append(
+                                cache.read_prefix(tables[cache.group_index], count)
+                            )
+                    snapshots.extend(np.array(a.view(mx.uint16)) for a in state)
+                finally:
+                    clear_context()
+        assert gate.call_count == (12 if "GATE" in enabled else 0)
+        assert blocks.call_count == (9 if "INDICES" in enabled else 0)
+        if get_ops().nax_supported():
+            assert qsa_qk._decode_ready is (True if "QK" in enabled else None)
+        return snapshots
+
+    expected = run(())
+    for enabled in (("INDICES",), ("GATE",), ("QK",), ("INDICES", "GATE", "QK")):
+        for got, ref in zip(run(enabled), expected, strict=True):
+            np.testing.assert_array_equal(got, ref, err_msg=str(enabled))
 
 
 @pytest.mark.parametrize(
@@ -1410,11 +1524,88 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(rescanned):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
+def test_qwen4_compact_decode_chains_and_drains_the_right_slot(monkeypatch):
+    mx.random.seed(190)
+    monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_GDN_DECODE_PREWORK", "1")
+    cfg = replace(
+        _tiny_qwen4_config(),
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_num_value_heads=2,
+        output_gate_type="sigmoid",
+    )
+    inner = Qwen4ExpGatedDeltaNet(cfg).eval()
+    inner.set_dtype(mx.bfloat16)
+    # The direct launch must still handle non-contiguous operands.
+    inner.conv1d.weight = mx.random.normal((inner.conv_dim, 4, 2), dtype=mx.bfloat16)[
+        ..., ::2
+    ]
+    inner.norm.weight = mx.random.normal((256,), dtype=mx.bfloat16)[::2]
+    slots = [2, 2, 2, 0, 0, 2]
+    tokens = mx.random.normal((1, len(slots), cfg.hidden_size), dtype=mx.bfloat16)
+
+    def run(compact):
+        key = "VLLM_METAL_QWEN4_GDN_DECODE_COMPACT"
+        if compact:
+            monkeypatch.delenv(key)
+        else:
+            monkeypatch.setenv(key, "0")
+        cache = make_state_cache(
+            num_layers=1,
+            max_seqs=3,
+            conv_kernel_dim=4,
+            conv_dim=inner.conv_dim,
+            num_v_heads=inner.num_v_heads,
+            value_head_dim=128,
+            key_head_dim=128,
+            dtype=mx.bfloat16,
+        )
+        wrapper = GDNPagedAttentionWrapper(inner, 0, 0, cache)
+        outputs = []
+        with patch.object(
+            cache, "write_conv_rows", wraps=cache.write_conv_rows
+        ) as scatter:
+            for i, slot in enumerate(slots):
+                set_context(
+                    PagedAttentionContext(
+                        slot_mapping=[],
+                        offsets=[i],
+                        state_slot_mapping=[slot],
+                        cu_seqlens=[0, 1],
+                        num_decode_requests=1,
+                        num_decode_tokens=1,
+                    )
+                )
+                try:
+                    y = wrapper(tokens[:, i : i + 1])
+                    mx.eval(y, *cache.updated_state_arrays())
+                    outputs.append(y)
+                finally:
+                    clear_context()
+            # Only the two slot switches should publish a previous tail.
+            assert scatter.call_count == (2 if compact else len(slots) - 1)
+        cache.apply_pending_states()
+        return (
+            mx.concatenate(outputs, axis=1),
+            cache.conv_states[0],
+            cache.recurrent_states[0],
+        )
+
+    reference = run(False)
+    candidate = run(True)
+    for got, ref in zip(candidate, reference, strict=True):
+        assert got.dtype == ref.dtype
+        np.testing.assert_array_equal(got.view(mx.uint16), ref.view(mx.uint16))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("slots", [[4], [4, 1, 3]], ids=["c1", "c3"])
 @pytest.mark.parametrize("pending", [False, True], ids=["pool", "pending"])
 def test_qwen4_fused_gdn_decode_matches_unfused_decode(
-    dtype: mx.Dtype, slots: list[int], pending: bool
+    dtype: mx.Dtype, slots: list[int], pending: bool, monkeypatch
 ) -> None:
     mx.random.seed(23)
     inner = Qwen4ExpGatedDeltaNet(
@@ -1442,19 +1633,20 @@ def test_qwen4_fused_gdn_decode_matches_unfused_decode(
         )
         for _ in range(2)
     ]
-    pool = mx.random.normal(caches[0].conv_states[0].shape).astype(dtype)
-    recurrent = mx.random.normal(caches[0].recurrent_states[0].shape).astype(
-        caches[0].recurrent_states[0].dtype
-    )
     history = mx.random.normal((len(slots), 3, inner.conv_dim)).astype(dtype)
     for cache in caches:
-        cache.conv_states[0] = pool
-        cache.recurrent_states[0] = recurrent
+        # The scatter mutates its destination. Use identical, independent pools.
+        for seed, pool in enumerate((cache.conv_states, cache.recurrent_states)):
+            pool[0] = mx.random.normal(pool[0].shape, key=mx.random.key(seed)).astype(
+                pool[0].dtype
+            )
         if pending:
             # The previous step left compact rows for exactly these slots.
             cache.set_pending_conv_state(0, slots, history)
     reference, candidate = [GDNPagedAttentionWrapper(inner, 0, 0, c) for c in caches]
     n = len(slots)
+    compact_key = "VLLM_METAL_QWEN4_GDN_DECODE_COMPACT"
+    monkeypatch.delenv(compact_key, raising=False)
     ctx = PagedAttentionContext(
         slot_mapping=[],
         offsets=[5] * n,
@@ -1467,9 +1659,13 @@ def test_qwen4_fused_gdn_decode_matches_unfused_decode(
         for _step in range(3):
             tokens = mx.random.normal((1, n, inner.hidden_size)).astype(dtype)
             set_context(ctx)
-            with patch.object(
-                reference._gdn_lazy, "try_qwen4_prefill_prework", return_value=None
+            with (
+                monkeypatch.context() as baseline,
+                patch.object(
+                    reference._gdn_lazy, "try_qwen4_prefill_prework", return_value=None
+                ),
             ):
+                baseline.setenv(compact_key, "0")
                 expected = reference(tokens)
             with patch.object(
                 candidate._gdn_lazy,
@@ -1478,6 +1674,7 @@ def test_qwen4_fused_gdn_decode_matches_unfused_decode(
             ) as gate:
                 actual = candidate(tokens)
                 gate.assert_called_once()
+                assert gate.call_args.kwargs["compact_decode"] is (n == 1)
             clear_context()
             np.testing.assert_array_equal(
                 actual.astype(mx.float32), expected.astype(mx.float32)

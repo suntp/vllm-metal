@@ -69,6 +69,7 @@ class _GDNForwardState:
     num_decode_requests: int
     is_spec_verify: bool = False
     exact_verify_projection: bool = False
+    compact_decode: bool = False
 
 
 @dataclass(frozen=True)
@@ -236,6 +237,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             self._gdn_cache_idx,
             state.slot_ids,
             state.cu_seqlens,
+            compact_decode=state.compact_decode,
         )
 
         if verify and result is not None:
@@ -300,6 +302,13 @@ class GDNPagedAttentionWrapper(nn.Module):
                 verify and isinstance(self._inner, Qwen4ExpGatedDeltaNet)
             ),
             is_spec_verify=verify,
+            compact_decode=(
+                type(self._inner) is Qwen4ExpGatedDeltaNet
+                and x.shape[:2] == (1, 1)
+                and x.dtype in (mx.bfloat16, mx.float16)
+                and ctx.is_single_text_decode
+                and envs.VLLM_METAL_QWEN4_GDN_DECODE_COMPACT
+            ),
         )
 
     def _project_inputs(
@@ -467,7 +476,9 @@ class GDNPagedAttentionWrapper(nn.Module):
         # read g as float; only the single-dtype fallback casts it.
         # beta keeps the activation dtype.
         g = compute_g(self._inner.A_log, a, self._inner.dt_bias)
-        beta = mx.sigmoid(b).astype(state.x.dtype)
+        beta = mx.sigmoid(b)
+        if beta.dtype != state.x.dtype:
+            beta = beta.astype(state.x.dtype)
         return g, beta
 
     def _run_recurrent(
@@ -492,6 +503,7 @@ class GDNPagedAttentionWrapper(nn.Module):
                 slot_ids=state.slot_ids,
                 output_dtype=state.x.dtype,
                 threadgroup_dv=self._recurrent_decode_threadgroup_dv(),
+                compact_decode=state.compact_decode,
             )
             y_flat = self._gdn_lazy.try_recurrent_decode(request)
             if y_flat is not None:
@@ -654,7 +666,9 @@ class GDNPagedAttentionWrapper(nn.Module):
         inner = self._inner
         out = y_flat.reshape(1, state.total_tokens, inner.num_v_heads, inner.head_v_dim)
         if fused_prework:
-            out = self._gdn_lazy.qwen4_prefill_norm_gate(out, z, inner.norm)
+            out = self._gdn_lazy.qwen4_prefill_norm_gate(
+                out, z, inner.norm, compact_decode=state.compact_decode
+            )
         else:
             out = inner.norm(out, z).reshape(1, state.total_tokens, -1)
         out = self._project(inner.out_proj, out, state)

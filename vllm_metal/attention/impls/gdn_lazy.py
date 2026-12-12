@@ -40,6 +40,37 @@ _RECURRENT_PREFILL_PACKED_KEY_HEAD_DIM = 128
 _RECURRENT_PREFILL_PACKED_ROWS_PER_SIMDGROUP = 8
 
 
+@cache
+def _single_decode_indices() -> tuple[mx.array, mx.array]:
+    # The selected state row is always at slot zero, even for a nonzero page.
+    return mx.array([0, 1], dtype=mx.int32), mx.array([0], dtype=mx.int32)
+
+
+@cache
+def _norm_eps(eps: float) -> mx.array:
+    return mx.array(eps, dtype=mx.float32)
+
+
+def _single_decode_state(
+    cache: PagedStateCache, index: int, slots: list[int], *, conv: bool
+) -> mx.array:
+    """Consume a matching compact update or drain it before switching slots."""
+    (slot,) = slots
+    if conv:
+        pending = cache.pending_conv_state(index, slots)
+        if pending is not None and pending.dtype == cache.dtype:
+            return pending
+        cache.apply_pending_conv_state(index)
+        pool = cache.conv_states[index]
+    else:
+        pending = cache.pending_recurrent_state(index, slots)
+        if pending is not None:
+            return pending
+        cache.apply_pending_recurrent_state(index)
+        pool = cache.recurrent_states[index]
+    return pool[slot : slot + 1]
+
+
 @dataclass(frozen=True)
 class GDNRecurrentRequest:
     """Common inputs for one lazy GDN recurrent kernel attempt."""
@@ -80,6 +111,7 @@ class GDNRecurrentDecodeRequest(GDNRecurrentRequest):
     """Inputs for one lazy GDN recurrent decode attempt."""
 
     threadgroup_dv: int = 4
+    compact_decode: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,15 +255,24 @@ class GDNLazyKernels:
     ) -> Any | None:
         if not mx.metal.is_available():
             return None
-        kernel = mx.fast.metal_kernel(
-            name=name,
-            input_names=input_names,
-            output_names=output_names,
-            source=source,
-            ensure_row_contiguous=False,
-        )
 
-        def run(*, inputs, **kwargs):
+        @cache
+        def build(compact: bool):
+            return mx.fast.metal_kernel(
+                name=name,
+                input_names=input_names,
+                output_names=output_names,
+                source=source,
+                ensure_row_contiguous=compact,
+            )
+
+        kernel = build(False)
+
+        def run(*, inputs, compact_decode=False, **kwargs):
+            if compact_decode:
+                # Only one state slab is bound. MLX checks the actual strides
+                # at dispatch without a Contiguous primitive for each input.
+                return build(True)(inputs=inputs, **kwargs)
             inputs = [
                 mx.contiguous(value)
                 if isinstance(value, mx.array)
@@ -396,6 +437,8 @@ class GDNLazyKernels:
         cache_idx: int,
         slot_ids: list[int],
         cu_seqlens: list[int],
+        *,
+        compact_decode: bool = False,
     ) -> tuple[mx.array, mx.array, mx.array] | None:
         """Fuse Qwen4's four-tap causal convolution, SiLU, and Q/K L2 norm."""
         dtype = mixed_qkv.dtype
@@ -424,16 +467,19 @@ class GDNLazyKernels:
         if kernel is None or norm_gate is None:
             return None
 
-        state_cache.apply_pending_conv_state(cache_idx)
+        if compact_decode:
+            conv_state = _single_decode_state(
+                state_cache, cache_idx, slot_ids, conv=True
+            )
+            cu, slots = _single_decode_indices()
+        else:
+            state_cache.apply_pending_conv_state(cache_idx)
+            conv_state = state_cache.conv_states[cache_idx]
+            cu = mx.array(cu_seqlens, dtype=mx.int32)
+            slots = mx.array(slot_ids, dtype=mx.int32)
         q, k, v, conv_updates = kernel(
-            inputs=[
-                mixed_qkv,
-                state_cache.conv_states[cache_idx],
-                weight,
-                mx.array(cu_seqlens, dtype=mx.int32),
-                mx.array(slot_ids, dtype=mx.int32),
-                len(slot_ids),
-            ],
+            inputs=[mixed_qkv, conv_state, weight, cu, slots, len(slot_ids)],
+            compact_decode=compact_decode,
             template=[("T", dtype), ("HK", heads_k), ("HV", heads_v)],
             grid=(32 * heads, total_tokens, 1),
             threadgroup=(128, 1, 1),
@@ -445,15 +491,26 @@ class GDNLazyKernels:
             ],
             output_dtypes=[dtype] * 4,
         )
+        if compact_decode:
+            # The kernel already consumed the old tail. Do not scatter it.
+            state_cache.clear_pending_conv_state(cache_idx)
         state_cache.set_pending_conv_state(cache_idx, slot_ids, conv_updates)
         return q, k, v
 
-    def qwen4_prefill_norm_gate(self, y: mx.array, z: mx.array, norm: Any) -> mx.array:
+    def qwen4_prefill_norm_gate(
+        self, y: mx.array, z: mx.array, norm: Any, *, compact_decode: bool = False
+    ) -> mx.array:
         """Apply Qwen4 RMSNorm and its FP32 sigmoid gate in one launch."""
         _, kernel = self._qwen4_prefill_kernels()
         _, tokens, heads, dim = y.shape
+        eps = (
+            _norm_eps(norm.eps)
+            if compact_decode
+            else mx.array(norm.eps, dtype=mx.float32)
+        )
         (out,) = kernel(
-            inputs=[y, z, norm.weight, mx.array(norm.eps, dtype=mx.float32)],
+            inputs=[y, z, norm.weight, eps],
+            compact_decode=compact_decode,
             template=[("T", y.dtype), ("HV", heads)],
             grid=(32 * heads, tokens, 1),
             threadgroup=(128, 1, 1),
@@ -489,22 +546,26 @@ class GDNLazyKernels:
             return None
 
         state_cache = request.state_cache
-        state_view = state_cache.recurrent_state_for_decode(
-            request.cache_idx, request.slot_ids
-        )
-        state_in = state_view.state
-        state_slot_ids_arr = state_view.state_slot_ids
-
-        kernel_inputs = [
-            request.q.reshape(total_tokens, n_hk, d_k),
-            request.k.reshape(total_tokens, n_hk, d_k),
-            request.v.reshape(total_tokens, n_hv, d_v),
-            request.g.reshape(total_tokens, n_hv),
-            request.beta.reshape(total_tokens, n_hv),
-            state_in,
-            state_slot_ids_arr,
-            num_requests,
-        ]
+        if request.compact_decode:
+            state_in = _single_decode_state(
+                state_cache, request.cache_idx, request.slot_ids, conv=False
+            )
+            _, state_slot_ids_arr = _single_decode_indices()
+            # Flat Metal indexing ignores the leading singleton batch axis.
+            activations = [request.q, request.k, request.v, request.g, request.beta]
+        else:
+            state_view = state_cache.recurrent_state_for_decode(
+                request.cache_idx, request.slot_ids
+            )
+            state_in = state_view.state
+            state_slot_ids_arr = state_view.state_slot_ids
+            activations = [
+                request.q.reshape(total_tokens, n_hk, d_k),
+                request.k.reshape(total_tokens, n_hk, d_k),
+                request.v.reshape(total_tokens, n_hv, d_v),
+                request.g.reshape(total_tokens, n_hv),
+                request.beta.reshape(total_tokens, n_hv),
+            ]
         template = [
             ("T", request.output_dtype),
             ("StT", state_in.dtype),
@@ -514,7 +575,8 @@ class GDNLazyKernels:
             ("Hv", n_hv),
         ]
         y_out, state_updates = self._recurrent_decode_kernel(
-            inputs=kernel_inputs,
+            inputs=[*activations, state_in, state_slot_ids_arr, num_requests],
+            compact_decode=request.compact_decode,
             template=template,
             grid=(_RECURRENT_SIMDGROUP_WIDTH, d_v, num_requests * n_hv),
             threadgroup=(_RECURRENT_SIMDGROUP_WIDTH, request.threadgroup_dv, 1),
@@ -526,7 +588,7 @@ class GDNLazyKernels:
         # ``num_requests`` slabs per step; without this each step also copies
         # the update into the pool, doubling recurrent state traffic.
         #
-        # ``recurrent_state_for_decode`` above already drained any pending
+        # State selection above already drained any pending
         # update whose slot order did not match, so the only pending state
         # that can still be live here is this layer's own previous step —
         # which ``state_updates`` supersedes.  Clear it rather than letting

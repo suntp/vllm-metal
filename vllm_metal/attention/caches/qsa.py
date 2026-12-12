@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import mlx.core as mx
 from vllm.v1.kv_cache_interface import (
@@ -17,6 +18,24 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
+
+
+@lru_cache(maxsize=32)
+def _decode_ids(ids: tuple[int, ...]) -> mx.array:
+    """Reuse immutable scheduler indices across layers, never cache page contents."""
+    return mx.array(ids, dtype=mx.int32)
+
+
+@lru_cache(maxsize=8)
+def _page_offsets(table: tuple[int, ...], page_size: int) -> mx.array:
+    return mx.array(
+        [(page - i) * page_size for i, page in enumerate(table)], dtype=mx.int32
+    )
+
+
+@mx.compile
+def _block_slots(blocks: mx.array, offsets: mx.array, lanes: mx.array) -> mx.array:
+    return (blocks * lanes.size + offsets + lanes).reshape(-1)
 
 
 def _indexer_names(layer_name: str) -> tuple[str, str]:
@@ -199,25 +218,59 @@ class QSAPageView:
         pages = mx.array(table, dtype=mx.int32)
         return pages[positions // page_size] * page_size + positions % page_size
 
-    def write(self, table: list[int], start: int, rows: mx.array) -> None:
+    def _decode_slots(self, table: list[int], start: int, count: int) -> mx.array:
+        page, offset = divmod(start, self._rows_per_page)
+        first = table[page] * self._rows_per_page + offset
+        return _decode_ids(tuple(range(first, first + count)))
+
+    def write(
+        self,
+        table: list[int],
+        start: int,
+        rows: mx.array,
+        *,
+        single_decode: bool = False,
+    ) -> None:
         if rows.shape[0] == 0:
             return
-        positions = mx.arange(start, start + rows.shape[0], dtype=mx.int32)
+        if single_decode and rows.shape[0] == 1:
+            slots = self._decode_slots(table, start, 1)
+        else:
+            positions = mx.arange(start, start + rows.shape[0], dtype=mx.int32)
+            slots = self._slot_ids(table, positions)
         pool = self._views[0]
-        self._views[0] = get_ops().gdn_state_scatter(
-            pool, rows.astype(pool.dtype), self._slot_ids(table, positions), paged=True
-        )
+        if rows.dtype != pool.dtype:
+            rows = rows.astype(pool.dtype)
+        self._views[0] = get_ops().gdn_state_scatter(pool, rows, slots, paged=True)
 
     def read(self, table: list[int], positions: mx.array) -> mx.array:
         return self._views.gather_rows(0, self._slot_ids(table, positions), paged=True)
 
-    def read_prefix(self, table: list[int], length: int) -> mx.array:
+    def read_decode_blocks(
+        self, table: list[int], blocks: mx.array, ratio: int, end: int
+    ) -> mx.array:
+        """Expand in argpartition order, translating each complete block once."""
+        # QSA requires whole compression groups per page. The unfinished
+        # group also fits in one page, and follows all selected groups.
+        page_size = self._rows_per_page
+        blocks = blocks.reshape(-1, 1)
+        offsets = _page_offsets(tuple(table), page_size)[blocks // (page_size // ratio)]
+        slots = _block_slots(blocks, offsets, _decode_ids(tuple(range(ratio))))
+        if tail := end % ratio:
+            slots = mx.concatenate([slots, self._decode_slots(table, end - tail, tail)])
+        return self._views.gather_rows(0, slots, paged=True)
+
+    def read_prefix(
+        self, table: list[int], length: int, *, single_decode: bool = False
+    ) -> mx.array:
         # Gather request pages before flattening, so padding in the shared
         # storage does not materialize a copy of the entire cache allocation.
         pages_needed = (length + self._rows_per_page - 1) // self._rows_per_page
-        pages = self._views.gather_rows(
-            0, mx.array(table[:pages_needed], dtype=mx.int32)
+        ids = table[:pages_needed]
+        page_ids = (
+            _decode_ids(tuple(ids)) if single_decode else mx.array(ids, dtype=mx.int32)
         )
+        pages = self._views.gather_rows(0, page_ids)
         return pages.reshape(pages.shape[0] * pages.shape[1], *pages.shape[2:])[:length]
 
 

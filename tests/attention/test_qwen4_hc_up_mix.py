@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpGatedResidual,
+    Qwen4ExpModel,
     _qwen4_hyper_pointwise,
 )
 
@@ -18,6 +19,7 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.impls import qwen4_hc_up_mix as up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import _can_fuse
+from vllm_metal.attention.impls.qwen4_prefill import install_qwen4_prefill
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Requires a Metal GPU"
@@ -27,6 +29,92 @@ pytestmark = pytest.mark.skipif(
 def _affine8(linear):
     linear.weight = linear.weight.astype(mx.bfloat16)
     return nn.QuantizedLinear.from_linear(linear, group_size=64, bits=8).eval()
+
+
+@pytest.mark.parametrize("inject", [False, True], ids=["mixer", "attention"])
+def test_single_decode_hc_matches_stock_with_independent_switches(monkeypatch, inject):
+    mx.random.seed(705)
+    cfg = SimpleNamespace(
+        hc_count=4,
+        hidden_size=2048,
+        hc_lowrank=256,
+        rms_norm_eps=1e-6,
+        num_hidden_layers=0,
+        vocab_size=4,
+    )
+    body = Qwen4ExpModel(cfg)
+    if inject:
+        body.hyper_connection_mixer = Qwen4ExpGatedResidual(cfg)
+    hc = body.hyper_connection_mixer
+    hc.input_mix_weight_down = _affine8(hc.input_mix_weight_down)
+    hc.input_mix_weight_up = _affine8(hc.input_mix_weight_up)
+    if inject:
+        hc.block_inject_weight = _affine8(hc.block_inject_weight)
+    hc.set_dtype(mx.bfloat16)
+    hc.hc_norm.weight = mx.random.normal((8192,), dtype=mx.bfloat16)
+    body.eval()
+    x = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
+    ref = hc(x)
+    expected = ref if inject else (ref,)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[19],
+        cu_seqlens=[0, 1],
+        num_decode_tokens=1,
+        num_decode_requests=1,
+    )
+    mix_key = "VLLM_METAL_QWEN4_COMPILED_HC"
+    norm_key = "VLLM_METAL_QWEN4_HC_DECODE_NORM"
+    monkeypatch.delenv(mix_key, raising=False)
+    monkeypatch.delenv(norm_key, raising=False)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_HC_UP_MIX", "0")
+    install_qwen4_prefill(body)
+    try:
+        for mix, norm in ((True, True), (True, False), (False, True), (False, False)):
+            for key, enabled in ((mix_key, mix), (norm_key, norm)):
+                if enabled:
+                    monkeypatch.delenv(key, raising=False)
+                else:
+                    monkeypatch.setenv(key, "0")
+            monkeypatch.setattr(up_mix, "_decode_mix_ready", None)
+            monkeypatch.setattr(up_mix, "_decode_norm_ready", None)
+            set_context(replace(ctx, num_decode_requests=0, num_decode_tokens=0))
+            hc(x)
+            assert up_mix._decode_mix_ready is up_mix._decode_norm_ready is None
+            set_context(ctx)
+            result = hc(x)
+            for got, want in zip(
+                result if inject else (result,), expected, strict=True
+            ):
+                np.testing.assert_array_equal(got.view(mx.uint16), want.view(mx.uint16))
+            assert up_mix._decode_mix_ready is (True if mix else None)
+            assert up_mix._decode_norm_ready is (True if norm else None)
+            if inject:
+                carried = up_mix.mix_normalized(hc, hc.hc_norm(x), decode_rows=1)
+                np.testing.assert_array_equal(
+                    carried.view(mx.uint16), ref[0].view(mx.uint16)
+                )
+    finally:
+        clear_context()
+
+
+def test_single_decode_hc_reuses_trace_with_new_weights_and_rounded_streams():
+    mx.random.seed(71)
+    hc = Qwen4ExpGatedResidual(
+        SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=16, rms_norm_eps=1e-6)
+    )
+    _, mix, _ = _qwen4_hyper_pointwise(4, 2048)
+    for scale in (0.001, 0.25, 1.0, 8.0):
+        x = (mx.random.normal((1, 1, 16384)) * scale).astype(mx.bfloat16)[..., ::2]
+        hc.hc_norm.weight = mx.random.normal((8192,), dtype=mx.bfloat16)
+        ref = hc.hc_norm(x)
+        normed = up_mix._decode_norm(x, hc.hc_norm.weight)
+        np.testing.assert_array_equal(normed.view(mx.uint16), ref.view(mx.uint16))
+        projected = mx.random.normal((1, 1, 8192), dtype=mx.bfloat16)
+        actual = up_mix._decode_mix(projected, normed)
+        np.testing.assert_array_equal(
+            actual.view(mx.uint16), mix(projected, ref).view(mx.uint16)
+        )
 
 
 @pytest.mark.parametrize("scale", [0.25, 1.0, 4.0])

@@ -457,7 +457,11 @@ def install_qwen4_prefill(model: nn.Module) -> None:
         ):
             mlp.__class__ = _PrefillMoE
     install_qwen4_mixed_hc(body)
-    if envs.VLLM_METAL_QWEN4_HC_UP_MIX:
+    if (
+        envs.VLLM_METAL_QWEN4_HC_UP_MIX
+        or envs.VLLM_METAL_QWEN4_COMPILED_HC
+        or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
+    ):
         # Include the final mixer, which has no injection projection.
         for hc in body.modules():
             if type(hc) is not Qwen4ExpGatedResidual:
