@@ -21,7 +21,8 @@ def test_qwen4_mtp_preserves_ingestion_and_only_pauses_for_prefill(monkeypatch):
         observed.append(ctx)
 
     monkeypatch.setattr(QwenMTPProposer, "_propose", ingest)
-    proposer = Qwen4MTPProposer(drafter=None, controller=None)
+    proposer = object.__new__(Qwen4MTPProposer)
+    proposer._states = {}
     mixed = Context((object(),))
     pure_decode = Context(())
     proposer._propose(mixed)
@@ -41,8 +42,8 @@ def test_qwen4_common_prefix_pauses_for_unable_peer_but_not_finished_peer(monkey
 
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "common_prefix")
-    controller = SimpleNamespace(draft_eligibility=lambda state, _: state)
-    proposer = Qwen4MTPProposer(drafter=None, controller=controller)
+    proposer = object.__new__(Qwen4MTPProposer)
+    proposer._controller = SimpleNamespace(draft_eligibility=lambda state, _: state)
     seeds = [(SimpleNamespace(req_id="a"), None, 1)]
     for reason in DraftEligibility:
         ctx = SimpleNamespace(

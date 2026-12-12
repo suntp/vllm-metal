@@ -600,7 +600,6 @@ class Qwen4MTPProposer(QwenMTPProposer):
         self, *, drafter: Any, controller: SpeculativeDecodeController
     ) -> None:
         super().__init__(drafter=drafter, controller=controller)
-        self._lockstep = envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
         self._draft_vocab_size = envs.VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE
         self._shortlist = self._build_draft_shortlist()
 
@@ -715,7 +714,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
     ) -> bool:
         if (
             envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
-            or not self._lockstep
+            or not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
             or len(ctx.decode_reqs) < 2
         ):
             return True
@@ -734,7 +733,11 @@ class Qwen4MTPProposer(QwenMTPProposer):
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         # A verification row would otherwise shrink the next prefill slice
         # and change the target-only mix of prefill and decode work.
-        if self._lockstep and ctx.prefill_reqs and ctx.num_speculative_tokens == 1:
+        if (
+            envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+            and ctx.prefill_reqs
+            and ctx.num_speculative_tokens == 1
+        ):
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
             result = super()._propose(ctx)
