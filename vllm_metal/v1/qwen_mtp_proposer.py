@@ -152,7 +152,7 @@ class _DraftStats:
 class QwenMTPProposer(NoOwnKVProposer):
     """:class:`vllm_metal.v1.proposer.MetalProposer` backed by Qwen's MTP layer."""
 
-    _defer_singleton = False
+    _defer_two_drafts = False
 
     def __init__(
         self,
@@ -345,11 +345,14 @@ class QwenMTPProposer(NoOwnKVProposer):
         roots = [layer.state for state in touched for layer in state.cache]
         self._stats.num_drafted_request_steps += len(drafts)
         self._stats.num_drafted_tokens += sum(row.size for row in drafts.values())
-        if self._defer_singleton and len(drafts) == 1:
+        # Leave one-token drafts on the synchronous path, including
+        # capped final steps. The scheduler resolves a pair on demand.
+        if self._defer_two_drafts and len(drafts) == 1:
             ((req_id, tokens),) = drafts.items()
-            mx.async_eval(*roots, tokens)
-            logger.info_once("Qwen4 asynchronous draft handoff active")
-            return PendingDraftIds(req_id, tokens)
+            if tokens.size == 2:
+                mx.async_eval(*roots, tokens)
+                logger.info_once("Qwen4 asynchronous draft pair handoff active")
+                return PendingDraftIds(req_id, tokens)
         if roots or drafts:
             mx.eval(*roots, *drafts.values())
         if not drafts:
@@ -559,7 +562,7 @@ class QwenMTPProposer(NoOwnKVProposer):
 class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
-    _defer_singleton = True
+    _defer_two_drafts = True
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
     @classmethod
