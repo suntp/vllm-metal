@@ -21,6 +21,7 @@ from mlx_vlm.models.qwen4_exp.language import (
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.gdn_lazy import (
     GDNLazyKernels,
     GDNRecurrentDecodeRequest,
@@ -306,6 +307,22 @@ class GDNPagedAttentionWrapper(nn.Module):
     def _project(linear, x, state):
         if not state.exact_verify_projection:
             return linear(x)
+        if state.num_decode_requests == 1 and state.cu_seqlens == [0, x.shape[1]]:
+            from vllm_metal.attention.impls.qwen4_prefill import (
+                _PackedProjection,
+                _PrefillLinear,
+            )
+
+            # Paged prefill wraps the GDN projections. Only unwrap this known
+            # wrapper, on a pure verify span where there is no prefill suffix.
+            layer = (
+                linear.inner
+                if type(linear) in (_PackedProjection, _PrefillLinear)
+                else linear
+            )
+            projected = affine_q8_verify(layer, x)
+            if projected is not None:
+                return projected
         # Run one time position per request, preserving native decode's
         # projection layout. A flat [1, requests * depth, hidden] is not the
         # same kernel shape, even when both kernels perform the same matmul.
