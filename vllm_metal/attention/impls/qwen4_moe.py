@@ -66,11 +66,11 @@ def can_fuse_experts(
 ) -> bool:
     if (
         _ready is False
+        or ctx.num_decode_requests >= len(ctx.offsets)
         or not envs.VLLM_METAL_QWEN4_MOE_PREFILL
         or envs.VLLM_METAL_DISABLE_NAX
         or not ctx.cu_seqlens
         or ctx.num_decode_tokens != ctx.num_decode_requests
-        or ctx.num_decode_requests >= len(ctx.offsets)
         or ctx.verify_window_q != 1
         or ctx.segment_positions is not None
         or ctx.all_rows_consumed

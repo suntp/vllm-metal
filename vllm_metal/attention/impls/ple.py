@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -20,6 +22,7 @@ from vllm_metal.attention.impls.ple_batch import (
     packed_conv_tail_positions,
     packed_ngram_ids,
 )
+from vllm_metal.attention.impls.ple_decode import DecodeRows
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -104,6 +107,21 @@ def is_qwen4_ple(module: nn.Module) -> bool:
     return hasattr(module, "ple_embedding") and hasattr(module, "short_conv_state_len")
 
 
+class _DecodeMMapTable(QuantizedMMapNGramEmbedding):
+    """Leave sorting, dequantization, inverse gather and reshape in mlx-vlm."""
+
+    def _read_rows(self, row_ids):
+        ctx = get_context()
+        if ctx is not None and not ctx.is_single_text_decode:
+            return super()._read_rows(row_ids)
+        columns = self.decode_rows.take(row_ids)
+        if columns is None:
+            return super()._read_rows(row_ids)
+        self._misses += len(row_ids)
+        self._bytes += sum(column.nbytes for column in columns)
+        return columns
+
+
 class PLEPagedWrapper(nn.Module):
     """Bind the native PLE operator to the scheduled request slices."""
 
@@ -118,11 +136,14 @@ class PLEPagedWrapper(nn.Module):
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_host_hash_params", None)
         object.__setattr__(self, "_verify_lookup", None)
+        object.__setattr__(self, "_hash_sources", None)
+        object.__setattr__(self, "_decode_table", None)
         self.rebind_state_cache(state_cache, cache_idx=cache_idx)
 
     def rebind_state_cache(
         self, state_cache: PagedStateCache, *, cache_idx: int
     ) -> None:
+        self.close_decode_rows()
         object.__setattr__(self, "_state_cache", state_cache)
         object.__setattr__(self, "_cache_idx", cache_idx)
 
@@ -133,7 +154,46 @@ class PLEPagedWrapper(nn.Module):
             table, "prefetch_enabled", False
         )
 
-    def _hash_ids(self, tokens, history, boundaries, *, xp, varlen=True):
+    @property
+    def can_prefetch_decode(self) -> bool:
+        table = self._inner.ple_embedding.ngram_embedding
+        return (
+            type(table) in (QuantizedMMapNGramEmbedding, _DecodeMMapTable)
+            and not table.cache_rows
+        )
+
+    def close_decode_rows(self) -> None:
+        table = self._decode_table
+        if table is not None:
+            table.decode_rows.close()
+            del table.decode_rows
+            table.__class__ = QuantizedMMapNGramEmbedding
+            object.__setattr__(self, "_decode_table", None)
+
+    def prefetch_decode(
+        self, read_token: Callable[[], int], history: list[int]
+    ) -> Future[int] | None:
+        embedding = self._inner.ple_embedding
+        table = embedding.ngram_embedding
+        if self._decode_table is not table:
+            self.close_decode_rows()
+            # Parallel pread owns its own cache and prefetch policy. Leave
+            # the mutable mlx-vlm LRU on its original synchronous path.
+            if not self.can_prefetch_decode or type(table) is _DecodeMMapTable:
+                return None
+            table.decode_rows = DecodeRows(table)
+            table.__class__ = _DecodeMMapTable
+            object.__setattr__(self, "_decode_table", table)
+        return table.decode_rows.submit(
+            read_token,
+            history,
+            self._hash_params(np),
+            embedding.eos_token_id,
+            embedding.heads_per_ngram,
+            embedding.context_len,
+        )
+
+    def _hash_params(self, xp):
         embedding = self._inner.ple_embedding
         params = (
             embedding.layer_multipliers,
@@ -141,16 +201,23 @@ class PLEPagedWrapper(nn.Module):
             embedding.ngram_heads_offsets,
         )
         if xp is np:
-            if self._host_hash_params is None:
+            if self._hash_sources is None or any(
+                a is not b for a, b in zip(params, self._hash_sources, strict=True)
+            ):
                 object.__setattr__(
                     self, "_host_hash_params", tuple(np.asarray(p) for p in params)
                 )
+                object.__setattr__(self, "_hash_sources", params)
             params = self._host_hash_params
+        return params
+
+    def _hash_ids(self, tokens, history, boundaries, *, xp, varlen=True):
+        embedding = self._inner.ple_embedding
         return packed_ngram_ids(
             tokens,
             history,
             boundaries,
-            params,
+            self._hash_params(xp),
             embedding.eos_token_id,
             embedding.heads_per_ngram,
             embedding.context_len,
@@ -219,7 +286,15 @@ class PLEPagedWrapper(nn.Module):
             raise RuntimeError("Paged PLE n-gram context exceeds the history window")
         xp = np if isinstance(table, QuantizedMMapNGramEmbedding) else mx
         if xp is np:
-            tokens = np.asarray(input_ids).astype(np.int64, copy=False)
+            prepared = ctx.qwen4_input
+            if (
+                prepared is not None
+                and prepared.ids is input_ids
+                and prepared.host_token is not None
+            ):
+                tokens = np.array([[prepared.host_token.result()]], dtype=np.int64)
+            else:
+                tokens = np.asarray(input_ids).astype(np.int64, copy=False)
         else:
             tokens = input_ids.astype(mx.int64)
         # Every selected token has a full context prefix, so no hash window

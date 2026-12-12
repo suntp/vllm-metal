@@ -21,7 +21,7 @@ from vllm_metal.attention.caches.qsa import (
     QSAPageView,
     QSARawVerifyTail,
 )
-from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.context import PagedAttentionContext, Qwen4Decode, get_context
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
@@ -215,15 +215,20 @@ class QSAPagedAttentionWrapper(nn.Module):
             return self._inner(x, mask, cache, position_ids, position_embeddings)
         if ctx.kv_groups is None or ctx.cu_seqlens is None:
             raise RuntimeError("Paged QSA requires grouped KV block tables")
+        step = ctx.qwen4_decode
         if (
             ctx.is_single_text_decode
             and x.shape[:2] == (1, 1)
             and x.dtype == mx.bfloat16
             and not self._inner.training
-            and mx.default_device() == mx.gpu
+            and (step is not None or mx.default_device() == mx.gpu)
         ):
-            decode_indices = envs.VLLM_METAL_QWEN4_QSA_DECODE_INDICES
-            compile_gate = envs.VLLM_METAL_QWEN4_QSA_DECODE_GATE
+            decode_indices = (
+                step.qsa_indices if step else envs.VLLM_METAL_QWEN4_QSA_DECODE_INDICES
+            )
+            compile_gate = (
+                step.qsa_gate if step else envs.VLLM_METAL_QWEN4_QSA_DECODE_GATE
+            )
             if decode_indices or compile_gate:
                 output = self._forward_row(
                     x,
@@ -360,12 +365,12 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _pairs_enabled(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
         width = ctx.verify_window_q
         if not (
-            envs.VLLM_METAL_QSA_PAIRED_ATTN
+            ctx.num_decode_requests == len(ctx.offsets) == 4
+            and envs.VLLM_METAL_QSA_PAIRED_ATTN
             and mx.default_device() == mx.gpu
             and x.dtype == mx.bfloat16
             and ctx.segment_positions is None
             and width in (1, 2)
-            and ctx.num_decode_requests == len(ctx.offsets) == 4
             and ctx.num_decode_tokens == x.shape[1] == 4 * width
             and ctx.cu_seqlens == list(range(0, 4 * width + 1, width))
             and min(ctx.offsets) + 1 >= 2052
@@ -584,10 +589,13 @@ class QSAPagedAttentionWrapper(nn.Module):
         single_decode: bool = False,
         compile_gate: bool = False,
         verify: bool = False,
+        step: Qwen4Decode | None = None,
     ) -> mx.array:
         kv = self._layer_cache.kv
         ratio = self._inner.indexer.compress_ratio
-        if not verify and envs.VLLM_METAL_QWEN4_QSA_PAGED_DECODE:
+        if not verify and (
+            step.qsa_paged if step else envs.VLLM_METAL_QWEN4_QSA_PAGED_DECODE
+        ):
             output = try_paged_decode(
                 row.query,
                 kv,
@@ -710,8 +718,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         """Use the same paged reduction for one visible query at each depth."""
         indexer = self._inner.indexer
         if not (
-            envs.VLLM_METAL_QSA_PAGED_INDEX
-            and 2 <= ctx.num_decode_requests == len(ctx.offsets)
+            2 <= ctx.num_decode_requests == len(ctx.offsets)
+            and envs.VLLM_METAL_QSA_PAGED_INDEX
             and ctx.segment_positions is None
             and complete > indexer.block_topk
             and query.shape == (1, 4, 128)
@@ -865,6 +873,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                 positions,
                 verify=fused_verify,
                 pack=decode_indices and decode_input,
+                step=ctx.qwen4_decode,
             )
         elif (
             _prefill_qk_candidate(ctx, row, length, end)
@@ -910,6 +919,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     _DecodeRow(q, gate, kv_table, end, blocks),
                     single_decode=True,
                     compile_gate=compile_gate,
+                    step=ctx.qwen4_decode,
                 )
             )
         # A chunk that straddles the budget must not switch its entire
@@ -1079,7 +1089,11 @@ class QSAPagedAttentionWrapper(nn.Module):
             if deferred is not None:
                 deferred.append(selected)
                 return None
-            return project(self._gather_decode(selected, compile_gate=compile_gate))
+            return project(
+                self._gather_decode(
+                    selected, compile_gate=compile_gate, step=ctx.qwen4_decode
+                )
+            )
 
         packed = pool.kv.read_prefix(kv_table, end)
         k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)

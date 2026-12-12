@@ -8,8 +8,9 @@ import os
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Event
+from threading import Event, current_thread
 from threading import enumerate as enumerate_threads
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -311,6 +312,65 @@ def table_manifest(tmp_path, request):
     path = tmp_path / "ple.json"
     getattr(ple_storage, builder)(tmp_path, path)
     return path
+
+
+@pytest.mark.parametrize(
+    "table_manifest",
+    [
+        ("build_quantized_ple_manifest", "affine"),
+        ("materialize_interleaved_ple_store", "nvfp4"),
+    ],
+    indirect=True,
+)
+def test_decode_prefetch_uses_exact_mmap_bytes_or_retries(table_manifest, monkeypatch):
+    import mlx.core as mx
+    from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
+
+    from vllm_metal.attention.impls.ple import PLEPagedWrapper
+    from vllm_metal.attention.impls.ple_decode import DecodeRows
+
+    base = QuantizedMMapNGramEmbedding(table_manifest)
+    table = QuantizedMMapNGramEmbedding(table_manifest)
+    embedding = SimpleNamespace(
+        ngram_embedding=table,
+        layer_multipliers=np.array([3, 5]),
+        ngram_heads_vocab_sizes=np.array([97, 97]),
+        ngram_heads_offsets=np.array([0, 194]),
+        context_len=1,
+        heads_per_ngram=2,
+        eos_token_id=2,
+    )
+    wrapper = PLEPagedWrapper(SimpleNamespace(ple_embedding=embedding), 0, 0, None)
+    hashed = wrapper._hash_ids(np.array([[7]]), [[4]], [0, 1], xp=np)
+    original = QuantizedMMapNGramEmbedding._read_rows
+    threads = []
+
+    def record(reader, ids):
+        threads.append(current_thread())
+        return original(reader, ids)
+
+    expected = base(hashed)
+    monkeypatch.setattr(QuantizedMMapNGramEmbedding, "_read_rows", record)
+    try:
+        for case in ("hit", "different_history", "failure"):
+            threads.clear()
+            if case == "failure":
+                monkeypatch.setattr(
+                    DecodeRows, "_read", Mock(side_effect=OSError("I/O"))
+                )
+            history = [6] if case == "different_history" else [4]
+            assert wrapper.prefetch_decode(lambda: 7, history).result(timeout=5) == 7
+            actual = table(hashed)
+            assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+            assert (current_thread() in threads) == (case != "hit")
+            if case == "hit":
+                assert len(threads) == 1
+                worker = threads[0]
+    finally:
+        wrapper.close_decode_rows()
+    assert not worker.is_alive()
+    assert type(table) is QuantizedMMapNGramEmbedding
+    assert_array_equal(table(hashed).view(mx.uint16), expected.view(mx.uint16))
 
 
 def assert_same_rows(base, reader, ids):

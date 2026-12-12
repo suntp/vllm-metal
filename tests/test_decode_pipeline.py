@@ -8,6 +8,7 @@ device gather permutation, and the fail-fast rejections.
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -20,6 +21,7 @@ from vllm_metal.v1.decode_pipeline import (
     MetalAsyncModelRunnerOutput,
     PendingBackfillEntry,
     PendingSampleStep,
+    PreparedDecodeInput,
     RunnerCapabilities,
     SamplingShape,
     SchedulerStepShape,
@@ -134,6 +136,8 @@ def _submit_step(
     pipeline: DecodePipeline,
     token_values: list[int],
     req_ids: list[str],
+    *,
+    host_token: Future[int] | None = None,
 ) -> tuple[MetalAsyncModelRunnerOutput, list[_State], _Batch]:
     states = []
     batch = _Batch()
@@ -152,6 +156,10 @@ def _submit_step(
             )
         )
     tokens = mx.array(token_values, dtype=mx.uint32)
+    prepared = None
+    if host_token is not None:
+        prepared = PreparedDecodeInput.from_tokens(tokens)
+        prepared.host_token = host_token
     handle = pipeline.submit(
         PendingSampleStep(
             tokens=tokens,
@@ -159,6 +167,7 @@ def _submit_step(
             batch=batch,
             scheduler_output=_make_scheduler_output(req_ids),
             kv_connector_output=None,
+            next_input=prepared,
         )
     )
     return handle, states, batch
@@ -352,8 +361,47 @@ class TestSubmitResolve:
             _submit_step(pipeline, [11], ["a"])
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires the Metal extension")
+def test_submitted_readback_and_next_input_use_the_same_argmax():
+    from vllm_metal.metal import get_ops
+
+    tokens = mx.argmax(mx.array([[0.0, 7.0, 7.0, 1.0]]), axis=-1)
+    prepared = PreparedDecodeInput.from_tokens(tokens)
+    mx.async_eval(tokens, prepared.ids)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        read = pool.submit(get_ops().read_decode_token, tokens)
+        assert read.result(timeout=5) == prepared.ids.item() == 1
+
+
 class TestBarrier:
     """Ineligible steps resolve the pending step before any state mutation."""
+
+    @pytest.mark.parametrize("transition", ["stop", "abort", "new"])
+    def test_prepared_input_never_emits_a_second_token(self, transition):
+        pipeline, outputs = _make_pipeline()
+        _eligible(pipeline)
+        host_token = Future()
+        handle, states, _ = _submit_step(pipeline, [2], ["r"], host_token=host_token)
+        prepared = pipeline.prepared_input
+        assert prepared is not None
+        # The device row can be consumed before a host value exists.
+        assert pipeline.assemble_decode_input_ids([_Segment("r")]) is prepared.ids
+        assert states[0].token_ids[-1] == PENDING_TOKEN_PLACEHOLDER
+        host_token.set_result(2)
+        if transition == "new":
+            pipeline.begin_step(
+                _gate(pipeline, step_overrides={"has_new_requests": True})
+            )
+            assert pipeline.assemble_decode_input_ids([_Segment("new")]) is None
+        elif transition == "abort":
+            pipeline.begin_step(_gate(pipeline, step_overrides={"decode_req_ids": ()}))
+            assert pipeline.assemble_decode_input_ids([]) is None
+        # For EOS or max_tokens the engine reads the last output and stops.
+        assert handle.get_output().sampled_tokens == [[2]]
+        assert len(outputs) == 1
+        assert states[0].token_ids == [7, 8, 2]
+        assert pipeline.prepared_input is None
+        assert pipeline.assemble_decode_input_ids([_Segment("r")]) is None
 
     def test_begin_step_barriers_pending_on_ineligible_transition(self):
         # Arrange

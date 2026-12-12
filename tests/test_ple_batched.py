@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU packing/hash tests and MLX parity tests."""
 
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -14,8 +16,39 @@ from vllm_metal.attention.impls.ple_batch import (
     packed_conv_tail_positions,
     packed_ngram_ids,
 )
+from vllm_metal.attention.impls.ple_decode import DecodeRows
 
 _LENGTHS = [(1, 1, 1, 1), (5, 1, 1, 1), (3, 7)]
+
+
+def test_decode_rows_publish_token_before_io_and_bound_outstanding_reads():
+    release = Event()
+
+    def read(ids):
+        assert release.wait(5)
+        return (ids.copy(),)
+
+    rows = DecodeRows(SimpleNamespace(_shards=[], _cache={}, _read_rows=read))
+    params = (np.array([3, 5]), np.array([97]), np.array([0]))
+
+    def submit():
+        return rows.submit(lambda: 7, [4], params, 2, 1, 1)
+
+    try:
+        assert submit().result(timeout=5) == 7
+        assert submit() is None
+        release.set()
+        ids = np.array([(7 * 3) ^ (4 * 5)])
+        assert_array_equal(rows.take(ids)[0], ids)
+        assert rows.take(ids) is None
+
+        error = SystemExit("worker stopped during token readback")
+        token = rows.submit(Mock(side_effect=error), [4], params, 2, 1, 1)
+        assert token.exception(timeout=5) is error
+    finally:
+        release.set()
+        rows.close()
+    assert submit() is None
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -163,6 +164,7 @@ def test_decode_final_mixer_consumes_last_write_and_preserves_raw_state(decode_c
     raw = layer(x, ids, None, None, None)
     expected = final(raw)
     install_qwen4_prefill(body)
+    decode_ctx.prepare_qwen4_decode()
     actual = layer(x, ids, None, None, None)
     assert decode_ctx.qwen4_mixed_hc_transition is not None
     _assert_hc_bits((actual, final(actual)), (raw, expected))
@@ -201,6 +203,39 @@ def test_decode_up_bit_mismatch_disables_only_this_stage(decode_ctx):
         kernel.assert_called_once()
     assert decode._up_check.ready == {1: False}
     assert decode._down_checks[False, True].ready == {1: True}
+
+
+def test_decode_snapshot_refreshes_between_forwards(monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", "1")
+    monkeypatch.setenv(_HYBRID, "1")
+    row = mx.zeros((1, 1, 8192), dtype=mx.bfloat16)
+    ctx = _single_request(1)
+    ctx.prepare_qwen4_decode()
+    monkeypatch.setenv(_HYBRID, "0")
+    assert projection.can_project_hc(ctx, row)
+    ctx.prepare_qwen4_decode()
+    assert not projection.can_project_hc(ctx, row)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", "0")
+    ctx.prepare_qwen4_decode()
+    monkeypatch.setenv(_HYBRID, "1")
+    assert projection.can_project_hc(ctx, row)
+
+
+@pytest.mark.parametrize("mixed,nax", [(True, True), (False, True), (True, False)])
+def test_cached_hc_routes_match_live_checks(monkeypatch, mixed, nax):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", str(int(mixed)))
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", str(int(not nax)))
+    ctx = _single_request(1)
+    cached = replace(ctx)
+    cached.prepare_qwen4_decode()
+    row = mx.zeros((1, 1, 8192), dtype=mx.bfloat16)
+    for x in (row, row.astype(mx.float16), row[..., :256]):
+        for singleton in (True, False):
+            assert up_mix.hc_rows_eligible(
+                cached, x, allow_singleton=singleton
+            ) == up_mix.hc_rows_eligible(ctx, x, allow_singleton=singleton)
+        assert projection.can_project_hc(cached, x) == projection.can_project_hc(ctx, x)
 
 
 @pytest.mark.parametrize("inject", [False, True], ids=["mixer", "attention"])
@@ -669,6 +704,30 @@ def test_hybrid_rejects_incompatible_and_replaced_banks(hybrid_hc, monkeypatch):
             )
     hc.block_inject_weight = _affine8(nn.Linear(8192, 4, bias=False))
     assert projection.try_hc_projection(hc, x, ctx) is None
+
+
+def test_fast_host_revalidates_hc_after_parameter_update(hybrid_hc, monkeypatch):
+    hc = hybrid_hc
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", "1")
+    ctx = _single_request(1)
+    ctx.prepare_qwen4_decode()
+    x = mx.ones((1, 1, 8192), dtype=mx.bfloat16)
+    branch, gate = x[..., :2048], x[..., :4]
+    assert projection.try_hc_projection(hc, x, ctx) is not None
+    assert mixed_hc._try_hc_norm_inject(hc, x, branch, gate, fast_host=True) is not None
+    replacement = mx.zeros_like(hc.block_inject_weight.weight)
+    hc.update({"block_inject_weight": {"weight": replacement}})
+    assert hc.parameters()["block_inject_weight"]["weight"] is replacement
+    assert projection.try_hc_projection(hc, x, ctx) is None
+    expected = mixed_hc._try_hc_norm_inject(hc, x, branch, gate)
+    actual = mixed_hc._try_hc_norm_inject(hc, x, branch, gate, fast_host=True)
+    _assert_hc_bits(actual, expected)
+
+    # Both native snapshots held the old norm. Neither can retain it on fallback.
+    previous_norm = weakref.ref(hc.hc_norm)
+    hc.hc_norm = nn.Identity()
+    assert mixed_hc._try_hc_norm_inject(hc, x, branch, gate, fast_host=True) is None
+    assert previous_norm() is None
 
 
 @pytest.mark.parametrize("failure", ["launch", "mismatch"])

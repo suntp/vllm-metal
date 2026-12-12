@@ -137,13 +137,14 @@ def try_decode_down(hc, ctx, residual, branch=None, gate=None):
     plan = hc._hc_projection
     if not hc._decode_down or plan is None or not _eligible(ctx, hc, residual):
         return None
+    assert ctx is not None
     write = branch is not None
     inject = plan.inject is not None
     check = _down_checks.get((write, inject))
     if (
         check is None
         or check.ready.get(1) is False
-        or not plan.matches(hc)
+        or not plan.matches(hc, fast_host=ctx.qwen4_decode is not None)
         or not has_hc_norm(hc)
         or hc["hc_norm"].eps != DECODE_EPS
         or (write and (branch.shape != _BRANCH or branch.dtype != mx.bfloat16))

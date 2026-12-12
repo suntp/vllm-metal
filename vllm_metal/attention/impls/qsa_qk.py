@@ -11,6 +11,7 @@ import mlx.core as mx
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpRMSNorm
 
 from vllm_metal import envs
+from vllm_metal.attention.context import Qwen4Decode
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
@@ -85,11 +86,16 @@ def _normalize_and_rotate(
 
 
 def _supports_text_qk(
-    inner: Qwen4ExpAttention, query: mx.array, key: mx.array, positions: mx.array
+    inner: Qwen4ExpAttention,
+    query: mx.array,
+    key: mx.array,
+    positions: mx.array,
+    *,
+    step: Qwen4Decode | None = None,
 ) -> bool:
     rows = query.shape[1]
     if (
-        envs.VLLM_METAL_DISABLE_NAX
+        (step is None and envs.VLLM_METAL_DISABLE_NAX)
         or type(inner) is not Qwen4ExpAttention
         or inner.training
         or query.shape != (1, rows, 8192)
@@ -100,13 +106,20 @@ def _supports_text_qk(
         or positions.dtype != mx.int32
         or (inner.head_dim, inner.num_attention_heads, inner.num_key_value_heads)
         != (256, 16, 2)
-        or mx.default_device() != mx.gpu
-        or not mx.metal.is_available()
+        or (
+            step is None
+            and (mx.default_device() != mx.gpu or not mx.metal.is_available())
+        )
     ):
         return False
-    q_norm, k_norm = inner.q_norm, inner.k_norm
-    rotary = inner.rotary_emb
-    return (
+    if step:
+        bindings = inner.__dict__.get("_decode_qk")
+        if bindings is not None and bindings.matches(inner):
+            return True
+        inner.__dict__.pop("_decode_qk", None)
+    q_norm, k_norm = inner["q_norm"], inner["k_norm"]
+    rotary = inner["rotary_emb"]
+    supported = (
         type(q_norm) is Qwen4ExpRMSNorm
         and type(k_norm) is Qwen4ExpRMSNorm
         and q_norm.group_size is k_norm.group_size is None
@@ -120,17 +133,21 @@ def _supports_text_qk(
         and rotary.inv_freq.shape == (32,)
         and rotary.inv_freq.dtype == mx.float32
     )
+    if supported and step:
+        bindings = get_ops().ModuleBindings(inner, [q_norm, k_norm, rotary])
+        object.__setattr__(inner, "_decode_qk", bindings)
+    return supported
 
 
 def _text_qk(inner, query, key, positions, *, pack_value=None):
     return _normalize_and_rotate(
         query,
         key,
-        inner.q_norm.weight,
-        inner.k_norm.weight,
-        inner.q_norm.eps,
+        inner["q_norm"]["weight"],
+        inner["k_norm"]["weight"],
+        inner["q_norm"].eps,
         positions[0, 0] if pack_value is None else positions,
-        inner.rotary_emb.inv_freq,
+        inner["rotary_emb"].inv_freq,
         pack_value=pack_value,
     )
 
@@ -165,6 +182,7 @@ def try_decode_qk(
     positions: mx.array,
     *,
     verify: bool = False,
+    step: Qwen4Decode | None = None,
     pack: bool = False,
 ) -> tuple[mx.array, mx.array] | PackedDecodeQK | None:
     """Reuse the text kernel with independent checks for each decode width."""
@@ -192,8 +210,8 @@ def try_decode_qk(
     if (
         _decode_ready is False
         or query.shape[1] != 1
-        or not envs.VLLM_METAL_QWEN4_QSA_DECODE_QK
-        or not _supports_text_qk(inner, query, key, positions)
+        or not (step.qsa_qk if step else envs.VLLM_METAL_QWEN4_QSA_DECODE_QK)
+        or not _supports_text_qk(inner, query, key, positions, step=step)
     ):
         return None
     if _decode_ready is None and 1 not in _packed_qk.ready and not _nax_supported():

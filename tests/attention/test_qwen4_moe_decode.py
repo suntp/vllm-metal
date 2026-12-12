@@ -184,7 +184,12 @@ def test_only_pure_singleton_decode_replaces_the_stock_call(moe, ctx, monkeypatc
         assert moe(x) is x
 
 
-def test_cached_plan_does_not_bypass_changed_quantization(moe, ctx, monkeypatch):
+@pytest.mark.parametrize("fast_host", ["0", "1"])
+def test_cached_plan_does_not_bypass_changed_quantization(
+    moe, ctx, monkeypatch, fast_host
+):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_HOST", fast_host)
+    ctx.prepare_qwen4_decode()
     x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
     monkeypatch.setattr(decode, "_ready", True)
     with (

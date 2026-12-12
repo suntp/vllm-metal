@@ -73,6 +73,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._scheduler_group_indices: tuple[int, ...] = ()
         self._group_block_sizes: tuple[int, ...] = ()
         self.ple_prefetchers: list[PLEPagedWrapper] = []
+        self.ple_decode: PLEPagedWrapper | None = None
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         """Use the upstream allocation for both KV and recurrent state."""
@@ -173,6 +174,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         """Bind state modules independently of their attention siblings."""
         patched = 0
         self.ple_prefetchers.clear()
+        if self.ple_decode is not None:
+            self.ple_decode.close_decode_rows()
+            self.ple_decode = None
         for index, (component, cache) in enumerate(
             zip(self._hybrid_plan.state_components, self._state_caches, strict=True)
         ):
@@ -206,8 +210,11 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                     f"is planned as state but {type(module).__name__} is not a "
                     f"{family.label!r} state module."
                 )
-            if isinstance(module, PLEPagedWrapper) and module.prefetch_enabled:
-                self.ple_prefetchers.append(module)
+            if isinstance(module, PLEPagedWrapper):
+                if module.prefetch_enabled:
+                    self.ple_prefetchers.append(module)
+                elif module.can_prefetch_decode and len(component.layer_indices) == 1:
+                    self.ple_decode = module
             return module
 
         patched = walk_and_wrap(

@@ -107,6 +107,10 @@ class CacheViews(Sequence[mx.array]):
     def __len__(self) -> int:
         return len(self.descriptors)
 
+    def shape(self, index: int) -> tuple[int, ...]:
+        """Read immutable layout metadata without creating a live buffer alias."""
+        return self.descriptors[index][1]
+
     def __getitem__(self, index: int) -> mx.array:
         return self._view(index)
 

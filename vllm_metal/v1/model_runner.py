@@ -12,6 +12,7 @@ Key contracts:
 """
 
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.metadata import entry_points
@@ -89,6 +90,7 @@ from vllm_metal.v1.decode_pipeline import (
     PendingBackfillEntry,
     PendingSampleStep,
     PipelineGateDecision,
+    PreparedDecodeInput,
     RunnerCapabilities,
     SamplingShape,
     SchedulerStepShape,
@@ -149,6 +151,7 @@ from vllm_metal.v1.sampling_batch import (
     sample_prefill_tokens,
 )
 from vllm_metal.v1.sampling_policy import (
+    is_greedy_temperature,
     needs_sample_logprobs,
     params_allow_native_greedy,
     params_allow_native_random,
@@ -1937,6 +1940,16 @@ class MetalModelRunner:
                         )
                     ):
                         ctx.qwen4_final_tail_rows = 256
+                    if (
+                        ctx is not None
+                        and self.hybrid_runtime_plan is not None
+                        and self.hybrid_runtime_plan.qsa_indexer is not None
+                        and self.vllm_config.speculative_config is None
+                        and self._drafter is None
+                        and ctx.is_single_text_decode
+                    ):
+                        ctx.prepare_qwen4_decode()
+                        ctx.qwen4_input = self._decode_pipeline.prepared_input
                     target_output = self._target_forward(
                         input_ids,
                         cache=offset_caches,
@@ -2051,6 +2064,36 @@ class MetalModelRunner:
         if chunks:
             for wrapper in prefetchers:
                 wrapper.prefetch(chunks)
+
+    def _can_prefetch_ple_decode(self) -> bool:
+        runtime = self._paged_attention_runtime
+        return (
+            isinstance(runtime, HybridPagedAttentionRuntime)
+            and getattr(runtime, "ple_decode", None) is not None
+            and self.vllm_config.speculative_config is None
+            and self._drafter is None
+            and (self.tp is None or self.tp.size == 1)
+            and (self.pp is None or self.pp.size == 1)
+            and envs.VLLM_METAL_QWEN4_PLE_ASYNC_ROWS
+        )
+
+    def _prefetch_ple_decode(
+        self, state: RequestState, read_token: Callable[[], int]
+    ) -> Future[int] | None:
+        runtime = self._paged_attention_runtime
+        assert isinstance(runtime, HybridPagedAttentionRuntime)
+        assert runtime.ple_decode is not None
+        # The last slot is the new token or its placeholder. The previous
+        # pipeline slot has already been backfilled by submit().
+        history = state.token_ids[-runtime.ngram_context_len - 1 : -1]
+        try:
+            return runtime.ple_decode.prefetch_decode(read_token, history)
+        except Exception:
+            logger.warning(
+                "PLE decode prefetch unavailable, using synchronous reads",
+                exc_info=True,
+            )
+            return None
 
     def _prepare_ngram_context(
         self,
@@ -2505,6 +2548,16 @@ class MetalModelRunner:
 
         for i, (req_id, _) in enumerate(batch.paged_decode_reqs):
             batch.add_output(req_id, decode_token_ids[i], decode_logprobs_rows.get(i))
+
+        if (
+            len(batch.req_ids) == 1
+            and len(batch.sampled_tokens[0]) == 1
+            and self._can_prefetch_ple_decode()
+        ):
+            token = batch.sampled_tokens[0][0]
+            self._prefetch_ple_decode(
+                self._request_states[batch.req_ids[0]], lambda: token
+            )
 
         num_speculative_tokens = scheduler_output.num_spec_tokens_to_schedule
         draft_ctx = ProposeContext(
@@ -3783,6 +3836,7 @@ class MetalModelRunner:
             return_processed_logits=processed,
         )
         tokens = sample.token_ids
+        next_input = None
         # Queue scores from this draw before preparing the next forward.
         # Only the sampled IDs feed that forward's input.
         scores = None
@@ -3801,6 +3855,16 @@ class MetalModelRunner:
                 logits_mode=returns_logits(mode),
             )
             mx.async_eval(tokens, scores.token_ids, scores.scores, scores.ranks)
+        elif (
+            len(params) == 1
+            and self._can_prefetch_ple_decode()
+            and is_greedy_temperature(params[0])
+            and tokens.dtype == mx.uint32
+        ):
+            # Submit the existing device cast now. Subsequent graph construction
+            # consumes only this row while the worker waits on the argmax.
+            next_input = PreparedDecodeInput.from_tokens(tokens)
+            mx.async_eval(tokens, next_input.ids)
         else:
             mx.async_eval(tokens)
 
@@ -3833,7 +3897,7 @@ class MetalModelRunner:
         # Close the connector step at submit, not resolve. The close queues this
         # step's stores, and the next step submits them before their blocks are
         # reused. See tests/test_kv_offload_connector_step_order.py.
-        return self._decode_pipeline.submit(
+        output = self._decode_pipeline.submit(
             PendingSampleStep(
                 tokens=tokens,
                 entries=tuple(entries),
@@ -3841,5 +3905,11 @@ class MetalModelRunner:
                 scheduler_output=paged_state.scheduler_output,
                 kv_connector_output=self.finish_kv_connector_step(),
                 logprobs=scores,
+                next_input=next_input,
             )
         )
+        if next_input is not None:
+            next_input.host_token = self._prefetch_ple_decode(
+                decode_reqs[0][1], partial(get_ops().read_decode_token, tokens)
+            )
+        return output

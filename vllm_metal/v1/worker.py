@@ -495,11 +495,11 @@ class MetalWorker(WorkerBase):
         logger.info("Metal worker shutdown complete")
 
     def _shutdown_worker_resources(self) -> None:
+        runner = getattr(self, "model_runner", None)
         if has_kv_transfer_group():
             # Close any open connector step first. If execute_model opened one
             # and sample_tokens never ran, its exit path still needs the
             # transfer group that ensure_kv_transfer_shutdown drops.
-            runner = getattr(self, "model_runner", None)
             finish_step = getattr(runner, "finish_kv_connector_step", None)
             if finish_step is not None:
                 try:
@@ -512,13 +512,18 @@ class MetalWorker(WorkerBase):
                 # Never let connector teardown block profiler or model cleanup.
                 logger.exception("KV transfer shutdown failed; continuing")
 
-        if self._metal_profiler is not None:
-            self._metal_profiler.shutdown()
-            self._metal_profiler = None
-
-        if hasattr(self, "model_runner") and self.model_runner is not None:
-            expert_store = getattr(self.model_runner, "_expert_store", None)
+        # Preserve shutdown order even when an earlier close raises.
+        with ExitStack() as cleanup:
+            expert_store = getattr(runner, "_expert_store", None)
             if expert_store is not None:
-                expert_store.close()
-            del self.model_runner
+                cleanup.callback(expert_store.close)
+            runtime = getattr(runner, "_paged_attention_runtime", None)
+            ple = getattr(runtime, "ple_decode", None)
+            if ple is not None:
+                cleanup.callback(ple.close_decode_rows)
+            if self._metal_profiler is not None:
+                self._metal_profiler.shutdown()
+                self._metal_profiler = None
+
+        if runner is not None:
             self.model_runner = None

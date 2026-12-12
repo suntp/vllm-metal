@@ -23,7 +23,7 @@ from vllm.logger import init_logger
 
 from vllm_metal import envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
-from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.context import PagedAttentionContext, Qwen4Decode, get_context
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.gdn_lazy import (
     GDNLazyKernels,
@@ -83,6 +83,7 @@ class _GDNForwardState:
     varlen_prework: bool = False
     slim_qwen4: bool = False
     single_decode: bool = False
+    decode_step: Qwen4Decode | None = None
 
 
 @dataclass(frozen=True)
@@ -276,9 +277,10 @@ class GDNPagedAttentionWrapper(nn.Module):
             <= _QWEN4_MAX_FUSED_DECODE_ROWS
         )
         if decode:
-            eligible = (
-                self._lazy_kernels_enabled()
-                and envs.VLLM_METAL_QWEN4_GDN_DECODE_PREWORK
+            eligible = self._lazy_kernels_enabled() and (
+                state.decode_step.gdn_prework
+                if state.decode_step
+                else envs.VLLM_METAL_QWEN4_GDN_DECODE_PREWORK
             )
         else:
             eligible = (verify or prefill) and (
@@ -300,6 +302,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             state.cu_seqlens,
             compact_decode=state.compact_decode or state.fused_verify,
             slim_verify=state.slim_qwen4,
+            fast_host=state.decode_step is not None,
         )
 
         if verify and result is not None:
@@ -379,8 +382,9 @@ class GDNPagedAttentionWrapper(nn.Module):
             ctx, self._gdn_cache_idx, num_requests
         )
 
-        verify = ctx.qwen4_verify_policy is not None or is_spec_verify_batch(
-            ctx.num_decode_requests, cu_seqlens
+        step = ctx.qwen4_decode
+        verify = ctx.qwen4_verify_policy is not None or (
+            step is None and is_spec_verify_batch(ctx.num_decode_requests, cu_seqlens)
         )
         fused_verify = verify and self._can_fuse_verify(ctx, x)
         inner = self._inner
@@ -428,10 +432,15 @@ class GDNPagedAttentionWrapper(nn.Module):
             fused_verify=fused_verify,
             slim_qwen4=fused_verify and ctx.qwen4_verify_graph is not None,
             varlen_prework=varlen,
+            decode_step=step,
             compact_decode=(
                 single
                 and x.dtype in (mx.bfloat16, mx.float16)
-                and envs.VLLM_METAL_QWEN4_GDN_DECODE_COMPACT
+                and (
+                    step.gdn_compact
+                    if step
+                    else envs.VLLM_METAL_QWEN4_GDN_DECODE_COMPACT
+                )
             ),
             single_decode=single and supports_decode_input(inner, x),
         )
@@ -449,7 +458,11 @@ class GDNPagedAttentionWrapper(nn.Module):
             if projected is not None:
                 return projected
 
-        if hasattr(inner, "in_proj_qkvz"):
+        if (
+            "in_proj_qkvz" in inner
+            if state.decode_step
+            else hasattr(inner, "in_proj_qkvz")
+        ):
             # Qwen3-Next style: combined projections
             q_pre, k_pre, v_pre, z, b, a = inner.fix_query_key_value_ordering(
                 inner.in_proj_qkvz(x), inner.in_proj_ba(x)
@@ -639,11 +652,15 @@ class GDNPagedAttentionWrapper(nn.Module):
         # precision, even when the recurrent cache is half. The lazy kernels
         # read g as float; only the single-dtype fallback casts it.
         # beta keeps the activation dtype.
+        if state.decode_step:
+            a_log, dt_bias = self._inner["A_log"], self._inner["dt_bias"]
+        else:
+            a_log, dt_bias = self._inner.A_log, self._inner.dt_bias
         if state.single_decode and envs.VLLM_METAL_QWEN4_GDN_DECODE_GATES:
-            gates = qwen4_decode_gates(self._inner.A_log, a, self._inner.dt_bias, b)
+            gates = qwen4_decode_gates(a_log, a, dt_bias, b)
             if gates is not None:
                 return gates
-        g = compute_g(self._inner.A_log, a, self._inner.dt_bias)
+        g = compute_g(a_log, a, dt_bias)
         beta = mx.sigmoid(b)
         if beta.dtype != state.x.dtype:
             beta = beta.astype(state.x.dtype)

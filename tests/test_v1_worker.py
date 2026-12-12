@@ -836,6 +836,23 @@ class TestShutdownClosesConnectorStep:
         assert worker.model_runner is None
         cleanup.assert_called_once()
 
+    def test_ple_shutdown_failure_still_closes_expert_store(self, monkeypatch):
+        ple = SimpleNamespace(
+            close_decode_rows=MagicMock(side_effect=RuntimeError("PLE"))
+        )
+        store = SimpleNamespace(close=MagicMock())
+        runner = SimpleNamespace(
+            _paged_attention_runtime=SimpleNamespace(ple_decode=ple),
+            _expert_store=store,
+        )
+        worker = _make_worker(runner)
+        worker._metal_profiler = None
+        monkeypatch.setattr(worker_mod, "has_kv_transfer_group", lambda: False)
+
+        with pytest.raises(RuntimeError, match="PLE"):
+            worker.shutdown()
+        store.close.assert_called_once_with()
+
     def test_mps_runner_failure_releases_the_group_bound_during_init(self, monkeypatch):
         import vllm.distributed.parallel_state as parallel_state
 
