@@ -165,6 +165,17 @@ class PagedAttentionContext:
     # The next HC module, returned raw tensor, and its precomputed norm and gate.
     qwen4_mixed_hc_transition: tuple[Any, Any, Any, Any] | None = None
 
+    @property
+    def is_single_text_decode(self) -> bool:
+        """One ordinary text decode row, excluding prefill and verify windows."""
+        return (
+            self.num_decode_requests == self.num_decode_tokens == len(self.offsets) == 1
+            and self.cu_seqlens == [0, 1]
+            and self.verify_window_q == 1
+            and self.segment_positions is None
+            and not self.all_rows_consumed
+        )
+
 
 def set_context(ctx: PagedAttentionContext) -> None:
     _thread_local.paged_ctx = ctx

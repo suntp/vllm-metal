@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Common eligibility and first-use fallback for Qwen4 verify fusions."""
+
+from dataclasses import replace
+from unittest.mock import Mock
+
+import mlx.core as mx
+import pytest
+
+from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_admit_only_the_complete_single_text_window(monkeypatch, width):
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[13],
+        num_decode_requests=1,
+        num_decode_tokens=width,
+        cu_seqlens=[0, width],
+        verify_window_q=width,
+    )
+    x = mx.zeros((1, width, 2048), dtype=mx.bfloat16)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+    assert not is_verify_window(ctx, x)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    assert is_verify_window(ctx, x)
+    for rejected in (
+        None,
+        replace(ctx, num_decode_requests=0),
+        replace(ctx, num_decode_tokens=1),
+        replace(ctx, verify_window_q=1),
+        replace(ctx, offsets=[13, 1]),
+        replace(ctx, cu_seqlens=[0, 1, width]),
+        replace(ctx, offsets=[13, 0], cu_seqlens=[0, width, width + 1]),
+        replace(ctx, segment_positions=[None]),
+        replace(ctx, all_rows_consumed=True),
+        replace(ctx, qwen4_final_tail_rows=1),
+    ):
+        assert not is_verify_window(rejected, x)
+    for other in (x[:, :1], x[0], x.astype(mx.float16), mx.tile(x, (2, 1, 1))):
+        assert not is_verify_window(ctx, other)
+    for n in (1, 4):
+        other = replace(ctx, verify_window_q=n, num_decode_tokens=n, cu_seqlens=[0, n])
+        assert not is_verify_window(other, mx.zeros((1, n, 2048), dtype=mx.bfloat16))
+    monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
+    assert not is_verify_window(ctx, x)
+
+
+@pytest.mark.parametrize("runtime_error", [False, True])
+def test_first_use_checks_all_outputs_and_disables_only_the_failed_width(runtime_error):
+    check = VerifyFusion("test")
+    zero = mx.array([0.0], dtype=mx.bfloat16)
+    # A mismatch in the second output, visible only through its sign bit.
+    candidate = Mock(return_value=(zero, mx.array([-0.0], dtype=mx.bfloat16)))
+    if runtime_error:
+        candidate.side_effect = RuntimeError("compilation failed")
+    reference = Mock(return_value=(zero, zero))
+    for _ in range(2):
+        assert check.run(2, candidate, reference) is reference.return_value
+    candidate.assert_called_once()
+    assert reference.call_count == 2
+
+    candidate.side_effect = None
+    candidate.return_value = (zero, zero)
+    for _ in range(2):
+        assert check.run(3, candidate, reference) is candidate.return_value
+    assert reference.call_count == 3
+    assert check.ready == {2: False, 3: True}

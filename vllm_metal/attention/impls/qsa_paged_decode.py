@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-query QSA over packed scheduler pages, in MLX SDPA reduction order."""
+
+from __future__ import annotations
+
+from functools import cache, lru_cache
+from typing import TYPE_CHECKING
+
+import mlx.core as mx
+
+if TYPE_CHECKING:
+    from vllm_metal.attention.caches.qsa import QSAPageView
+
+
+_SPLIT = r"""
+    constexpr uint WIDTH = D / 32;
+    using V = vec<T, 4>;
+    const uint lane = thread_index_in_simdgroup;
+    const uint head = thread_position_in_grid.y;
+    const uint part = thread_position_in_grid.z;
+    const uint kv_head = threadgroup_position_in_grid.y;
+    const uint col = lane * WIDTH;
+    const uint end = bounds[0];
+    const uint count = bounds[1];
+    const uint expanded = count - end % RATIO;
+
+    float q[WIDTH];
+    float4 acc[WIDTH / 4] = {};
+    for (uint j = 0; j < WIDTH; ++j) {
+        const long at = head * query_strides[1] + (col + j) * query_strides[3];
+        q[j] = scale[0] * float(query[at]);
+    }
+    float peak = -3.402823466e38f;
+    float total = 0.0f;
+    // Partition the logical gather order, including the unfinished last group.
+    for (uint i = part; i < count; i += PARTS) {
+        uint token = i;
+        if (SPARSE) {
+            if (i < expanded) {
+                const uint block = blocks[i / RATIO];
+                if (block >= end / RATIO) continue;
+                token = block * RATIO + i % RATIO;
+            } else {
+                token = end - (count - i);
+            }
+        }
+        const uint page = pages[token / PAGE_ROWS];
+        const ulong base = ulong(page) * bank_strides[0]
+                         + ulong(token % PAGE_ROWS) * bank_strides[1]
+                         + ulong(kv_head) * bank_strides[2] + col;
+        const device V* key = reinterpret_cast<const device V*>(bank + base);
+        float score = 0.0f;
+        V value[WIDTH / 4];
+        for (uint j = 0; j < WIDTH / 4; ++j) {
+            const float4 k = float4(key[j]);
+            value[j] = key[D / 4 + j];
+            for (uint c = 0; c < 4; ++c) score += q[j * 4 + c] * k[c];
+        }
+        score = simd_sum(score);
+        const float next = max(peak, score);
+        const float keep = fast::exp(peak - next);
+        const float add = fast::exp(score - next);
+        peak = next;
+        total = total * keep + add;
+        for (uint j = 0; j < WIDTH / 4; ++j) {
+            acc[j] = acc[j] * keep + add * float4(value[j]);
+        }
+    }
+
+    const uint row = head * PARTS + part;
+    if (lane == 0) {
+        stats[2 * row] = peak;
+        stats[2 * row + 1] = total;
+    }
+    auto dst = reinterpret_cast<device vec<P, 4>*>(partials + row * D + col);
+    for (uint j = 0; j < WIDTH / 4; ++j) dst[j] = vec<P, 4>(acc[j]);
+"""
+
+_MERGE = r"""
+    // One SIMD group reduces four channels. Lane l owns splits l, l+32, ...
+    const uint lane = thread_index_in_simdgroup;
+    const uint head = thread_position_in_grid.y;
+    const uint col = (thread_position_in_grid.x / 32) * 4;
+    const uint first = head * PARTS + lane;
+    float peak = stats[2 * first];
+    for (uint j = 32; j < PARTS; j += 32) {
+        peak = max(peak, stats[2 * (first + j)]);
+    }
+    peak = simd_max(peak);
+    float total = 0.0f;
+    float4 acc(0.0f);
+    for (uint j = 0; j < PARTS; j += 32) {
+        const uint row = first + j;
+        const float weight = fast::exp(stats[2 * row] - peak);
+        total += weight * stats[2 * row + 1];
+        const device P* src = partials + row * D + col;
+        acc += weight * float4(*reinterpret_cast<const device vec<P, 4>*>(src));
+    }
+    total = simd_sum(total);
+    for (uint c = 0; c < 4; ++c) {
+        const float sum = simd_sum(acc[c]);
+        if (lane == 0) output[head * D + col + c] = T(total == 0 ? sum : sum / total);
+    }
+"""
+
+
+@cache
+def _kernels():
+    split = mx.fast.metal_kernel(
+        name="qsa_paged_decode_split",
+        input_names=["query", "bank", "pages", "blocks", "bounds", "scale"],
+        output_names=["partials", "stats"],
+        source=_SPLIT,
+        ensure_row_contiguous=False,
+    )
+    merge = mx.fast.metal_kernel(
+        name="qsa_paged_decode_merge",
+        input_names=["partials", "stats"],
+        output_names=["output"],
+        source=_MERGE,
+    )
+    return split, merge
+
+
+@cache
+def _gpu_class() -> str:
+    return str(mx.device_info().get("architecture", ""))[-1:]
+
+
+@lru_cache(maxsize=16)
+def _parameters(end: int, count: int, scale: float) -> tuple[mx.array, mx.array]:
+    return mx.array([end, count], dtype=mx.int32), mx.array([scale], dtype=mx.float32)
+
+
+def try_paged_decode(
+    query: mx.array,
+    kv: QSAPageView,
+    table: list[int],
+    end: int,
+    *,
+    scale: float,
+    blocks: mx.array | None = None,
+    ratio: int = 1,
+) -> mx.array | None:
+    """Attend a dense prefix or the selected complete groups and causal tail."""
+    if (
+        mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or query.ndim != 4
+        or query.shape[0] != 1
+        or query.shape[2] != 1
+        or query.shape[3] not in (128, 256)
+        or query.dtype not in (mx.bfloat16, mx.float16)
+        or not 0 < end < 2**31
+        or mx.config.get("MLX_SDPA_BLOCKS", 0) > 0
+    ):
+        return None
+    count = end
+    if blocks is not None:
+        if (
+            ratio < 1
+            or blocks.dtype != mx.int32
+            or not 0 < blocks.size <= end // ratio
+            or blocks.ndim == 0
+            or blocks.size != blocks.shape[-1]
+        ):
+            return None
+        count = blocks.size * ratio + end % ratio
+    view = kv.decode_view(table, end)
+    if view is None:
+        return None
+    bank, pages = view
+    _, heads, _, dim = query.shape
+    _, page_rows, kv_heads, packed = bank.shape
+    if bank.dtype != query.dtype or packed != 2 * dim or not kv_heads:
+        return None
+    group, remainder = divmod(heads, kv_heads)
+    if remainder or not 1 <= group <= 16:
+        return None
+
+    # Match MLX's 32-way FP32 short reduction and its rounded split partials
+    # on Max/Pro GPUs for the QSA budget of 2048 keys plus a partial group.
+    parts = 32
+    if count >= 1024:
+        if _gpu_class() == "d":
+            parts = 128
+        elif _gpu_class() == "s":
+            parts = 128 if count > 1024 and group > 4 else 64
+    partial_dtype = mx.float32 if parts == 32 else query.dtype
+    split, merge = _kernels()
+    bounds, factor = _parameters(end, count, scale)
+    template = [("T", query.dtype), ("P", partial_dtype), ("D", dim), ("PARTS", parts)]
+    partials, stats = split(
+        inputs=[
+            query,
+            bank,
+            pages,
+            pages if blocks is None else mx.contiguous(blocks),
+            bounds,
+            factor,
+        ],
+        template=[
+            *template,
+            ("PAGE_ROWS", page_rows),
+            ("SPARSE", blocks is not None),
+            ("RATIO", 1 if blocks is None else ratio),
+        ],
+        grid=(32, heads, parts),
+        threadgroup=(32, group, 1),
+        output_shapes=[(heads, parts, dim), (heads, parts, 2)],
+        output_dtypes=[partial_dtype, mx.float32],
+    )
+    return merge(
+        inputs=[partials, stats],
+        template=template,
+        grid=(32 * (dim // 4), heads, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[query.shape],
+        output_dtypes=[query.dtype],
+    )[0]

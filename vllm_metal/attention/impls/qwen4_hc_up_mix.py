@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fuse affine8 HC up projection and stream mixing during prefill and C4 decode."""
+"""Qwen4 hyper-connection normalization, projection and stream mixing."""
 
 import logging
 from functools import cache
@@ -8,20 +8,93 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpGatedResidual,
+    Qwen4ExpRMSNorm,
     _qwen4_hyper_pointwise,
-    _row_invariant_quantized_projection,
 )
 
 from vllm_metal import envs
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.qwen4_hc_projection import (
+    _HIDDEN,
+    _RANK,
+    _STREAMS,
+    _WIDTH,
+    HCProjection,
+    can_project_hc,
+    has_hc_weights,
+    same_bf16_bits,
+    single_hc_step,
+    stock_injection_gate,
+    try_hc_projection,
+)
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
-_HIDDEN = 2048
-_WIDTH = 4 * _HIDDEN
-_RANK = 256
 _ROWS = 4
+_EPS = 1e-6
 _prefill_ready: bool | None = None
+_decode_mix_ready: bool | None = None
+_decode_norm_ready: bool | None = None
+_verify_norm = VerifyFusion("HC grouped RMSNorm")
+_verify_mix = VerifyFusion("HC up projection and mix")
 logger = logging.getLogger(__name__)
+
+
+@mx.compile
+def _decode_mix(projected: mx.array, normed: mx.array) -> mx.array:
+    # MLX 0.32.5 col_reduce_small adds four BF16 products left to right.
+    # Split into views before sigmoid so the whole fold is pointwise.
+    gates = mx.split(projected, 4, axis=-1)
+    streams = mx.split(normed, 4, axis=-1)
+    total = 0
+    for gate, stream in zip(gates, streams, strict=True):
+        total = mx.sigmoid(gate) * stream + total
+    return mx.multiply(total, 0.25)
+
+
+@mx.compile
+def _decode_norm(x: mx.array, weight: mx.array) -> mx.array:
+    # For 2048 BF16 inputs both MLX reductions use 512 threads, four
+    # consecutive FP32 squares per thread. Each stream has its own scale.
+    grouped = x.reshape(-1, _HIDDEN).astype(mx.float32)
+    y = mx.fast.rms_norm(grouped, None, _EPS)
+    return (y.reshape(x.shape) * (1.0 + weight.astype(mx.float32))).astype(x.dtype)
+
+
+def _same_bits(candidate: mx.array, reference: mx.array, name: str) -> bool:
+    if same_bf16_bits(candidate, reference):
+        return True
+    logger.warning(
+        "Qwen4 decode HC %s differs from mlx-vlm, keeping the stock path", name
+    )
+    return False
+
+
+def _normalize_decode(
+    norm: Qwen4ExpRMSNorm, x: mx.array, *, verify: bool = False
+) -> mx.array:
+    global _decode_norm_ready  # noqa: PLW0603
+    if (
+        type(norm) is not Qwen4ExpRMSNorm
+        or norm.group_size != _HIDDEN
+        or norm.eps != _EPS
+        or norm.weight.shape != (_WIDTH,)
+        or norm.weight.dtype != x.dtype
+    ):
+        return norm(x)
+    if verify:
+        return _verify_norm.run(
+            x.shape[1], lambda: _decode_norm(x, norm.weight), lambda: norm(x)
+        )
+    if _decode_norm_ready is False or not envs.VLLM_METAL_QWEN4_HC_DECODE_NORM:
+        return norm(x)
+    candidate = _decode_norm(x, norm.weight)
+    if _decode_norm_ready is None:
+        reference = norm(x)
+        _decode_norm_ready = _same_bits(candidate, reference, "grouped RMSNorm")
+        if not _decode_norm_ready:
+            return reference
+    return candidate
 
 
 @cache
@@ -35,25 +108,42 @@ def _kernel():
 
 
 @cache
+def _verify_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_verify_up_mix",
+        input_names=["low", "normed", "weights", "scales", "biases"],
+        output_names=["mixed"],
+        header=_read_v2_metal_source("qwen4_moe_decode_qmv.metal"),
+        source=_read_v2_metal_source("qwen4_hc_verify_up_mix.metal"),
+    )
+
+
+def _verify_up_mix(linear, low, normed):
+    rows = low.shape[1]
+    return _verify_kernel()(
+        inputs=[low, normed, linear.weight, linear.scales, linear.biases],
+        grid=(32 * (_HIDDEN // 2), rows, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, rows, _HIDDEN)],
+        output_dtypes=[low.dtype],
+    )[0]
+
+
+def _verify_hc(ctx, x):
+    return (
+        is_verify_window(ctx, x)
+        and x.shape[-1] == _WIDTH
+        and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
+    )
+
+
+@cache
 def _log_path() -> None:
     logger.info("Qwen4 affine8 HC up projection and mix active")
 
 
 def supports_hc_up_mix(linear: nn.Module) -> bool:
-    return (
-        type(linear) is nn.QuantizedLinear
-        and linear.mode == "affine"
-        and linear.group_size == 64
-        and linear.bits == 8
-        and "bias" not in linear
-        and linear.weight.shape == (_WIDTH, _RANK // 4)
-        and linear.weight.dtype == mx.uint32
-        and linear.scales.shape == (_WIDTH, _RANK // 64)
-        and linear.scales.dtype == mx.bfloat16
-        and linear.biases is not None
-        and linear.biases.shape == linear.scales.shape
-        and linear.biases.dtype == mx.bfloat16
-    )
+    return has_hc_weights(linear, _WIDTH, _RANK)
 
 
 def try_hc_up_mix(
@@ -104,7 +194,7 @@ def hc_rows_eligible(
     *,
     allow_singleton: bool = False,
 ) -> bool:
-    """Only residual fusion admits short singleton steps in the MTP experiment."""
+    """Eligibility for prefill up/mix and residual fusion."""
     if ctx is None or not ctx.cu_seqlens:
         return False
     decode_rows = ctx.num_decode_tokens
@@ -115,11 +205,10 @@ def hc_rows_eligible(
     )
     single = (
         allow_singleton
-        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
-        and ctx.num_decode_requests == len(ctx.offsets) == 1
-        and decode_rows in (1, 2, 3)
-        and ctx.cu_seqlens == [0, decode_rows]
-        and ctx.verify_window_q == decode_rows
+        # One-row decode is the same packed shape with or without MTP; the
+        # two- and three-row verification windows stay with the experiment.
+        and (envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or decode_rows == 1)
+        and single_hc_step(ctx)
     )
     prefill = (
         ctx.verify_window_q == 1
@@ -199,11 +288,60 @@ def _try_prefill_up_mix(
 
 
 def mix_normalized(
-    hc: Qwen4ExpGatedResidual, normed: mx.array, *, decode_rows: int
+    hc: Qwen4ExpGatedResidual,
+    normed: mx.array,
+    *,
+    decode_rows: int,
+    low: mx.array | None = None,
 ) -> mx.array:
     """Mix freshly normalized streams or the previous layer's fused residual."""
-    activate, mix_streams, _ = _qwen4_hyper_pointwise(4, _HIDDEN)
-    low = activate(hc.input_mix_weight_down(normed))
+    global _decode_mix_ready  # noqa: PLW0603
+    activate, mix_streams, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
+    if low is None:
+        low = activate(hc.input_mix_weight_down(normed))
+    if (
+        decode_rows in (2, 3)
+        and type(hc) is FusedHCUpMix
+        and not hc.training
+        and _verify_hc(get_context(), normed)
+        and low.shape == (1, decode_rows, _RANK)
+        and low.dtype == normed.dtype
+    ):
+        from vllm_metal.attention.impls.qwen4_prefill import _PackedProjection
+
+        # Only replace the per-depth projection installed on this module.
+        # A bare multi-row linear may select qmv_wide instead.
+        wrapped = hc.input_mix_weight_up
+        if (
+            type(wrapped) is _PackedProjection
+            and wrapped._verify_by_depth
+            and supports_hc_up_mix(wrapped.inner)
+            and not wrapped.inner.training
+        ):
+            return _verify_mix.run(
+                decode_rows,
+                lambda: _verify_up_mix(wrapped.inner, low, normed),
+                lambda: mix_streams(hc.input_mix_weight_up(low), normed),
+            )
+    if (
+        decode_rows == 1
+        and normed.shape == (1, 1, _WIDTH)
+        and type(hc) is FusedHCUpMix
+        and not hc.training
+        and normed.dtype == mx.bfloat16
+        and _decode_mix_ready is not False
+        and envs.VLLM_METAL_QWEN4_COMPILED_HC
+    ):
+        projected = hc.input_mix_weight_up(low)
+        if projected.dtype != normed.dtype:
+            return mix_streams(projected, normed)
+        mixed = _decode_mix(projected, normed)
+        if _decode_mix_ready is None:
+            reference = mix_streams(projected, normed)
+            _decode_mix_ready = _same_bits(mixed, reference, "stream mix")
+            if not _decode_mix_ready:
+                return reference
+        return mixed
     if type(hc) is FusedHCUpMix and not hc.training and envs.VLLM_METAL_QWEN4_HC_UP_MIX:
         up = hc._up_mix_linear
         if decode_rows == normed.shape[1]:
@@ -222,26 +360,41 @@ def mix_normalized(
 
 
 class FusedHCUpMix(Qwen4ExpGatedResidual):
-    """Use the ordinary HC projection down and preserve the injection gate."""
+    """Select HC kernels independently for the current packed step."""
+
+    _hc_projection: HCProjection | None = None
 
     def __call__(self, hyper_input: mx.array):
         ctx = get_context()
+        if self.training or ctx is None:
+            return super().__call__(hyper_input)
         if (
-            self.training
-            or not envs.VLLM_METAL_QWEN4_HC_UP_MIX
-            or ctx is None
-            or not (
+            ctx.is_single_text_decode
+            and hyper_input.shape == (1, 1, _WIDTH)
+            and hyper_input.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+            and (
+                envs.VLLM_METAL_QWEN4_COMPILED_HC
+                or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
+            )
+        ):
+            normed = _normalize_decode(self.hc_norm, hyper_input)
+        elif _verify_hc(ctx, hyper_input):
+            normed = _normalize_decode(self.hc_norm, hyper_input, verify=True)
+        elif (self._hc_projection is not None and can_project_hc(ctx, hyper_input)) or (
+            envs.VLLM_METAL_QWEN4_HC_UP_MIX
+            and (
                 hc_rows_eligible(ctx, hyper_input)
                 or ("block_inject_weight" in self and _pure_c4(ctx, hyper_input))
             )
         ):
+            normed = self.hc_norm(hyper_input)
+        else:
             return super().__call__(hyper_input)
-        normed = self.hc_norm(hyper_input)
-        mixed = mix_normalized(self, normed, decode_rows=ctx.num_decode_tokens)
+        low, gate = try_hc_projection(self, normed, ctx) or (None, None)
+        mixed = mix_normalized(self, normed, decode_rows=ctx.num_decode_tokens, low=low)
         if "block_inject_weight" not in self:
             return mixed
-        _, _, injection_gate = _qwen4_hyper_pointwise(4, _HIDDEN)
-        injection = _row_invariant_quantized_projection(
-            self.block_inject_weight, normed
-        )
-        return mixed, hyper_input, injection_gate(injection)
+        if gate is None:
+            gate = stock_injection_gate(self, normed)
+        return mixed, hyper_input, gate

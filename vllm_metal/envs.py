@@ -173,9 +173,24 @@ if TYPE_CHECKING:
     VLLM_METAL_GDN_LAZY_KERNELS: bool = True
     VLLM_METAL_QWEN4_QK_FUSION: bool = True
     VLLM_METAL_QWEN4_MIXED_HC: bool = True
+    VLLM_METAL_QWEN4_STAGED_SUBMIT: bool = True
+    VLLM_METAL_QWEN4_GDN_DECODE_PREWORK: bool = True
+    VLLM_METAL_QWEN4_GDN_DECODE_COMPACT: bool = True
+    VLLM_METAL_QWEN4_QSA_DECODE_INDICES: bool = True
+    VLLM_METAL_QWEN4_QSA_PAGED_DECODE: bool = True
+    VLLM_METAL_QWEN4_QSA_DECODE_QK: bool = True
+    VLLM_METAL_QWEN4_QSA_DECODE_GATE: bool = True
+    VLLM_METAL_QWEN4_COMPILED_HC: bool = True
+    VLLM_METAL_QWEN4_HC_DECODE_NORM: bool = True
+    VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION: bool = True
     VLLM_METAL_QWEN4_PREFILL_HC: bool = True
     VLLM_METAL_QWEN4_HC_UP_MIX: bool = True
     VLLM_METAL_QWEN4_MOE_PREFILL: bool = True
+    VLLM_METAL_QWEN4_MOE_DECODE_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_GDN_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_MOE_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_QSA_FUSED: bool = True
+    VLLM_METAL_QWEN4_VERIFY_HC_FUSED: bool = True
     VLLM_METAL_EXPERIMENT_QWEN4_MTP: bool = False
     VLLM_METAL_QWEN4_MTP_LOCKSTEP: bool = False
     VLLM_METAL_QWEN4_MTP_COMMIT: str = "per_row"
@@ -239,13 +254,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_GDN_LAZY_KERNELS": _bool("VLLM_METAL_GDN_LAZY_KERNELS", True),
     "VLLM_METAL_QWEN4_QK_FUSION": _bool("VLLM_METAL_QWEN4_QK_FUSION", True),
     "VLLM_METAL_QWEN4_MIXED_HC": _bool("VLLM_METAL_QWEN4_MIXED_HC", True),
+    # Submit early Qwen4 decoder layers during small-step graph construction.
+    "VLLM_METAL_QWEN4_STAGED_SUBMIT": _bool("VLLM_METAL_QWEN4_STAGED_SUBMIT", True),
+    # Fuse Qwen4 GDN decode conv, Q/K L2 norm and the gated output norm.
+    "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK": _bool(
+        "VLLM_METAL_QWEN4_GDN_DECODE_PREWORK", True
+    ),
+    # Independent one-token text decode paths.
+    "VLLM_METAL_QWEN4_GDN_DECODE_COMPACT": _bool(
+        "VLLM_METAL_QWEN4_GDN_DECODE_COMPACT", True
+    ),
+    "VLLM_METAL_QWEN4_QSA_DECODE_INDICES": _bool(
+        "VLLM_METAL_QWEN4_QSA_DECODE_INDICES", True
+    ),
+    "VLLM_METAL_QWEN4_QSA_PAGED_DECODE": _bool(
+        "VLLM_METAL_QWEN4_QSA_PAGED_DECODE", True
+    ),
+    "VLLM_METAL_QWEN4_QSA_DECODE_QK": _bool("VLLM_METAL_QWEN4_QSA_DECODE_QK", True),
+    "VLLM_METAL_QWEN4_QSA_DECODE_GATE": _bool("VLLM_METAL_QWEN4_QSA_DECODE_GATE", True),
+    "VLLM_METAL_QWEN4_COMPILED_HC": _bool("VLLM_METAL_QWEN4_COMPILED_HC", True),
+    "VLLM_METAL_QWEN4_HC_DECODE_NORM": _bool("VLLM_METAL_QWEN4_HC_DECODE_NORM", True),
+    "VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION": _bool(
+        "VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION", True
+    ),
     "VLLM_METAL_QWEN4_PREFILL_HC": _bool("VLLM_METAL_QWEN4_PREFILL_HC", True),
     "VLLM_METAL_QWEN4_MOE_PREFILL": _bool("VLLM_METAL_QWEN4_MOE_PREFILL", True),
+    "VLLM_METAL_QWEN4_MOE_DECODE_FUSED": _bool(
+        "VLLM_METAL_QWEN4_MOE_DECODE_FUSED", True
+    ),
     "VLLM_METAL_QWEN4_HC_UP_MIX": _bool("VLLM_METAL_QWEN4_HC_UP_MIX", True),
     "VLLM_METAL_QWEN4_MTP_LOCKSTEP": _bool("VLLM_METAL_QWEN4_MTP_LOCKSTEP", False),
     "VLLM_METAL_QWEN4_MTP_COMMIT": _choice(
         "VLLM_METAL_QWEN4_MTP_COMMIT", "per_row", QWEN4_MTP_COMMIT_MODES
     ),
+    # Single-request BF16 verification windows in the Qwen4 MTP experiment.
+    "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED": _bool(
+        "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED", True
+    ),
+    "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED": _bool(
+        "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", True
+    ),
+    "VLLM_METAL_QWEN4_VERIFY_QSA_FUSED": _bool(
+        "VLLM_METAL_QWEN4_VERIFY_QSA_FUSED", True
+    ),
+    "VLLM_METAL_QWEN4_VERIFY_HC_FUSED": _bool("VLLM_METAL_QWEN4_VERIFY_HC_FUSED", True),
     "VLLM_METAL_EXPERIMENT_QWEN4_MTP": _bool("VLLM_METAL_EXPERIMENT_QWEN4_MTP", False),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
     # native samples (including seeded requests) defer the sync one step so the

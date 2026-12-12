@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
     monkeypatch, rows
 ):
-    monkeypatch.setattr(hc, "_ready", None)
+    monkeypatch.setattr(hc, "_ready", {})
     mx.random.seed(2026)
     module = Qwen4ExpGatedResidual(
         SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=16, rms_norm_eps=1e-6)
@@ -52,7 +52,7 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
         (actual_gate, expected_gate),
         (mixed, expected_mix),
     ):
-        assert mx.array_equal(got, expected).item()
+        np.testing.assert_array_equal(got.view(mx.uint16), expected.view(mx.uint16))
 
 
 def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
@@ -129,7 +129,8 @@ def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypat
     )
     monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "0")
     monkeypatch.delenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", raising=False)
-    assert not hc._packed_hc_eligible(ctx, hidden, tokens)
+    # Plain one-row decode fuses without MTP; verify windows still need it.
+    assert hc._packed_hc_eligible(ctx, hidden, tokens) == (width == 1)
     monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     assert not hc.hc_rows_eligible(ctx, hidden)
     assert not hc._packed_hc_eligible(ctx, hidden, None)
@@ -173,3 +174,31 @@ def test_singleton_hc_rejects_four_rows(monkeypatch):
     assert not hc._packed_hc_eligible(
         ctx, mx.zeros((1, 4, 8192), dtype=mx.bfloat16), mx.zeros((1, 4), dtype=mx.int32)
     )
+
+
+def test_staged_submit_schedule_matches_warmup_then_every_third_layer():
+    picked = [i for i in range(40) if hc._submits_after(i, 40)]
+    assert (
+        picked == [0, 1, 2, 3, 4, 5, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39][:-1]
+    )
+    assert not hc._submits_after(39, 40)
+
+
+def test_staged_submit_keeps_layer_output_exact(monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc.mx, "async_eval", lambda *a: calls.append(len(a)))
+    layer = hc._MixedHCDecoderLayer.__new__(hc._MixedHCDecoderLayer)
+    object.__setattr__(layer, "_training", False)
+    object.__setattr__(layer, "_submit_after", True)
+    out = mx.ones((1, 1, 8))
+    ctx = SimpleNamespace(qwen4_mixed_hc_transition=None)
+    monkeypatch.setattr(hc, "get_context", lambda: ctx)
+    monkeypatch.setattr(hc, "_packed_hc_eligible", lambda *a: False)
+    monkeypatch.setattr(
+        hc.Qwen4ExpDecoderLayer, "__call__", lambda self, *a: out, raising=True
+    )
+    assert layer(mx.zeros((1, 1, 8)), None, None, None, None) is out
+    assert calls == [1]
+    calls.clear()
+    assert layer(mx.zeros((1, 65, 8)), None, None, None, None) is out
+    assert calls == []

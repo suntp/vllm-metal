@@ -10,10 +10,13 @@ import mlx.core as mx
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpRMSNorm
 
 from vllm_metal import envs
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 logger = logging.getLogger(__name__)
 _ready: bool | None = None
+_decode_ready: bool | None = None
+_verify_qk = VerifyFusion("QSA Q/K norm and RoPE")
 
 
 @cache
@@ -60,17 +63,12 @@ def _normalize_and_rotate(
     return q, k
 
 
-def try_prefill_qk(
+def _supports_text_qk(
     inner: Qwen4ExpAttention, query: mx.array, key: mx.array, positions: mx.array
-) -> tuple[mx.array, mx.array] | None:
-    """Normalize and rotate one ordinary text segment using its absolute positions."""
-    global _ready  # noqa: PLW0603
+) -> bool:
     rows = query.shape[1]
     if (
-        not 2048 <= rows <= 8192
-        or _ready is False
-        or not envs.VLLM_METAL_QWEN4_QK_FUSION
-        or envs.VLLM_METAL_DISABLE_NAX
+        envs.VLLM_METAL_DISABLE_NAX
         or type(inner) is not Qwen4ExpAttention
         or inner.training
         or query.shape != (1, rows, 8192)
@@ -83,40 +81,122 @@ def try_prefill_qk(
         != (256, 16, 2)
         or mx.default_device() != mx.gpu
     ):
-        return None
+        return False
     q_norm, k_norm = inner.q_norm, inner.k_norm
     rotary = inner.rotary_emb
+    return (
+        type(q_norm) is Qwen4ExpRMSNorm
+        and type(k_norm) is Qwen4ExpRMSNorm
+        and q_norm.group_size is k_norm.group_size is None
+        and q_norm.eps == k_norm.eps
+        and q_norm.weight.shape == k_norm.weight.shape == (256,)
+        and q_norm.weight.dtype == k_norm.weight.dtype == query.dtype
+        and rotary.dim == 64
+        and rotary.pairing == "half_split"
+        and rotary.fused_apply
+        and rotary.attention_scaling == 1.0
+        and rotary.inv_freq.shape == (32,)
+        and rotary.inv_freq.dtype == mx.float32
+    )
+
+
+def _text_qk(inner, query, key, positions):
+    return _normalize_and_rotate(
+        query,
+        key,
+        inner.q_norm.weight,
+        inner.k_norm.weight,
+        inner.q_norm.eps,
+        positions[0, 0],
+        inner.rotary_emb.inv_freq,
+    )
+
+
+def try_decode_qk(
+    inner: Qwen4ExpAttention,
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    positions: mx.array,
+    *,
+    verify: bool = False,
+) -> tuple[mx.array, mx.array] | None:
+    """Reuse the text kernel with independent checks for each decode width."""
+    global _decode_ready  # noqa: PLW0603
+    if verify:
+        rows = query.shape[1]
+        if (
+            rows not in (2, 3)
+            or _verify_qk.ready.get(rows) is False
+            or not _supports_text_qk(inner, query, key, positions)
+        ):
+            return None
+        if _verify_qk.ready.get(rows):
+            return _text_qk(inner, query, key, positions)
+        try:
+            supported = get_ops().nax_supported()
+        except RuntimeError as exc:
+            logger.warning("Qwen4 verify Q/K capability check failed: %s", exc)
+            supported = False
+        if not supported:
+            _verify_qk.ready[rows] = False
+            return None
+        return _verify_qk.run(
+            rows,
+            lambda: _text_qk(inner, query, key, positions),
+            lambda: inner._prepare_projected_qkv(
+                query, key, value, None, positions, None, None
+            )[:2],
+        )
     if (
-        type(q_norm) is not Qwen4ExpRMSNorm
-        or type(k_norm) is not Qwen4ExpRMSNorm
-        or q_norm.group_size is not None
-        or k_norm.group_size is not None
-        or q_norm.eps != k_norm.eps
-        or q_norm.weight.shape != (256,)
-        or k_norm.weight.shape != (256,)
-        or q_norm.weight.dtype != query.dtype
-        or k_norm.weight.dtype != query.dtype
-        or rotary.dim != 64
-        or rotary.pairing != "half_split"
-        or not rotary.fused_apply
-        or rotary.attention_scaling != 1.0
-        or rotary.inv_freq.shape != (32,)
-        or rotary.inv_freq.dtype != mx.float32
+        _decode_ready is False
+        or query.shape[1] != 1
+        or not envs.VLLM_METAL_QWEN4_QSA_DECODE_QK
+        or not _supports_text_qk(inner, query, key, positions)
+    ):
+        return None
+    if _decode_ready:
+        return _text_qk(inner, query, key, positions)
+    if not get_ops().nax_supported():
+        _decode_ready = False
+        return None
+    # Check the installed singleton reduction and MRoPE before trusting it.
+    ref_q, ref_k, *_ = inner._prepare_projected_qkv(
+        query, key, value, None, positions, None, None
+    )
+    try:
+        q, k = _text_qk(inner, query, key, positions)
+        matches = mx.array_equal(
+            q.view(mx.uint16), ref_q.view(mx.uint16)
+        ) & mx.array_equal(k.view(mx.uint16), ref_k.view(mx.uint16))
+        _decode_ready = bool(matches.item())
+    except RuntimeError as exc:
+        _decode_ready = False
+        logger.warning("Qwen4 decode Q/K preparation unavailable: %s", exc)
+        return None
+    if not _decode_ready:
+        logger.warning("Qwen4 decode Q/K differs from mlx-vlm, keeping the stock path")
+        return None
+    return q, k
+
+
+def try_prefill_qk(
+    inner: Qwen4ExpAttention, query: mx.array, key: mx.array, positions: mx.array
+) -> tuple[mx.array, mx.array] | None:
+    """Normalize and rotate one ordinary text segment using its absolute positions."""
+    global _ready  # noqa: PLW0603
+    if (
+        not 2048 <= query.shape[1] <= 8192
+        or _ready is False
+        or not envs.VLLM_METAL_QWEN4_QK_FUSION
+        or not _supports_text_qk(inner, query, key, positions)
     ):
         return None
     if _ready is None and not get_ops().nax_supported():
         _ready = False
         return None
     try:
-        q, k = _normalize_and_rotate(
-            query,
-            key,
-            q_norm.weight,
-            k_norm.weight,
-            q_norm.eps,
-            positions[0, 0],
-            rotary.inv_freq,
-        )
+        q, k = _text_qk(inner, query, key, positions)
         if _ready is None:
             mx.eval(q, k)
             logger.info("Qwen4 QSA prefill is fusing Q/K normalization and RoPE")

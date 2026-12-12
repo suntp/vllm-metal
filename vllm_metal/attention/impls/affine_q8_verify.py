@@ -84,7 +84,7 @@ _SOURCE = r"""
 
 @cache
 def _kernel():
-    logger.info_once("Qwen4 GDN shared Q8 verification active")
+    logger.info_once("Qwen4 shared Q8 verification active")
     return mx.fast.metal_kernel(
         name="qwen4_gdn_verify_affine8_qmv",
         input_names=["x", "weight", "scales", "biases"],
@@ -103,7 +103,7 @@ def affine_q8_verify(linear: nn.Module, x: mx.array) -> mx.array | None:
         or "bias" in linear
         or x.ndim != 3
         or x.shape[0] != 1
-        or x.shape[1] != 3
+        or not (x.shape[1] == 3 or (x.shape[1] == 2 and x.dtype == mx.bfloat16))
         or linear.weight.dtype != mx.uint32
         or linear.weight.ndim != 2
         or not mx.metal.is_available()

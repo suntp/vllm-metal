@@ -10,7 +10,7 @@ from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize(("k", "n"), [(2048, 128), (4096, 256)])
+@pytest.mark.parametrize(("k", "n"), [(2048, 32), (2048, 128), (4096, 256)])
 @pytest.mark.parametrize("width", [2, 3])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_q8_verify_matches_native_singletons(k: int, n: int, width: int, dtype) -> None:
@@ -24,11 +24,9 @@ def test_q8_verify_matches_native_singletons(k: int, n: int, width: int, dtype) 
         [head(mx.contiguous(x[:, j : j + 1])) for j in range(width)], axis=1
     )
     actual = affine_q8_verify(head, x)
-    if width == 3:
+    if width == 3 or dtype == mx.bfloat16:
         assert actual is not None
-        np.testing.assert_array_equal(
-            actual.astype(mx.float32), expected.astype(mx.float32)
-        )
+        np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
     else:
         assert actual is None
     assert affine_q8_verify(head, x[:, :1]) is None
@@ -43,7 +41,10 @@ def test_q8_verify_matches_native_singletons(k: int, n: int, width: int, dtype) 
     )
 
     state = SimpleNamespace(
-        exact_verify_projection=True, num_decode_requests=1, cu_seqlens=[0, width]
+        exact_verify_projection=True,
+        fused_verify=False,
+        num_decode_requests=1,
+        cu_seqlens=[0, width],
     )
     with patch.object(gdn, "affine_q8_verify", wraps=affine_q8_verify) as use_q8:
         routed = gdn.GDNPagedAttentionWrapper._project(
@@ -55,9 +56,7 @@ def test_q8_verify_matches_native_singletons(k: int, n: int, width: int, dtype) 
             use_q8.assert_called_once_with(head, x)
         else:
             use_q8.assert_not_called()
-    np.testing.assert_array_equal(
-        routed.astype(mx.float32), expected.astype(mx.float32)
-    )
+    np.testing.assert_array_equal(routed.view(mx.uint16), expected.view(mx.uint16))
 
     state.cu_seqlens = [0, width - 1, width]
     with patch.object(gdn, "affine_q8_verify") as bypassed:
