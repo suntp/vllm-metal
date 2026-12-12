@@ -5,7 +5,7 @@ import hashlib
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock, patch
 
 import mlx.core as mx
 import numpy as np
@@ -119,7 +119,7 @@ def test_group_roundtrip_flushes_state_and_preserves_chunk_order():
         worker.shutdown()
 
 
-def test_hybrid_packs_sub_slots_and_zeroes_unused_bytes(hybrid_kv_config):
+def test_hybrid_packs_sub_slots_and_preserves_unused_pages(hybrid_kv_config):
     storage = make_storage()
     # Pointer group 0 is KV group 1 because the circular buffer is skipped.
     ring = hybrid_kv_config.kv_cache_groups[-1]
@@ -139,16 +139,46 @@ def test_hybrid_packs_sub_slots_and_zeroes_unused_bytes(hybrid_kv_config):
         row.fill(0xAB)
         randomize(storage)
         expected = snapshot_blocks(storage, blocks)[0][:, :64]
-        assert worker.submit_store(1, ptrs, chunks)
+        with patch.object(mx, "eval", wraps=mx.eval) as evaluate:
+            assert worker.submit_store(1, ptrs, chunks)
+            evaluate.assert_called_once_with(ANY)  # Only the group's page.
         np.testing.assert_array_equal(row[:128], expected.ravel())
         assert (row[128:] == 0xAB).all()
 
-        randomize(storage, seed=1)
+        for tensor in storage.tensors.values():
+            tensor.view(torch.uint8).fill_(0xCD)
         assert worker.submit_load(2, chunks, ptrs)
         restored, unused = snapshot_blocks(storage, blocks)
         np.testing.assert_array_equal(restored[:, :64], expected)
-        assert not restored[:, 64:].any() and not unused.any()
+        assert not restored[:, 64:].any()
+        assert (unused == 0xCD).all()
         assert [r.transfer_size for r in worker.get_finished()] == [128, 128]
+    finally:
+        worker.shutdown()
+
+
+def test_hybrid_load_evaluates_only_the_written_page_per_slice():
+    storage = make_storage()
+    page = storage.pages[0].shape[1]
+    layout = {"page_bytes": [page, page], "valid_bytes": {"0": [0, 64]}}
+    worker = make_worker(storage, page_layout=layout)
+    worker._blocks_per_slice = 1
+    try:
+        blocks = [5, 2, 6]
+        ptrs = device_ptrs(worker, blocks)
+        chunks = CPULoadStoreSpec([1, 3, 0])
+        randomize(storage)
+        expected = snapshot_blocks(storage, blocks)[1][:, :64]
+        assert worker.submit_store(1, ptrs, chunks)
+        zero_blocks(storage, blocks)
+        with patch.object(mx, "eval", wraps=mx.eval) as evaluate:
+            assert worker.submit_load(2, chunks, ptrs)
+            assert [len(call.args) for call in evaluate.call_args_list] == [1, 1, 1]
+        # Read through torch so MLX cannot evaluate a pending scatter for us.
+        backing = _backing_bytes(storage).reshape(2, storage.config.num_blocks, page)
+        restored = backing[1, blocks]
+        np.testing.assert_array_equal(restored[:, :64], expected)
+        assert not restored[:, 64:].any()
     finally:
         worker.shutdown()
 

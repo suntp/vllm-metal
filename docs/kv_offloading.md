@@ -49,6 +49,7 @@ Keys for an `fs` tier:
 | `type` | required | `fs` |
 | `root_dir` | required | Where block files are stored. |
 | `max_size_gib` | 10% of the volume | Disk cap in GiB. `0` means no cap. If unset and the disk has less free space than 10% of the volume, startup fails. |
+| `io_tasks_per_job` | `8` | Maximum parallel tasks per load or store job. Must be a positive integer. Each split task handles at least 16 blocks. Set to `1` to process each job serially. |
 
 Without `--kv-offloading-size`, the pool defaults to the KV of two
 `--max-model-len` requests, rounded up to whole blocks. A store that does not fit

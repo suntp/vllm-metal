@@ -9,6 +9,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY, patch
 
 import numpy as np
 import pytest
@@ -51,6 +52,10 @@ def _key(label: bytes, group_id: int = 0) -> bytes:
     return make_offload_key(hashlib.sha256(label).digest(), group_id)
 
 
+def _keys(count: int) -> list[bytes]:
+    return [_key(str(i).encode()) for i in range(count)]
+
+
 def _fake_spec(block_bytes: int) -> SimpleNamespace:
     return SimpleNamespace(
         blocks_per_chunk=1,
@@ -85,8 +90,8 @@ def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, spec=None, **kwa
         primary_kv_view=memoryview(pool),
         tier_type="fs",
         root_dir=str(tmp_path / "kv-store"),
-        n_read_threads=2,
-        n_write_threads=2,
+        n_read_threads=kwargs.pop("n_read_threads", 2),
+        n_write_threads=kwargs.pop("n_write_threads", 2),
         **kwargs,
     )
 
@@ -260,21 +265,88 @@ def test_hybrid_page_layout_follows_region_order_and_skips_circular(hybrid_kv_co
     }
 
 
-def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
-    pool = np.zeros((4, BLOCK), dtype=np.uint8)
-    pool[0] = np.random.default_rng(0).integers(0, 256, BLOCK, dtype=np.uint8)
-    tier = _tier(tmp_path, pool=pool)
-    try:
-        key = _key(b"round-trip")
-        tier.submit_store(_job(1, [key], 0))
-        stored = _finish(tier, 1)
-        assert stored.success and stored.transfer_bytes == BLOCK
-        assert Path(tier.file_mapper.get_file_name(key)).stat().st_size == FILE_BYTES
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_invalid_io_tasks_per_job(tmp_path: Path, value) -> None:
+    with pytest.raises(ValueError, match="io_tasks_per_job"):
+        _tier(tmp_path, io_tasks_per_job=value)
 
-        tier.submit_load(_job(2, [key], 1, promotion=True))
+
+@pytest.mark.parametrize(
+    "count,options,tasks",
+    [(1, {}, 1), (33, {}, 2), (145, {}, 8), (33, {"io_tasks_per_job": 1}, 1)],
+)
+def test_blocks_round_trip_through_disk(tmp_path: Path, count, options, tasks) -> None:
+    pool = np.zeros((2 * count, BLOCK), dtype=np.uint8)
+    pool[:count] = np.random.default_rng(0).integers(
+        0, 256, (count, BLOCK), dtype=np.uint8
+    )
+    tier = _tier(tmp_path, pool=pool, **options)
+    try:
+        keys = _keys(count)
+        with patch.object(
+            tier._pool, "enqueue_store", wraps=tier._pool.enqueue_store
+        ) as enqueue:
+            tier.submit_store(_job(1, keys, list(range(count))))
+            enqueue.assert_called_once_with(1, tasks, ANY)
+        stored = _finish(tier, 1)
+        assert stored.success and stored.transfer_bytes == count * BLOCK
+        assert all(
+            Path(tier.file_mapper.get_file_name(k)).stat().st_size == FILE_BYTES
+            for k in keys
+        )
+        assert tier._store_bytes == count * FILE_BYTES
+
+        with patch.object(
+            tier._pool, "enqueue_load", wraps=tier._pool.enqueue_load
+        ) as enqueue:
+            tier.submit_load(
+                _job(2, keys, list(range(count, 2 * count)), promotion=True)
+            )
+            enqueue.assert_called_once_with(2, tasks, ANY)
         loaded = _finish(tier, 2)
-        assert loaded.success and loaded.transfer_bytes == BLOCK
-        np.testing.assert_array_equal(pool[1], pool[0])
+        assert loaded.success and loaded.transfer_bytes == count * BLOCK
+        np.testing.assert_array_equal(pool[count:], pool[:count])
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    "early,reverse",
+    [(None, False), ("corrupt", False), ("corrupt", True), ("missing", True)],
+)
+def test_split_load_reports_only_first_failure(tmp_path, caplog, early, reverse):
+    # One thread lets us exercise both completion orders without a timing race.
+    tier = _tier(tmp_path, num_blocks=32, n_read_threads=1, n_write_threads=0)
+    try:
+        chunks = list(range(32))
+        keys = _keys(32)
+        tier.submit_store(_job(1, keys, chunks))
+        assert _finish(tier, 1).success
+        paths = [Path(tier.file_mapper.get_file_name(k)) for k in keys]
+        paths[21].write_bytes(b"")
+        if early == "corrupt":
+            paths[5].write_bytes(bytes(FILE_BYTES))
+        elif early == "missing":
+            paths[5].unlink()
+
+        with patch.object(tier._pool, "enqueue_load") as enqueue:
+            tier.submit_load(_job(2, keys, chunks, promotion=True))
+        job_id, n_tasks, tasks = enqueue.call_args.args
+        tier._pool.enqueue_load(job_id, n_tasks, reversed(tasks) if reverse else tasks)
+        result = _finish(tier, 2)
+        failed = [5, 21] if early else [21]
+        first = failed[0]
+        assert not result.success and result.successful_keys == tuple(keys[:first])
+        assert all(not paths[i].exists() for i in failed)
+        assert tier._store_bytes == (len(keys) - len(failed)) * FILE_BYTES
+        stats = tier.get_stats().reduce()
+        if early == "missing":
+            assert CORRUPT_BLOCKS_METRIC not in stats
+            assert "Corrupt KV block" not in caplog.text
+        else:
+            assert stats[CORRUPT_BLOCKS_METRIC] == 1
+            reason = "invalid magic" if early else "invalid file size"
+            assert f"Corrupt KV block {paths[first]}: {reason}" in caplog.text
     finally:
         tier.shutdown()
 
@@ -681,7 +753,7 @@ def test_store_cap_explicit_size_is_trusted(
 def test_store_cap_zero_is_unbounded(tmp_path: Path) -> None:
     tier = _tier(tmp_path, max_size_gib=0)
     try:
-        keys = [_key(bytes([i])) for i in range(5)]
+        keys = _keys(5)
         _store_keys(tier, keys)
         assert all(Path(tier.file_mapper.get_file_name(k)).exists() for k in keys)
         assert tier._store_bytes == 5 * FILE_BYTES
@@ -718,21 +790,22 @@ def test_partial_store_failure_counts_written_files(
 ) -> None:
     tier = _tier(tmp_path, max_size_gib=0)
     try:
-        a, b = _key(b"A"), _key(b"B")
-        failed = tier.file_mapper.get_file_name(b)
+        keys = _keys(32)
+        paths = [tier.file_mapper.get_file_name(k) for k in keys]
         real_replace = os.replace
 
-        def fail_on_b(src, dst):
-            if dst == failed:
+        def fail_on_second(src, dst):
+            if dst == paths[1]:
                 raise OSError("disk full")
             real_replace(src, dst)
 
-        monkeypatch.setattr(os, "replace", fail_on_b)
-        tier.submit_store(_job(1, [a, b], 0))
+        monkeypatch.setattr(os, "replace", fail_on_second)
+        tier.submit_store(_job(1, keys, 0))
         assert not _finish(tier, 1).success
-        assert not list(Path(failed).parent.glob("*.tmp"))
-        assert list(tier._store_index) == [tier.file_mapper.get_file_name(a)]
-        assert tier._store_bytes == FILE_BYTES
+        assert not list(Path(paths[1]).parent.glob("*.tmp"))
+        # The second task still wrote all its files.
+        assert list(tier._store_index) == [paths[0], *paths[16:]]
+        assert tier._store_bytes == 17 * FILE_BYTES
     finally:
         tier.shutdown()
 

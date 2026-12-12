@@ -15,11 +15,13 @@ import json
 import os
 import shutil
 import stat
+import threading
 import time
 from collections.abc import Iterable, Iterator, Reversible
 from copy import copy
 from dataclasses import asdict, replace
-from itertools import accumulate, groupby
+from functools import partial
+from itertools import accumulate, groupby, pairwise
 from typing import TYPE_CHECKING, TypedDict
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
@@ -64,6 +66,8 @@ CORRUPT_BLOCKS_METRIC = "vllm:kv_offload_fs_corrupt_blocks"
 # A block write takes milliseconds. A younger temp file may belong to another
 # live instance sharing the store, so only older ones are reaped.
 TMP_REAP_AGE_S = 600
+
+_MIN_BLOCKS_PER_TASK = 16
 
 
 def _make_private_dir(path: str) -> None:
@@ -203,9 +207,13 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         root_dir: str,
         max_size_gib: float | None = None,
         *,
+        io_tasks_per_job: int = 8,
         gguf_weights_path: str | None = None,
         **kwargs,
     ) -> None:
+        if type(io_tasks_per_job) is not int or io_tasks_per_job < 1:
+            raise ValueError("io_tasks_per_job must be a positive integer")
+        self._io_tasks_per_job = io_tasks_per_job
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
@@ -214,8 +222,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             extra.get(HYBRID_PAGE_BYTES_KEY), offloading_spec.blocks_per_chunk
         )
         self._job_bytes: dict[int, int] = {}
-        # Like _load_progress, written before the worker publishes completion
-        # and read only for finished jobs on the scheduler thread.
+        # Workers update the prefix and its failure reason together before
+        # the pool publishes completion to the scheduler.
+        self._load_failure_lock = threading.Lock()
         self._corrupt_loads: dict[int, str] = {}
         signature = extra.get(HYBRID_LAYOUT_KEY, layout_signature())
         if signature:
@@ -553,7 +562,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     ) -> None:
         removed: list[OffloadKey] = []
         for path, entry in paths.items():
-            # A failed batch stops at the first bad block.
+            # Other tasks may have published files beyond a failed block.
             if not success and not os.path.exists(path):
                 self._forget(path, removed)
             elif path not in self._store_index:
@@ -661,6 +670,18 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._load_req_ids[job_metadata.job_id] = job_metadata.req_context.req_id
         self._submit_io(job_metadata, paths)
 
+    def _record_load_failure(self, job_id: int, index: int, exc: Exception) -> None:
+        """Only the earliest failed block ends the verified prefix."""
+        with self._load_failure_lock:
+            previous = self._load_progress.get(job_id)
+            if previous is not None and previous <= index:
+                return
+            self._load_progress[job_id] = index
+            if isinstance(exc, block_io.CorruptBlockError):
+                self._corrupt_loads[job_id] = str(exc)
+            else:
+                self._corrupt_loads.pop(job_id, None)
+
     def _submit_io(
         self,
         job: TransferJob,
@@ -671,36 +692,38 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         """Mirror upstream's job tracking so it still handles completion and misses.
 
         Its block count assumes fixed-size files, so track transfer bytes directly.
-        One pool task keeps partial loads in key order across size changes.
+        Each task handles size runs within a contiguous range of keys.
         """
         job_id = job.job_id
         keys = list(job.keys)
         sizes = [self._payload_size(key) for key in keys]
         offsets = [int(cid) * self.block_size_bytes for cid in job.chunk_ids]
 
-        def task() -> None:
-            start = 0
-            for size, run in groupby(sizes):
+        def task(start: int, stop: int) -> None:
+            for size, run in groupby(sizes[start:stop]):
                 end = start + len(list(run))
                 args = paths[start:end], self._primary_kv_view, offsets[start:end], size
-                try:
-                    if parents is not None:
-                        block_io.store_blocks(*args, parents=parents[start:end])
-                    else:
+                if parents is not None:
+                    block_io.store_blocks(*args, parents=parents[start:end])
+                else:
+                    try:
                         block_io.load_blocks(*args)
-                except OSError as exc:
-                    if parents is None:
-                        succeeded = getattr(exc, "num_succeeded", 0)
-                        self._load_progress[job_id] = start + succeeded
-                        if isinstance(exc, block_io.CorruptBlockError):
-                            self._corrupt_loads[job_id] = str(exc)
-                    raise
+                    except Exception as exc:
+                        # Bound the prefix for every exception the pool
+                        # treats as a failed task, even without a count.
+                        failed = start + getattr(exc, "num_succeeded", 0)
+                        self._record_load_failure(job_id, failed, exc)
+                        raise
                 start = end
 
+        # Even a fully trimmed store needs one task to publish completion.
+        n_tasks = min(self._io_tasks_per_job, max(1, len(keys) // _MIN_BLOCKS_PER_TASK))
+        bounds = [i * len(keys) // n_tasks for i in range(n_tasks + 1)]
+        tasks = [partial(task, start, stop) for start, stop in pairwise(bounds)]
         self._job_bytes[job_id] = sum(sizes)
         if parents is not None:
             self._store_jobs[job_id] = job
-            self._pool.enqueue_store(job_id, 1, [task])
+            self._pool.enqueue_store(job_id, n_tasks, tasks)
         else:
             self._load_job_keys[job_id] = keys
-            self._pool.enqueue_load(job_id, 1, [task])
+            self._pool.enqueue_load(job_id, n_tasks, tasks)
