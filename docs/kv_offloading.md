@@ -1,9 +1,45 @@
 # KV Cache Offloading
 
-Offloading keeps KV blocks evicted from the Metal KV cache, in a host memory
-pool and optionally on disk. A returning prefix, or a restarted server, then
-restores those blocks instead of recomputing them. Offloading is off by
-default and uses vLLM's own flags.
+Metal automatically keeps reusable KV blocks in a host memory pool and on
+disk for eligible servers. A returning prefix can be restored after eviction
+from the Metal KV cache or after a server restart.
+
+## Default-on
+
+With prefix caching enabled, `vllm serve Qwen/Qwen3-8B` needs no offloading
+flags. Automatic offloading applies when all of the following hold.
+
+- The MLX backend runs a generation model with a decoder KV cache. Pooling,
+  speech-to-text, encoder-only, encoder-decoder and attention-free models are
+  excluded.
+- Prefix caching uses `sha256` or `sha256_cbor`. There are no sliding-window
+  groups. Hybrid models also require `mamba_cache_mode=align`.
+- The executor is `uni`, with pipeline, data and tensor parallel sizes all 1.
+  Speculative decoding, including MTP and ngram, is off.
+- The offloading backend is `native`, `VLLM_USE_SIMPLE_KV_OFFLOAD` is off,
+  and neither `--kv-offloading-size` nor `--kv-transfer-config` is set.
+
+The default store is `$VLLM_CACHE_ROOT/metal_kv_offload`. Set
+`VLLM_METAL_KV_OFFLOAD_DIR` to move it. Metal creates the directory with
+mode `0700` and checks that it can write and sync a file before loading
+weights. The disk cap is the smallest of **32 GiB, 10% of the volume and
+50% of free space** at startup. The probe uses free space alone to avoid
+scanning existing blocks twice.
+
+The automatic host pool comes out of the KV budget. With an explicit
+`--kv-cache-memory-bytes` budget the pool uses additional RAM. See
+[pool sizing](#options) below.
+
+To disable automatic offloading, set `VLLM_METAL_KV_OFFLOAD=0` or pass
+`--kv-offloading-size 0`. A positive size alone selects a host pool only.
+To choose a disk cap or other tier settings, supply an explicit `fs` tier
+as shown below. Explicit settings still work with `VLLM_METAL_KV_OFFLOAD=0`.
+
+If a configuration is ineligible, the directory probe fails, or either free
+space or the calculated cap is below 2 GiB, Metal logs the reason and starts
+without automatic offloading. Explicit requests retain strict validation.
+The final KV page layout and available memory are checked after loading
+weights and can still prevent startup.
 
 ## Quick start
 
@@ -36,13 +72,15 @@ vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
 
 ## Options
 
-| Flag | Description |
+| Option | Description |
 |---|---|
-| `--kv-offloading-size N` | Host pool size in GiB. Enables offloading. Optional when `--kv-transfer-config` names the connector: the pool then defaults to two `--max-model-len` requests of KV, and the startup log reports the size. |
-| `--kv-offloading-backend` | `native` (default). `lmcache` is refused. |
-| `--kv-transfer-config` | Secondary tiers, as JSON. Only `fs` is supported. |
+| `VLLM_METAL_KV_OFFLOAD` | Defaults to `1`. Set to `0` to disable automatic offloading. |
+| `VLLM_METAL_KV_OFFLOAD_DIR` | Overrides the automatic store directory. |
+| `--kv-offloading-size N` | A positive size sets the host pool in GiB. Add an explicit tier for disk storage. `0` disables offloading and conflicts with an explicit offloading connector. |
+| `--kv-offloading-backend` | Automatic offloading requires `native` (default). Metal refuses `lmcache` with a positive size. |
+| `--kv-transfer-config` | Any supplied config suppresses automatic offloading. To use the default pool size explicitly, set `kv_connector` to `OffloadingConnector` or `MetalOffloadingConnector` and `kv_role` to `kv_both`. Only `fs` secondary tiers are supported. |
 
-Keys for an `fs` tier:
+Explicit `fs` tiers accept the following keys.
 
 | Key | Default | Description |
 |---|---|---|
@@ -94,7 +132,7 @@ requirements above, with uniform page and block sizes. Refused at startup:
 - Draft-model speculative decoding.
 - Pooling and speech-to-text models.
 - Pipeline and data parallelism, and any executor other than `uni`.
-- `--kv-offloading-size` combined with a different KV connector.
+- A positive `--kv-offloading-size` combined with a different KV connector.
 - `canonical_layout` in `kv_connector_extra_config`. Metal does not write the
   canonical layout.
 

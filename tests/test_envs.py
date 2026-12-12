@@ -154,6 +154,7 @@ def test_a_bad_value_names_the_variable_and_the_value(
         ("VLLM_METAL_MM_PREFIX_PATH", "recompute", "recompute"),
         ("VLLM_METAL_MULTIMODAL_MODE", "text-only", "text-only"),
         ("VLLM_MLX_DEVICE", "cpu", "cpu"),
+        ("VLLM_METAL_KV_OFFLOAD_DIR", "/tmp/kv", "/tmp/kv"),
         ("VLLM_METAL_TQ_PREFILL", "1", "1"),
         ("VLLM_METAL_TQ_PREFILL_MAX_MIB", "auto", "auto"),
         ("VLLM_METAL_TQ_PREFILL_MAX_MIB", "0", 0),
@@ -161,6 +162,8 @@ def test_a_bad_value_names_the_variable_and_the_value(
         # Boolean switches: "1" on, anything else off (documented contract).
         ("VLLM_METAL_DECODE_PIPELINE", "1", True),
         ("VLLM_METAL_DECODE_PIPELINE", "0", False),
+        ("VLLM_METAL_KV_OFFLOAD", "1", True),
+        ("VLLM_METAL_KV_OFFLOAD", "false", False),
         ("VLLM_METAL_NGRAM_INTERLEAVE", "1", True),
         ("VLLM_METAL_MLA_KERNEL", "1", True),
         ("VLLM_METAL_NATIVE_SAMPLING", "0", False),
@@ -190,6 +193,7 @@ def test_tp_init_timeout_defaults_to_five_minutes(
     ("name", "expected"),
     [
         ("VLLM_METAL_GDN_LAZY_KERNELS", True),
+        ("VLLM_METAL_KV_OFFLOAD", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
         ("VLLM_METAL_NGRAM_INTERLEAVE", False),
         ("VLLM_METAL_COMPILED_MLP", False),

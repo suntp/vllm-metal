@@ -6,13 +6,18 @@ No mlx import here: the engine-core process loads this module.
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import vllm.envs as vllm_envs
 from vllm.logger import init_logger
 
+import vllm_metal.envs as envs
+
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import KVTransferConfig, VllmConfig
     from vllm.v1.kv_offload.config import OffloadingConfig
 
 logger = init_logger(__name__)
@@ -56,6 +61,17 @@ _MLA_DEFAULT_QK_ROPE_HEAD_DIM = 64
 # shrink it to fit. The hook runs again in the engine core, where the size
 # alone would look user-set. Users must not set it.
 AUTO_POOL_KEY = "_metal_auto_pool"
+# Also remember the decision on CacheConfig, outside the user-supplied JSON.
+# False preserves an explicit zero after vLLM's size flag has been cleared.
+AUTO_OFFLOAD_KEY = "_metal_auto_offload"
+_OFFLOAD_CONNECTORS = ("OffloadingConnector", "MetalOffloadingConnector")
+
+# Bound SSD use on both large and nearly full volumes, and skip tiny stores.
+_GIB = 1 << 30
+_AUTO_MAX_BYTES = 32 * _GIB
+_AUTO_VOLUME_SHARE = 0.10
+_AUTO_FREE_SHARE = 0.50
+_AUTO_MIN_BYTES = 2 * _GIB
 
 
 def request_chunk_count(config: OffloadingConfig, tokens: int) -> int:
@@ -128,41 +144,12 @@ def default_host_pool_bytes(vllm_config: VllmConfig) -> int:
     return per_token * tokens * _DEFAULT_POOL_REQUESTS
 
 
-def configure_kv_offloading(vllm_config: VllmConfig) -> None:
-    """Translate --kv-offloading-size and validate the KV connector.
-
-    vLLM's own translation (``VllmConfig._post_init_kv_transfer_config``) runs
-    after this hook and would set a connector Metal cannot serve. So translate
-    here and clear ``kv_offloading_size``, which disarms the upstream one.
-    Without a size or a connector this returns without touching anything.
-    With the connector but no size, the host pool defaults to two
-    ``max_model_len`` requests of KV.
-    """
+def _validate_offloading(vllm_config: VllmConfig, *, auto: bool) -> None:
     cache_config = vllm_config.cache_config
     kv_transfer_config = vllm_config.kv_transfer_config
-    kv_offloading_size = cache_config.kv_offloading_size
-    explicit_connector = (
-        kv_transfer_config.kv_connector if kv_transfer_config is not None else None
-    )
-    if explicit_connector not in (
-        None,
-        "OffloadingConnector",
-        "MetalOffloadingConnector",
-    ):
-        # Not an offloading config: leave it to upstream.
-        if kv_offloading_size is None:
-            return
-        raise NotImplementedError(
-            f"--kv-offloading-size cannot be combined with KV connector "
-            f"'{explicit_connector}' on Metal."
-        )
-    if kv_offloading_size is None and explicit_connector is None:
-        return
-
     if (
-        kv_offloading_size is not None
-        and cache_config.kv_offloading_backend != "native"
-    ):
+        auto or cache_config.kv_offloading_size is not None
+    ) and cache_config.kv_offloading_backend != "native":
         raise NotImplementedError(
             "Metal supports only --kv-offloading-backend native; "
             f"'{cache_config.kv_offloading_backend}' is not supported."
@@ -173,13 +160,13 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
             "unset it to use the native KV offloading connector."
         )
     parallel_config = vllm_config.parallel_config
-    if parallel_config.pipeline_parallel_size > 1:
+    if parallel_config.pipeline_parallel_size != 1:
         raise NotImplementedError(
             "KV offloading on Metal does not support pipeline "
             "parallelism yet; run with pipeline_parallel_size=1."
         )
     # Each DP engine would cap the same disk root and evict the others' files.
-    if parallel_config.data_parallel_size > 1:
+    if parallel_config.data_parallel_size != 1:
         raise NotImplementedError(
             "KV offloading on Metal does not support data parallelism; "
             "run with data_parallel_size=1."
@@ -232,11 +219,78 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
             "it from kv_connector_extra_config."
         )
 
-    if kv_transfer_config is None:
-        from vllm.config import KVTransferConfig
+    # The host pool is shared in-process. See shared_region.py.
+    if parallel_config.distributed_executor_backend != "uni":
+        raise NotImplementedError(
+            "KV offloading on Metal requires the single-process executor "
+            "(--distributed-executor-backend uni); got "
+            f"'{parallel_config.distributed_executor_backend}'."
+        )
 
-        kv_transfer_config = KVTransferConfig()
-        vllm_config.kv_transfer_config = kv_transfer_config
+
+def _auto_offload_skip_reason(vllm_config: VllmConfig) -> str | None:
+    """Routine exclusions from automatic offloading, before any disk access."""
+    model = vllm_config.model_config
+    cache = vllm_config.cache_config
+    if envs.VLLM_METAL_BACKEND != "mlx":
+        return "The MPS backend does not support KV transfer."
+    if cache.enable_prefix_caching is not True:
+        return "Prefix caching is disabled."
+    if model is None or model.runner_type != "generate":
+        return "Automatic offloading requires a generation model."
+    if vllm_config.speculative_config is not None:
+        return "Speculative decoding is enabled."
+    if vllm_config.parallel_config.tensor_parallel_size != 1:
+        return "Automatic offloading requires tensor_parallel_size=1."
+    if (
+        model.is_attention_free
+        or model.is_encoder_decoder
+        or vllm_config.is_mm_encoder_only
+    ):
+        return "Automatic offloading requires a decoder KV cache."
+    # vLLM can clear sliding_window while MLX still reads per-layer windows.
+    if model.get_sliding_window() is not None or "sliding_attention" in (
+        getattr(model.hf_text_config, "layer_types", None) or ()
+    ):
+        return "Sliding-window KV groups are unsupported."
+    if cache.prefix_caching_hash_algo not in ("sha256", "sha256_cbor"):
+        return (
+            f"Hash algorithm {cache.prefix_caching_hash_algo!r} has no fixed default "
+            "seed for reuse across restarts."
+        )
+    return None
+
+
+def _auto_disk_tier(root_dir: str) -> dict[str, Any]:
+    from vllm_metal.v1.kv_offload.fs_tier import prepare_root_dir
+
+    store_dir = prepare_root_dir(root_dir)
+    with tempfile.NamedTemporaryFile(dir=store_dir) as probe:
+        probe.write(b"kv")
+        probe.flush()
+        os.fsync(probe.fileno())
+
+    # Counting existing blocks would duplicate the tier's recursive startup scan.
+    usage = shutil.disk_usage(store_dir)
+    cap = min(
+        _AUTO_MAX_BYTES,
+        int(usage.total * _AUTO_VOLUME_SHARE),
+        int(usage.free * _AUTO_FREE_SHARE),
+    )
+    if min(usage.free, cap) < _AUTO_MIN_BYTES:
+        raise ValueError(
+            f"Insufficient disk space ({usage.free / _GIB:.2f} GiB free, "
+            f"{cap / _GIB:.2f} GiB cap, {_AUTO_MIN_BYTES / _GIB:g} GiB minimum)."
+        )
+    return {"type": "fs", "root_dir": root_dir, "max_size_gib": cap / _GIB}
+
+
+def _configure_connector(
+    vllm_config: VllmConfig, kv_transfer_config: KVTransferConfig
+) -> None:
+    cache_config = vllm_config.cache_config
+    kv_offloading_size = cache_config.kv_offloading_size
+    model_config = vllm_config.model_config
     kv_transfer_config.kv_connector = "MetalOffloadingConnector"
     kv_transfer_config.kv_connector_module_path = "vllm_metal.v1.kv_offload.connector"
     # Upstream forces kv_both for offloading. kv_producer would disable the
@@ -252,7 +306,7 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         kv_transfer_config.kv_load_failure_policy = "fail"
         extra["sync_load_budget_bytes"] = 0  # vLLM #72696
     if kv_offloading_size is not None:
-        extra["cpu_bytes_to_use"] = int(kv_offloading_size * (1 << 30))
+        extra["cpu_bytes_to_use"] = int(kv_offloading_size * _GIB)
         extra.pop(AUTO_POOL_KEY, None)  # a user-set size is never capped
         cache_config.kv_offloading_size = None
     elif model_config.is_hybrid and "cpu_bytes_to_use" not in extra:
@@ -260,13 +314,14 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
     elif "cpu_bytes_to_use" not in extra:
         extra["cpu_bytes_to_use"] = default_host_pool_bytes(vllm_config)
         extra[AUTO_POOL_KEY] = True
-        logger.info_once(
-            "KV offloading on Metal: no --kv-offloading-size given, so the host "
-            "pool defaults to %.2f GiB, two --max-model-len requests (%d tokens "
-            "each) of KV; it may be capped to fit the budget.",
-            extra["cpu_bytes_to_use"] / 2**30,
-            model_config.max_model_len,
-        )
+        if AUTO_OFFLOAD_KEY not in extra:
+            logger.info_once(
+                "KV offloading on Metal: no --kv-offloading-size given, so the host "
+                "pool defaults to %.2f GiB, two --max-model-len requests (%d tokens "
+                "each) of KV; it may be capped to fit the budget.",
+                extra["cpu_bytes_to_use"] / _GIB,
+                model_config.max_model_len,
+            )
     # Only "fs" works here; "obj" needs NIXL, which has no macOS build.
     # The spec renames "fs" to MetalFileSystemTierManager. This hook runs again
     # in the engine core and sees that name.
@@ -295,10 +350,95 @@ def configure_kv_offloading(vllm_config: VllmConfig) -> None:
         )
     extra["spec_name"] = "MetalTieringOffloadingSpec"
     extra["spec_module_path"] = "vllm_metal.v1.kv_offload.spec"
-    # The host pool is shared in-process. See shared_region.py.
-    if parallel_config.distributed_executor_backend != "uni":
-        raise NotImplementedError(
-            "KV offloading on Metal requires the single-process executor "
-            "(--distributed-executor-backend uni); got "
-            f"'{parallel_config.distributed_executor_backend}'."
+
+
+def _try_auto_offloading(vllm_config: VllmConfig) -> None:
+    from vllm.config import KVTransferConfig
+
+    hint = "Request it explicitly with --kv-offloading-size or --kv-transfer-config."
+    root_dir = envs.VLLM_METAL_KV_OFFLOAD_DIR
+    if root_dir is None:
+        root_dir = os.path.join(vllm_envs.VLLM_CACHE_ROOT, "metal_kv_offload")
+    try:
+        if reason := _auto_offload_skip_reason(vllm_config):
+            logger.info(
+                "Skipping automatic KV offloading on Metal. %s %s", reason, hint
+            )
+            return
+        _validate_offloading(vllm_config, auto=True)
+        tier = _auto_disk_tier(root_dir)
+        transfer = KVTransferConfig(
+            kv_connector_extra_config={
+                AUTO_OFFLOAD_KEY: True,
+                "secondary_tiers": [tier],
+            }
         )
+        _configure_connector(vllm_config, transfer)
+    except (NotImplementedError, ValueError, OSError) as exc:
+        logger.warning(
+            "Skipping automatic KV offloading on Metal at %s. %s %s",
+            root_dir,
+            exc,
+            hint,
+        )
+        return
+    vllm_config.kv_transfer_config = transfer
+    vllm_config.cache_config._metal_auto_offload = True
+    logger.info(
+        "Enabled automatic KV offloading on Metal with root_dir=%s and a %.2f GiB cap. "
+        "Disable with VLLM_METAL_KV_OFFLOAD=0 or --kv-offloading-size 0. "
+        "Customize with VLLM_METAL_KV_OFFLOAD_DIR or an explicit fs tier in "
+        "--kv-transfer-config.",
+        root_dir,
+        tier["max_size_gib"],
+    )
+
+
+def configure_kv_offloading(vllm_config: VllmConfig) -> None:
+    """Resolve Metal offloading before vLLM translates --kv-offloading-size."""
+    cache = vllm_config.cache_config
+    size = cache.kv_offloading_size
+    transfer = vllm_config.kv_transfer_config
+    connector = transfer.kv_connector if transfer is not None else None
+    if size == 0:
+        if connector in _OFFLOAD_CONNECTORS:
+            raise ValueError(
+                f"--kv-offloading-size 0 disables offloading and conflicts with "
+                f"the explicit {connector} connector."
+            )
+        cache.kv_offloading_size = None
+        cache._metal_auto_offload = False
+        logger.info_once("KV offloading on Metal disabled by --kv-offloading-size 0.")
+        return
+
+    if transfer is None and size is None:
+        # Never install a connector after the cache was sized without one.
+        if (
+            envs.VLLM_METAL_KV_OFFLOAD
+            and getattr(cache, AUTO_OFFLOAD_KEY, None) is not False
+            and cache.num_gpu_blocks is None
+        ):
+            _try_auto_offloading(vllm_config)
+        return
+
+    if connector not in _OFFLOAD_CONNECTORS:
+        if size is None:
+            return  # Other connectors and inert transfer configs belong to vLLM.
+        if connector is not None:
+            raise NotImplementedError(
+                f"--kv-offloading-size cannot be combined with KV connector "
+                f"'{connector}' on Metal."
+            )
+    if transfer is not None and AUTO_OFFLOAD_KEY in transfer.kv_connector_extra_config:
+        # Only a config we generated may bypass explicit validation on re-entry.
+        if size is not None or getattr(cache, AUTO_OFFLOAD_KEY, None) is not True:
+            raise ValueError(f"{AUTO_OFFLOAD_KEY} is reserved for Metal.")
+        return
+
+    _validate_offloading(vllm_config, auto=False)
+    if transfer is None:
+        from vllm.config import KVTransferConfig
+
+        transfer = KVTransferConfig()
+    _configure_connector(vllm_config, transfer)
+    vllm_config.kv_transfer_config = transfer

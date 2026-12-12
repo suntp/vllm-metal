@@ -124,6 +124,12 @@ def _isolate_fast_synch_default(monkeypatch):
     monkeypatch.delenv("MLX_METAL_FAST_SYNCH", raising=False)
 
 
+@pytest.fixture
+def _auto_kv_offload(monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_METAL_KV_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_METAL_KV_OFFLOAD_DIR", str(tmp_path / "kv"))
+
+
 class TestMetalPlatform:
     """Tests for MetalPlatform class."""
 
@@ -1052,7 +1058,10 @@ class TestMetalPlatform:
         monkeypatch.setitem(sys.modules, "ray.runtime_env", runtime_env)
         monkeypatch.delenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", raising=False)
 
-    def test_ray_tp_config_selects_worker_cleanup_and_process_grace(self, monkeypatch):
+    @pytest.mark.parametrize("offload_size", [None, 0])
+    def test_ray_tp_config_selects_worker_cleanup_and_process_grace(
+        self, monkeypatch, _auto_kv_offload, offload_size
+    ):
         pytest.importorskip("ray")
         from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
         from vllm.v1.executor.abstract import Executor
@@ -1062,10 +1071,13 @@ class TestMetalPlatform:
         self._patch_stt_resolution(monkeypatch, False)
         self._stub_tp_ray(monkeypatch)
         config = self._tp_config()
+        config.cache_config.kv_offloading_size = offload_size
 
         MetalPlatform.check_and_update_config(config)
         MetalPlatform.check_and_update_config(config)
 
+        assert config.kv_transfer_config is None
+        assert config.cache_config.kv_offloading_size is None
         assert config.parallel_config.worker_cls == "vllm_metal.v1.worker.MetalWorker"
         assert Executor.get_class(config) is MetalTPRayExecutor
         assert get_engine_process_shutdown_timeout(0, 0) == 20
@@ -2101,11 +2113,23 @@ print("admission_without_mlx_core")
         assert vllm_config.scheduler_config.async_scheduling is False
 
     @pytest.mark.parametrize(
-        ("async_requested", "sliding_window", "expected"),
-        [(True, None, True), (False, None, False), (True, 512, False)],
+        ("async_requested", "sliding_window", "offload_size", "expected"),
+        [
+            (True, None, None, True),
+            (False, None, None, False),
+            (True, 512, None, False),
+            (True, None, 0, True),
+            (True, None, 1, False),
+        ],
     )
     def test_dense_ngram_scheduling(
-        self, monkeypatch, async_requested, sliding_window, expected
+        self,
+        monkeypatch,
+        _auto_kv_offload,
+        async_requested,
+        sliding_window,
+        offload_size,
+        expected,
     ) -> None:
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         config = self._platform_config(
@@ -2131,8 +2155,10 @@ print("admission_without_mlx_core")
             ),
             scheduler_config=SimpleNamespace(async_scheduling=async_requested),
         )
+        config.cache_config.kv_offloading_size = offload_size
         MetalPlatform.check_and_update_config(config)
         assert config.scheduler_config.async_scheduling is expected
+        assert (config.kv_transfer_config is not None) == bool(offload_size)
 
     @pytest.mark.parametrize(
         ("method", "draft_model_type"),
