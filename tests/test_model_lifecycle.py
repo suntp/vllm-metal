@@ -83,9 +83,10 @@ def _runner_model_config(**overrides: object) -> object:
 
 
 def _mode_adapter(mode: str) -> SimpleNamespace:
-    """A ModelAdapter stand-in that only decides the backbone mode."""
+    """Choose a backbone mode while preserving the default loader selection."""
     return SimpleNamespace(
-        multimodal_backbone_mode=lambda model_config, speculative_config=None: mode
+        generation_model_provider=DefaultModelAdapter().generation_model_provider,
+        multimodal_backbone_mode=lambda model_config, speculative_config=None: mode,
     )
 
 
@@ -1098,6 +1099,37 @@ class TestModelLifecycle:
         load_model.assert_called_once_with(tmp_path, lazy=False)
         assert runner.model is vlm_model
         assert runner._is_vlm is False
+
+    def test_tp_text_provider_checked_before_mlx_vlm_load(self, monkeypatch, tmp_path):
+        lifecycle, runner = _make_lifecycle(
+            model_config=_runner_model_config(
+                model=str(tmp_path),
+                hf_config=SimpleNamespace(model_type="qwen4_moe_text"),
+            )
+        )
+        runner.vllm_config.parallel_config.tensor_parallel_size = 2
+        runner.tp = TensorParallelGroup(None, 0, 2, (0, 1))
+        model = SimpleNamespace(config=SimpleNamespace(text_config=_text_config()))
+        load = Mock(return_value=model)
+        monkeypatch.setattr(model_lifecycle, "mlx_vlm_load_model", load)
+        with pytest.raises(NotImplementedError, match="mlx-vlm.*qwen4_moe_text"):
+            lifecycle.load()
+        load.assert_not_called()
+
+        # Simulate a qualified text backbone without enabling a serving family.
+        admit = Mock()
+        bind = Mock()
+        monkeypatch.setattr(
+            model_lifecycle, "validate_tensor_parallel_model_type", admit
+        )
+        monkeypatch.setattr(lifecycle._model_adapter, "configure_tensor_parallel", bind)
+        monkeypatch.setattr(lifecycle, "resolve_model_dims", lambda: None)
+        monkeypatch.setattr(lifecycle, "_install_runtime_extensions", lambda *_: None)
+        lifecycle.load()
+        admit.assert_called_once_with("qwen4_moe_text", provider="mlx-vlm")
+        load.assert_called_once_with(tmp_path, lazy=True)
+        bind.assert_called_once_with(model, runner.tp, provider="mlx-vlm")
+        assert not runner._is_vlm and runner.encoder_cache is None
 
     def test_load_vlm_pipeline_parallel_uses_mlx_vlm_lazy_loading(
         self,

@@ -8,17 +8,10 @@ from typing import TYPE_CHECKING
 from transformers import Qwen4ExpConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_metal.v1.model_provider import QWEN4_MOE_ARCHITECTURE
+
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
-
-QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
-
-
-def is_qwen4_moe(config: object) -> bool:
-    return getattr(config, "model_type", None) in {
-        "qwen4_moe",
-        "qwen4_moe_text",
-    } or QWEN4_MOE_ARCHITECTURE in (getattr(config, "architectures", None) or ())
 
 
 class Qwen4MoeConfig(Qwen4ExpConfig):

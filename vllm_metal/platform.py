@@ -1275,13 +1275,18 @@ class MetalPlatform(Platform):
             from vllm_metal.distributed.models import (
                 validate_tensor_parallel_model_type,
             )
+            from vllm_metal.v1.model_provider import generation_model_provider
 
             if parallel.enable_batch_sharded_sampling:
                 raise NotImplementedError(
                     "MLX TP does not support batch-sharded sampling"
                 )
+            # Admission runs before multimodal normalization. Only the text
+            # backbone can be admitted here, regardless of the checkpoint wrapper.
+            hf_config = getattr(model, "hf_config", None)
             validate_tensor_parallel_model_type(
-                getattr(getattr(model, "hf_config", None), "model_type", None)
+                getattr(hf_config, "model_type", None),
+                provider=generation_model_provider(hf_config, is_multimodal=False),
             )
         else:
             from vllm_metal.pytorch_backend.distributed import (

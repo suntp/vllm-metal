@@ -393,7 +393,7 @@ def test_safetensors_load_shards_without_evaluating_full_weights(monkeypatch, tm
         loaded = lifecycle._load_mlx_lm_text_model(str(tmp_path), lazy=False)
         lifecycle._install_generation_model(
             LoadedGenerationModel(loaded, asdict(reference.language_model.args)),
-            SimpleNamespace(is_vlm=False),
+            SimpleNamespace(is_vlm=False, provider="mlx-lm"),
         )
     assert adapter.tensor_parallel_model(loaded).local_attention_dims() == (12, 2, 4)
     _close(

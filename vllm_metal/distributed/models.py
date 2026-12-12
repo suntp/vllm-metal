@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 def validate_tensor_parallel_model_type(
-    model_type: str | None, *, provider: str = "mlx-lm"
+    model_type: str | None, *, provider: str
 ) -> None:
     """Check the qualified provider/families without importing MLX at startup."""
     if provider != "mlx-lm" or model_type not in (
