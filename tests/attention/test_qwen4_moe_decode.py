@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bitwise parity with the unmodified mlx-vlm one-row MoE."""
+
+from dataclasses import replace
+from unittest.mock import patch
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpModel, Qwen4ExpSparseMoeBlock
+from mlx_vlm.models.qwen4_moe.config import TextConfig
+
+from vllm_metal.attention.context import (
+    PagedAttentionContext,
+    clear_context,
+    set_context,
+)
+from vllm_metal.attention.impls import qwen4_moe_decode as decode
+from vllm_metal.attention.impls.qwen4_prefill import (
+    _unwrap_projection,
+    install_qwen4_prefill,
+)
+
+pytestmark = pytest.mark.skipif(
+    not mx.metal.is_available(), reason="Requires a Metal GPU"
+)
+
+
+@pytest.fixture(scope="module")
+def moe():
+    mx.random.seed(41)
+    model = Qwen4ExpModel(
+        TextConfig(
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            vocab_size=64,
+            num_experts=16,
+            num_experts_per_tok=8,
+        )
+    )
+    block = model.layers[0].mlp
+    block.gate = nn.Linear(2048, 256, bias=False)
+    block.set_dtype(mx.bfloat16)
+    nn.quantize(block.switch_mlp, group_size=64, bits=4)
+    nn.quantize(block.shared_expert, group_size=128, bits=8)
+    block.shared_expert_gate = block.shared_expert_gate.to_quantized(
+        group_size=64, bits=8
+    )
+    # Tile after mx.quantize to avoid constructing 256 dense experts. Vary
+    # the scales so each expert still has distinct weights at the real strides.
+    switch = block.switch_mlp
+    block.num_experts = switch.num_experts = 256
+    for proj in (switch.gate_proj, switch.up_proj, switch.down_proj):
+        for key in ("weight", "scales", "biases"):
+            proj[key] = mx.tile(proj[key], (16, 1, 1))
+        proj.scales = proj.scales * mx.random.uniform(
+            low=0.75, high=1.25, shape=(256, 1, 1), dtype=mx.bfloat16
+        )
+    model.eval()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "0")
+        env.delenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", raising=False)
+        env.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+        install_qwen4_prefill(model)
+    return block
+
+
+@pytest.fixture
+def ctx(monkeypatch):
+    monkeypatch.delenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", raising=False)
+    monkeypatch.setattr(decode, "_ready", None)
+    context = PagedAttentionContext(
+        slot_mapping=[17],
+        offsets=[17],
+        cu_seqlens=[0, 1],
+        num_decode_requests=1,
+        num_decode_tokens=1,
+    )
+    set_context(context)
+    try:
+        yield context
+    finally:
+        clear_context()
+
+
+def test_decode_is_bitwise_equal_to_composed_block(moe, ctx):
+    # Exercise both the first-call check and subsequent asynchronous launches.
+    with patch.object(decode, "_decode", wraps=decode._decode) as launch:
+        for seed in (3, 79, 2026):
+            mx.random.seed(seed)
+            x = mx.random.normal((1, 1, 2048), dtype=mx.bfloat16)
+            expected = Qwen4ExpSparseMoeBlock.__call__(moe, x)
+            actual = moe(x)
+            assert decode._ready is True
+            np.testing.assert_array_equal(
+                actual.view(mx.uint16), expected.view(mx.uint16)
+            )
+            logits = decode._router(x, moe.gate.inner.weight)
+            np.testing.assert_array_equal(
+                logits.view(mx.uint16), moe.gate(x).view(mx.uint16)
+            )
+        assert launch.call_count == 3  # Stock fallback would mask a broken kernel.
+
+
+@pytest.mark.parametrize("ties", [False, True])
+def test_folded_router_keeps_argpartition_order_and_bf16_scores(
+    moe, ctx, monkeypatch, ties
+):
+    # Eight distinct winners in one SIMD lane, or a tie across the cutoff.
+    logits = np.zeros(256, dtype=np.float32)
+    if not ties:
+        logits[[0, 1, 2, 3, 128, 129, 130, 131]] = [1, 4, 2, 3, 2.5, 1.5, 3.5, 0.5]
+    logits = mx.array(logits, dtype=mx.bfloat16).reshape(1, 1, 256)
+    probs = mx.softmax(logits, axis=-1, precise=True)
+    ids = mx.argpartition(probs, kth=-8, axis=-1)[..., -8:]
+    scores = mx.take_along_axis(probs, ids, axis=-1)
+    scores = scores / scores.sum(axis=-1, keepdims=True)
+
+    plan = decode._build_plan(moe, _unwrap_projection)
+    assert plan is not None
+    x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
+    _, selected, normalized = decode._gate_up(plan, x, logits)
+    np.testing.assert_array_equal(selected, ids)
+    np.testing.assert_array_equal(normalized.view(mx.uint16), scores.view(mx.uint16))
+
+    # Force the same logits through the complete block, including the
+    # independent selection performed by each routed SIMD group.
+    weight = mx.pad(logits.reshape(256, 1), [(0, 0), (0, 2047)])
+    # The fixture is module scoped; restore the parameter item explicitly
+    # (monkeypatch would delete the MLX module item on undo).
+    router = moe.gate.inner
+    original = router["weight"]
+    router["weight"] = weight
+    try:
+        expected = Qwen4ExpSparseMoeBlock.__call__(moe, x)
+        actual = moe(x)
+    finally:
+        router["weight"] = original
+    assert decode._ready is True
+    np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
+def test_only_pure_singleton_decode_replaces_the_stock_call(moe, ctx, monkeypatch):
+    x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
+    mixed = replace(ctx, offsets=[17, 0], cu_seqlens=[0, 1, 2])
+    with (
+        patch.object(Qwen4ExpSparseMoeBlock, "__call__", return_value=x) as stock,
+        patch.object(
+            decode, "_decode", side_effect=AssertionError("unexpected fusion")
+        ),
+    ):
+        for context, inputs in (
+            (replace(ctx, num_decode_tokens=0, num_decode_requests=0), x),
+            (mixed, x),  # A singleton slice of a mixed step.
+            (
+                replace(ctx, num_decode_tokens=3, cu_seqlens=[0, 3], verify_window_q=3),
+                x,
+            ),
+            (
+                replace(ctx, num_decode_tokens=2, cu_seqlens=[0, 2]),
+                mx.tile(x, (1, 2, 1)),
+            ),
+            (
+                replace(mixed, num_decode_tokens=2, num_decode_requests=2),
+                mx.tile(x, (1, 2, 1)),
+            ),
+            (ctx, x.astype(mx.float16)),
+            (ctx, mx.tile(x, (4, 1, 1))),
+        ):
+            set_context(context)
+            assert moe(inputs) is x
+            stock.assert_called_once_with(inputs)
+            stock.reset_mock()
+        set_context(ctx)
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", "0")
+        assert moe(x) is x
+
+
+def test_cached_plan_does_not_bypass_changed_quantization(moe, ctx, monkeypatch):
+    x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
+    monkeypatch.setattr(decode, "_ready", True)
+    with (
+        patch.object(Qwen4ExpSparseMoeBlock, "__call__", return_value=x) as stock,
+        patch.object(decode, "_decode", return_value=x) as launch,
+    ):
+        moe(x)
+        launch.assert_called_once()
+        stock.assert_not_called()
+        monkeypatch.setattr(moe.shared_expert_gate, "group_size", 128)
+        moe(x)
+        stock.assert_called_once_with(x)
+        launch.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["runtime", "mismatch"])
+def test_first_call_failure_disables_decode_and_returns_stock(moe, ctx, failure):
+    x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
+    expected = Qwen4ExpSparseMoeBlock.__call__(moe, x)
+    with patch.object(decode, "_decode", return_value=expected + 1) as launch:
+        if failure == "runtime":
+            launch.side_effect = RuntimeError("build failed")
+        for _ in range(2):
+            np.testing.assert_array_equal(
+                moe(x).view(mx.uint16), expected.view(mx.uint16)
+            )
+        assert launch.call_count == 1
+    assert decode._ready is False

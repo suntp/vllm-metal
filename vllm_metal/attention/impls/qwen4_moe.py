@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Segmented affine4 projections and ordered reduction for Qwen4 prefill."""
+"""Qwen4 MoE weight layouts and segmented affine4 prefill."""
 
 from __future__ import annotations
 
@@ -21,21 +21,43 @@ _WIDTH = 512
 _ready: bool | None = None
 
 
-def _affine4_bank(projection, outputs: int, inputs: int) -> bool:
+def has_affine_weights(
+    projection, shape: tuple[int, ...], *, bits: int, group_size: int
+) -> bool:
+    """Check the packed rows and BF16 quantization parameters before raw access."""
+    *rows, inputs = shape
     return (
-        type(projection) is QuantizedSwitchLinear
-        and projection.mode == "affine"
-        and projection.bits == 4
-        and projection.group_size == 64
+        projection.mode == "affine"
+        and projection.bits == bits
+        and projection.group_size == group_size
         and "bias" not in projection
         and "global_scale" not in projection
         and projection.weight.dtype == mx.uint32
-        and projection.weight.shape == (_EXPERTS, outputs, inputs // 8)
-        and projection.scales.shape == (_EXPERTS, outputs, inputs // 64)
+        and projection.weight.shape == (*rows, inputs * bits // 32)
+        and projection.scales.shape == (*rows, inputs // group_size)
         and projection.scales.dtype == mx.bfloat16
-        and projection.biases is not None
+        and projection.get("biases") is not None
         and projection.biases.shape == projection.scales.shape
         and projection.biases.dtype == mx.bfloat16
+    )
+
+
+def has_affine4_experts(experts: SwitchGLU) -> bool:
+    if (
+        type(experts) is not SwitchGLU
+        or experts.training
+        or experts.num_experts != _EXPERTS
+        or type(experts.activation) is not SwiGLU
+    ):
+        return False
+    return all(
+        type(bank) is QuantizedSwitchLinear
+        and has_affine_weights(bank, (_EXPERTS, n, k), bits=4, group_size=64)
+        for bank, n, k in (
+            (experts.gate_proj, _WIDTH, _HIDDEN),
+            (experts.up_proj, _WIDTH, _HIDDEN),
+            (experts.down_proj, _HIDDEN, _WIDTH),
+        )
     )
 
 
@@ -56,18 +78,10 @@ def can_fuse_experts(
         or not 2048 <= x.shape[1] - ctx.num_decode_tokens <= 8192
         or x.dtype != mx.bfloat16
         or mx.default_device() != mx.gpu
-        or type(experts) is not SwitchGLU
-        or experts.training
-        or experts.num_experts != _EXPERTS
-        or type(experts.activation) is not SwiGLU
+        or not has_affine4_experts(experts)
     ):
         return False
-    return (
-        _affine4_bank(experts.gate_proj, _WIDTH, _HIDDEN)
-        and _affine4_bank(experts.up_proj, _WIDTH, _HIDDEN)
-        and _affine4_bank(experts.down_proj, _HIDDEN, _WIDTH)
-        and (_ready is True or get_ops().nax_supported())
-    )
+    return _ready is True or get_ops().nax_supported()
 
 
 @cache

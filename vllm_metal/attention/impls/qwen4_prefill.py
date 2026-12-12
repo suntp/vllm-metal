@@ -22,6 +22,7 @@ from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 from vllm_metal.attention.impls.qwen4_moe import can_fuse_experts, try_fused_experts
+from vllm_metal.attention.impls.qwen4_moe_decode import try_fused_moe_decode
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -225,11 +226,22 @@ class _PrefillExperts(_PackedProjection):
         return self.inner(mx.pad(x, padding), mx.pad(indices, padding))[:, :rows]
 
 
+def _unwrap_projection(module: nn.Module) -> nn.Module:
+    # These wrappers all delegate a singleton row directly to their inner layer.
+    if type(module) in (_PrefillExperts, _PrefillLinear, _PackedProjection):
+        return module["inner"]
+    return module
+
+
 class _PrefillMoE(Qwen4ExpSparseMoeBlock):
-    """Fuse only the prefill suffix of the routed expert branch."""
+    """Dispatch singleton decode and the routed prefill suffix independently."""
 
     def __call__(self, x: mx.array) -> mx.array:
         ctx = get_context()
+        if ctx is not None and ctx.num_decode_tokens == 1:
+            decoded = try_fused_moe_decode(self, x, ctx, _unwrap_projection)
+            if decoded is not None:
+                return decoded
         if (
             ctx is None
             or self.training
@@ -450,7 +462,10 @@ def install_qwen4_prefill(model: nn.Module) -> None:
         if envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP:
             mlp.__class__ = _VerifyMoe
         elif (
-            envs.VLLM_METAL_QWEN4_MOE_PREFILL
+            (
+                envs.VLLM_METAL_QWEN4_MOE_PREFILL
+                or envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
+            )
             and mlp.num_experts == 256
             and mlp.top_k == 8
             and type(mlp.switch_mlp) is _PrefillExperts
