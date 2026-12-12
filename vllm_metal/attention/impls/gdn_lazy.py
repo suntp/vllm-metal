@@ -12,6 +12,7 @@ import mlx.core as mx
 
 import vllm_metal.envs as envs
 from vllm_metal.attention.caches.state_cache import PagedStateCache
+from vllm_metal.attention.caches.storage import CacheViews
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _RECURRENT_PREFILL_INPUTS = [
@@ -124,6 +125,7 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     qwen4_prefill: bool = False
     num_decode_requests: int = 0
     compact_verify: bool = False
+    slim_verify: bool = False
 
 
 class GDNLazyKernels:
@@ -440,6 +442,7 @@ class GDNLazyKernels:
         cu_seqlens: list[int],
         *,
         compact_decode: bool = False,
+        slim_verify: bool = False,
     ) -> tuple[mx.array, mx.array, mx.array] | None:
         """Fuse Qwen4's four-tap causal convolution, SiLU, and Q/K L2 norm."""
         dtype = mixed_qkv.dtype
@@ -449,20 +452,25 @@ class GDNLazyKernels:
         heads = 2 * heads_k + heads_v
         conv_dim = heads * head_dim
         total_tokens = mixed_qkv.shape[1]
-        weight = inner.conv1d.weight
+        conv, norm = inner.conv1d, inner.norm
+        weight = conv.weight
+        pool = state_cache.conv_states
+        direct = slim_verify and isinstance(pool, CacheViews)
         if not (
             self._enabled
             and dtype in (mx.bfloat16, mx.float16)
-            and dtype == state_cache.dtype == weight.dtype == inner.norm.weight.dtype
+            and dtype == state_cache.dtype == weight.dtype == norm.weight.dtype
             and inner.head_k_dim == inner.head_v_dim == head_dim
             and inner.conv_kernel_size == 4
-            and inner.norm.activation == "sigmoid"
-            and inner.norm.weight.shape == (head_dim,)
+            and norm.activation == "sigmoid"
+            and norm.weight.shape == (head_dim,)
             and weight.shape == (conv_dim, 4, 1)
-            and getattr(inner.conv1d, "bias", None) is None
+            and getattr(conv, "bias", None) is None
             and mixed_qkv.shape == (1, total_tokens, conv_dim)
-            and state_cache.conv_states[cache_idx].shape[1:] == (3, conv_dim)
         ):
+            return None
+        shape = pool.descriptors[cache_idx][1] if direct else pool[cache_idx].shape
+        if shape[1:] != (3, conv_dim):
             return None
         kernel, norm_gate = self._qwen4_prefill_kernels()
         if kernel is None or norm_gate is None:
@@ -473,9 +481,13 @@ class GDNLazyKernels:
                 # Even a matching pending tail is the rollback point. Publish
                 # it before binding a compact view of the stable pool.
                 state_cache.apply_pending_conv_state(cache_idx)
-            conv_state = _single_decode_state(
-                state_cache, cache_idx, slot_ids, conv=True
-            )
+            if direct:
+                (slot,) = slot_ids
+                conv_state = pool.block_range(cache_idx, slot, slot + 1)
+            else:
+                conv_state = _single_decode_state(
+                    state_cache, cache_idx, slot_ids, conv=True
+                )
             cu, slots = _single_decode_indices(total_tokens)
         else:
             state_cache.apply_pending_conv_state(cache_idx)
@@ -507,7 +519,7 @@ class GDNLazyKernels:
     ) -> mx.array:
         """Apply Qwen4 RMSNorm and its FP32 sigmoid gate in one launch."""
         _, kernel = self._qwen4_prefill_kernels()
-        _, tokens, heads, dim = y.shape
+        tokens, heads, dim = y.shape[-3:]
         eps = (
             _norm_eps(norm.eps)
             if compact_decode
@@ -651,9 +663,14 @@ class GDNLazyKernels:
         state_cache = request.state_cache
         if state_cache.has_pending_recurrent_state(request.cache_idx):
             state_cache.apply_pending_recurrent_state(request.cache_idx)
-        state_in = state_cache.recurrent_states[request.cache_idx]
+        pool = state_cache.recurrent_states
+        direct = request.slim_verify and isinstance(pool, CacheViews)
         kernel_dtype = request.compute_dtype or request.output_dtype
-        state_dtype = state_in.dtype
+        if direct:
+            state_dtype = pool.descriptors[request.cache_idx][-1]
+        else:
+            state_in = pool[request.cache_idx]
+            state_dtype = state_in.dtype
         bf16_scan = (
             (request.compact_verify or request.qwen4_prefill)
             and (n_hk, n_hv, d_k, d_v) == (16, 32, 128, 128)
@@ -675,10 +692,16 @@ class GDNLazyKernels:
             # The scan widens each load to FP32, including beta. Keep the
             # exact same packed reduction and round only its output to BF16.
             (slot,) = request.slot_ids
-            state_in = state_in[slot : slot + 1]
+            state_in = (
+                pool.block_range(request.cache_idx, slot, slot + 1)
+                if direct
+                else state_in[slot : slot + 1]
+            )
             cu_seqlens_arr, slot_ids_arr = _single_decode_indices(total_tokens)
             kernel_dtype = request.output_dtype
         else:
+            if direct:
+                state_in = pool[request.cache_idx]
             slot_ids_arr = mx.array(request.slot_ids, dtype=mx.int32)
             cu_seqlens_arr = mx.array(request.cu_seqlens, dtype=mx.int32)
 

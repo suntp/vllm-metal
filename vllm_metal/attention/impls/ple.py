@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -22,6 +23,36 @@ from vllm_metal.attention.impls.ple_batch import (
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
+
+
+class _VerifyMMapLookup(QuantizedMMapNGramEmbedding):
+    """Index a handful of uncached rows without scanning every mmap shard."""
+
+    __slots__ = ("_ends", "_columns")
+
+    def __init__(self, table: QuantizedMMapNGramEmbedding):
+        # Keep the stock lookup, including its counters, deduplication, inverse
+        # permutation and dequantization. Only this view has a shard index.
+        self.__dict__ = table.__dict__
+        self._ends = [end for _, end, _ in table._shards]
+        self._columns = [
+            (start, tuple(np.asarray(arrays[name]) for name in table._tensor_names))
+            for start, _, arrays in table._shards
+        ]
+
+    def _read_rows(self, row_ids):
+        # __call__ has already checked bounds and supplied nonempty unique IDs.
+        columns = tuple(
+            np.empty((row_ids.size, *col.shape[1:]), dtype=col.dtype)
+            for col in self._columns[0][1]
+        )
+        for i, row in enumerate(row_ids.tolist()):
+            start, source = self._columns[bisect_right(self._ends, row)]
+            for dst, src in zip(columns, source, strict=True):
+                dst[i] = src[row - start]
+        self._misses += row_ids.size
+        self._bytes += sum(col.nbytes for col in columns)
+        return columns
 
 
 @dataclass(frozen=True)
@@ -86,6 +117,7 @@ class PLEPagedWrapper(nn.Module):
         super().__init__()
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_host_hash_params", None)
+        object.__setattr__(self, "_verify_lookup", None)
         self.rebind_state_cache(state_cache, cache_idx=cache_idx)
 
     def rebind_state_cache(
@@ -162,7 +194,12 @@ class PLEPagedWrapper(nn.Module):
         state_cache = self._state_cache
         cache_idx = self._cache_idx
         slots = state_cache.step_slot_ids(ctx, cache_idx, num_requests)
-        ids = mx.array(slots, dtype=mx.int32)
+        graph = ctx.qwen4_verify_graph
+        ids = (
+            graph.slot_ids(slots)
+            if graph is not None
+            else mx.array(slots, dtype=mx.int32)
+        )
         conv_rows = state_cache.gather_conv_rows(cache_idx, ids).astype(
             hidden_states.dtype
         )
@@ -188,8 +225,30 @@ class PLEPagedWrapper(nn.Module):
         # Every selected token has a full context prefix, so no hash window
         # reaches another request, even without an intervening EOS.
         hashed = self._hash_ids(tokens, history, boundaries, xp=xp, varlen=varlen)
-        embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
         if (
+            ctx.qwen4_verify_index_ple
+            and type(table) is QuantizedMMapNGramEmbedding
+            and not table.cache_rows
+            and table._interleaved is None
+            and len(table._shards) > 1
+        ):
+            lookup = self._verify_lookup
+            if lookup is None or lookup.__dict__ is not table.__dict__:
+                lookup = _VerifyMMapLookup(table)
+                object.__setattr__(self, "_verify_lookup", lookup)
+            table = lookup
+        embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
+        if graph is not None:
+            # Both singleton projections consume exactly the same rows.
+            rows = [
+                mx.contiguous(row)
+                for row in mx.split(embeddings, ctx.verify_window_q, axis=1)
+            ]
+            projected_keys = mx.concatenate(
+                [inner.key_proj(row) for row in rows], axis=1
+            )
+            values = mx.concatenate([inner.value_proj(row) for row in rows], axis=1)
+        elif (
             num_requests == ctx.num_decode_requests
             and ctx.num_decode_tokens > ctx.num_decode_requests
         ):
@@ -216,13 +275,17 @@ class PLEPagedWrapper(nn.Module):
             gated = mx.where(mask[..., None], gated, 0)
             normed = mx.where(mask[..., None], normed, 0)
 
-        conv_input, positions = pack_with_prefixes(
-            normed, conv_rows, boundaries, xp=mx, varlen=varlen
-        )
         width = inner.short_conv_state_len
-        # Valid convolution output j ends at input j + width. Gather only
-        # scheduled tokens, whose entire dilated window is request-local.
-        convolved = nn.silu(inner.conv1d(conv_input))[:, positions - width]
+        if graph is not None:
+            # The only prefix is the convolution history, so every valid
+            # output belongs to this window in order.
+            conv_input = mx.concatenate([conv_rows, normed], axis=1)
+            convolved = nn.silu(inner.conv1d(conv_input))
+        else:
+            conv_input, positions = pack_with_prefixes(
+                normed, conv_rows, boundaries, xp=mx, varlen=varlen
+            )
+            convolved = nn.silu(inner.conv1d(conv_input))[:, positions - width]
         if ctx.num_decode_tokens > ctx.num_decode_requests:
             state_cache.ple_verify_stash.append(
                 PLEVerifyLayer(

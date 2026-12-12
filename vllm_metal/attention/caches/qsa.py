@@ -351,13 +351,16 @@ class QSARawVerifyTail:
     raw_keys: mx.array
     previous_tail_length: int
     ratio: int
+    compact_tail: bool = False
 
     def commit(self, count: int) -> None:
         end = self.previous_tail_length + count
         if not self.previous_tail_length < end <= self.raw_keys.shape[0]:
             raise ValueError("Committed QSA rows must be within the verify span")
         start = end - end % self.ratio
-        self.view.write(self.table, 0, self.raw_keys[start:end])
+        self.view.write(
+            self.table, 0, self.raw_keys[start:end], single_decode=self.compact_tail
+        )
 
 
 @dataclass(frozen=True, slots=True)

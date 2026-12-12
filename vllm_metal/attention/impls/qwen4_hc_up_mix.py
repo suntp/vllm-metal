@@ -27,6 +27,7 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
     _STREAMS,
     _WIDTH,
     HCProjection,
+    _unchanged,
     can_project_hc,
     has_hc_weights,
     same_bf16_bits,
@@ -127,7 +128,7 @@ def _verify_kernel():
 def _verify_up_mix(linear, low, normed):
     rows = low.shape[1]
     return _verify_kernel()(
-        inputs=[low, normed, linear.weight, linear.scales, linear.biases],
+        inputs=[low, normed, linear["weight"], linear["scales"], linear["biases"]],
         grid=(32 * (_HIDDEN // 2), rows, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(1, rows, _HIDDEN)],
@@ -136,6 +137,8 @@ def _verify_up_mix(linear, low, normed):
 
 
 def _verify_hc(ctx, x):
+    if ctx is not None and (policy := ctx.qwen4_verify_policy) is not None:
+        return policy.fuse_hc and policy.matches(x, _WIDTH)
     return (
         is_verify_window(ctx, x)
         and x.shape[-1] == _WIDTH
@@ -204,6 +207,8 @@ def hc_rows_eligible(
     if ctx is None or not ctx.cu_seqlens:
         return False
     decode_rows = ctx.num_decode_tokens
+    if (policy := ctx.qwen4_verify_policy) is not None:
+        return allow_singleton and policy.mixed_hc and policy.matches(hidden, _WIDTH)
     enabled = (
         envs.VLLM_METAL_QWEN4_MIXED_HC
         if decode_rows
@@ -313,7 +318,8 @@ def mix_normalized(
         decode_rows in (2, 3)
         and type(hc) is FusedHCUpMix
         and not hc.training
-        and _verify_hc(get_context(), normed)
+        and (ctx := get_context()) is not None
+        and _verify_hc(ctx, normed)
         and low.shape == (1, decode_rows, _RANK)
         and low.dtype == normed.dtype
     ):
@@ -321,18 +327,20 @@ def mix_normalized(
 
         # Only replace the per-depth projection installed on this module.
         # A bare multi-row linear may select qmv_wide instead.
-        wrapped = hc.input_mix_weight_up
-        if (
-            type(wrapped) is _PackedProjection
-            and wrapped._verify_by_depth
-            and supports_hc_up_mix(wrapped.inner)
-            and not wrapped.inner.training
-        ):
-            return _verify_mix.run(
-                decode_rows,
-                lambda: _verify_up_mix(wrapped.inner, low, normed),
-                lambda: mix_streams(hc.input_mix_weight_up(low), normed),
+        wrapped = hc["input_mix_weight_up"]
+        if type(wrapped) is _PackedProjection and wrapped._verify_by_depth:
+            up = wrapped["inner"]
+            bound = (
+                ctx.qwen4_verify_policy is not None
+                and up is hc._up_mix_linear
+                and _unchanged(up, hc._up_mix_operands, 0)
             )
+            if bound or (supports_hc_up_mix(up) and not up.training):
+                return _verify_mix.run(
+                    decode_rows,
+                    lambda: _verify_up_mix(up, low, normed),
+                    lambda: mix_streams(wrapped(low), normed),
+                )
     if (
         decode_rows == 1
         and normed.shape == (1, 1, _WIDTH)

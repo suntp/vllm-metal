@@ -153,7 +153,7 @@ class _DraftStats:
 class QwenMTPProposer(NoOwnKVProposer):
     """:class:`vllm_metal.v1.proposer.MetalProposer` backed by Qwen's MTP layer."""
 
-    _defer_two_drafts = False
+    _defer_drafts = False
 
     def __init__(
         self,
@@ -344,17 +344,26 @@ class QwenMTPProposer(NoOwnKVProposer):
             draft_requests & self._over_budget
         )
         roots = [layer.state for state in touched for layer in state.cache]
+        roots.extend(ctx.verify_state_roots)
         self._stats.num_drafted_request_steps += len(drafts)
         self._stats.num_drafted_tokens += sum(row.size for row in drafts.values())
-        # Leave one-token drafts on the synchronous path, including
-        # capped final steps. The scheduler resolves a pair on demand.
-        if self._defer_two_drafts and len(drafts) == 1:
+        if self._defer_drafts and len(drafts) == 1:
             ((req_id, tokens),) = drafts.items()
-            if tokens.size == 2:
+            if tokens.size == 2 or (
+                tokens.size == 1
+                and len(ctx.decode_reqs) + len(ctx.prefill_reqs) == 1
+                and not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+                and envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
+            ):
                 mx.async_eval(*roots, tokens)
-                logger.info_once("Qwen4 asynchronous draft pair handoff active")
+                logger.info_once(
+                    "Qwen4 asynchronous draft handoff active (width=%d)", tokens.size
+                )
                 return PendingDraftIds(req_id, tokens)
-        if roots or drafts:
+        if ctx.verify_state_roots and not drafts:
+            # A stop, pause or budget miss still owns the accepted state.
+            mx.async_eval(*roots)
+        elif roots or drafts:
             mx.eval(*roots, *drafts.values())
         if not drafts:
             return None
@@ -570,7 +579,7 @@ class QwenMTPProposer(NoOwnKVProposer):
 class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
-    _defer_two_drafts = True
+    _defer_drafts = True
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
     @classmethod

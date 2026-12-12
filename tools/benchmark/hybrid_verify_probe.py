@@ -79,6 +79,7 @@ class HybridVerifyProbe:
                     "prefill_requests": len(state.prefill_reqs),
                     "prefill_tokens": sum(len(p.token_ids) for p in state.prefill_reqs),
                     "draft_widths": widths,
+                    "graph_accept": state.greedy_verification is not None,
                     "accepted": [],
                     "target_forward_ms": ms,
                     "draw_samples_ms": 0.0,
@@ -113,14 +114,19 @@ class HybridVerifyProbe:
         def draw_samples(*args, **kwargs):
             # Includes verification. This duration overlaps verify_tokens_ms.
             result, ms = _measure(draw, *args, **kwargs)
-            steps[-1]["draw_samples_ms"] = ms
+            step = steps[-1]
+            step["draw_samples_ms"] = ms
+            # The device path has no separate controller.verify call.
+            step["accepted"] = [
+                len(row) - 1
+                for row, width in zip(result[0], step["draft_widths"], strict=True)
+                if width
+            ]
             return result
 
         def verify_tokens(*args, **kwargs):
             result, ms = _measure(verify, *args, **kwargs)
-            ids, _ = result
             steps[-1]["verify_tokens_ms"] = ms
-            steps[-1]["accepted"] = [len(row) - 1 for row in ids]
             return result
 
         def correct_state(*args, **kwargs):

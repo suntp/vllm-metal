@@ -1370,6 +1370,78 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 assert scores.sampled_token_ranks[j] == 1
                 assert np.isneginf(scores.logprobs[j, k + 1 :]).all()
 
+    @pytest.mark.parametrize(
+        ("targets", "expected", "stop"),
+        [
+            ([5, 9], [5], None),
+            ([7, 9], [7, 9], None),
+            ([5, 8, 9], [5], None),
+            ([5, 4, 9], [5], None),
+            ([7, 5, 9], [7, 5], None),
+            ([7, 8, 9], [7, 8, 9], None),
+            ([7, 8, 9], [7], "eos"),
+            ([7, 8, 9], [7, 8], "explicit"),
+            ([7, 8, 9], [7, 8], "budget"),
+        ],
+    )
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_qwen4_greedy_commit_and_sync_count(
+        self, monkeypatch, targets, expected, stop, enabled
+    ):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT", str(int(enabled)))
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
+        runner = self._make_runner()
+        spec = qwen_mtp_spec_config(qwen4=True)
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
+        runner.num_layers = 0
+        runner._drafter = Mock()
+        width = len(targets)
+        hidden = mx.ones((width, 4))
+        runner._target_forward = Mock(
+            return_value=mr.TargetModelForwardOutput(
+                logits=self._make_logits(targets), hidden_states=hidden
+            )
+        )
+        state = self._make_state([1, 6])
+        if stop == "eos":
+            state.sampling_params.update_from_generation_config({}, eos_token_id=7)
+        elif stop == "explicit":
+            state.sampling_params = SamplingParams(temperature=0, stop_token_ids=[8])
+        elif stop == "budget":
+            state.sampling_params.max_tokens = state.generated_tokens + 2
+        state.block_ids = [[0]]
+        batch = mr._ExecutionBatch()
+        batch.paged_decode_reqs = [("r", state)]
+        scheduler = self._make_scheduler_output(
+            {"r": width}, {"r": [7, 8][: width - 1]}
+        )
+        wait = Mock(wraps=mx.eval)
+        submit = Mock(wraps=mx.async_eval)
+        monkeypatch.setattr(mx, "eval", wait)
+        monkeypatch.setattr(mx, "async_eval", submit)
+        runner._start_paged_forward(batch, [], batch.paged_decode_reqs, scheduler)
+        result, _ = runner._sample_paged_batch()
+
+        assert wait.call_count == (1 if enabled else 2)
+        if enabled:
+            decision, evaluated_hidden = wait.call_args.args
+            submit.assert_called_once()
+            assert any(root is decision for root in submit.call_args.args)
+            assert evaluated_hidden is hidden
+            assert decision.dtype == mx.int32
+            # The graph returns raw matches, then the host clips the commit.
+            raw = targets if stop else expected
+            assert decision.tolist() == [len(raw) - 1, raw[-1]]
+        assert result.sampled_tokens == [expected]
+        assert state.token_ids == [1, 6, *expected]
+        assert (
+            state.generated_tokens
+            == runner._paged_request_seq_lens["r"]
+            == 1 + len(expected)
+        )
+        assert runner._drafter.propose.call_args.args[0].decode_token_ids == [expected]
+
     def test_rejects_first_mismatched_draft_and_stops_before_bonus(self) -> None:
         runner = self._make_runner()
         req_state = self._make_state([1, 6])

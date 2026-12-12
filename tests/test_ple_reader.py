@@ -322,6 +322,29 @@ def assert_same_rows(base, reader, ids):
     assert replace(reader.stats, elapsed_seconds=0) == expected_stats
 
 
+@pytest.mark.parametrize("mode", ["affine", "nvfp4"])
+def test_verify_lookup_preserves_mmap_bytes_order_duplicates_and_stats(tmp_path, mode):
+    import mlx.core as mx
+    from mlx_vlm.models.qwen4_exp import ple_storage
+
+    from vllm_metal.attention.impls.ple import _VerifyMMapLookup
+
+    build_ple_checkpoint(tmp_path, rows=7, mode=mode)
+    path = tmp_path / "ple.json"
+    ple_storage.build_quantized_ple_manifest(tmp_path, path)
+    base = ple_storage.QuantizedMMapNGramEmbedding(path)
+    table = ple_storage.QuantizedMMapNGramEmbedding(path)
+    lookup = _VerifyMMapLookup(table)
+    assert_same_rows(base, lookup, np.array([0, 6, 7, 13, 14, 20]))
+    for ids in (np.array([[20, 0, 7], [14, 7, 6]]), np.array([[13, 14, 13]])):
+        assert_array_equal(lookup(ids).view(mx.uint16), base(ids).view(mx.uint16))
+        assert replace(table.stats, elapsed_seconds=0) == replace(
+            base.stats, elapsed_seconds=0
+        )
+    with pytest.raises(IndexError):
+        lookup(np.array([21]))
+
+
 @pytest.fixture
 def readers(table_manifest):
     import mlx.nn as nn

@@ -24,6 +24,7 @@ from vllm_metal.attention.impls import qwen4_hc_projection as projection
 from vllm_metal.attention.impls import qwen4_hc_up_mix as up_mix
 from vllm_metal.attention.impls import qwen4_mixed_hc as mixed_hc
 from vllm_metal.attention.impls.qwen4_prefill import install_qwen4_prefill
+from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Requires a Metal GPU"
@@ -388,10 +389,12 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
         for seed in (8, 61, 179):
             mx.random.seed(seed)
             x = mx.random.normal((1, width, 8192), dtype=mx.bfloat16)
-            set_context(ctx)
+            set_context(replace(ctx))
             monkeypatch.setenv(key, "0")
             expected = hc(x)
             monkeypatch.setenv(key, "1")
+            prepare_verify_window(ctx)
+            set_context(ctx)
             actual = hc(x)
             assert up_mix._verify_norm.ready[width] and up_mix._verify_mix.ready[width]
             carried = up_mix.mix_normalized(hc, hc.hc_norm(x), decode_rows=width)

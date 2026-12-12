@@ -291,7 +291,10 @@ class _VerifyMoe(_PrefillMoE):
             or cu is None
             or len(cu) != ctx.num_decode_requests + 1
             or x.shape[1] != cu[-1]
-            or not is_spec_verify_batch(ctx.num_decode_requests, cu)
+            or (
+                ctx.qwen4_verify_policy is None
+                and not is_spec_verify_batch(ctx.num_decode_requests, cu)
+            )
         ):
             return call(x)
         if ctx.num_decode_requests != 1 or x.shape[1] not in (2, 3):
@@ -517,6 +520,11 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                 object.__setattr__(hc, "_up_mix_linear", linear)
                 if decode_up and type(up) is _PackedProjection and up._verify_by_depth:
                     object.__setattr__(hc, "_decode_up", DecodeUp.bind(up, linear))
+                object.__setattr__(
+                    hc,
+                    "_up_mix_operands",
+                    (linear.weight, linear.scales, linear.biases),
+                )
                 down = hc.input_mix_weight_down
                 if (
                     type(down) is _PrefillLinear

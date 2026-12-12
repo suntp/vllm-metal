@@ -22,6 +22,7 @@ from vllm_metal.attention.impls.qwen4_prefill import (
     _VerifyMoe,
     install_qwen4_prefill,
 )
+from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="Requires a Metal GPU"
@@ -238,10 +239,12 @@ def test_verify_moe_matches_original_window_and_serial_decode(
         x = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
         set_context(ctx)
         serial = mx.concatenate([block(x[:, j : j + 1]) for j in range(width)], axis=1)
-        set_context(window)
+        set_context(replace(window))
         monkeypatch.setenv(key, "0")
         expected = block(x)
         monkeypatch.setenv(key, "1")
+        prepare_verify_window(window)
+        set_context(window)
         with patch.object(decode, "_decode", wraps=decode._decode) as launch:
             actual = block(x)
         launch.assert_called_once()

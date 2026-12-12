@@ -31,6 +31,7 @@ from vllm.v1.request import Request
 
 from tests.stub_runner import (
     initialize_hybrid_runtime,
+    make_gdn_hybrid_plan,
     make_state_cache,
     make_stub_runner,
 )
@@ -1494,7 +1495,10 @@ def test_qsa_tail_refuses_an_invalid_prefix(count):
 
 
 @pytest.mark.parametrize("rescanned", [False, True])
-def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(rescanned):
+@pytest.mark.parametrize("batch_rescan", [False, True])
+def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(
+    rescanned, batch_rescan
+):
     from vllm_metal.attention.runtime import hybrid
 
     cfg = _tiny_qwen4_config()
@@ -1509,18 +1513,44 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(rescanned):
     tail = Mock(row=1)
     runtime.kv_cache.verify_tails.append(tail)
     counts = [2, 1 if rescanned else 2]
+    draft_roots = [] if batch_rescan else None
+    before = runtime.storage.buffers[0]
+    corrected = before + 1
+
+    def rescan(cache, lazy, rows, *, rescan_roots):
+        assert cache is gdn and lazy is hybrid.GDNLazyKernels.shared()
+        assert rows == counts and (rescan_roots is not None) == batch_rescan
+        if batch_rescan and rescanned:
+            rescan_roots.append(corrected)
+        return rescanned
+
+    def write_tail(cache, rows):
+        # The first write must already use the dependency on the rescan.
+        current = runtime.storage.buffers[0]
+        assert (current is not before) == (batch_rescan and rescanned)
+        runtime.storage.buffers[0] = current + 2
+
     with (
+        patch.object(hybrid, "apply_spec_decode_acceptance", side_effect=rescan),
         patch.object(
-            hybrid, "apply_spec_decode_acceptance", return_value=rescanned
-        ) as commit_gdn,
-        patch.object(hybrid, "apply_ple_verify_acceptance") as commit_ple,
+            hybrid, "apply_ple_verify_acceptance", side_effect=write_tail
+        ) as commit_ple,
         patch.object(mx, "async_eval", wraps=mx.async_eval) as submit,
     ):
-        assert runtime.commit_verify_state([[0] * n for n in counts]) is rescanned
-        commit_gdn.assert_called_once_with(gdn, hybrid.GDNLazyKernels.shared(), counts)
+        result = runtime.commit_verify_state(
+            [[0] * n for n in counts], draft_roots=draft_roots
+        )
+        assert result is rescanned
         commit_ple.assert_called_once_with(ple, counts)
         tail.commit.assert_called_once_with(counts[1])
-        submit.assert_called_once_with(*runtime.storage.buffers)
+        if batch_rescan and rescanned:
+            submit.assert_not_called()
+            assert draft_roots == runtime.storage.buffers
+        else:
+            assert not draft_roots
+            submit.assert_called_once_with(*runtime.storage.buffers)
+    if draft_roots:
+        mx.async_eval(*draft_roots)
     assert gdn.spec_verify_stash is None
     assert not ple.ple_verify_stash and not runtime.kv_cache.verify_tails
 
@@ -1704,6 +1734,7 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
     width, monkeypatch
 ):
     from vllm_metal.attention.impls import linear
+    from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 
     monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
@@ -1733,16 +1764,26 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
         verify_window_q=width,
     )
 
-    def make_wrapper(conv, recurrent):
-        cache = make_state_cache(
-            num_layers=1,
-            max_seqs=3,
-            conv_kernel_dim=4,
-            conv_dim=inner.conv_dim,
-            num_v_heads=32,
-            value_head_dim=128,
-            key_head_dim=128,
-            dtype=mx.bfloat16,
+    geometry = {
+        "conv_kernel_dim": 4,
+        "conv_dim": inner.conv_dim,
+        "num_v_heads": 32,
+        "value_head_dim": 128,
+        "key_head_dim": 128,
+    }
+    plan = make_gdn_hybrid_plan(
+        2, [1], state_dtypes=(torch.bfloat16, torch.float32), **geometry
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
+    initialize_hybrid_runtime(runtime, 4, block_size=16, head_dim=128)
+
+    def make_wrapper(conv, recurrent, *, paged=False):
+        cache = (
+            runtime.state_cache
+            if paged
+            else make_state_cache(
+                num_layers=1, max_seqs=3, dtype=mx.bfloat16, **geometry
+            )
         )
         # A matching pending slab must become the depth-zero rollback point.
         cache.set_pending_conv_state(0, slots, conv)
@@ -1758,10 +1799,13 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
             conv = mx.random.normal((1, 3, inner.conv_dim), dtype=mx.bfloat16)
             recurrent = mx.random.normal((1, 32, 128, 128))
             ref, old = make_wrapper(conv, recurrent)
-            fast, new = make_wrapper(conv, recurrent)
+            fast, new = make_wrapper(conv, recurrent, paged=True)
             monkeypatch.setenv(key, "0")
+            set_context(replace(ctx))
             expected = ref(x)
             monkeypatch.setenv(key, "1")
+            prepare_verify_window(ctx)
+            set_context(ctx)
             lazy = fast._gdn_lazy
             with (
                 patch.object(
@@ -1782,6 +1826,9 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
             assert gate.call_args.kwargs["compact_decode"]
             if committed < width:
                 assert (qmv.call_count, gate.call_count, scan.call_count) == (5, 1, 1)
+            roots = [actual]
+            runtime.extend_forward_eval_outputs(roots)
+            mx.eval(*roots)
             _assert_same_bits(actual, expected)
             if width == 3 and committed == 1:
                 # Only the candidate runs the fused norm at q=3. A late
@@ -1824,16 +1871,18 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
                             getattr(saved, name)[:, j : j + 1], getattr(request, name)
                         )
             set_context(ctx)
-            for cache in (old, new):
+            for cache, roots in ((old, None), (new, [])):
                 assert apply_spec_decode_acceptance(
-                    cache, fast._gdn_lazy, [committed]
+                    cache, fast._gdn_lazy, [committed], rescan_roots=roots
                 ) == (committed < width)
                 assert cache.spec_verify_stash is None
+                if roots:
+                    mx.async_eval(*roots)
+            # Drain immediately without a host read of the corrected state.
+            new.apply_pending_states()
+            _assert_same_bits(new.conv_states[0][2:3], old.pending_conv_state(0, slots))
             _assert_same_bits(
-                new.pending_conv_state(0, slots), old.pending_conv_state(0, slots)
-            )
-            _assert_same_bits(
-                new.pending_recurrent_state(0, slots),
+                new.recurrent_states[0][2:3],
                 old.pending_recurrent_state(0, slots),
             )
     finally:
@@ -1844,6 +1893,7 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
 @pytest.mark.parametrize("width", [2, 3])
 def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkeypatch):
     from vllm_metal.attention.impls import qsa_qk
+    from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
     from vllm_metal.metal import get_ops
 
     monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
@@ -1917,6 +1967,8 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkey
                 slotless_groups=runtime.slotless_kv_groups,
             )
             try:
+                if enabled:
+                    prepare_verify_window(get_context())
                 out = wrapper(x[:, j : j + count])
                 roots = [out]
                 runtime.extend_forward_eval_outputs(roots)

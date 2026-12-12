@@ -124,7 +124,8 @@ def test_packed_convolution_windows_never_cross_requests(lengths, dilation):
 
 @pytest.mark.parametrize(
     "lengths, committed",
-    [(lengths, None) for lengths in _LENGTHS] + [((2, 2, 1, 4), (1, 2, 1))],
+    [(lengths, None) for lengths in _LENGTHS]
+    + [((2, 2, 1, 4), (1, 2, 1)), ((2,), (1,)), ((3,), (2,))],
 )
 @pytest.mark.parametrize("storage", ["resident", "mmap", "parallel"])
 @pytest.mark.parametrize("masked", [False, True])
@@ -142,6 +143,7 @@ def test_batched_layer_matches_native_requests(
     from vllm_metal.attention.caches.state_cache import PagedStateCache
     from vllm_metal.attention.context import PagedAttentionContext
     from vllm_metal.attention.impls import ple
+    from vllm_metal.attention.impls.qwen4_verify import VerifyGraph
     from vllm_metal.v1.ple_reader import ParallelPleReader
 
     mx.random.seed(3)
@@ -182,7 +184,9 @@ def test_batched_layer_matches_native_requests(
         return rows
 
     monkeypatch.setattr(type(table), "__call__", record)
-    tokens, history, prefixes, boundaries = _inputs(lengths, ngram_size - 1, 2)
+    tokens, history, prefixes, boundaries = _inputs(
+        lengths, ngram_size - 1, 2 if len(lengths) > 1 else 0
+    )
     inputs = mx.array(tokens)
     hidden = mx.random.normal((1, tokens.size, 32))
     states = mx.random.normal((len(lengths), layer.short_conv_state_len, 32))
@@ -233,6 +237,10 @@ def test_batched_layer_matches_native_requests(
         if committed
         else lengths.count(1),
     )
+    if len(lengths) == 1:
+        ctx.verify_window_q = lengths[0]
+        ctx.qwen4_verify_graph = VerifyGraph()
+        ctx.qwen4_verify_index_ple = True
     monkeypatch.setattr(ple, "get_context", lambda: ctx)
     state_cache = Mock(spec=PagedStateCache)
     state_cache.ple_verify_stash = []
@@ -244,7 +252,7 @@ def test_batched_layer_matches_native_requests(
     if storage != "resident":
         read_rows = Mock(wraps=table._read_rows)
         dequantize = Mock(wraps=mx.dequantize)
-        monkeypatch.setattr(table, "_read_rows", read_rows)
+        monkeypatch.setattr(type(table), "_read_rows", read_rows)
         monkeypatch.setattr(mx, "dequantize", dequantize)
     try:
         chunks = [
@@ -271,7 +279,10 @@ def test_batched_layer_matches_native_requests(
         assert_array_equal(rows.astype(mx.float32), expected_rows.astype(mx.float32))
         if storage != "resident":
             assert isinstance(ids, np.ndarray) and ids.dtype == np.int64
-            read_rows.assert_called_once()
+            if ctx.qwen4_verify_index_ple and storage == "mmap":
+                read_rows.assert_not_called()
+            else:
+                read_rows.assert_called_once()
             dequantize.assert_called_once()
         assert_allclose(actual, mx.concatenate(expected, axis=1), atol=2e-5, rtol=2e-5)
         if committed is not None:

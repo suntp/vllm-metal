@@ -143,10 +143,12 @@ class AlignStateManager:
         ctx.state_group_slot_mappings = tuple(group_mappings)
         self._needs_materialize |= self._mamba_cache_mode == "align"
 
-    def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
+    def extend_forward_eval_outputs(
+        self, outputs: list[mx.array], *, include_pools: bool = True
+    ) -> None:
         """Append authoritative state arrays that the forward mutates."""
         for cache in self._state_caches:
-            outputs.extend(cache.updated_state_arrays())
+            outputs.extend(cache.updated_state_arrays(include_pools=include_pools))
 
     def apply_pending_states(self, slot_ids: Sequence[int] | None = None) -> None:
         for cache in self._state_caches:

@@ -100,6 +100,9 @@ class ProposeContext:
     # would hold a state at the wrong depth for prefix reuse. Proposers trim
     # to the cap; None or missing means uncapped.
     draft_caps: Mapping[str, int] | None = None
+    # Accepted target state to submit with Qwen4 drafting, even on a step
+    # that ends up producing no draft (e.g. a stop token).
+    verify_state_roots: Sequence[mx.array] = ()
 
 
 @dataclass(frozen=True, slots=True)

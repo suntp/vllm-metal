@@ -104,7 +104,7 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
         or not _can_fuse(hc)
     ):
         return None
-    norm, inject = hc.hc_norm, hc.block_inject_weight
+    norm, inject = hc["hc_norm"], hc["block_inject_weight"]
     try:
         raw, normed, injection = _kernel()(
             inputs=[
@@ -112,10 +112,10 @@ def _try_hc_norm_inject(hc, residual, branch, gate):
                 branch,
                 gate,
                 epsilon(norm.eps),
-                norm.weight,
-                inject.weight,
-                inject.scales,
-                inject.biases,
+                norm["weight"],
+                inject["weight"],
+                inject["scales"],
+                inject["biases"],
             ],
             template=[("T", residual.dtype), ("GATHER_INJECT", rows > 1)],
             grid=(512, 1, rows),

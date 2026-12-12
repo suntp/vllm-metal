@@ -165,7 +165,10 @@ def test_restore_prompt_rejects_incomplete_producer():
         build_restore_prompt([1] * 318, [2, 3], 320)
 
 
-def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch):
+@pytest.mark.parametrize("graph_accept", [False, True])
+def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(
+    monkeypatch, graph_accept
+):
     from types import SimpleNamespace
 
     import mlx.core as mx
@@ -189,7 +192,12 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
             scheduled_new_reqs=[SimpleNamespace(req_id="r", prompt_token_ids=[0])]
         ),
         logits=mx.array([[[0, 0, 9, 0, 0, 0], [0, 9, 0, 0, 0, 0], [9, 0, 0, 0, 0, 0]]]),
+        greedy_verification=None,
     )
+    if graph_accept:
+        state.greedy_verification = mx.array([1, 1])
+        state.prefill_reqs = []
+        state.batch.paged_prefill_entries = []
     verify = Mock(return_value=([[2, 1]], {}))
     runner = SimpleNamespace(
         use_async_scheduling=False,
@@ -203,6 +211,8 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     )
 
     def draw():
+        if graph_accept:
+            return [[2, 1]], {}
         return runner._spec_decode_controller.verify(
             None, state.decode_reqs, state.decode_segments
         )
@@ -230,6 +240,7 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     assert runner._sample_paged_batch() == "sampled"
     state.decode_reqs = []
     state.decode_segments = []
+    state.greedy_verification = None
     state.scheduler_output.scheduled_new_reqs = []
     runner._start_paged_forward()
     assert runner._sample_paged_batch() == "intermediate"
@@ -241,18 +252,21 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     assert runner._drafter.propose is original_propose
     result = summarize_steps(observed["steps"])
     step = observed["steps"][0]
+    assert step["graph_accept"] == graph_accept
     assert step["draw_samples_ms"] == 2.0
     assert (step["prefill_tokens"], step["draft_widths"], step["accepted"]) == (
-        11,
+        0 if graph_accept else 11,
         [2],
         [1],
     )
     assert result["coverage"]["partial"] == result["coverage"]["rescan_steps"] == 1
-    group = result["totals_by_step_type"]["mixed_prefill_verify"]
+    group = result["totals_by_step_type"][
+        "verify" if graph_accept else "mixed_prefill_verify"
+    ]
     assert [
         group[k]
         for k in ("target_forward_ms", "verify_tokens_ms", "rollback_ms", "propose_ms")
-    ] == [2.0] * 4
+    ] == [2.0, 0.0 if graph_accept else 2.0, 2.0, 2.0]
     (request,) = observed["requests"]
     assert request["tokens"] == [2, 1]
     assert [row[0]["id"] for row in request["top_logprobs"]] == [2, 1]

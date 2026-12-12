@@ -306,8 +306,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         if isinstance(kv_cache, QSAPagedCache):
             kv_cache.verify_tails.clear()
 
-    def commit_verify_state(self, decode_token_ids: list[list[int]]) -> bool:
-        """Commit accepted hybrid state and report whether GDN needed a rescan."""
+    def commit_verify_state(
+        self,
+        decode_token_ids: list[list[int]],
+        *,
+        draft_roots: list[mx.array] | None = None,
+    ) -> bool:
+        """Return whether GDN needed a rescan at the accepted depth.
+
+        When collecting draft roots, the caller submits the resulting cache
+        writes with the proposal, including when no draft is issued.
+        """
         state_cache = self.state_cache
         kv_cache = self.kv_cache
         tails = kv_cache.verify_tails if isinstance(kv_cache, QSAPagedCache) else ()
@@ -318,17 +327,29 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             return False
         counts = [len(ids) for ids in decode_token_ids]
         try:
+            rescan_roots: list[mx.array] | None = (
+                [] if draft_roots is not None else None
+            )
             rescanned = (
                 state_cache.spec_verify_stash is not None
                 and apply_spec_decode_acceptance(
-                    state_cache, GDNLazyKernels.shared(), counts
+                    state_cache,
+                    GDNLazyKernels.shared(),
+                    counts,
+                    rescan_roots=rescan_roots,
                 )
             )
+            if rescan_roots:
+                # Every cache view follows its region's current buffer. Fence
+                # depth-zero reads before even the first in-place tail write.
+                self.storage.depend(rescan_roots)
             for cache in ple_caches:
                 apply_ple_verify_acceptance(cache, counts)
             for tail in tails:
                 tail.commit(counts[tail.row])
-            if ple_caches or tails:
+            if rescanned and draft_roots is not None:
+                draft_roots.extend(self.storage.buffers)
+            elif ple_caches or tails:
                 # Submit the accepted scatters now. Otherwise lazy pool writes
                 # retain the verify inputs and charge their time to the next step.
                 mx.async_eval(*self.storage.buffers)
@@ -386,7 +407,12 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             outputs.extend(tail.raw_keys for tail in cache.verify_tails)
         self.storage.depend(outputs)
         outputs.extend(self.storage.buffers)
-        self.state_manager.extend_forward_eval_outputs(outputs)
+        # Each pool is a CacheViews alias of the buffers just submitted.
+        # Pending slabs, rollback inputs and PLE tails remain separate roots.
+        stash = self.state_cache.spec_verify_stash
+        self.state_manager.extend_forward_eval_outputs(
+            outputs, include_pools=not (stash and stash.slim_qwen4)
+        )
 
     def release_requests(self, req_ids: set[str]) -> None:
         self.state_manager.release_requests(req_ids)
