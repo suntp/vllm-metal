@@ -130,9 +130,8 @@ the model, so the first run downloads it again.
 
 ## Reuse long prompts
 
-KV offloading helps when the same long text comes back, such as a long chat
-or one document asked about many times. vLLM reloads the work it already did
-on that text instead of redoing it. It works with Qwen3 models such as
-`mlx-community/Qwen3-8B-4bit`, not with the Qwen3.5 models above. It needs a
-vLLM Metal release newer than v0.30.0 or the install script's development
-build. See [KV Cache Offloading](kv_offloading.md).
+When you return to a long chat or ask several questions about one document,
+Metal can restore the shared prefix from memory or disk. Eligible servers
+enable [KV cache offloading](kv_offloading.md#default-on) automatically.
+Hybrid models such as Qwen3.5 need prefix caching and `mamba_cache_mode=align`.
+To disable KV offloading, pass `--kv-offloading-size 0`.

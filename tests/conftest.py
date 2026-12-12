@@ -230,6 +230,14 @@ def _seed_random_generators() -> None:
     mlx_seed(seed)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _no_auto_kv_offload():
+    """Keep test engines and their subprocesses out of the user's KV store."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_METAL_KV_OFFLOAD", "0")
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _no_kv_commit_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep unit tests off the host's memory.

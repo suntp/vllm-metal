@@ -194,6 +194,8 @@ if TYPE_CHECKING:
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_TP_INIT_TIMEOUT: int = 300
     VLLM_METAL_TP_RPC_BIND_IP: str | None = None
+    VLLM_METAL_KV_OFFLOAD: bool = True
+    VLLM_METAL_KV_OFFLOAD_DIR: str | None = None
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
     VLLM_METAL_PLE_ROW_CACHE_MB: int = 128
 
@@ -335,6 +337,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Optional driver-side address for the Ray TP RPC broadcast TCP socket.
     "VLLM_METAL_TP_RPC_BIND_IP": _tp_rpc_bind_ip,
+    # Automatic host pool and disk tier. Explicit offloading flags take precedence.
+    "VLLM_METAL_KV_OFFLOAD": _bool("VLLM_METAL_KV_OFFLOAD", True),
+    # Override the automatic disk store under VLLM_CACHE_ROOT.
+    "VLLM_METAL_KV_OFFLOAD_DIR": lambda: os.getenv("VLLM_METAL_KV_OFFLOAD_DIR"),
     # Startup commit probe for the lazily allocated KV pool (default on).
     # Requesting Metal residency can back the whole pool at startup.
     # Before allocating it, the planner forces a bounded sample of the

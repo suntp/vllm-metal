@@ -240,6 +240,8 @@ class ServerProcess:
                     "--kv-transfer-config",
                     json.dumps({"kv_connector_extra_config": extra}),
                 ]
+        else:
+            cmd += ["--kv-offloading-size", "0"]
         return cmd + self.args.serve_arg
 
     def _fraction(self) -> float:

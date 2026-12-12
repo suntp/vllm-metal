@@ -671,6 +671,17 @@ class MetalPlatform(Platform):
                 "method such as ngram or draft_model."
             )
 
+        from vllm_metal.v1.kv_offload.config import configure_kv_offloading
+
+        # Consume zero (or reject contradictory flags) before TP and MPS
+        # check for unsupported KV transfers.
+        offload_size = cache_config.kv_offloading_size
+        has_kv_options = (
+            offload_size is not None or vllm_config.kv_transfer_config is not None
+        )
+        if offload_size == 0:
+            configure_kv_offloading(vllm_config)
+
         use_tp = parallel_config.tensor_parallel_size > 1
         fast_synch = None
         if use_tp:
@@ -983,9 +994,9 @@ class MetalPlatform(Platform):
             # rejections (multimodal, STT) further below, so an unsupported DP
             # config fails fast before any ray.init side effect.
 
-        from vllm_metal.v1.kv_offload.config import configure_kv_offloading
-
-        configure_kv_offloading(vllm_config)
+        # Explicit connectors must be visible to async ngram admission below.
+        if has_kv_options and offload_size != 0:
+            configure_kv_offloading(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         # Dense N-gram can resolve AsyncScheduler's draft slots in the worker.
@@ -1211,6 +1222,10 @@ class MetalPlatform(Platform):
 
             configure_tp_ray_shutdown_grace()
             parallel_config.distributed_executor_backend = MetalTPRayExecutor
+
+        # STT can disable prefix caching and TP can replace the executor.
+        if not has_kv_options:
+            configure_kv_offloading(vllm_config)
 
         # Last, after every fail-fast: default the MLX command-buffer memory
         # limit where the memory trade is safe (policy on the class constants

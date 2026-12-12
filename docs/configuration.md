@@ -7,6 +7,8 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VLLM_MLX_DEVICE` | `gpu` | MLX device (`gpu` or `cpu`) |
+| `VLLM_METAL_KV_OFFLOAD` | `1` | Automatically enable a host pool and disk tier for [eligible prefix caches](kv_offloading.md#default-on). Set to `0` to disable the default. Explicit offloading flags still apply. |
+| `VLLM_METAL_KV_OFFLOAD_DIR` | `$VLLM_CACHE_ROOT/metal_kv_offload` | Directory for the automatic KV disk tier. Explicit tiers use their own `root_dir`. |
 | `VLLM_METAL_DISABLE_NAX` | `0` | Emergency override for automatic M5 NAX prefill attention. Set to `1` to force the non-NAX fallback. |
 | `VLLM_METAL_QSA_PAGED_INDEX` | `1` | Score eligible Qwen4 batched text decode rows directly from compressed index pages. Set to `0` to gather before scoring. |
 | `VLLM_METAL_QSA_PAIRED_ATTN` | `1` | Share paged KV loads between adjacent heads in eligible four-row BF16 QSA text decode batches. Falls back to gather + MLX SDPA if the pipeline or rounding check fails. Set to `0` to disable. |

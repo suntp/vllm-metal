@@ -7,7 +7,10 @@ which would force-set a connector this platform cannot serve) and routes the
 connector/spec lookups to the Metal classes.
 """
 
+import logging
 import os
+import stat
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -18,6 +21,7 @@ from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
 from vllm_metal.v1.kv_offload.config import (  # noqa: E402
+    AUTO_OFFLOAD_KEY,
     AUTO_POOL_KEY,
     configure_kv_offloading,
 )
@@ -93,13 +97,10 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
 
 @pytest.fixture(autouse=True)
 def _offline_platform(monkeypatch: pytest.MonkeyPatch):
+    # No local checkpoint to inspect for speech-to-text support.
     monkeypatch.setattr(
         "vllm_metal.utils.get_model_download_path",
-        lambda model, *, revision: model,
-    )
-    monkeypatch.setattr(
-        "vllm_metal.stt.detection.is_stt_model",
-        lambda _model, *, revision: False,
+        lambda model, *, revision: None,
     )
     # Below the MLX_MAX_MB_PER_BUFFER threshold, so the hook leaves the
     # environment alone on any host.
@@ -137,6 +138,7 @@ def test_offloading_size_translates_to_metal_connector() -> None:
     extra = ktc.kv_connector_extra_config
     assert extra["cpu_bytes_to_use"] == 2 * (1 << 30)
     assert AUTO_POOL_KEY not in extra
+    assert "secondary_tiers" not in extra
     # One spec serves both the plain host pool and secondary tiers.
     assert extra["spec_name"] == "MetalTieringOffloadingSpec"
     assert extra["spec_module_path"] == "vllm_metal.v1.kv_offload.spec"
@@ -594,6 +596,257 @@ def _uniform_model(vllm_config, *, layers=36, kv_heads=8, head_size=128) -> None
     )
     model_config.get_num_kv_heads = lambda parallel_config: kv_heads
     model_config.get_head_size = lambda: head_size
+
+
+@pytest.fixture
+def disk_usage(monkeypatch):
+    usage = SimpleNamespace(total=1000 << 30, free=100 << 30)
+    monkeypatch.setattr("shutil.disk_usage", lambda _: usage)
+    return usage
+
+
+@pytest.fixture
+def auto_config(monkeypatch, tmp_path, disk_usage):
+    monkeypatch.delenv("VLLM_METAL_KV_OFFLOAD")
+    monkeypatch.delenv("VLLM_METAL_KV_OFFLOAD_DIR", raising=False)
+    monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+    monkeypatch.setattr(logging.getLogger("vllm_metal"), "propagate", True)
+    monkeypatch.setattr("vllm.envs.VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr("vllm.envs.VLLM_USE_SIMPLE_KV_OFFLOAD", False)
+    config = _base_config(enable_prefix_caching=True, mamba_cache_mode="none")
+    config.parallel_config.distributed_executor_backend = "uni"
+    config.is_mm_encoder_only = False
+    config.model_config.is_encoder_decoder = False
+    config.model_config.is_attention_free = False
+    config.model_config.get_sliding_window = lambda: None
+    _uniform_model(config)
+    return config
+
+
+@pytest.mark.parametrize("stt", [False, True])
+def test_auto_offload_follows_resolved_prefix_caching(auto_config, monkeypatch, stt):
+    monkeypatch.setattr(
+        "vllm_metal.utils.get_model_download_path", lambda model, **_: model
+    )
+    monkeypatch.setattr(
+        "vllm_metal.stt.detection.is_stt_model", lambda model, *, revision: stt
+    )
+    auto_config.parallel_config.distributed_executor_backend = "auto"
+    MetalPlatform.check_and_update_config(auto_config)
+    assert auto_config.cache_config.enable_prefix_caching is not stt
+    assert (auto_config.kv_transfer_config is None) is stt
+
+
+@pytest.mark.parametrize(
+    "total,free,cap", [(1000, 100, 32), (200, 100, 20), (1000, 9, 4.5), (40, 4, 2)]
+)
+def test_default_disk_and_pool(
+    auto_config, tmp_path, disk_usage, caplog, total, free, cap
+):
+    disk_usage.total, disk_usage.free = total << 30, free << 30
+    with caplog.at_level("INFO", logger=_CONFIG_LOGGER):
+        configure_kv_offloading(auto_config)
+
+    root = tmp_path / "metal_kv_offload"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert not list((root / "blocks.noindex").iterdir())
+    transfer = auto_config.kv_transfer_config
+    assert transfer.kv_connector == "MetalOffloadingConnector"
+    extra = transfer.kv_connector_extra_config
+    assert extra[AUTO_OFFLOAD_KEY] is True
+    assert extra[AUTO_POOL_KEY] is True
+    assert extra["cpu_bytes_to_use"] > 0
+    assert extra["secondary_tiers"] == [
+        {"type": "fs", "root_dir": str(root), "max_size_gib": cap}
+    ]
+    assert str(root) in caplog.text
+    assert "VLLM_METAL_KV_OFFLOAD=0" in caplog.text
+    assert "--kv-offloading-size 0" in caplog.text
+
+
+@pytest.mark.parametrize("simple_on_rerun", [False, True])
+def test_auto_offload_handshake_keeps_routed_tier_and_budget(
+    auto_config, monkeypatch, simple_on_rerun
+):
+    from vllm_metal.v1.kv_offload.spec import route_fs_tiers_to_metal
+
+    configure_kv_offloading(auto_config)
+    extra = auto_config.kv_transfer_config.kv_connector_extra_config
+    route_fs_tiers_to_metal(extra)
+    extra["cpu_bytes_to_use"] //= 2  # Planner capped the pool.
+    before = deepcopy(extra)
+    monkeypatch.setattr("shutil.disk_usage", lambda _: pytest.fail("probed twice"))
+    # A different engine environment must not trigger explicit validation.
+    monkeypatch.setattr("vllm.envs.VLLM_USE_SIMPLE_KV_OFFLOAD", simple_on_rerun)
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config.kv_connector_extra_config == before
+
+
+def test_auto_hybrid_defers_pool_sizing_and_honors_store_override(
+    auto_config, monkeypatch, tmp_path
+):
+    root = tmp_path / "custom"
+    monkeypatch.setenv("VLLM_METAL_KV_OFFLOAD_DIR", str(root))
+    auto_config.model_config.is_hybrid = True
+    auto_config.cache_config.mamba_cache_mode = "align"
+    auto_config.cache_config.prefix_caching_hash_algo = "sha256_cbor"
+    configure_kv_offloading(auto_config)
+
+    transfer = auto_config.kv_transfer_config
+    extra = transfer.kv_connector_extra_config
+    assert transfer.kv_load_failure_policy == "fail"
+    assert extra["sync_load_budget_bytes"] == 0
+    assert extra[AUTO_POOL_KEY] is True
+    assert "cpu_bytes_to_use" not in extra
+    assert extra["secondary_tiers"][0]["root_dir"] == str(root)
+    assert root.is_dir()
+
+
+@pytest.mark.parametrize("opt_out", ["env", "size"])
+def test_auto_opt_out_survives_handshake(auto_config, monkeypatch, tmp_path, opt_out):
+    if opt_out == "env":
+        monkeypatch.setenv("VLLM_METAL_KV_OFFLOAD", "0")
+    else:
+        auto_config.cache_config.kv_offloading_size = 0
+    configure_kv_offloading(auto_config)
+    assert auto_config.cache_config.kv_offloading_size is None
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config is None
+    assert not (tmp_path / "metal_kv_offload").exists()
+
+
+@pytest.mark.parametrize(
+    "connector", ["OffloadingConnector", "MetalOffloadingConnector"]
+)
+def test_zero_size_conflicts_with_offloading_connector(auto_config, connector):
+    auto_config.cache_config.kv_offloading_size = 0
+    auto_config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector, kv_role="kv_both"
+    )
+    with pytest.raises(ValueError, match="--kv-offloading-size 0.*" + connector):
+        configure_kv_offloading(auto_config)
+
+
+def test_zero_size_leaves_another_connector_untouched(auto_config):
+    transfer = auto_config.kv_transfer_config = _nixl_config()
+    auto_config.cache_config.kv_offloading_size = 0
+    configure_kv_offloading(auto_config)
+    assert auto_config.cache_config.kv_offloading_size is None
+    assert auto_config.kv_transfer_config is transfer
+    assert transfer == _nixl_config()
+
+
+@pytest.mark.parametrize("connector", [None, "NixlConnector", "OffloadingConnector"])
+def test_transfer_config_preempts_auto_offload(auto_config, tmp_path, connector):
+    transfer = KVTransferConfig(kv_connector=connector, kv_role="kv_both")
+    auto_config.kv_transfer_config = transfer
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config is transfer
+    if connector == "OffloadingConnector":
+        assert transfer.kv_connector == "MetalOffloadingConnector"
+        assert transfer.kv_connector_extra_config[AUTO_POOL_KEY] is True
+        assert "secondary_tiers" not in transfer.kv_connector_extra_config
+    else:
+        assert transfer.kv_connector == connector
+        assert transfer.kv_connector_extra_config == {}
+    assert not (tmp_path / "metal_kv_offload").exists()
+
+
+def test_explicit_connector_cannot_claim_auto_mode(auto_config):
+    auto_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MetalOffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={AUTO_OFFLOAD_KEY: True},
+    )
+    with pytest.raises(ValueError, match=AUTO_OFFLOAD_KEY):
+        configure_kv_offloading(auto_config)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("cache_config.enable_prefix_caching", False),
+        ("cache_config.prefix_caching_hash_algo", "xxhash"),
+        ("cache_config.prefix_caching_hash_algo", "xxhash_cbor"),
+        ("cache_config.kv_offloading_backend", "lmcache"),
+        ("model_config.runner_type", "pooling"),
+        ("model_config.is_hybrid", True),  # mamba_cache_mode=none
+        ("model_config.is_attention_free", True),
+        ("model_config.is_encoder_decoder", True),
+        ("is_mm_encoder_only", True),
+        ("model_config.get_sliding_window", lambda: 512),
+        ("parallel_config.pipeline_parallel_size", 2),
+        ("parallel_config.data_parallel_size", 2),
+        ("parallel_config.tensor_parallel_size", 2),
+        ("parallel_config.distributed_executor_backend", "mp"),
+        ("speculative_config", SimpleNamespace(method="ngram")),
+        ("speculative_config", SimpleNamespace(method="mtp")),
+    ],
+)
+def test_ineligible_auto_offload_skips_disk(
+    auto_config, tmp_path, caplog, field, value
+):
+    parent = auto_config
+    *parts, name = field.split(".")
+    for part in parts:
+        parent = getattr(parent, part)
+    setattr(parent, name, value)
+    before = deepcopy(auto_config)
+    with caplog.at_level("INFO", logger=_CONFIG_LOGGER):
+        configure_kv_offloading(auto_config)
+    assert auto_config == before
+    assert not (tmp_path / "metal_kv_offload").exists()
+    assert caplog.text.count("--kv-transfer-config") == 1
+
+
+@pytest.mark.parametrize("backend", ["mps", "simple"])
+def test_unsupported_backend_skips_auto_offload(auto_config, monkeypatch, backend):
+    if backend == "mps":
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mps")
+    else:
+        monkeypatch.setattr("vllm.envs.VLLM_USE_SIMPLE_KV_OFFLOAD", True)
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config is None
+
+
+def test_auto_disk_probe_failure_cleans_up_and_warns(
+    auto_config, tmp_path, monkeypatch, caplog
+):
+    def fail_sync(_fd):
+        raise PermissionError("cannot sync probe")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config is None
+    assert not list((tmp_path / "metal_kv_offload" / "blocks.noindex").iterdir())
+    assert "cannot sync probe" in caplog.text
+
+
+def test_store_creation_failure_stays_off_after_cache_allocation(
+    auto_config, monkeypatch, tmp_path, caplog
+):
+    root = tmp_path / "file"
+    root.touch()
+    monkeypatch.setenv("VLLM_METAL_KV_OFFLOAD_DIR", str(root))
+    configure_kv_offloading(auto_config)
+    assert str(root) in caplog.text
+    assert auto_config.kv_transfer_config is None
+
+    root.unlink()
+    auto_config.cache_config.num_gpu_blocks = 100
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config is None
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("total,free", [(1000, 1), (1000, 3), (16, 12)])
+def test_insufficient_disk_skips_auto_offload(
+    auto_config, disk_usage, caplog, total, free
+):
+    disk_usage.total, disk_usage.free = total << 30, free << 30
+    configure_kv_offloading(auto_config)
+    assert auto_config.kv_transfer_config is None
+    assert "Insufficient disk space" in caplog.text
 
 
 def test_connector_without_size_defaults_the_pool_to_two_requests() -> None:
