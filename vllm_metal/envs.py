@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_MLA_KERNEL: bool = False
     VLLM_METAL_DISABLE_NAX: bool = False
+    VLLM_METAL_QWEN4_QSA_NAX: bool = True
     VLLM_METAL_NAX_GQA_PREFILL: bool = True
     VLLM_METAL_DISABLE_GQA_DECODE: bool = False
     VLLM_METAL_TQ_PREFILL: str = "auto"
@@ -263,6 +264,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_MLA_KERNEL": _bool("VLLM_METAL_MLA_KERNEL", False),
     # Emergency override for automatic M5 NAX prefill attention.
     "VLLM_METAL_DISABLE_NAX": _bool("VLLM_METAL_DISABLE_NAX", False),
+    # Allow tensor-unit sparse prefill on supported Qwen4 layouts.
+    "VLLM_METAL_QWEN4_QSA_NAX": _bool("VLLM_METAL_QWEN4_QSA_NAX", True),
     # Automatic grouped NAX prefill admission; set to "0" for upstream only.
     # The native module reads this once at load, so restart workers to change it.
     "VLLM_METAL_NAX_GQA_PREFILL": _bool("VLLM_METAL_NAX_GQA_PREFILL", True),
