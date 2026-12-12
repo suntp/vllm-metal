@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -13,7 +14,52 @@ from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import get_context
-from vllm_metal.attention.impls.ple_batch import pack_with_prefixes, packed_ngram_ids
+from vllm_metal.attention.impls.ple_batch import (
+    pack_with_prefixes,
+    packed_conv_tail_positions,
+    packed_ngram_ids,
+)
+
+
+@dataclass(frozen=True)
+class PLEVerifyLayer:
+    cache_idx: int
+    conv_input: mx.array
+    boundaries: list[int]
+    width: int
+    slots: mx.array
+    num_decode_requests: int
+
+    def tails(self, committed_rows: list[int]) -> mx.array:
+        positions = packed_conv_tail_positions(
+            self.boundaries, self.width, committed_rows=committed_rows
+        )
+        return self.conv_input[:, mx.array(positions, dtype=mx.int32)].reshape(
+            self.slots.size, self.width, self.conv_input.shape[-1]
+        )
+
+
+def apply_ple_verify_acceptance(
+    state_cache: PagedStateCache, committed_rows: list[int]
+) -> None:
+    layers = state_cache.ple_verify_stash
+    if not layers:
+        return
+    state_cache.ple_verify_stash = []
+    first = layers[0]
+    spans = [
+        end - start
+        for start, end in zip(first.boundaries[:-1], first.boundaries[1:], strict=True)
+    ]
+    decode_spans = spans[: first.num_decode_requests]
+    if len(committed_rows) != len(decode_spans) or any(
+        not 1 <= committed <= length
+        for committed, length in zip(committed_rows, decode_spans, strict=True)
+    ):
+        raise ValueError("Committed PLE rows must be within the decode spans")
+    accepted = committed_rows + spans[first.num_decode_requests :]
+    for layer in layers:
+        state_cache.write_conv_rows(layer.cache_idx, layer.tails(accepted), layer.slots)
 
 
 def is_qwen4_ple(module: nn.Module) -> bool:
@@ -94,8 +140,6 @@ class PLEPagedWrapper(nn.Module):
         ctx = get_context()
         if ctx is None:
             return self._inner(hidden_states, input_ids, cache, mask)
-        if ctx.num_decode_tokens > ctx.num_decode_requests:
-            raise NotImplementedError("Paged PLE state requires committed tokens")
 
         boundaries = ctx.cu_seqlens
         history = ctx.ngram_context
@@ -148,14 +192,21 @@ class PLEPagedWrapper(nn.Module):
         # Valid convolution output j ends at input j + width. Gather only
         # scheduled tokens, whose entire dilated window is request-local.
         convolved = nn.silu(inner.conv1d(conv_input))[:, positions - width]
-        tail_positions = mx.array(
-            [
-                i
-                for row, end in enumerate(boundaries[1:])
-                for i in range(end + row * width, end + (row + 1) * width)
-            ],
-            dtype=mx.int32,
-        )
-        tails = conv_input[:, tail_positions].reshape(conv_rows.shape)
-        state_cache.write_conv_rows(cache_idx, tails, ids)
+        if ctx.num_decode_tokens > ctx.num_decode_requests:
+            state_cache.ple_verify_stash.append(
+                PLEVerifyLayer(
+                    cache_idx,
+                    conv_input,
+                    boundaries,
+                    width,
+                    ids,
+                    ctx.num_decode_requests,
+                )
+            )
+        else:
+            tail_positions = mx.array(
+                packed_conv_tail_positions(boundaries, width), dtype=mx.int32
+            )
+            tails = conv_input[:, tail_positions].reshape(conv_rows.shape)
+            state_cache.write_conv_rows(cache_idx, tails, ids)
         return gated + convolved

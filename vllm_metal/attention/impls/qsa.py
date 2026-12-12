@@ -13,7 +13,7 @@ from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAInde
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 
 from vllm_metal import envs
-from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
+from vllm_metal.attention.caches.qsa import QSAPagedLayerCache, QSARawVerifyTail
 from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_paged_scores import (
@@ -262,7 +262,16 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
             group_positions = ctx.qsa_group_positions[row]
         index_query = (
-            self._update_indexer(x, past, raw_table, compressed_table, group_positions)
+            self._update_indexer(
+                x,
+                past,
+                raw_table,
+                compressed_table,
+                group_positions,
+                verify_row=row
+                if row < ctx.num_decode_requests and length > 1
+                else None,
+            )
             if batch_index is None
             else batch_index[0][row]
         )
@@ -441,6 +450,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         raw_table: list[int],
         compressed_table: list[int],
         group_positions: mx.array | None,
+        *,
+        verify_row: int | None = None,
     ) -> mx.array:
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
@@ -450,7 +461,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         )
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
         first = past // ratio
-        if tail_length := past % ratio:
+        tail_length = past % ratio
+        if tail_length:
             tail = pool.raw_keys.read_prefix(raw_table, tail_length).astype(
                 raw_keys.dtype
             )
@@ -466,7 +478,16 @@ class QSAPagedAttentionWrapper(nn.Module):
                 group_positions = _positions(first, first + complete) * ratio
             rotated = indexer._apply_rope(normalized[None, None], group_positions)[0, 0]
             pool.compressed_keys.write(compressed_table, first, rotated)
-        pool.raw_keys.write(raw_table, 0, raw_keys[stop:])
+        if verify_row is None:
+            pool.raw_keys.write(raw_table, 0, raw_keys[stop:])
+        else:
+            # Complete groups are bounded by the visible sequence length.
+            # The raw index ring needs its accepted tail committed explicitly.
+            pool.verify_tails.append(
+                QSARawVerifyTail(
+                    verify_row, pool.raw_keys, raw_table, raw_keys, tail_length, ratio
+                )
+            )
         return query
 
 
