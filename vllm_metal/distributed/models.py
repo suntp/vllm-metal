@@ -30,6 +30,24 @@ def validate_tensor_parallel_model_type(
         )
 
 
+def validate_tp_binding(model: Any, tp: TensorParallelGroup) -> None:
+    """Require a matching bound group and an unsharded model."""
+    if (
+        tp.size < 1
+        or not 0 <= tp.rank < tp.size
+        or len(tp.ranks) != tp.size
+        or len(set(tp.ranks)) != tp.size
+        or (tp.group.rank(), tp.group.size()) != (tp.rank, tp.size)
+    ):
+        raise ValueError("Model sharding requires the bound vLLM TP identity")
+    for _, module in model.named_modules():
+        group = getattr(module, "group", None) or getattr(
+            module, "sharding_group", None
+        )
+        if group is not None and group.size() > 1:
+            raise ValueError("Model weights have already been tensor-parallel sharded")
+
+
 def validate_tp_quantization(model: Any, tp_size: int) -> None:
     """Check packed row-parallel projections before slicing any weights."""
     import mlx.nn as nn
@@ -148,22 +166,7 @@ class _QwenTensorParallelModelAdapter:
     def shard(self) -> None:
         """Validate before native parameter mutation; never evaluate full weights."""
         tp = self.tp
-        if (
-            tp.size < 1
-            or not 0 <= tp.rank < tp.size
-            or len(tp.ranks) != tp.size
-            or len(set(tp.ranks)) != tp.size
-            or (tp.group.rank(), tp.group.size()) != (tp.rank, tp.size)
-        ):
-            raise ValueError("Model sharding requires the bound vLLM TP identity")
-        for _, module in self.model.named_modules():
-            group = getattr(module, "group", None) or getattr(
-                module, "sharding_group", None
-            )
-            if group is not None and group.size() > 1:
-                raise ValueError(
-                    "Model weights have already been tensor-parallel sharded"
-                )
+        validate_tp_binding(self.model, tp)
         if tp.size == 1:
             return
         self._validate_dimensions()
