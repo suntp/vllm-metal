@@ -63,6 +63,7 @@ class HybridVerifyProbe:
         forward_start = 0
         start_forward = runner._start_paged_forward
         sample = runner._sample_paged_batch
+        draw = runner._draw_paged_samples
         verify = runner._spec_decode_controller.verify
         rollback = model_runner.apply_spec_decode_acceptance
 
@@ -108,6 +109,12 @@ class HybridVerifyProbe:
                 requests[rid]["top_logprobs"].append(scores["top_logprobs"])
             return result
 
+        def draw_samples(*args, **kwargs):
+            # Includes verification. This duration overlaps verify_tokens_ms.
+            result, ms = _measure(draw, *args, **kwargs)
+            steps[-1]["draw_samples_ms"] = ms
+            return result
+
         def verify_tokens(*args, **kwargs):
             result, ms = _measure(verify, *args, **kwargs)
             ids, _ = result
@@ -124,6 +131,7 @@ class HybridVerifyProbe:
             for obj, name, hook in (
                 (runner, "_start_paged_forward", forward),
                 (runner, "_sample_paged_batch", sample_and_record),
+                (runner, "_draw_paged_samples", draw_samples),
                 (runner._spec_decode_controller, "verify", verify_tokens),
                 (model_runner, "apply_spec_decode_acceptance", correct_state),
             ):

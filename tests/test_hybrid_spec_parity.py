@@ -199,10 +199,15 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
         _execute_model_state=state,
     )
 
-    def sample():
-        (ids,), _ = runner._spec_decode_controller.verify(
+    def draw():
+        return runner._spec_decode_controller.verify(
             None, state.decode_reqs, state.decode_segments
         )
+
+    runner._draw_paged_samples = draw
+
+    def sample():
+        (ids,), _ = runner._draw_paged_samples()
         req.token_ids.extend(ids)
         probe.model_runner.apply_spec_decode_acceptance(None, None, [len(ids)])
         runner._drafter.propose(None)
@@ -222,11 +227,13 @@ def test_hybrid_trace_measures_real_calls_and_attributes_mixed_rows(monkeypatch)
     runner._start_paged_forward()
     assert runner._sample_paged_batch() == "sampled"
     observed = worker.finish_hybrid_verify_trace()
+    assert runner._draw_paged_samples is draw
     assert runner._sample_paged_batch is sample
     assert runner._spec_decode_controller.verify is verify
     assert runner._drafter.propose is original_propose
     result = summarize_steps(observed["steps"])
     step = observed["steps"][0]
+    assert step["draw_samples_ms"] == 2.0
     assert (step["prefill_tokens"], step["draft_widths"], step["accepted"]) == (
         11,
         [2],
@@ -440,3 +447,30 @@ def test_hybrid_batched_coverage_needs_simultaneous_prefill_and_verify():
     assert coverage_reached(coverage, 4)
     coverage["max_verify_requests"] = 3
     assert not coverage_reached(coverage, 4)
+
+
+def test_hybrid_replay_uses_only_the_requested_history():
+    from tools.benchmark.hybrid_verify import replay_prompt
+
+    row = {"input_ids": [5, 6], "tokens": [7, 8]}
+    assert replay_prompt(row, 1) == {"input_ids": [5, 6, 7]}
+    assert replay_prompt(row, 0)["input_ids"] == [5, 6]
+    with pytest.raises(ValueError, match="recorded completion"):
+        replay_prompt(row, 3)
+
+
+def test_hybrid_depth_counts_stop_after_first_rejection():
+    from tools.benchmark.hybrid_verify import PHASES, summarize_steps
+
+    step = dict.fromkeys(PHASES, 0.0)
+    step.update(
+        draft_widths=[0, 2, 2, 2],
+        accepted=[0, 1, 2],
+        rescanned=True,
+        prefill_requests=0,
+        forward_to_sample_return_ms=1.0,
+    )
+    assert summarize_steps([step])["acceptance_by_depth"] == {
+        1: {"reached": 3, "accepted": 2},
+        2: {"reached": 2, "accepted": 1},
+    }
