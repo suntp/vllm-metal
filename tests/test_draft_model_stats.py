@@ -89,6 +89,7 @@ def test_qwen_mtp_stats_rpc_is_scoped_and_returns_a_detached_snapshot():
     assert snapshot == {
         "num_drafted_request_steps": 0,
         "num_drafted_tokens": 0,
+        "num_draft_vocab_shortlist_request_steps": 0,
         "num_sampling_fallback_request_steps": 0,
         "num_zero_width_request_steps": 0,
         "num_boundary_clipped_request_steps": 0,

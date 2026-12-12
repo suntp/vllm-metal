@@ -209,6 +209,8 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_MTP_INDEX_PLE: bool = True
     VLLM_METAL_QWEN4_MTP_LOCKSTEP: bool = False
     VLLM_METAL_QWEN4_MTP_COMMIT: str = "per_row"
+    VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB: bool = True
+    VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE: int = 100_352
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_ADAPTIVE_PREFILL_CHUNK: bool = False
     VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK: int = 256
@@ -334,6 +336,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_METAL_QWEN4_MTP_LOCKSTEP": _bool("VLLM_METAL_QWEN4_MTP_LOCKSTEP", False),
     "VLLM_METAL_QWEN4_MTP_COMMIT": _choice(
         "VLLM_METAL_QWEN4_MTP_COMMIT", "per_row", QWEN4_MTP_COMMIT_MODES
+    ),
+    # Restrict eligible single-request Qwen4 proposals to a prefix of the LM head.
+    "VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB": _bool("VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB", True),
+    "VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE": _int(
+        "VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE", 100_352
     ),
     # Single-request BF16 verification windows in the Qwen4 MTP experiment.
     "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED": _bool(
