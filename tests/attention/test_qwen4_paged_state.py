@@ -632,6 +632,25 @@ def test_grouped_qsa_prefill_keeps_the_causal_tail_and_head_mapping(
     )
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
+def test_grouped_qsa_prefill_reuses_ordered_blocks_across_head_groups() -> None:
+    # Two groups per KV head. Strided block IDs exercise both halves of
+    # the selection, and the four rows have zero to three tail tokens.
+    q_key, k_key, v_key = mx.random.split(mx.random.key(110), 3)
+    q = mx.random.normal((1, 16, 4, 256), dtype=mx.bfloat16, key=q_key)
+    k = mx.random.normal((1, 2, 4099, 256), dtype=mx.bfloat16, key=k_key)
+    v = mx.random.normal(k.shape, dtype=mx.bfloat16, key=v_key)
+    ends = mx.arange(4096, 4100, dtype=mx.int32)[None]
+    blocks = mx.broadcast_to(mx.arange(0, 1024, 2, dtype=mx.int32), (1, 4, 512))
+    kwargs = {"scale": 256**-0.5, "block_size": 4}
+    expected = qsa_sparse_attention(q, k, v, blocks, ends, **kwargs)
+    actual = try_grouped_qsa_prefill(
+        q, k, v, blocks, ends, indices_in_position_order=True, **kwargs
+    )
+    assert actual is not None
+    np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
 @pytest.mark.parametrize("with_image", [False, True])
 def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     with_image: bool,
@@ -819,6 +838,7 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(monkeypatch) -> No
     assert [call.args[0].shape[1] for call in radix.call_args_list] == [65, 64]
     # Equal scores retain the last 512 complete blocks, in position order.
     expected = (ends // 4)[..., None] + mx.arange(-512, 0, dtype=mx.int32)
+    assert selected.in_position_order
     np.testing.assert_array_equal(selected.selected_blocks, expected)
     np.testing.assert_array_equal(selected.query_ends, ends)
 
