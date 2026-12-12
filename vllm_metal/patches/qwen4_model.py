@@ -75,6 +75,7 @@ class Qwen4MoeForConditionalGeneration(
             config.to_dict(),
             config.num_hidden_layers,
             cls.get_mamba_state_dtype_from_config(vllm_config),
+            tp_size=vllm_config.parallel_config.tensor_parallel_size,
         )
         return tuple(
             component.state_cache_spec(
