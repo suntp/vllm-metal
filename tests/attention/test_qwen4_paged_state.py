@@ -42,6 +42,7 @@ from vllm_metal.attention.context import (
     set_context,
 )
 from vllm_metal.attention.impls import qsa
+from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qwen4_prefill import (
@@ -528,8 +529,13 @@ def test_qwen4_state_survives_interleaved_chunks_and_resets_on_slot_reuse() -> N
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-def test_qwen4_fused_gdn_prefill_preserves_packed_rows_and_conv_tails(
+@pytest.mark.parametrize(
+    "window,committed", [(None, None), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3)]
+)
+def test_qwen4_fused_gdn_preserves_packed_rows_and_conv_tails(
     dtype: mx.Dtype,
+    window: int | None,
+    committed: int | None,
 ) -> None:
     mx.random.seed(19)
     inner = Qwen4ExpGatedDeltaNet(
@@ -557,23 +563,25 @@ def test_qwen4_fused_gdn_prefill_preserves_packed_rows_and_conv_tails(
         )
         for _ in range(2)
     ]
-    # A one-token decode and a two-token prefill tail must each read and
-    # preserve part of their own nonzero convolution history.
+    # Exercise mixed prefill and all possible accepted prefixes of a single
+    # verification window, including the full pending convolution tail.
     slots = [4, 1, 3]
     history = mx.random.normal((3, 3, inner.conv_dim)).astype(dtype)
     for cache in caches:
         # A previous step left compact rows in a different request order.
         cache.set_pending_conv_state(0, [3, 4, 1], history)
     reference, candidate = [GDNPagedAttentionWrapper(inner, 0, 0, c) for c in caches]
-    tokens = mx.random.normal((1, 67, inner.hidden_size)).astype(dtype)
+    if window:
+        slots = [4]
+    tokens = mx.random.normal((1, window or 67, inner.hidden_size)).astype(dtype)
     set_context(
         PagedAttentionContext(
             slot_mapping=[],
-            offsets=[0, 0, 0],
+            offsets=[0] * len(slots),
             state_slot_mapping=slots,
-            cu_seqlens=[0, 1, 65, 67],
+            cu_seqlens=[0, window] if window else [0, 1, 65, 67],
             num_decode_requests=1,
-            num_decode_tokens=1,
+            num_decode_tokens=window or 1,
         )
     )
     try:
@@ -587,7 +595,16 @@ def test_qwen4_fused_gdn_prefill_preserves_packed_rows_and_conv_tails(
             wraps=candidate._gdn_lazy.qwen4_prefill_norm_gate,
         ) as gate:
             actual = candidate(tokens)
-            gate.assert_called_once()
+            if window == 3:
+                gate.assert_not_called()
+            else:
+                gate.assert_called_once()
+        if window and committed:
+            for cache in caches:
+                rescanned = apply_spec_decode_acceptance(
+                    cache, candidate._gdn_lazy, [committed]
+                )
+                assert rescanned == (committed < window)
         expected_tail, actual_tail = [c.pending_conv_state(0, slots) for c in caches]
         assert expected_tail is not None and actual_tail is not None
         np.testing.assert_array_equal(
