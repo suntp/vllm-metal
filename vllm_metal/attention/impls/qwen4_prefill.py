@@ -13,15 +13,19 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpSparseMoeBlock,
 )
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
+from vllm.logger import init_logger
 
 from vllm_metal import envs
 from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
 from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
+
+logger = init_logger(__name__)
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -147,7 +151,52 @@ class _VerifyMoe(Qwen4ExpSparseMoeBlock):
             or not is_spec_verify_batch(ctx.num_decode_requests, cu)
         ):
             return call(x)
+        if ctx.num_decode_requests == 1 and 2 <= x.shape[1] <= 3:
+            routed = self._route_verify_window(x)
+            if routed is not None:
+                return routed
         return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
+
+    def _route_verify_window(self, x: mx.array) -> mx.array | None:
+        # Keep the router's top-k/order and shared part on native decode shape.
+        # Each selected expert can use the stock arithmetic in a shared launch.
+        switch = self.switch_mlp
+        if type(switch) is _PrefillExperts:
+            switch = switch.inner
+        # Avoid building a second router graph for an unsupported checkpoint.
+        if (
+            type(switch) is not SwitchGLU
+            or getattr(switch.gate_proj, "bits", None) != 4
+        ):
+            return None
+
+        inputs = [mx.contiguous(x[:, j : j + 1]) for j in range(x.shape[1])]
+        probs = [mx.softmax(self.gate(row), axis=-1, precise=True) for row in inputs]
+        topk = self.top_k
+        indices = [
+            mx.stop_gradient(mx.argpartition(row, kth=-topk, axis=-1)[..., -topk:])
+            for row in probs
+        ]
+        scores = [
+            mx.take_along_axis(p, i, axis=-1)
+            for p, i in zip(probs, indices, strict=True)
+        ]
+        if self.norm_topk_prob:
+            scores = [s / s.sum(axis=-1, keepdims=True) for s in scores]
+
+        experts = affine_q4_switch_glu(switch, x, mx.concatenate(indices, axis=1))
+        if experts is None:
+            return None
+        logger.info_once("Qwen4 MTP affine Q4 fused routed experts active")
+        shared = mx.concatenate(
+            [
+                self._shared_expert_scale(row) * self.shared_expert(row)
+                for row in inputs
+            ],
+            axis=1,
+        )
+        routed = (experts * mx.concatenate(scores, axis=1)[..., None]).sum(axis=-2)
+        return routed + shared
 
 
 class _FinalPrefillMoE(_VerifyMoe):
