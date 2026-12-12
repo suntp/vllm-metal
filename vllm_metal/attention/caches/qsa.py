@@ -26,6 +26,16 @@ def _decode_ids(ids: tuple[int, ...]) -> mx.array:
     return mx.array(ids, dtype=mx.int32)
 
 
+@lru_cache(maxsize=32)
+def _decode_pages(
+    table: tuple[int, ...], capacity: int
+) -> tuple[int, int, mx.array] | None:
+    first, stop = min(table), max(table) + 1
+    if first < 0 or stop > capacity:
+        return None
+    return first, stop, mx.array([p - first for p in table], dtype=mx.int32)
+
+
 @lru_cache(maxsize=8)
 def _page_offsets(table: tuple[int, ...], page_size: int) -> mx.array:
     return mx.array(
@@ -165,6 +175,31 @@ class QSAPageView:
     def layout(self):
         _, shape, strides, _, dtype = self._views.descriptors[0]
         return shape, strides, dtype
+
+    def decode_view(
+        self, table: list[int], end: int
+    ) -> tuple[mx.array, mx.array] | None:
+        """Alias the live packed K/V span with aligned four-element loads."""
+        _, shape, strides, offset, dtype = self._views.descriptors[0]
+        if (
+            len(shape) != 4
+            or dtype not in (mx.bfloat16, mx.float16)
+            or strides[-1] != 1
+            or (offset | strides[0] | strides[1] | strides[2]) % 4
+            or strides[2] < shape[3]
+            or strides[1] < shape[2] * strides[2]
+            or strides[0] < shape[1] * strides[1]
+        ):
+            return None
+        count = (end + self._rows_per_page - 1) // self._rows_per_page
+        if not 0 < count <= len(table):
+            return None
+        pages = tuple(table if count == len(table) else table[:count])
+        span = _decode_pages(pages, shape[0])
+        if span is None:
+            return None
+        first, stop, ids = span
+        return self.read_bank(first, stop), ids
 
     def index_prefix_view(
         self, table: list[int], length: int

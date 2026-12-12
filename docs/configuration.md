@@ -16,6 +16,7 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_QK_FUSION` | `1` | Fuse Qwen4 BF16 text prefill Q/K normalization and RoPE on supported GPUs. Set to `0` to use the stock path. |
 | `VLLM_METAL_QWEN4_GDN_DECODE_COMPACT` | `1` | Pass one GDN state row directly between single-token text decode steps. Flush pending state when the slot changes. |
 | `VLLM_METAL_QWEN4_QSA_DECODE_INDICES` | `1` | Reuse QSA page and position indices for single-token BF16 text decode. Translate each selected block once and append only the visible tail. |
+| `VLLM_METAL_QWEN4_QSA_PAGED_DECODE` | `1` | Read packed K/V pages directly for single-row QSA decode. Set to `0` to gather K/V and use MLX SDPA. Paired attention and multi-token verification keep their own routes. |
 | `VLLM_METAL_QWEN4_QSA_DECODE_QK` | `1` | Fuse Q/K normalization and RoPE for single-token BF16 text decode on supported GPUs. Check both outputs against mlx-vlm on first use. |
 | `VLLM_METAL_QWEN4_QSA_DECODE_GATE` | `1` | Compile the QSA sigmoid and output multiplication together for single-token BF16 text decode. |
 | `VLLM_METAL_QWEN4_COMPILED_HC` | `1` | Compile the four-stream BF16 hyper-connection mix for single-token text decode. Check the result against mlx-vlm on first use. |

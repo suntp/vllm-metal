@@ -20,6 +20,7 @@ from vllm_metal.attention.context import PagedAttentionContext, get_context
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
+from vllm_metal.attention.impls.qsa_paged_decode import try_paged_decode
 from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index,
     score_paged_index_batch,
@@ -63,11 +64,20 @@ def _decode_gate(output: mx.array, gate: mx.array) -> mx.array:
 
 
 @dataclass(frozen=True, slots=True)
-class _SparseDecodeRow:
+class _DecodeRow:
     query: mx.array
     gate: mx.array
     table: list[int]
-    tokens: mx.array
+    end: int
+    blocks: mx.array | None = None
+
+    def tokens(self, ratio: int) -> mx.array:
+        """Expand only for the paired kernel or the sparse gather fallback."""
+        assert self.blocks is not None
+        starts = self.blocks.reshape(-1, 1) * ratio
+        picked = (starts + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
+        tail = mx.arange(self.end - self.end % ratio, self.end, dtype=mx.int32)
+        return mx.concatenate([picked, tail])
 
 
 def _verify_singleton_projection(linear, x: mx.array) -> mx.array:
@@ -282,7 +292,7 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _forward_paired_decode(
         self, ctx: PagedAttentionContext, x: mx.array
     ) -> mx.array:
-        deferred: list[_SparseDecodeRow] = []
+        deferred: list[_DecodeRow] = []
         batch_index = self._prepare_batched_index(ctx, x)
         for row, past in enumerate(ctx.offsets):
             self._forward_row(
@@ -318,7 +328,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             )
             for d in range(2)
         ]
-        deferred: list[list[_SparseDecodeRow]] = [[], []]
+        deferred: list[list[_DecodeRow]] = [[], []]
         for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True)):
             self._forward_row(
                 part,
@@ -376,7 +386,7 @@ class QSAPagedAttentionWrapper(nn.Module):
 
     def _finish_paired_rows(
         self,
-        deferred: list[_SparseDecodeRow],
+        deferred: list[_DecodeRow],
         pasts: list[int],
         *,
         verify: bool = False,
@@ -386,7 +396,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         shape, _, _ = kv.layout
         used = [(p // shape[1]) + 1 for p in pasts]
         tables = [r.table[:n] for r, n in zip(deferred, used, strict=True)]
-        lengths = [r.tokens.size for r in deferred]
+        tokens = [r.tokens(self._inner.indexer.compress_ratio) for r in deferred]
+        lengths = [ids.size for ids in tokens]
         width = max(lengths)
         if all(len(table) == n for table, n in zip(tables, used, strict=True)):
             first, last = min(map(min, tables)), max(map(max, tables))
@@ -401,7 +412,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     dtype=mx.int32,
                 )
                 picks = mx.stack(
-                    [mx.pad(r.tokens, [(0, width - r.tokens.size)]) for r in deferred]
+                    [mx.pad(ids, [(0, width - ids.size)]) for ids in tokens]
                 )
                 output = run_paged_head_pairs(
                     mx.concatenate([r.query for r in deferred], axis=0),
@@ -421,7 +432,9 @@ class QSAPagedAttentionWrapper(nn.Module):
                         ],
                         axis=1,
                     )
-        return mx.concatenate([self._gather_decode(r) for r in deferred], axis=1)
+        return mx.concatenate(
+            [self._gather_decode(r, verify=verify) for r in deferred], axis=1
+        )
 
     def _project_decode(
         self, output: mx.array, gate: mx.array, *, compile_gate: bool = False
@@ -433,9 +446,34 @@ class QSAPagedAttentionWrapper(nn.Module):
         return self._inner.o_proj(gated)
 
     def _gather_decode(
-        self, row: _SparseDecodeRow, *, compile_gate: bool = False
+        self,
+        row: _DecodeRow,
+        *,
+        single_decode: bool = False,
+        compile_gate: bool = False,
+        verify: bool = False,
     ) -> mx.array:
-        packed = self._layer_cache.kv.read(row.table, row.tokens)
+        kv = self._layer_cache.kv
+        ratio = self._inner.indexer.compress_ratio
+        if not verify and envs.VLLM_METAL_QWEN4_QSA_PAGED_DECODE:
+            output = try_paged_decode(
+                row.query,
+                kv,
+                row.table,
+                row.end,
+                scale=self._inner.scale,
+                blocks=row.blocks,
+                ratio=ratio,
+            )
+            if output is not None:
+                return self._project_decode(output, row.gate, compile_gate=compile_gate)
+
+        if row.blocks is None:
+            packed = kv.read_prefix(row.table, row.end, single_decode=single_decode)
+        elif single_decode:
+            packed = kv.read_decode_blocks(row.table, row.blocks, ratio, row.end)
+        else:
+            packed = kv.read(row.table, row.tokens(ratio))
         return self._attend_decode(
             row.query, row.gate, packed, compile_gate=compile_gate
         )
@@ -543,11 +581,11 @@ class QSAPagedAttentionWrapper(nn.Module):
         row: int,
         past: int,
         *,
-        deferred: list[_SparseDecodeRow] | None = None,
+        deferred: list[_DecodeRow] | None = None,
         batch_index: tuple[list[mx.array], mx.array | None] | None = None,
         verify_index_query: mx.array | None = None,
         verify_blocks: list[mx.array] | None = None,
-        verify_deferred: list[list[_SparseDecodeRow]] | None = None,
+        verify_deferred: list[list[_DecodeRow]] | None = None,
         decode_indices: bool = False,
         compile_gate: bool = False,
         fused_verify: bool = False,
@@ -683,6 +721,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         ratio = indexer.compress_ratio
         complete = end // ratio
         if decode_indices:
+            blocks = None
             if complete > indexer.block_topk:
                 # A single query sees every key in this exact prefix. Skip
                 # both all-true masks without changing score or tie order.
@@ -692,10 +731,11 @@ class QSAPagedAttentionWrapper(nn.Module):
                 rotated = _rotate_index_query(indexer, index_query, positions)
                 scores = _index_scores(rotated, keys) / math.sqrt(indexer.head_dim)
                 blocks = _index_topk(scores, indexer.block_topk, single_decode=True)
-                packed = pool.kv.read_decode_blocks(kv_table, blocks, ratio, end)
-            else:
-                packed = pool.kv.read_prefix(kv_table, end, single_decode=True)
-            return self._attend_decode(q, gate, packed, compile_gate=compile_gate)
+            return self._gather_decode(
+                _DecodeRow(q, gate, kv_table, end, blocks),
+                single_decode=True,
+                compile_gate=compile_gate,
+            )
         # A chunk that straddles the budget must not switch its entire
         # dense prefix to the indexed kernel. At the first partial block the
         # selected complete blocks still cover the whole budget.
@@ -795,14 +835,9 @@ class QSAPagedAttentionWrapper(nn.Module):
                         if group_end == group_start + 1
                         else group_picks[:, offset : offset + 1]
                     )
-                begins = blocks.reshape(-1, 1) * ratio
-                picked = (begins + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
-                tail = mx.arange(groups_j * ratio, visible, dtype=mx.int32)
-                sparse_row = _SparseDecodeRow(
-                    qj, gate_j, kv_table, mx.concatenate([picked, tail])
-                )
+                sparse_row = _DecodeRow(qj, gate_j, kv_table, visible, blocks)
                 if verify_deferred is None:
-                    pieces.append(self._gather_decode(sparse_row))
+                    pieces.append(self._gather_decode(sparse_row, verify=True))
                 else:
                     verify_deferred[j].append(sparse_row)
             if verify_deferred is not None:
@@ -860,76 +895,67 @@ class QSAPagedAttentionWrapper(nn.Module):
                 else:
                     selection = _pick_blocks(indexer, scores, query_ends, key_len=end)
 
-        if selection is not None and decode:
-            # Every block picked for the single query is valid. Read just those
-            # K/V rows and the causal tail of the unfinished compression group.
-            block_tokens = selection.selected_blocks.reshape(-1, 1) * ratio
-            picked = (block_tokens + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
-            tail = mx.arange(complete * ratio, end, dtype=mx.int32)
-            selected = _SparseDecodeRow(
-                q, gate, kv_table, mx.concatenate([picked, tail])
-            )
+        if decode:
+            blocks = selection.selected_blocks if selection is not None else None
+            selected = _DecodeRow(q, gate, kv_table, end, blocks)
             if deferred is not None:
                 deferred.append(selected)
                 return None
             return self._gather_decode(selected, compile_gate=compile_gate)
 
         packed = pool.kv.read_prefix(kv_table, end)
-        if decode:
-            return self._attend_decode(q, gate, packed, compile_gate=compile_gate)
-        else:
-            k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
-            parts = []
-            if dense and not tail_only:
-                parts.append(
-                    mx.fast.scaled_dot_product_attention(
-                        q[:, :, :dense],
-                        k[:, :, : past + dense],
-                        v[:, :, : past + dense],
-                        scale=inner.scale,
-                        mask="causal",
-                    )
+        k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
+        parts = []
+        if dense and not tail_only:
+            parts.append(
+                mx.fast.scaled_dot_product_attention(
+                    q[:, :, :dense],
+                    k[:, :, : past + dense],
+                    v[:, :, : past + dense],
+                    scale=inner.scale,
+                    mask="causal",
                 )
-            if selection is not None:
-                sparse_queries = q[:, :, sparse_start:]
-                sparse = try_qsa_nax_prefill(
+            )
+        if selection is not None:
+            sparse_queries = q[:, :, sparse_start:]
+            sparse = try_qsa_nax_prefill(
+                sparse_queries,
+                k,
+                v,
+                selection.selected_blocks,
+                q_offset=past + sparse_start,
+                scale=inner.scale,
+                block_size=ratio,
+                indices_in_position_order=selection.in_position_order,
+            )
+            if sparse is None:
+                sparse = try_grouped_qsa_prefill(
                     sparse_queries,
                     k,
                     v,
                     selection.selected_blocks,
-                    q_offset=past + sparse_start,
+                    selection.query_ends,
                     scale=inner.scale,
                     block_size=ratio,
                     indices_in_position_order=selection.in_position_order,
                 )
-                if sparse is None:
-                    sparse = try_grouped_qsa_prefill(
-                        sparse_queries,
-                        k,
-                        v,
-                        selection.selected_blocks,
-                        selection.query_ends,
-                        scale=inner.scale,
-                        block_size=ratio,
-                        indices_in_position_order=selection.in_position_order,
-                    )
-                if sparse is None:
-                    sparse = dispatch_qsa_attention(
-                        sparse_queries,
-                        k,
-                        v,
-                        selection.selected_blocks,
-                        selection.query_ends,
-                        cache=None,
-                        scale=inner.scale,
-                        block_size=ratio,
-                        causal=True,
-                        mask=None,
-                        mask_factory=lambda: indexer.build_mask(selection),
-                        allow_sparse_decode=True,
-                    )
-                parts.append(sparse)
-            output = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
+            if sparse is None:
+                sparse = dispatch_qsa_attention(
+                    sparse_queries,
+                    k,
+                    v,
+                    selection.selected_blocks,
+                    selection.query_ends,
+                    cache=None,
+                    scale=inner.scale,
+                    block_size=ratio,
+                    causal=True,
+                    mask=None,
+                    mask_factory=lambda: indexer.build_mask(selection),
+                    allow_sparse_decode=True,
+                )
+            parts.append(sparse)
+        output = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
         if tail_only:
             output = mx.pad(output, [(0, 0), (0, 0), (sparse_start, 0), (0, 0)])
         output = output.transpose(0, 2, 1, 3).reshape(1, length, -1)

@@ -1196,6 +1196,8 @@ def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
     from vllm_metal.attention.impls import qsa_qk
     from vllm_metal.metal import get_ops
 
+    # Exercise the gather fallback and its decode-index optimization.
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_PAGED_DECODE", "0")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     mx.random.seed(173)
     cfg = replace(
