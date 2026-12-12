@@ -45,6 +45,22 @@ class _SparseDecodeRow:
     tokens: mx.array
 
 
+def _verify_singleton_projection(linear, x: mx.array) -> mx.array:
+    return mx.concatenate(
+        [linear(mx.contiguous(x[:, j : j + 1])) for j in range(x.shape[1])],
+        axis=1,
+    )
+
+
+def _dense_prefix_length(
+    past: int, length: int, ratio: int, topk: int, *, decode: bool
+) -> int:
+    # A decode query remains dense through the unfinished compression group.
+    # Verification packs successive decode positions, not a prefill chunk.
+    last_dense_end = (topk + 1) * ratio - 1 if decode else topk * ratio
+    return min(length, max(0, last_dense_end - past))
+
+
 class QSAPagedAttentionWrapper(nn.Module):
     """Reuse the model projections with request-relative QSA page lookups."""
 
@@ -280,7 +296,14 @@ class QSAPagedAttentionWrapper(nn.Module):
             else batch_index[0][row]
         )
 
-        query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
+        verify = row < ctx.num_decode_requests and length > 1
+        if verify:
+            query, key, value = (
+                _verify_singleton_projection(linear, x)
+                for linear in (inner.q_proj, inner.k_proj, inner.v_proj)
+            )
+        else:
+            query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
         prepared = None
         if (
             length >= 2048
@@ -313,10 +336,48 @@ class QSAPagedAttentionWrapper(nn.Module):
         # A chunk that straddles the budget must not switch its entire
         # dense prefix to the indexed kernel. At the first partial block the
         # selected complete blocks still cover the whole budget.
-        decode = row < ctx.num_decode_requests and length == 1
-        dense = min(length, max(0, indexer.block_topk * ratio - past))
-        if decode and complete <= indexer.block_topk:
-            dense = length
+        decode_segment = row < ctx.num_decode_requests
+        decode = decode_segment and length == 1
+        dense = _dense_prefix_length(
+            past, length, ratio, indexer.block_topk, decode=decode_segment
+        )
+        if verify and ctx.segment_positions is None:
+            # Preserve the single-row reduction and each query's causal end.
+            pieces = []
+            for j in range(length):
+                qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
+                visible = past + j + 1
+                if j < dense:
+                    packed = pool.kv.read_prefix(kv_table, visible)
+                    kj, vj = mx.split(
+                        packed.astype(qj.dtype).transpose(1, 0, 2)[None], 2, axis=-1
+                    )
+                    output = mx.fast.scaled_dot_product_attention(
+                        qj, kj, vj, scale=inner.scale
+                    )
+                    pieces.append(self._project_decode(output, gate_j))
+                    continue
+                groups_j = visible // ratio
+                keys_j = pool.compressed_keys.read_prefix(compressed_table, groups_j)
+                selection_j = _select_blocks(
+                    indexer,
+                    index_query[j : j + 1],
+                    keys_j,
+                    positions[..., j : j + 1],
+                    mx.array([[visible]], dtype=mx.int32),
+                    key_len=visible,
+                )
+                begins = selection_j.selected_blocks.reshape(-1, 1) * ratio
+                picked = (begins + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
+                tail = mx.arange(groups_j * ratio, visible, dtype=mx.int32)
+                pieces.append(
+                    self._gather_decode(
+                        _SparseDecodeRow(
+                            qj, gate_j, kv_table, mx.concatenate([picked, tail])
+                        )
+                    )
+                )
+            return mx.concatenate(pieces, axis=1)
         # K/V and both index-cache writes above always cover the entire input.
         # Earlier layers continue to consume every query. The final layer needs
         # only the sampling tile; pad before o_proj to preserve its reduction.
@@ -460,9 +521,11 @@ class QSAPagedAttentionWrapper(nn.Module):
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
         ratio = indexer.compress_ratio
-        projected = indexer.index_qk_proj(x).reshape(
-            x.shape[1], indexer.n_heads + 1, indexer.head_dim
-        )
+        projected = (
+            indexer.index_qk_proj(x)
+            if verify_row is None
+            else _verify_singleton_projection(indexer.index_qk_proj, x)
+        ).reshape(x.shape[1], indexer.n_heads + 1, indexer.head_dim)
         query, raw_keys = projected[:, : indexer.n_heads], projected[:, indexer.n_heads]
         first = past // ratio
         tail_length = past % ratio

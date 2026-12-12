@@ -16,8 +16,12 @@ from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 
 from vllm_metal import envs
 from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 from vllm_metal.attention.impls.qwen4_hc_up_mix import DecodeHCUpMix, supports_hc_up_mix
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
+from vllm_metal.attention.impls.qwen4_verify_projection import (
+    project_verify_decode_rows,
+)
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -42,15 +46,34 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
 class _PackedProjection(nn.Module):
     """Keep decode rows on their own projection path in mixed steps."""
 
-    def __init__(self, inner: nn.Module) -> None:
+    def __init__(self, inner: nn.Module, *, verify_by_depth: bool = False) -> None:
         super().__init__()
         self.inner = inner
+        self._verify_by_depth = verify_by_depth
 
     def __call__(self, x: mx.array, *args: mx.array) -> mx.array:
         if x.ndim != 3 or x.shape[0] != 1 or x.shape[1] <= 1:
             return self.inner(x, *args)
         ctx = get_context()
-        if ctx is None or ctx.num_decode_requests == len(ctx.offsets):
+        if ctx is None:
+            return self.inner(x, *args)
+        cu = ctx.cu_seqlens
+        if (
+            self._verify_by_depth
+            and cu is not None
+            and x.shape[1] == cu[-1]
+            and is_spec_verify_batch(ctx.num_decode_requests, cu)
+        ):
+            decode = project_verify_decode_rows(
+                self.inner, x, cu, ctx.num_decode_requests
+            )
+            if ctx.num_decode_tokens == x.shape[1]:
+                return decode
+            tail = x[:, ctx.num_decode_tokens :]
+            project = self.inner if tail.shape[1] == 1 else self._project_prefill
+            return mx.concatenate((decode, project(tail)), axis=1)
+
+        if ctx.num_decode_requests == len(ctx.offsets):
             return self.inner(x, *args)
 
         # The runner packs decode first. QSA and PLE can already be operating
@@ -109,7 +132,25 @@ class _PrefillExperts(_PackedProjection):
         return self.inner(mx.pad(x, padding), mx.pad(indices, padding))[:, :rows]
 
 
-class _FinalPrefillMoE(Qwen4ExpSparseMoeBlock):
+class _VerifyMoe(Qwen4ExpSparseMoeBlock):
+    """Keep the decode row shape for expert selection and projection."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        ctx = get_context()
+        cu = ctx.cu_seqlens if ctx is not None else None
+        call = super().__call__
+        if (
+            ctx is None
+            or cu is None
+            or len(cu) != ctx.num_decode_requests + 1
+            or x.shape[1] != cu[-1]
+            or not is_spec_verify_batch(ctx.num_decode_requests, cu)
+        ):
+            return call(x)
+        return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
+
+
+class _FinalPrefillMoE(_VerifyMoe):
     """Compute the sampled tail while keeping the backbone's packed shape."""
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -168,7 +209,15 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                     ".index_qk_proj",
                 )
             ):
-                replacements.append((name, _PrefillLinear(module)))
+                replacements.append(
+                    (
+                        name,
+                        _PrefillLinear(
+                            module,
+                            verify_by_depth=name.endswith(".input_mix_weight_down"),
+                        ),
+                    )
+                )
             elif name.endswith(
                 (
                     ".in_proj_qkv",
@@ -177,7 +226,15 @@ def install_qwen4_prefill(model: nn.Module) -> None:
                     ".shared_expert.down_proj",
                 )
             ):
-                replacements.append((name, _PackedProjection(module)))
+                replacements.append(
+                    (
+                        name,
+                        _PackedProjection(
+                            module,
+                            verify_by_depth=name.endswith(".input_mix_weight_up"),
+                        ),
+                    )
+                )
     if replacements:
         body.update_modules(tree_unflatten(replacements))
     last = body.layers[-1] if body.layers else None
@@ -192,6 +249,10 @@ def install_qwen4_prefill(model: nn.Module) -> None:
     ):
         object.__setattr__(last.self_attn, "_sampled_prefill_tail", True)
         last.mlp.__class__ = _FinalPrefillMoE
+    if envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP:
+        for layer in body.layers:
+            if type(layer.mlp) is Qwen4ExpSparseMoeBlock:
+                layer.mlp.__class__ = _VerifyMoe
     install_qwen4_mixed_hc(body)
     if envs.VLLM_METAL_QWEN4_HC_UP_MIX:
         for layer in body.layers:

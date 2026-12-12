@@ -31,6 +31,9 @@ from vllm_metal.attention.impls.gdn_spec import (
     is_spec_verify_batch,
     stash_spec_verify_layer,
 )
+from vllm_metal.attention.impls.qwen4_verify_projection import (
+    project_verify_decode_rows,
+)
 from vllm_metal.metal import get_ops
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
@@ -58,6 +61,7 @@ class _GDNForwardState:
     slot_ids: list[int]
     num_decode_requests: int
     is_spec_verify: bool = False
+    exact_verify_projection: bool = False
 
 
 @dataclass(frozen=True)
@@ -245,6 +249,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             ctx, self._gdn_cache_idx, num_requests
         )
 
+        verify = is_spec_verify_batch(ctx.num_decode_requests, cu_seqlens)
         return _GDNForwardState(
             x=x,
             cu_seqlens=cu_seqlens,
@@ -252,7 +257,10 @@ class GDNPagedAttentionWrapper(nn.Module):
             total_tokens=x.shape[1],
             slot_ids=slot_ids,
             num_decode_requests=ctx.num_decode_requests,
-            is_spec_verify=is_spec_verify_batch(ctx.num_decode_requests, cu_seqlens),
+            exact_verify_projection=(
+                verify and isinstance(self._inner, Qwen4ExpGatedDeltaNet)
+            ),
+            is_spec_verify=verify,
         )
 
     def _project_inputs(
@@ -280,8 +288,10 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
         else:
             # Qwen3.5 style: separate projections
-            mixed_qkv = inner.in_proj_qkv(x)  # [1, total_tokens, conv_dim]
-            z = inner.in_proj_z(x)  # [1, total_tokens, Hv * Dv]
+            mixed_qkv = self._project(
+                inner.in_proj_qkv, x, state
+            )  # [1, total_tokens, conv_dim]
+            z = self._project(inner.in_proj_z, x, state)  # [1, total_tokens, Hv * Dv]
             z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
             project_gates = getattr(inner, "_project_gates", None)
             b, a = (
@@ -291,6 +301,21 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
 
         return mixed_qkv, z, a, b
+
+    @staticmethod
+    def _project(linear, x, state):
+        if not state.exact_verify_projection:
+            return linear(x)
+        # Run one time position per request, preserving native decode's
+        # projection layout. A flat [1, requests * depth, hidden] is not the
+        # same kernel shape, even when both kernels perform the same matmul.
+        merged = project_verify_decode_rows(
+            linear, x, state.cu_seqlens, state.num_decode_requests
+        )
+        decode_rows = state.cu_seqlens[state.num_decode_requests]
+        if decode_rows == x.shape[1]:
+            return merged
+        return mx.concatenate((merged, linear(x[:, decode_rows:])), axis=1)
 
     def _run_conv(self, mixed_qkv: mx.array, state: _GDNForwardState) -> mx.array:
         # === Step 2: Conv1d (per-request, needs conv_state) ===
@@ -576,7 +601,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             out = self._gdn_lazy.qwen4_prefill_norm_gate(out, z, inner.norm)
         else:
             out = inner.norm(out, z).reshape(1, state.total_tokens, -1)
-        out = inner.out_proj(out)
+        out = self._project(inner.out_proj, out, state)
         # mlx-lm shards out_proj in place; its __call__ owns the reduction
         # that the paged path bypasses (unlike SDPA's ShardedToAllLinear).
         group = getattr(inner, "sharding_group", None)

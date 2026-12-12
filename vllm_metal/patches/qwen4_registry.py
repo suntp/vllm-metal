@@ -3,15 +3,41 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 from transformers import Qwen4ExpConfig
+from vllm.config import SpeculativeConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-from vllm_metal.v1.model_provider import QWEN4_MOE_ARCHITECTURE
+from vllm_metal import envs
+from vllm_metal.v1.model_provider import QWEN4_MOE_ARCHITECTURE, is_qwen4_moe
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedConfig
     from vllm.config import ModelConfig, VllmConfig
+
+QWEN4_MTP_DRAFT_TYPE = "qwen4_exp_mtp"
+
+
+def is_qwen4_mtp(spec: object) -> bool:
+    draft = getattr(spec, "draft_model_config", None)
+    return (
+        getattr(spec, "method", None) == "mtp"
+        and getattr(getattr(draft, "hf_config", None), "model_type", None)
+        == QWEN4_MTP_DRAFT_TYPE
+    )
+
+
+_original_draft_override = SpeculativeConfig.hf_config_override
+
+
+def _qwen4_draft_override(hf_config: PreTrainedConfig, transformers_mtp_overrides=None):
+    # vLLM 0.34 serializes this callable into the spawned engine configuration.
+    if is_qwen4_moe(hf_config) and transformers_mtp_overrides is None:
+        hf_config = copy.deepcopy(hf_config)
+        hf_config.model_type = "qwen4_exp"
+    return _original_draft_override(hf_config, transformers_mtp_overrides)
 
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
@@ -26,14 +52,36 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "Qwen4 MoE on Metal supports committed tokens only in its PLE and QSA caches."
-            )
+        spec = vllm_config.speculative_config
         cache_config = vllm_config.cache_config
+        model_config = vllm_config.model_config
+        if spec is not None:
+            if not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or not is_qwen4_mtp(spec):
+                raise NotImplementedError(
+                    "Qwen4 MoE on Metal supports only opt-in native MTP speculation."
+                )
+            if spec.num_speculative_tokens != 1 or spec.model != model_config.model:
+                raise NotImplementedError(
+                    "Qwen4 MTP requires one draft token from the embedded target head."
+                )
+            if getattr(spec, "revision", None) not in (
+                None,
+                getattr(model_config, "revision", None),
+            ):
+                raise NotImplementedError("Qwen4 MTP requires the target revision.")
+            if vllm_config.scheduler_config.max_num_seqs != 1:
+                raise NotImplementedError("Qwen4 MTP requires --max-num-seqs 1.")
+            if cache_config.enable_prefix_caching:
+                raise NotImplementedError(
+                    "Qwen4 MTP requires prefix caching to be off."
+                )
+            mm = model_config.multimodal_config
+            if mm is not None and any(
+                mm.get_limit_per_prompt(modality) for modality in ("image", "video")
+            ):
+                raise NotImplementedError("Qwen4 MTP currently serves text only.")
         if not cache_config.enable_prefix_caching:
             return
-        model_config = vllm_config.model_config
         # The raw index ring belongs to the current request. A cached prefix
         # can restore only whole groups from the paged compressed index.
         unit = cache_config.prefix_match_unit
@@ -56,6 +104,12 @@ def register_qwen4_moe() -> None:
     from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers.registry import TokenizerRegistry
     from vllm.tool_parsers import ToolParserManager
+
+    if (
+        envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        and SpeculativeConfig.hf_config_override is _original_draft_override
+    ):
+        SpeculativeConfig.hf_config_override = staticmethod(_qwen4_draft_override)
 
     if Qwen4MoeConfig.model_type not in CONFIG_MAPPING:
         AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)

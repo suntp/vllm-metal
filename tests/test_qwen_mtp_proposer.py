@@ -692,3 +692,11 @@ def test_wrong_split_drafter_fails_before_binding(
     with pytest.raises(ValueError, match=f"kind='{kind}', model_type='{model_type}'"):
         QwenMTPProposer.build(runner)
     drafter.bind.assert_not_called()
+
+
+def test_qwen4_skips_random_requests():
+    spec = qwen_mtp_spec_config()
+    spec.draft_model_config.hf_config.model_type = "qwen4_exp_mtp"
+    control = SpeculativeDecodeController(spec)
+    assert control._allows_sampling(_request_state())
+    assert not control._allows_sampling(_request_state(temperature=0.6))

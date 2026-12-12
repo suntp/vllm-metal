@@ -12,6 +12,7 @@ import numpy as np
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists
 
+from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.proposer import DraftEligibility
@@ -177,6 +178,7 @@ class SpeculativeDecodeController:
         use_async_scheduling: bool = False,
     ) -> None:
         self._qwen_mtp = is_qwen_mtp(speculative_config)
+        self._qwen4_mtp = is_qwen4_mtp(speculative_config)
         self.async_ngram = (
             use_async_scheduling
             and speculative_config is not None
@@ -255,8 +257,8 @@ class SpeculativeDecodeController:
         # decode spans:
         # full-attention layers take the extra query rows, the GDN layers run
         # their state scan over the span, and the acceptance fixup in gdn_spec
-        # rolls partial accepts back to the accepted depth. The staging and
-        # fixup live in the GDN state wrapper only — other hybrid state
+        # rolls partial accepts back to the accepted depth. The GDN family supports
+        # acceptance fixup in the hybrid runtime. Other state
         # families (mamba2, KDA, shortconv) have no rollback, so a partial
         # accept would silently corrupt their recurrent state — and the other
         # speculators are not validated on hybrid targets yet.
@@ -273,7 +275,7 @@ class SpeculativeDecodeController:
             if method != "ngram" and not is_qwen_mtp(speculative_config):
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    "Metal supports the ngram method and Qwen3.5 MTP only "
+                    "Metal supports the ngram method and native Qwen MTP only "
                     "(draft-model, other MTP, and block drafts are not "
                     "validated on hybrid GDN targets yet)."
                 )
@@ -659,6 +661,7 @@ class SpeculativeDecodeController:
         if not is_greedy_temperature(params):
             return (
                 self._qwen_mtp
+                and not self._qwen4_mtp
                 and not greedy_only
                 and params_allow_native_random(
                     [params], lengths, allow_seed=True, allow_logprobs=allow_logprobs

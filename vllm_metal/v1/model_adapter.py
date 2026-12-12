@@ -13,6 +13,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import mlx.core as mx
 from vllm.logger import init_logger
 
+from vllm_metal.attention.context import get_context
+from vllm_metal.attention.impls.qwen4_verify_projection import (
+    project_verify_decode_rows,
+)
 from vllm_metal.distributed.models import tensor_parallel_model_adapter
 from vllm_metal.v1.model_provider import (
     QWEN4_MOE_ARCHITECTURE,
@@ -906,12 +910,24 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
                 hidden_states=None,
             )
 
-        hidden_states = self._forward_target_hidden_states(
-            model,
-            input_ids,
-            cache=cache,
-        )
-        flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
+        text = self.text_model(model)
+        if collect_hidden_states and is_qwen4_moe(getattr(text, "args", None)):
+            # Qwen4 MTP sees the full HC streams; the target LM head still sees
+            # the mixed hidden state. The pinned backbone exposes both at once.
+            backbone = self._target_backbone(model)
+            if cache is None:
+                cache = text.make_cache()
+            captured: list[mx.array] = []
+            hidden_states = backbone(
+                input_ids, cache=cache, hidden_sink=captured, capture_layer_ids=[]
+            )
+            (pre_mixer,) = captured
+            flat_hidden_states = self._flatten_target_hidden_states(pre_mixer)
+        else:
+            hidden_states = self._forward_target_hidden_states(
+                model, input_ids, cache=cache
+            )
+            flat_hidden_states = self._flatten_target_hidden_states(hidden_states)
         # The hidden states stay row-major over ALL input rows, so the drafter's
         # `target_hidden_row` keeps indexing the packed layout.
         return TargetModelForwardOutput(
@@ -1044,7 +1060,19 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
 
         lm_head = getattr(text_model, "lm_head", None)
         if lm_head is not None:
-            logits = lm_head(hidden_states)
+            ctx = get_context() if is_qwen4_moe(args) else None
+            if (
+                ctx is not None
+                and ctx.num_decode_requests == len(ctx.offsets) == 1
+                and ctx.num_decode_tokens > 1
+                and hidden_states.ndim == 3
+                and ctx.num_decode_tokens == hidden_states.shape[1]
+            ):
+                logits = project_verify_decode_rows(
+                    lm_head, hidden_states, [0, ctx.num_decode_tokens], 1
+                )
+            else:
+                logits = lm_head(hidden_states)
             return self._apply_target_logit_postprocessing(text_model, logits)
 
         # Some Gemma4-compatible MLX loaders expose tied embedding projection

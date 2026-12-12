@@ -302,6 +302,45 @@ class TestMetalPlatform:
         with pytest.raises(ValueError, match=match):
             MetalPlatform.check_and_update_config(config)
 
+    @pytest.mark.parametrize(
+        "additional,error,pattern",
+        [
+            ({"qwen_mtp_drafter": "other"}, ValueError, "Qwen3.5"),
+            ({"turboquant": True}, NotImplementedError, "floating-point KV"),
+            ({}, NotImplementedError, "Qwen4 MoE target"),
+        ],
+    )
+    def test_reject_incompatible_qwen4_draft(
+        self, monkeypatch, additional, error, pattern
+    ):
+        self._patch_stt_resolution(monkeypatch, is_stt=False)
+        spec = SimpleNamespace(
+            method="mtp",
+            custom_method=None,
+            num_speculative_tokens=1,
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen4_exp_mtp")
+            ),
+        )
+        config = self._hybrid_vllm_config(
+            SimpleNamespace(
+                block_size=16,
+                kv_cache_dtype_skip_layers=[],
+                enable_prefix_caching=False,
+                mamba_cache_mode="none",
+                mamba_ssm_cache_dtype="float32",
+                mamba_block_size=16,
+            ),
+            speculative_config=spec,
+        )
+        config.additional_config = additional
+        reset_config()
+        try:
+            with pytest.raises(error, match=pattern):
+                MetalPlatform.check_and_update_config(config)
+        finally:
+            reset_config()
+
     def test_set_device_valid(self) -> None:
         """Test setting valid device."""
         MetalPlatform.set_device(0)  # Should not raise
@@ -2134,7 +2173,7 @@ print("admission_without_mlx_core")
             vllm_config.cache_config.mamba_block_size = 16
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method and Qwen3.5 MTP on GDN-family targets only",
+                match="ngram method and native Qwen MTP on GDN-family targets only",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:
@@ -2169,7 +2208,7 @@ print("admission_without_mlx_core")
             )
             with pytest.raises(
                 NotImplementedError,
-                match="ngram method and Qwen3.5 MTP on GDN-family targets only",
+                match="ngram method and native Qwen MTP on GDN-family targets only",
             ):
                 MetalPlatform.check_and_update_config(vllm_config)
         finally:

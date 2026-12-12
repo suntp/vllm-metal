@@ -1656,3 +1656,76 @@ class TestD3WeightLayoutTransform:
         weights = {"model.embed_tokens.weight": "W-embed", "lm_head.weight": "W-head"}
 
         assert compat._d3_weight_layout(None, weights) == weights
+
+
+@pytest.mark.parametrize(
+    "enabled,width,apc,image,model,error",
+    [
+        (True, 1, False, 0, "target", None),
+        (False, 1, False, 0, "target", "opt-in native"),
+        (True, 2, False, 0, "target", "one draft token"),
+        (True, 1, True, 0, "target", "prefix caching"),
+        (True, 1, False, 1, "target", "text only"),
+        (True, 1, False, 0, "other", "embedded target"),
+    ],
+)
+def test_qwen4_mtp_limits_initial_admission(
+    monkeypatch, enabled, width, apc, image, model, error
+):
+    from vllm_metal.patches.qwen4_registry import Qwen4MoeModelConfig
+
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1" if enabled else "0")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="target",
+            multimodal_config=SimpleNamespace(
+                get_limit_per_prompt=lambda modality: (
+                    image if modality == "image" else 0
+                )
+            ),
+        ),
+        speculative_config=SimpleNamespace(
+            method="mtp",
+            model=model,
+            num_speculative_tokens=width,
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen4_exp_mtp")
+            ),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        cache_config=SimpleNamespace(enable_prefix_caching=apc),
+    )
+    if error is None:
+        Qwen4MoeModelConfig.verify_and_update_config(config)
+        config.speculative_config.revision = "other"
+        with pytest.raises(NotImplementedError, match="target revision"):
+            Qwen4MoeModelConfig.verify_and_update_config(config)
+        config.speculative_config.revision = None
+        config.scheduler_config.max_num_seqs = 4
+        with pytest.raises(NotImplementedError, match="max-num-seqs"):
+            Qwen4MoeModelConfig.verify_and_update_config(config)
+    else:
+        with pytest.raises(NotImplementedError, match=error):
+            Qwen4MoeModelConfig.verify_and_update_config(config)
+
+
+def test_qwen4_draft_override_survives_engine_spawn(monkeypatch):
+    import pickle
+
+    from vllm.config import SpeculativeConfig
+
+    from vllm_metal.patches import qwen4_registry as registry
+
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setattr(
+        SpeculativeConfig,
+        "hf_config_override",
+        staticmethod(registry._original_draft_override),
+    )
+    registry.register_qwen4_moe()
+    transform = pickle.loads(
+        pickle.dumps(SpeculativeConfig.compose_draft_hf_overrides(None))
+    )
+    target = registry.Qwen4MoeConfig(architectures=[registry.QWEN4_MOE_ARCHITECTURE])
+    assert transform(target).model_type == "qwen4_exp_mtp"
+    assert target.model_type == "qwen4_moe"

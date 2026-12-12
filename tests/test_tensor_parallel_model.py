@@ -558,7 +558,7 @@ def _check_paged_gdn_projection(inner, shards, world):
         return wrapper._project_output(
             mx.split(y, 2, axis=2)[rank],
             mx.split(z, 2, axis=2)[rank],
-            SimpleNamespace(total_tokens=3),
+            SimpleNamespace(total_tokens=3, exact_verify_projection=False),
         )
 
     for output in world.run(project):
