@@ -13,6 +13,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpSparseMoeBlock,
 )
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
+from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from vllm_metal import envs
 from vllm_metal.attention.context import get_context
@@ -50,18 +51,27 @@ class _PackedProjection(nn.Module):
         if x.ndim != 3 or x.shape[0] != 1 or x.shape[1] <= 1:
             return self.inner(x, *args)
         ctx = get_context()
-        if ctx is None or ctx.num_decode_requests == len(ctx.offsets):
+        if ctx is None:
             return self.inner(x, *args)
 
         # The runner packs decode first. QSA and PLE can already be operating
         # on a single segment, so only split a full packed tensor.
         n = ctx.num_decode_tokens
         if n and ctx.cu_seqlens and x.shape[1] == ctx.cu_seqlens[-1]:
-            decode = self.inner(x[:, :n], *(a[:, :n] for a in args))
+            decode = self._project_decode(x[:, :n], *(a[:, :n] for a in args))
+            if n == x.shape[1]:
+                return decode
             project = self.inner if x.shape[1] - n == 1 else self._project_prefill
             prefill = project(x[:, n:], *(a[:, n:] for a in args))
             return mx.concatenate([decode, prefill], axis=1)
+        if ctx.num_decode_requests == len(ctx.offsets):
+            return self.inner(x, *args)
         return self._project_prefill(x, *args)
+
+    def _project_decode(self, x: mx.array, *args: mx.array) -> mx.array:
+        if args:
+            return self.inner(x, *args)
+        return _target_verify_linear(self.inner, x)
 
     def _project_prefill(self, x: mx.array, *args: mx.array) -> mx.array:
         return self.inner(x, *args)
