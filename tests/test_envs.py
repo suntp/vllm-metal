@@ -53,6 +53,21 @@ def test_fast_synch_warns_when_mlx_may_have_cached_the_old_value(monkeypatch, ca
     ("name", "value", "message"),
     [
         (
+            "VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK",
+            "0",
+            "VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK must be at least 1, got '0'",
+        ),
+        (
+            "VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE",
+            "-1",
+            "VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE must be at least 0, got '-1'",
+        ),
+        (
+            "VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS",
+            "0",
+            "VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS must be at least 1, got '0'",
+        ),
+        (
             "VLLM_METAL_SPEC_INGEST_CHUNK",
             "1k",
             "VLLM_METAL_SPEC_INGEST_CHUNK must be an integer, got '1k'",
@@ -148,6 +163,9 @@ def test_a_bad_value_names_the_variable_and_the_value(
 @pytest.mark.parametrize(
     ("name", "value", "expected"),
     [
+        ("VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK", "512", 512),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE", "0", 0),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS", "128", 128),
         ("VLLM_METAL_SPEC_INGEST_CHUNK", "0", 0),
         ("VLLM_METAL_SPEC_INGEST_CHUNK", "16", 16),
         ("VLLM_METAL_RING_BASE_PORT", "40000", 40000),
@@ -169,6 +187,7 @@ def test_a_bad_value_names_the_variable_and_the_value(
         # Boolean switches: "1" on, anything else off (documented contract).
         ("VLLM_METAL_DECODE_PIPELINE", "1", True),
         ("VLLM_METAL_DECODE_PIPELINE", "0", False),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", "1", True),
         ("VLLM_METAL_KV_OFFLOAD", "1", True),
         ("VLLM_METAL_KV_OFFLOAD", "false", False),
         ("VLLM_METAL_NGRAM_INTERLEAVE", "1", True),
@@ -188,12 +207,21 @@ def test_a_good_value_parses(
     assert getattr(envs, name) == expected
 
 
-def test_tp_init_timeout_defaults_to_five_minutes(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("VLLM_METAL_TP_INIT_TIMEOUT", 300),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK", 256),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE", 1),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS", 1024),
+    ],
+)
+def test_integer_defaults(
+    monkeypatch: pytest.MonkeyPatch, name: str, expected: int
 ) -> None:
-    monkeypatch.delenv("VLLM_METAL_TP_INIT_TIMEOUT", raising=False)
+    monkeypatch.delenv(name, raising=False)
 
-    assert envs.VLLM_METAL_TP_INIT_TIMEOUT == 300
+    assert getattr(envs, name) == expected
 
 
 @pytest.mark.parametrize(
@@ -202,6 +230,7 @@ def test_tp_init_timeout_defaults_to_five_minutes(
         ("VLLM_METAL_GDN_LAZY_KERNELS", True),
         ("VLLM_METAL_KV_OFFLOAD", True),
         ("VLLM_METAL_DECODE_PIPELINE", True),
+        ("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", False),
         ("VLLM_METAL_NGRAM_INTERLEAVE", False),
         ("VLLM_METAL_COMPILED_MLP", False),
         ("VLLM_METAL_NATIVE_SAMPLING", True),

@@ -32,6 +32,10 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_MODELSCOPE_CACHE` | None | Specify the absolute path of the local model |
 | `VLLM_METAL_GDN_LAZY_KERNELS` | `1` | Enable lazy GDN kernels for eligible hybrid batches. Set to `0` to force the eager conv / C++ recurrent fallback path. |
 | `VLLM_METAL_DECODE_PIPELINE` | `1` | Eligible pure-decode greedy or native-random steps (including seeded requests) defer sampling sync so the next graph build overlaps the GPU forward. Async dense N-gram uses the device pipeline on eligible greedy steps when dynamic K=0, no output scores are requested and no draft verification or request cleanup is pending. Other N-gram steps defer host sampling until the runner needs the committed tokens. Set to `0` to sample each step inline. |
+| `VLLM_METAL_ADAPTIVE_PREFILL_CHUNK` | `0` | Enable [adaptive prefill chunks](#adaptive-prefill-chunks) for plain MLX generation. |
+| `VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK` | `256` | Minimum shared prefill budget in tokens, subject to scheduler limits. Must be positive. |
+| `VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE` | `1` | Maximum number of decode-only steps after a large mixed step. Set to `0` to keep chunk shrinking alone. |
+| `VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS` | `1024` | Minimum total newly scheduled prefill tokens in a mixed step that triggers interleaving. Must be positive. |
 | `VLLM_METAL_NGRAM_INTERLEAVE` | `0` | [Interleave long prefills with streaming decode](speculative_decoding.md#interleaving-long-prefills) on eligible async dense N-gram servers. Smaller mixed steps can reduce streaming pauses at the cost of extra forwards. |
 | `VLLM_METAL_COMPILED_MLP` | `0` | Opt-in compiled stateless-MLP dispatch: decode-shaped MLP/MoE block calls run through an `mx.compile` trace, fusing the per-layer elementwise glue and cutting the per-step op count. Outputs are bitwise identical to the eager dispatch for quantized checkpoints (unquantized fp16 fusion may differ at the ulp level). LoRA serves keep the eager path. Off by default while the dispatch gathers serve mileage; set to `1` to enable. |
 | `VLLM_METAL_NATIVE_SAMPLING` | `1` | Sample non-greedy requests (temperature, top-k, top-p, min-p) with MLX instead of torch, including prefill first tokens, mixed steps, and deferred decode; greedy output is unchanged, and random outputs can differ from torch for the same seed when a request changes sampling paths, including with logit bias or a pending minimum length. Unseeded key derivation is stateless, but the runner keeps a global zero-based counter: random rows share a key hashed from the engine seed and counter in a separate domain from seeded requests. Unseeded draws depend on scheduling, sub-batch order, and batch composition, reproducible only for a fixed request schedule. Each native random sub-batch advances the counter once (decode and prefill separately), while greedy-only, seeded-only, and torch-fallback calls do not. Deferred decode advances it at graph construction, not resolution. Unseeded sequences change from the previous split-chain scheme; seeded request keys are unchanged. A seeded request draws from its own MLX key derived from the seed and its output position, so draws are reproducible given identical logits, sampling parameters, seed, and position. End-to-end token reproducibility also requires a compatible execution environment and batching conditions: batch shape can change logits numerics, and native and torch-fallback paths use different random streams. Seeded deferred decode uses the pre-submit generated-token count as its output position. Eligible synchronous greedy and random sampling apply allowed-token and bad-word masks before repetition, frequency and presence penalties on MLX. Repetition uses prompt or output membership. Frequency and presence use committed output counts. Eligible deferred steps also apply `allowed_token_ids`. Bad-word masks and penalties use synchronous decode. A sub-batch uses the torch fallback when a mask leaves a row without candidates, a needed history is unresolved, or the request combines these controls with structured output. Eligible synchronous batches also gather sample logprobs and logits on MLX. Raw modes score the input logits. Processed modes use the scores after masks, penalties, temperature and candidate filters. All four sample score modes can use deferred decode on eligible steps. Prompt scores are gathered separately on MLX from the logits that predict each prompt token. Eligible synchronous MLX batches also apply `logit_bias` and the stop-token mask for pending `min_tokens` before penalties. Eligible deferred steps also apply `logit_bias`. A pending `min_tokens` mask uses synchronous decode. Structured output with either active control uses the existing torch path. Native logit bias requires in-vocabulary token IDs and bias values within the finite FP32 range. Steps with structured output disable native random sampling. With speculation configured, plain decode rows and completed prefills can still use native random sampling. Qwen MTP verifies eligible random requests with the target sampler, once per active verification depth. The shared Metal draw changes the random stream, so seeded token sequences can change on upgrade. The PyTorch MPS backend rejects `logit_bias` and `min_tokens`. Set to `0` to sample all non-greedy steps with torch. |
@@ -47,6 +51,33 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 
 See [sampling and request admission](speculative_decoding.md#sampling-and-request-admission)
 for the API limits that apply when speculative decoding is configured.
+
+## Adaptive prefill chunks
+
+Set `VLLM_METAL_ADAPTIVE_PREFILL_CHUNK=1` to limit how long a prompt can
+delay streaming tokens. Smaller chunks and extra decode steps can increase
+time to first token for the arriving prompt. Prefill-only and decode-only
+batches keep vLLM's usual scheduling.
+
+With `D` ready decodes, the shared prefill budget is
+`min(base, max(min_chunk, base // (1 + D)))`. The base is
+`--long-prefill-token-threshold` when positive, otherwise
+`--max-num-batched-tokens`. Decode tokens take priority. Up to two prompts
+share the budget equally. If more were already prefilling, they share it
+before new prompts enter. A small tail can add fewer than 64 tokens in total
+within the base and the remaining step capacity.
+
+By default, scheduling at least 1,024 new prefill tokens alongside decode
+reserves the next step for decode while contention continues. With a 2,048-token
+base and one stream, this alternates 1,024-token chunks with decode-only steps.
+Prefix cache hits do not count toward the trigger.
+
+Both sync and async MLX generation support this option with chunked prefill.
+Explicit schedulers, pooling, diffusion, speech-to-text and speculative decoding
+keep their own policies. Speculative verification needs extra token slots.
+Use [N-gram interleaving](speculative_decoding.md#interleaving-long-prefills)
+for eligible N-gram servers. vLLM handles unsplittable multimodal inputs
+and retains control of KV admission and preemption.
 
 ## MLX Command-Buffer Defaults
 

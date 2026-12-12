@@ -1,27 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise prompt admission with vLLM's async scheduler and real KV allocator."""
 
-import json
 from collections import deque
 from itertools import pairwise
 
 import pytest
-import torch
-from vllm.engine.arg_utils import EngineArgs
-from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus
-from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.request import RequestStatus
 
-from tests.tiny_configs import TINY_QWEN3_CONFIG
-from vllm_metal.config import reset_config
+from tests.scheduler_helpers import add_request as _add
+from tests.scheduler_helpers import make_scheduler, update_scheduler
 from vllm_metal.v1.ngram_scheduler import InterleavedNgramScheduler
 from vllm_metal.v1.spec_decode import resolve_async_ngram_drafts
 
@@ -32,55 +21,19 @@ def interleave(monkeypatch):
 
 
 def _scheduler(tmp_path, *, k2=0, k3=0, **options):
-    model = dict(
-        TINY_QWEN3_CONFIG,
-        max_position_embeddings=max(9216, options.get("max_model_len", 9216)),
+    return make_scheduler(
+        tmp_path,
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "num_speculative_tokens_per_batch_size": [
+                (1, 1, 3),
+                (2, 2, k2),
+                (3, 4, k3),
+            ],
+        },
+        **options,
     )
-    (tmp_path / "config.json").write_text(json.dumps(model))
-    options = {"max_model_len": 9216, "enable_prefix_caching": False, **options}
-    reset_config()
-    try:
-        cfg = EngineArgs(
-            model=str(tmp_path),
-            skip_tokenizer_init=True,
-            max_num_seqs=4,
-            max_num_batched_tokens=8192,
-            speculative_config={
-                "method": "ngram",
-                "num_speculative_tokens": 3,
-                "num_speculative_tokens_per_batch_size": [
-                    (1, 1, 3),
-                    (2, 2, k2),
-                    (3, 4, k3),
-                ],
-            },
-            **options,
-        ).create_engine_config()
-    finally:
-        reset_config()
-    block_size = cfg.cache_config.block_size
-    spec = FullAttentionSpec(
-        block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
-    )
-    cache = KVCacheConfig(
-        num_blocks=4096,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
-        kv_cache_layout="LBNHC",
-    )
-    cfg.cache_config.num_gpu_blocks = cache.num_blocks
-    register_all_kvcache_specs(cfg)
-    return cfg.scheduler_config.get_scheduler_cls()(
-        vllm_config=cfg,
-        kv_cache_config=cache,
-        block_size=block_size,
-        structured_output_manager=StructuredOutputManager(cfg),
-    )
-
-
-def _add(scheduler, name, size, *, max_tokens=32):
-    params = SamplingParams(temperature=0, max_tokens=max_tokens)
-    scheduler.add_request(Request(name, [10] * size, params, None))
 
 
 @pytest.mark.parametrize("first_max", [64, 12])
@@ -127,19 +80,7 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
                 if rows.get(req_id, 0) > 1:
                     sizes.append(rows[req_id])
                     chunk_steps[req_id].append(step)
-        pending.append(
-            (
-                raw,
-                ModelRunnerOutput(
-                    req_ids=list(rows),
-                    sampled_token_ids=[
-                        [] if requests[k].is_prefill_chunk else [23] for k in rows
-                    ],
-                ),
-            )
-        )
-        if len(pending) == 2:
-            scheduler.update_from_output(*pending.popleft())
+        update_scheduler(scheduler, raw, pending=pending, rows=rows)
         if not scheduler.has_requests():
             while pending:
                 scheduler.update_from_output(*pending.popleft())
@@ -289,29 +230,16 @@ def test_paired_head_start_does_not_credit_unverified_drafts(tmp_path):
 def test_pair_reverts_to_single_cap_when_later_prompt_finishes_first(tmp_path):
     scheduler = _scheduler(tmp_path, max_model_len=12288)
 
-    def commit(step):
-        rows = list(step.num_scheduled_tokens)
-        scheduler.update_from_output(
-            step,
-            ModelRunnerOutput(
-                req_ids=rows,
-                sampled_token_ids=[
-                    [] if scheduler.requests[name].is_prefill_chunk else [23]
-                    for name in rows
-                ],
-            ),
-        )
-
     for name in ("a", "b"):
         _add(scheduler, name, 2048, max_tokens=128)
-    commit(scheduler.schedule())
+    update_scheduler(scheduler, scheduler.schedule())
     _add(scheduler, "c", 11264)
     _add(scheduler, "d", 8192)
     scheduler._decode_only_steps = 8
     for _ in range(16):
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {"a": 1, "b": 1, "c": 512, "d": 512}
-        commit(step)
+        update_scheduler(scheduler, step)
 
     assert scheduler.requests["c"].is_prefill_chunk
     assert not scheduler.requests["d"].is_prefill_chunk
@@ -384,3 +312,13 @@ def test_keep_upstream_admission(tmp_path, options):
 def test_default_scheduler_is_unchanged(tmp_path, monkeypatch):
     monkeypatch.delenv("VLLM_METAL_NGRAM_INTERLEAVE")
     assert type(_scheduler(tmp_path)) is AsyncScheduler
+
+
+@pytest.mark.parametrize("interleave", [False, True])
+def test_adaptive_prefill_leaves_speculative_scheduling_alone(
+    tmp_path, monkeypatch, interleave
+):
+    monkeypatch.setenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", "1")
+    monkeypatch.setenv("VLLM_METAL_NGRAM_INTERLEAVE", str(int(interleave)))
+    expected = InterleavedNgramScheduler if interleave else AsyncScheduler
+    assert type(_scheduler(tmp_path)) is expected

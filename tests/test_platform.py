@@ -2095,6 +2095,29 @@ print("admission_without_mlx_core")
             ),
         )
 
+    @pytest.mark.parametrize(
+        "case", ["unchunked", "custom", "stt", "pooling", "diffusion"]
+    )
+    def test_adaptive_prefill_preserves_other_schedulers(self, monkeypatch, case):
+        monkeypatch.setenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", "1")
+        self._patch_stt_resolution(monkeypatch, is_stt=case == "stt")
+        config = self._detection_platform_config(
+            model="test-model",
+            model_type="diffusion_gemma" if case == "diffusion" else "qwen3",
+        )
+        config.model_config.runner_type = "pooling" if case == "pooling" else "generate"
+        config.model_config.is_diffusion = case == "diffusion"
+        if case == "diffusion":
+            config.diffusion_config = SimpleNamespace(canvas_length=32)
+        scheduler = config.scheduler_config
+        scheduler.enable_chunked_prefill = case != "unchunked"
+        original = "user.CustomScheduler" if case == "custom" else None
+        scheduler.scheduler_cls = original
+
+        MetalPlatform.check_and_update_config(config)
+
+        assert scheduler.scheduler_cls == original
+
     def test_check_and_update_config_disables_async_scheduling_for_draft_model(
         self,
     ) -> None:

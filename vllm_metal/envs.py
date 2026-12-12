@@ -180,6 +180,10 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_MTP_LOCKSTEP: bool = False
     VLLM_METAL_QWEN4_MTP_COMMIT: str = "per_row"
     VLLM_METAL_DECODE_PIPELINE: bool = True
+    VLLM_METAL_ADAPTIVE_PREFILL_CHUNK: bool = False
+    VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK: int = 256
+    VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE: int = 1
+    VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS: int = 1024
     VLLM_METAL_NGRAM_INTERLEAVE: bool = False
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
@@ -248,6 +252,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # next graph build and submit overlap the in-flight GPU forward.
     # Set to "0" to force synchronous sampling.
     "VLLM_METAL_DECODE_PIPELINE": _bool("VLLM_METAL_DECODE_PIPELINE", True),
+    "VLLM_METAL_ADAPTIVE_PREFILL_CHUNK": _bool(
+        "VLLM_METAL_ADAPTIVE_PREFILL_CHUNK", False
+    ),
+    "VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK": _int(
+        "VLLM_METAL_ADAPTIVE_PREFILL_MIN_CHUNK", 256, minimum=1
+    ),
+    "VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE": _int(
+        "VLLM_METAL_ADAPTIVE_PREFILL_DECODE_INTERLEAVE", 1, minimum=0
+    ),
+    "VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS": _int(
+        "VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS", 1024, minimum=1
+    ),
     "VLLM_METAL_NGRAM_INTERLEAVE": _bool("VLLM_METAL_NGRAM_INTERLEAVE", False),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
