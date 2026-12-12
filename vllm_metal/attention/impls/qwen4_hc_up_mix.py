@@ -98,7 +98,13 @@ def _pure_c4(ctx: PagedAttentionContext | None, hidden: mx.array) -> bool:
     )
 
 
-def prefill_hc_eligible(ctx: PagedAttentionContext | None, hidden: mx.array) -> bool:
+def hc_rows_eligible(
+    ctx: PagedAttentionContext | None,
+    hidden: mx.array,
+    *,
+    allow_singleton: bool = False,
+) -> bool:
+    """Only residual fusion admits short singleton steps in the MTP experiment."""
     if ctx is None or not ctx.cu_seqlens:
         return False
     decode_rows = ctx.num_decode_tokens
@@ -107,15 +113,26 @@ def prefill_hc_eligible(ctx: PagedAttentionContext | None, hidden: mx.array) -> 
         if decode_rows
         else envs.VLLM_METAL_QWEN4_PREFILL_HC
     )
+    single = (
+        allow_singleton
+        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        and ctx.num_decode_requests == len(ctx.offsets) == 1
+        and decode_rows in (1, 2, 3)
+        and ctx.cu_seqlens == [0, decode_rows]
+        and ctx.verify_window_q == decode_rows
+    )
+    prefill = (
+        ctx.verify_window_q == 1
+        and decode_rows == ctx.num_decode_requests < len(ctx.offsets)
+        and 2048 <= ctx.cu_seqlens[-1] - decode_rows <= 8192
+    )
     return (
         enabled
+        and (single or prefill)
         and not envs.VLLM_METAL_DISABLE_NAX
         and not ctx.all_rows_consumed
         and ctx.segment_positions is None
-        and ctx.verify_window_q == 1
-        and decode_rows == ctx.num_decode_requests < len(ctx.offsets)
         and hidden.shape == (1, ctx.cu_seqlens[-1], _WIDTH)
-        and 2048 <= hidden.shape[1] - decode_rows <= 8192
         and hidden.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
     )
@@ -213,7 +230,7 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
             or not envs.VLLM_METAL_QWEN4_HC_UP_MIX
             or ctx is None
             or not (
-                prefill_hc_eligible(ctx, hyper_input)
+                hc_rows_eligible(ctx, hyper_input)
                 or ("block_inject_weight" in self and _pure_c4(ctx, hyper_input))
             )
         ):

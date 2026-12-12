@@ -12,7 +12,7 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QSA_PAIRED_ATTN` | `1` | Share paged KV loads between adjacent heads in eligible four-row BF16 QSA text decode batches. Falls back to gather + MLX SDPA if the pipeline or rounding check fails. Set to `0` to disable. |
 | `VLLM_METAL_QSA_BATCH_INDEX` | `1` | Batch index scoring and Top-K for eligible QSA decode rows with the same compressed history length. Falls back to per-row indexing. Set to `0` to disable. |
 | `VLLM_METAL_QWEN4_QK_FUSION` | `1` | Fuse Qwen4 BF16 text prefill Q/K normalization and RoPE on supported GPUs. Set to `0` to use the stock path. |
-| `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and the injection projection in eligible mixed Qwen4 serving batches. Set to `0` to disable. |
+| `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and the injection projection in eligible mixed Qwen4 batches. With `VLLM_METAL_EXPERIMENT_QWEN4_MTP=1`, also fuse single-request decode and verification windows of one to three rows. Set to `0` to disable. |
 | `VLLM_METAL_QWEN4_PREFILL_HC` | `1` | Fuse Qwen4 hyper-connection residual writeback, grouped normalization and injection on eligible pure text prefills of 2,048–8,192 packed rows. |
 | `VLLM_METAL_EXPERIMENT_QWEN4_MTP` | `0` | Allow [embedded Qwen4 MTP](speculative_decoding.md#qwen4-moe) on a single text sequence. |
 | `VLLM_METAL_QWEN4_HC_UP_MIX` | `1` | Fuse the affine8 HC up projection and gated stream mix in eligible Qwen4 prefill and four-request decode steps. In mixed steps only the prefill rows use the fused up projection. Set to `0` to disable. |
