@@ -92,6 +92,13 @@ length range; requested lengths alone may not describe the executed workload.
 Disable prefix caching for uncached comparisons, as above, or deliberately
 control the cached prefixes in both arms.
 
+To evaluate [adaptive prefill chunks](configuration.md#adaptive-prefill-chunks),
+start long prompts while other requests are streaming. Compare the same
+arrival pattern with `VLLM_METAL_ADAPTIVE_PREFILL_CHUNK` off and on. Report
+p95 and p99 inter-token latency for those streams alongside TTFT for the
+arriving prompts and total throughput. Record concurrency, full tokenized
+input length, prefix hits, newly computed tokens and output length per request.
+
 For a GQA decode comparison, run the same workload with the default routing
 and with `VLLM_METAL_DISABLE_GQA_DECODE=1`. Restart the server and its workers
 between runs. Short contexts can take the same path in both runs.

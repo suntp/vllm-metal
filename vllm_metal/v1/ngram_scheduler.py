@@ -8,11 +8,15 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_metal.v1.scheduler_limits import (
+    PREFILL_TAIL_TOKENS,
+    temporary_scheduler_limits,
+)
+
 _LONG_PROMPT = 4096
 _PREFILL_CHUNK_TOKENS = 1024
 _TARGETED_PREFILL_CHUNKS = 8
 _PAIRED_PREFILL_MIN_TOKENS = 8192
-_TAIL_TOKENS = 64
 _EARLY_TOKENS = 8
 
 
@@ -205,7 +209,7 @@ class InterleavedNgramScheduler(AsyncScheduler):
             return None
         prefill_tokens = (
             remaining
-            if remaining <= _PREFILL_CHUNK_TOKENS + _TAIL_TOKENS
+            if remaining <= _PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS
             else _PREFILL_CHUNK_TOKENS
         )
         # A decode awaiting its last output can consume zero tokens. Keep
@@ -225,41 +229,23 @@ class InterleavedNgramScheduler(AsyncScheduler):
             self._prefill_to_defer = None
             return super().schedule(throttle_prefills=throttle_prefills)
 
-        tokens, slots = self.max_num_scheduled_tokens, self.max_num_active_reqs
-        prefill_threshold = self.scheduler_config.long_prefill_token_threshold
-        adaptive_prefill = self.adaptive_long_prefill_threshold
-        capacity_bound = self.prefill_capacity_bound
-        self.max_num_scheduled_tokens, self.max_num_active_reqs = (
-            limits.tokens,
-            limits.slots,
-        )
-        # Reserve decode rows separately from the prefill chunk. Do not let a
-        # decode that waits for a pending output enlarge the prompt segment.
-        if limits.prefill_tokens:
-            self.scheduler_config.long_prefill_token_threshold = limits.prefill_tokens
-            self.adaptive_long_prefill_threshold = False
-        if limits.defer_prefill:
-            # We release the hold after one call even if no decode advances.
-            # Upstream's backlog guard otherwise skips the hold when waiting
-            # prompts did not fit in the preceding capped step.
-            self.prefill_capacity_bound = False
-        try:
+        with temporary_scheduler_limits(
+            self,
+            tokens=limits.tokens,
+            slots=limits.slots,
+            prefill_tokens=limits.prefill_tokens,
+            defer_prefill=limits.defer_prefill,
+        ):
             output = super().schedule(throttle_prefills=limits.defer_prefill)
-            self._decode_only_steps = (
-                self._decode_only_steps + 1 if limits.head_start else 0
-            )
-            prompt = limits.prefill
-            self._prefill_to_defer = (
-                prompt.request_id
-                if prompt is not None
-                and prompt.is_prefill_chunk
-                and prompt.request_id in output.num_scheduled_tokens
-                else None
-            )
-            return output
-        finally:
-            self.max_num_scheduled_tokens, self.max_num_active_reqs = tokens, slots
-            self.scheduler_config.long_prefill_token_threshold = prefill_threshold
-            self.adaptive_long_prefill_threshold = adaptive_prefill
-            if limits.defer_prefill:
-                self.prefill_capacity_bound = capacity_bound
+        self._decode_only_steps = (
+            self._decode_only_steps + 1 if limits.head_start else 0
+        )
+        prompt = limits.prefill
+        self._prefill_to_defer = (
+            prompt.request_id
+            if prompt is not None
+            and prompt.is_prefill_chunk
+            and prompt.request_id in output.num_scheduled_tokens
+            else None
+        )
+        return output

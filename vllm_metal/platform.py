@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal Platform implementation for vLLM."""
 
-import logging
 import os
 import platform as py_platform
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import psutil
 import torch
+from vllm.logger import init_logger
 from vllm.platforms.interface import Platform, PlatformEnum
 
 import vllm_metal.envs as envs
 from vllm_metal.config import (
+    ADAPTIVE_CHUNK_SCHEDULER,
+    ASYNC_ADAPTIVE_CHUNK_SCHEDULER,
     DSPARK_DRAFT_QUANTIZATION_KEY,
     DSPARK_DRAFT_QUANTIZATION_Q4,
     INTERLEAVED_NGRAM_SCHEDULER,
@@ -27,7 +29,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 
 # Large command buffers cut per-step decode commit overhead but inflate the
@@ -1183,6 +1185,29 @@ class MetalPlatform(Platform):
             if was_prefix_caching and not cache_config.enable_prefix_caching:
                 logger.info("STT: disabled prefix caching (no KV cache to reuse)")
             logger.info("STT model detected")
+
+        if envs.VLLM_METAL_ADAPTIVE_PREFILL_CHUNK and backend == "mlx":
+            if speculative_config is not None:
+                logger.debug(
+                    "Skipping adaptive prefill chunks for speculative decoding"
+                )
+            elif (
+                scheduler_config.enable_chunked_prefill
+                and scheduler_config.scheduler_cls is None
+                and model_config is not None
+                and not serves_stt_model
+                and not cls._serves_diffusion
+                and model_config.runner_type == "generate"
+            ):
+                scheduler_config.scheduler_cls = (
+                    ASYNC_ADAPTIVE_CHUNK_SCHEDULER
+                    if scheduler_config.async_scheduling
+                    else ADAPTIVE_CHUNK_SCHEDULER
+                )
+                logger.info_once(
+                    "Metal enabled adaptive prefill chunks with %s",
+                    scheduler_config.scheduler_cls,
+                )
 
         # The text AWQ and GGUF loaders materialize the full checkpoint before
         # stage slicing. Multimodal and STT models take different loader paths.

@@ -8,6 +8,12 @@ from typing import Any, Literal, cast
 import vllm_metal.envs as envs
 
 # Use the qualified name so loading platform config does not import the scheduler.
+ADAPTIVE_CHUNK_SCHEDULER = (
+    "vllm_metal.v1.adaptive_chunk_scheduler.AdaptiveChunkScheduler"
+)
+ASYNC_ADAPTIVE_CHUNK_SCHEDULER = (
+    "vllm_metal.v1.adaptive_chunk_scheduler.AsyncAdaptiveChunkScheduler"
+)
 INTERLEAVED_NGRAM_SCHEDULER = "vllm_metal.v1.ngram_scheduler.InterleavedNgramScheduler"
 
 # Per-runner DSpark weight conversion, selected through additional_config.
