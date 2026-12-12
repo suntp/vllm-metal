@@ -18,7 +18,8 @@ import stat
 import time
 from collections.abc import Iterable
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from itertools import accumulate, groupby
+from typing import TYPE_CHECKING, TypedDict
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
@@ -34,8 +35,10 @@ from vllm.v1.kv_offload.base import (
     OffloadingGaugeMetadata,
     OffloadingMetricMetadata,
     OffloadKey,
+    get_offload_group_idx,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.fs.io import batch_load_block, batch_store_block
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
 from vllm_metal.config import get_config
@@ -47,6 +50,7 @@ logger = init_logger(__name__)
 
 NOINDEX_DIRNAME = "blocks.noindex"
 HYBRID_LAYOUT_KEY = "_metal_hybrid_layout_signature"
+HYBRID_PAGE_BYTES_KEY = "_metal_hybrid_page_valid_bytes"
 
 # Reported through upstream's tier stats, beside the CPU tier's metrics.
 STORE_BYTES_METRIC = "vllm:kv_offload_fs_store_bytes"
@@ -92,6 +96,47 @@ def prepare_root_dir(root_dir: str) -> str:
     return nested
 
 
+class HybridPageLayout(TypedDict):
+    page_bytes: list[int]
+    valid_bytes: dict[str, list[int]]
+
+
+def hybrid_page_layout(config: KVCacheConfig) -> HybridPageLayout:
+    """Page widths and valid prefixes by KV group, in KVCacheStorage._bind order."""
+    from vllm.v1.worker.utils import layer_spec_for_tensor
+
+    # vLLM places layers of one spec per tensor. Groups can alias a region.
+    regions: dict[tuple[int, int, int], dict[int, int]] = {}
+    for tensor in config.kv_cache_tensors:
+        group_id, spec = layer_spec_for_tensor(config, tensor)
+        for i in range(len(tensor.layers)):
+            offset = tensor.offset + i * tensor.layer_stride
+            key = (offset, tensor.block_stride, spec.page_size_bytes)
+            regions.setdefault(key, {})[group_id] = spec.real_page_size_bytes
+    return HybridPageLayout(
+        page_bytes=[size for _, _, size in regions],
+        valid_bytes={
+            str(group_id): [page.get(group_id, 0) for page in regions.values()]
+            for group_id in get_offloading_group_ids(config)
+        },
+    )
+
+
+def _hybrid_file_sizes(
+    layout: HybridPageLayout | None, blocks_per_chunk: int
+) -> dict[int, int]:
+    """End of each group's last packed segment, including any earlier gaps."""
+    if layout is None:
+        return {}
+    offsets = list(accumulate(layout["page_bytes"], initial=0))[:-1]
+    sizes = {}
+    for group_id, widths in layout["valid_bytes"].items():
+        pages = zip(offsets, widths, strict=True)
+        end = max(offset + width for offset, width in pages if width)
+        sizes[int(group_id)] = end * blocks_per_chunk
+    return sizes
+
+
 def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
     """Fingerprint Metal formats missing from upstream's file identity."""
     if kv_cache_config is not None:
@@ -104,10 +149,13 @@ def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
         ]
         if any(isinstance(spec, MambaSpec) for spec in specs):
             layout = [
-                "metal-pages-v1",
+                "metal-pages-v2",
                 layout_signature(),
                 [asdict(group) for group in groups],
-                [(type(spec), spec.page_size_bytes) for spec in specs],
+                [
+                    (type(spec), spec.page_size_bytes, spec.real_page_size_bytes)
+                    for spec in specs
+                ],
             ]
             payload = json.dumps(layout, sort_keys=True, default=str).encode()
             return "hybrid-" + hashlib.sha256(payload).hexdigest()
@@ -152,9 +200,12 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
-        signature = offloading_spec.config.extra_config.get(
-            HYBRID_LAYOUT_KEY, layout_signature()
+        extra = offloading_spec.config.extra_config
+        self._file_sizes = _hybrid_file_sizes(
+            extra.get(HYBRID_PAGE_BYTES_KEY), offloading_spec.blocks_per_chunk
         )
+        self._job_bytes: dict[int, int] = {}
+        signature = extra.get(HYBRID_LAYOUT_KEY, layout_signature())
         if signature:
             store_dir = os.path.join(store_dir, signature)
         _make_private_dir(store_dir)
@@ -353,13 +404,19 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             self._evicted_since_stats = 0
         return stats
 
+    def _file_size(self, key: OffloadKey) -> int:
+        if self._file_sizes:
+            return self._file_sizes[get_offload_group_idx(key)]
+        return self.block_size_bytes
+
     def _account_store(self, paths: dict[str, OffloadKey]) -> None:
         for path, key in paths.items():
             if path in self._store_index:
                 self._store_index.move_to_end(path)
             else:
-                self._store_index[path] = (self._block_size, key)
-                self._store_bytes += self._block_size
+                size = self._file_size(key)
+                self._store_index[path] = (size, key)
+                self._store_bytes += size
 
     def _on_loaded(self, paths: list[str]) -> None:
         for path in paths:
@@ -369,6 +426,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def get_finished_jobs(self) -> Iterable[JobResult]:
         results = list(super().get_finished_jobs())
         for result in results:
+            if self._file_sizes:
+                result.transfer_bytes = self._job_bytes.pop(result.job_id) or None
             store_paths = self._store_job_paths.pop(result.job_id, None)
             if store_paths is not None:
                 if not result.success:
@@ -400,16 +459,68 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         return results
 
     def submit_store(self, job_metadata: TransferJob) -> None:
-        paths = {self.file_mapper.get_file_name(key): key for key in job_metadata.keys}
-        self._store_job_paths[job_metadata.job_id] = paths
+        paths = [self.file_mapper.get_file_name(key) for key in job_metadata.keys]
+        by_path = dict(zip(paths, job_metadata.keys, strict=True))
+        self._store_job_paths[job_metadata.job_id] = by_path
         # Make room first so the store never crosses the cap. Deduped files
         # over-reserve by their size for one step.
         if self._max_store_bytes:
-            self._evict_to(self._max_store_bytes - len(paths) * self._block_size)
-        super().submit_store(job_metadata)
+            reserve = (
+                sum(self._file_size(key) for key in by_path.values())
+                if self._file_sizes
+                else len(by_path) * self.block_size_bytes
+            )
+            self._evict_to(self._max_store_bytes - reserve)
+        if self._file_sizes:
+            self._submit_trimmed(job_metadata, paths, store=True)
+        else:
+            super().submit_store(job_metadata)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
-        self._load_job_paths[job_metadata.job_id] = [
-            self.file_mapper.get_file_name(key) for key in job_metadata.keys
-        ]
-        super().submit_load(job_metadata)
+        paths = [self.file_mapper.get_file_name(key) for key in job_metadata.keys]
+        self._load_job_paths[job_metadata.job_id] = paths
+        if self._file_sizes:
+            self._submit_trimmed(job_metadata, paths, store=False)
+        else:
+            super().submit_load(job_metadata)
+
+    def _submit_trimmed(
+        self, job: TransferJob, paths: list[str], *, store: bool
+    ) -> None:
+        """Mirror upstream's job tracking so it still handles completion and misses.
+
+        Its block count assumes fixed-size files, so track transfer bytes directly.
+        One pool task keeps partial loads in key order across size changes.
+        """
+        job_id = job.job_id
+        keys = list(job.keys)
+        sizes = [self._file_size(key) for key in keys]
+        offsets = [int(cid) * self.block_size_bytes for cid in job.chunk_ids]
+        transfer = batch_store_block if store else batch_load_block
+
+        def task() -> None:
+            start = 0
+            for size, run in groupby(sizes):
+                end = start + len(list(run))
+                try:
+                    transfer(
+                        paths[start:end],
+                        self._primary_kv_view,
+                        offsets[start:end],
+                        size,
+                        self._use_o_direct,
+                    )
+                except OSError as exc:
+                    if not store:
+                        succeeded = getattr(exc, "num_succeeded", 0)
+                        self._load_progress[job_id] = start + succeeded
+                    raise
+                start = end
+
+        self._job_bytes[job_id] = sum(sizes)
+        if store:
+            self._store_jobs[job_id] = job
+            self._pool.enqueue_store(job_id, 1, [task])
+        else:
+            self._load_job_keys[job_id] = keys
+            self._pool.enqueue_load(job_id, 1, [task])

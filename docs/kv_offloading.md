@@ -104,6 +104,9 @@ Block files are named by content hash. With the default
 so a restarted server finds the blocks written before. Stores are not shared
 with vLLM on other platforms.
 
+Hybrid block files omit trailing padding. The disk tier uses a new directory
+and leaves previously padded files untouched, outside the new store's cap.
+
 When restarting with a different GGUF quantization, you can keep the same
 tokenizer and disk directory. Each weight file has its own KV blocks.
 After upgrading from the old layout, the first request for each prefix

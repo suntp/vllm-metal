@@ -14,7 +14,8 @@ import numpy as np
 import pytest
 import torch
 import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
-from vllm.v1.kv_offload.base import LookupResult, ReqContext
+from vllm.v1.kv_cache_interface import KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import ScheduleEndContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
@@ -44,8 +45,8 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(os.stat(path).st_mode)
 
 
-def _key(label: bytes) -> bytes:
-    return hashlib.sha256(label).digest() + (0).to_bytes(4, "big")
+def _key(label: bytes, group_id: int = 0) -> bytes:
+    return make_offload_key(hashlib.sha256(label).digest(), group_id)
 
 
 def _fake_spec(block_bytes: int) -> SimpleNamespace:
@@ -74,11 +75,11 @@ def _fake_spec(block_bytes: int) -> SimpleNamespace:
     )
 
 
-def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, **kwargs):
+def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, spec=None, **kwargs):
     if pool is None:
         pool = np.zeros((num_blocks, block_bytes), dtype=np.uint8)
     return MetalFileSystemTierManager(
-        offloading_spec=_fake_spec(block_bytes),
+        offloading_spec=spec or _fake_spec(block_bytes),
         primary_kv_view=memoryview(pool),
         tier_type="fs",
         root_dir=str(tmp_path / "kv-store"),
@@ -92,7 +93,7 @@ def _job(job_id, keys, chunk, promotion=False) -> TransferJob:
     return TransferJob(
         job_id=job_id,
         keys=keys,
-        chunk_ids=np.array([chunk] * len(keys)),
+        chunk_ids=np.array(chunk if isinstance(chunk, list) else [chunk] * len(keys)),
         is_promotion=promotion,
         req_context=ReqContext(req_id=f"r-{job_id}"),
     )
@@ -217,6 +218,43 @@ def test_hybrid_signature_tracks_state_dtype(hybrid_kv_config):
     assert original != fs_tier.layout_signature(hybrid_kv_config)
 
 
+def test_hybrid_signature_tracks_real_size_with_unchanged_padding(
+    hybrid_kv_config, monkeypatch
+):
+    original = fs_tier.layout_signature(hybrid_kv_config)
+    # Change only the derived prefix length, keeping every dataclass field fixed.
+    monkeypatch.setattr(
+        fs_tier.MambaSpec, "real_page_size_bytes", property(lambda s: s.page_size_bytes)
+    )
+    assert original != fs_tier.layout_signature(hybrid_kv_config)
+
+
+def test_hybrid_page_layout_follows_region_order_and_skips_circular(hybrid_kv_config):
+    attention, state, small, ring = hybrid_kv_config.kv_cache_groups
+    page = attention.kv_cache_spec.page_size_bytes
+    stride = page * hybrid_kv_config.num_blocks
+    specs = {g.layer_names[0]: g.kv_cache_spec for g in (state, small)}
+    state = replace(
+        state,
+        layer_names=list(specs),
+        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=544, kv_cache_specs=specs),
+    )
+    # The higher-offset region appears first. Attention aliases only the second.
+    config = replace(
+        hybrid_kv_config,
+        kv_cache_groups=[attention, ring, state],
+        kv_cache_tensors=[
+            KVCacheTensor(2 * stride, ["layer2"], stride, page, offset=stride),
+            KVCacheTensor(2 * stride, ["layer0"], stride, page),
+            KVCacheTensor(2 * stride, ["layer1"], stride, page),
+        ],
+    )
+    assert fs_tier.hybrid_page_layout(config) == {
+        "page_bytes": [page, page],
+        "valid_bytes": {"0": [0, page], "2": [1024, 262144]},
+    }
+
+
 def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
     pool = np.zeros((4, BLOCK), dtype=np.uint8)
     pool[0] = np.random.default_rng(0).integers(0, 256, BLOCK, dtype=np.uint8)
@@ -230,6 +268,82 @@ def test_blocks_round_trip_through_disk(tmp_path: Path) -> None:
         tier.submit_load(_job(2, [key], 1, promotion=True))
         assert _finish(tier) == [(2, True)]
         np.testing.assert_array_equal(pool[1], pool[0])
+    finally:
+        tier.shutdown()
+
+
+def test_trimmed_io_upstream_contract(tmp_path: Path) -> None:
+    """Flag upstream changes to the private state used by _submit_trimmed."""
+    tier = _tier(tmp_path)
+    try:
+        assert {
+            "_pool",
+            "_primary_kv_view",
+            "_use_o_direct",
+            "_store_jobs",
+            "_load_job_keys",
+            "_load_progress",
+        } <= vars(tier).keys()
+    finally:
+        tier.shutdown()
+
+
+def test_hybrid_files_round_trip_and_reserve_only_their_size(tmp_path: Path) -> None:
+    spec = _fake_spec(BLOCK)
+    spec.blocks_per_chunk = 2
+    spec.config.extra_config[fs_tier.HYBRID_PAGE_BYTES_KEY] = {
+        "page_bytes": [1024, 1024],
+        "valid_bytes": {"0": [512, 128], "2": [64, 0]},
+    }
+    sizes = [2 * (1024 + 128), 2 * 64]
+    pool = np.random.default_rng(0).integers(0, 256, (4, BLOCK), dtype=np.uint8)
+    tier = _tier(tmp_path, spec=spec, pool=pool, max_size_gib=sum(sizes) / (1 << 30))
+    try:
+        keys = [_key(b"A"), _key(b"B", 2)]
+        paths = [Path(tier.file_mapper.get_file_name(k)) for k in keys]
+        tier.submit_store(_job(1, keys, [0, 1]))
+        assert _finish(tier) == [(1, True)]
+        assert [p.stat().st_size for p in paths] == sizes
+        assert tier._store_bytes == sum(sizes)
+
+        pool[2:] = 0
+        tier.submit_load(_job(2, keys, [2, 3], promotion=True))
+        tier.drain_jobs()
+        (result,) = tier.get_finished_jobs()
+        assert result.success and result.transfer_bytes == sum(sizes)
+        for i, size in enumerate(sizes):
+            np.testing.assert_array_equal(pool[i + 2, :size], pool[i, :size])
+            assert not pool[i + 2, size:].any()
+
+        # Reserving a full chunk here would evict both files.
+        _store_keys(tier, [_key(b"C", 2)])
+        assert not paths[0].exists() and paths[1].exists()
+        assert tier._store_bytes == 2 * sizes[1]
+    finally:
+        tier.shutdown()
+
+
+def test_hybrid_short_read_keeps_prefix_across_size_runs(tmp_path: Path) -> None:
+    spec = _fake_spec(BLOCK)
+    spec.config.extra_config[fs_tier.HYBRID_PAGE_BYTES_KEY] = {
+        "page_bytes": [BLOCK],
+        "valid_bytes": {"0": [BLOCK], "2": [128]},
+    }
+    tier = _tier(tmp_path, spec=spec)
+    try:
+        keys = [_key(b"A"), _key(b"B", 2), _key(b"C", 2), _key(b"D")]
+        _store_keys(tier, keys)
+        load = _job(1, keys, 1, promotion=True)
+        bad = Path(tier.file_mapper.get_file_name(keys[2]))
+        assert _lookup(tier, keys[2], load.req_context) is LookupResult.HIT
+        bad.write_bytes(bytes(127))
+        tier.submit_load(load)
+        tier.drain_jobs()
+        (result,) = tier.get_finished_jobs()
+        assert not result.success and result.successful_keys == tuple(keys[:2])
+        assert tier.lookup(keys[2], load.req_context) is LookupResult.MISS
+        assert not bad.exists()
+        assert tier._store_bytes == 2 * BLOCK + 128
     finally:
         tier.shutdown()
 

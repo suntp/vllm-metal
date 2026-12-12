@@ -119,6 +119,55 @@ def test_group_roundtrip_flushes_state_and_preserves_chunk_order():
         worker.shutdown()
 
 
+def test_hybrid_packs_sub_slots_and_zeroes_unused_bytes(hybrid_kv_config):
+    storage = make_storage()
+    # Pointer group 0 is KV group 1 because the circular buffer is skipped.
+    ring = hybrid_kv_config.kv_cache_groups[-1]
+    storage.config = replace(
+        storage.config, kv_cache_groups=[ring, *storage.config.kv_cache_groups]
+    )
+    layout = {
+        "page_bytes": [page.shape[1] for page in storage.pages],
+        "valid_bytes": {"1": [64, 0]},
+    }
+    worker = make_worker(storage, blocks_per_chunk=2, page_layout=layout)
+    try:
+        blocks = [5, 2]
+        ptrs = device_ptrs(worker, blocks)
+        chunks = CPULoadStoreSpec([2])
+        row = np.asarray(worker.region.create_kv_memoryview()).view(np.uint8)[2]
+        row.fill(0xAB)
+        randomize(storage)
+        expected = snapshot_blocks(storage, blocks)[0][:, :64]
+        assert worker.submit_store(1, ptrs, chunks)
+        np.testing.assert_array_equal(row[:128], expected.ravel())
+        assert (row[128:] == 0xAB).all()
+
+        randomize(storage, seed=1)
+        assert worker.submit_load(2, chunks, ptrs)
+        restored, unused = snapshot_blocks(storage, blocks)
+        np.testing.assert_array_equal(restored[:, :64], expected)
+        assert not restored[:, 64:].any() and not unused.any()
+        assert [r.transfer_size for r in worker.get_finished()] == [128, 128]
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("pages,valid", [([], []), ([1], [1]), ([1024], [1025])])
+def test_hybrid_rejects_incompatible_page_layout(pages, valid):
+    storage = make_storage(num_layers=1)
+    region = make_region(storage)
+    try:
+        with pytest.raises(ValueError, match="page"):
+            make_worker(
+                storage,
+                region=region,
+                page_layout={"page_bytes": pages, "valid_bytes": {"0": valid}},
+            )
+    finally:
+        region.cleanup()
+
+
 @pytest.mark.parametrize("blocks_per_chunk", [1, 2])
 def test_roundtrip_mla(blocks_per_chunk: int) -> None:
     _roundtrip(
