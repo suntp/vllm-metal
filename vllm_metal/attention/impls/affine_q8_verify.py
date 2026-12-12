@@ -20,11 +20,14 @@
 # SOFTWARE.
 """Share affine Q8 weights while preserving MLX v0.32.5 singleton qmv_fast."""
 
-from functools import cache
+from functools import cache, partial
+from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
 from vllm.logger import init_logger
+
+from vllm_metal.attention.context import get_context
 
 logger = init_logger(__name__)
 
@@ -93,43 +96,77 @@ def _kernel():
     )
 
 
+class _Binding(NamedTuple):
+    input_shape: tuple[int, ...]
+    weight: mx.array
+    scales: mx.array
+    biases: mx.array
+    launch: partial
+
+
 def affine_q8_verify(linear: nn.Module, x: mx.array) -> mx.array | None:
     if (
         type(linear) is not nn.QuantizedLinear
         or linear.mode != "affine"
         or linear.bits != 8
         or linear.group_size != 64
-        or linear.biases is None
         or "bias" in linear
         or x.ndim != 3
         or x.shape[0] != 1
         or not (x.shape[1] == 3 or (x.shape[1] == 2 and x.dtype == mx.bfloat16))
-        or linear.weight.dtype != mx.uint32
-        or linear.weight.ndim != 2
-        or not mx.metal.is_available()
-        or mx.default_device() != mx.gpu
+    ):
+        return None
+    ctx = get_context()
+    policy = ctx.qwen4_verify_policy if ctx is not None else None
+    weight, scales, biases = linear["weight"], linear["scales"], linear.get("biases")
+    if policy is not None and policy.metal_available:
+        binding = linear.__dict__.get("_qwen4_verify_binding")
+        if (
+            binding is not None
+            and weight is binding.weight
+            and scales is binding.scales
+            and biases is binding.biases
+            and x.shape == binding.input_shape
+            and x.dtype == scales.dtype
+        ):
+            return binding.launch(inputs=[x, weight, scales, biases])[0]
+    elif not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if (
+        biases is None
+        or weight.dtype != mx.uint32
+        or weight.ndim != 2
         or x.dtype not in (mx.bfloat16, mx.float16)
-        or x.dtype != linear.scales.dtype
-        or x.dtype != linear.biases.dtype
+        or x.dtype != scales.dtype
+        or x.dtype != biases.dtype
     ):
         return None
     k = x.shape[-1]
-    n = linear.weight.shape[0]
+    n = weight.shape[0]
     if (
         k <= 0
         or k % 512
         or n <= 0
         or n % 8
-        or linear.scales.shape != (n, k // 64)
-        or linear.biases.shape != linear.scales.shape
-        or linear.weight.shape[1] != k // 4
+        or scales.shape != (n, k // 64)
+        or biases.shape != scales.shape
+        or weight.shape[1] != k // 4
     ):
         return None
-    return _kernel()(
-        inputs=[x, linear.weight, linear.scales, linear.biases],
+    launch = partial(
+        _kernel(),
         output_shapes=[(1, x.shape[1], n)],
         output_dtypes=[x.dtype],
         template=[("T", x.dtype), ("ROWS", x.shape[1]), ("N", n), ("K", k)],
         grid=(32, n // 4, 1),
         threadgroup=(32, 2, 1),
-    )[0]
+    )
+    if policy is not None:
+        # Keep only the last width, outside the MLX parameter tree. An adapter
+        # or checkpoint replacement must pass the full layout checks again.
+        object.__setattr__(
+            linear,
+            "_qwen4_verify_binding",
+            _Binding(x.shape, weight, scales, biases, launch),
+        )
+    return launch(inputs=[x, weight, scales, biases])[0]

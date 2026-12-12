@@ -9,6 +9,62 @@ import pytest
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 
 
+def test_verify_binding_rechecks_weights_format_and_width(monkeypatch):
+    from vllm_metal.attention.context import (
+        PagedAttentionContext,
+        clear_context,
+        set_context,
+    )
+    from vllm_metal.attention.impls import affine_q8_verify as q8
+    from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
+
+    linear = nn.Linear(512, 8, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    head = linear.to_quantized(group_size=64, bits=8)
+    x = mx.zeros((1, 3, 512), dtype=mx.bfloat16)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_CACHE_VERIFY", "1")
+    builds = []
+
+    def kernel():
+        builds.append(True)
+
+        def launch(*, inputs, output_shapes, **kwargs):
+            assert output_shapes == [(1, inputs[0].shape[1], 8)]
+            return [inputs[1]]
+
+        return launch
+
+    monkeypatch.setattr(q8, "_kernel", kernel)
+    try:
+        for rows in (2, 3):
+            ctx = PagedAttentionContext(
+                slot_mapping=[],
+                offsets=[1],
+                num_decode_requests=1,
+                num_decode_tokens=rows,
+                cu_seqlens=[0, rows],
+                verify_window_q=rows,
+            )
+            prepare_verify_window(ctx)
+            set_context(ctx)
+            for _ in range(2):
+                assert affine_q8_verify(head, x[:, :rows]) is head.weight
+        assert len(builds) == 2
+        head.weight = head.weight + 1
+        assert affine_q8_verify(head, x) is head.weight
+        head.bits = 4
+        assert affine_q8_verify(head, x) is None
+        head.bits = 8
+        head.scales = head.scales[:, :-1]
+        assert affine_q8_verify(head, x) is None
+    finally:
+        clear_context()
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(("k", "n"), [(2048, 32), (2048, 128), (4096, 256)])
 @pytest.mark.parametrize("width", [2, 3])

@@ -220,9 +220,14 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
                 assert output is not None
                 return output
+        policy = ctx.qwen4_verify_policy
         if (
             is_verify_window(ctx, x)
-            and envs.VLLM_METAL_QWEN4_VERIFY_QSA_FUSED
+            and (
+                policy.fuse_qsa
+                if policy is not None
+                else envs.VLLM_METAL_QWEN4_VERIFY_QSA_FUSED
+            )
             and x.shape[-1] == 2048
             and type(self._inner) is Qwen4ExpAttention
             and not self._inner.training
@@ -626,12 +631,18 @@ class QSAPagedAttentionWrapper(nn.Module):
         indexer = self._inner.indexer
         ratio = indexer.compress_ratio
         rows = gate.shape[1]
+        graph = ctx.qwen4_verify_graph
+        queries = (
+            mx.split(q, rows, axis=2)
+            if graph is not None
+            else [q[:, :, j : j + 1] for j in range(rows)]
+        )
         outputs = []
         if dense:
             prefix = pool.kv.read_prefix(kv_table, past + dense, single_decode=True)
             for j in range(dense):
                 outputs.append(
-                    self._decode_attention(q[:, :, j : j + 1], prefix[: past + j + 1])
+                    self._decode_attention(queries[j], prefix[: past + j + 1])
                 )
         if dense < rows:
             keys = pool.compressed_keys.read_prefix(
@@ -642,9 +653,12 @@ class QSAPagedAttentionWrapper(nn.Module):
             while start < rows:
                 stop = _verify_score_end(past, start, rows, ratio, share=share)
                 complete = (past + start + 1) // ratio
-                query = _rotate_index_query(
-                    indexer, index_query[start:stop], positions[..., start:stop]
+                span = (
+                    graph.position_span(positions, start, stop)
+                    if graph is not None
+                    else positions[..., start:stop]
                 )
+                query = _rotate_index_query(indexer, index_query[start:stop], span)
                 if stop > start + 1:
                     query = query.swapaxes(0, 2)
                 # This span sees exactly the same complete groups. Slicing
@@ -654,10 +668,15 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
                 blocks = _index_topk(scores, indexer.block_topk, single_decode=True)
                 for j in range(start, stop):
-                    packed = pool.kv.read_decode_blocks(
-                        kv_table, blocks[j - start], ratio, past + j + 1
+                    selected = (
+                        blocks
+                        if graph is not None and stop == start + 1
+                        else blocks[j - start]
                     )
-                    outputs.append(self._decode_attention(q[:, :, j : j + 1], packed))
+                    packed = pool.kv.read_decode_blocks(
+                        kv_table, selected, ratio, past + j + 1
+                    )
+                    outputs.append(self._decode_attention(queries[j], packed))
                 start = stop
 
         # Each SDPA output has one query [1, heads, 1, dim]. Concatenating
@@ -792,6 +811,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     group_positions,
                     projected=index_projection,
                     single_decode=decode_indices or fused_verify,
+                    compact_tail=fused_verify and ctx.qwen4_verify_graph is not None,
                     verify_row=row
                     if row < ctx.num_decode_requests and length > 1
                     else None,
@@ -1103,6 +1123,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         verify_row: int | None = None,
         projected: mx.array | None = None,
         single_decode: bool = False,
+        compact_tail: bool = False,
     ) -> mx.array:
         pool: QSAPagedLayerCache = self._layer_cache
         indexer: Qwen4ExpQSAIndexer = self._inner.indexer
@@ -1153,7 +1174,13 @@ class QSAPagedAttentionWrapper(nn.Module):
             # The raw index ring needs its accepted tail committed explicitly.
             pool.verify_tails.append(
                 QSARawVerifyTail(
-                    verify_row, pool.raw_keys, raw_table, raw_keys, tail_length, ratio
+                    verify_row,
+                    pool.raw_keys,
+                    raw_table,
+                    raw_keys,
+                    tail_length,
+                    ratio,
+                    compact_tail,
                 )
             )
         return query

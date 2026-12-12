@@ -393,6 +393,8 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
+    # [accepted draft count, correction or bonus ID] for a single Qwen4 window.
+    greedy_verification: mx.array | None = None
 
 
 class MetalModelRunner:
@@ -1956,6 +1958,7 @@ class MetalModelRunner:
 
         # Submit to GPU; async_eval can block waiting for scheduler capacity.
         # Start gather-ahead first so its reads overlap that GPU work.
+        greedy_verification = None
         if has_pooling_work:
             assert pooling_hidden_states is not None
             self._submit_paged_forward_outputs(pooling_hidden_states)
@@ -1974,6 +1977,18 @@ class MetalModelRunner:
             forward_outputs.extend(target_aux_hidden_states)
             if target_hidden_states is not None:
                 forward_outputs.append(target_hidden_states)
+                if (
+                    not prefill_reqs
+                    and not scheduler_output.has_structured_output_requests
+                    and (self.tp is None or self.tp.size == 1)
+                ):
+                    greedy_verification = (
+                        self._spec_decode_controller.prepare_qwen4_greedy(
+                            logits, decode_reqs, decode_segments
+                        )
+                    )
+                    if greedy_verification is not None:
+                        forward_outputs.append(greedy_verification)
             self._submit_paged_forward_outputs(*forward_outputs)
 
         # `cu_seqlens` keeps describing the packed hidden states, which the
@@ -1994,6 +2009,7 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            greedy_verification=greedy_verification,
         )
 
     def _prefetch_ple_chunks(self, prefill_reqs: list[PrefillRequest]) -> None:
@@ -2179,6 +2195,10 @@ class MetalModelRunner:
         """Draw for the output rank, preserving the singleton verifier path."""
         decode_reqs = state.decode_reqs
         decode_segments = state.decode_segments
+        if state.greedy_verification is not None and grammar_output is None:
+            accepted, token = cast(list[int], state.greedy_verification.tolist())
+            drafts = decode_segments[0].draft_token_ids
+            return [[*drafts[:accepted], token]], {}, _SamplingResult([])
         num_decode_tokens = state.num_decode_tokens
         num_decode_segments = len(decode_segments)
         prefill_reqs = state.prefill_reqs
@@ -2362,7 +2382,13 @@ class MetalModelRunner:
             try:
                 assert logits is not None
                 if target_hidden_states is not None:
-                    mx.eval(logits, target_hidden_states)
+                    decision = paged_state.greedy_verification
+                    mx.eval(
+                        decision
+                        if decision is not None and grammar_output is None
+                        else logits,
+                        target_hidden_states,
+                    )
                 elif grammar_output is not None:
                     mx.eval(logits)
                 if grammar_output is not None:
@@ -2432,8 +2458,20 @@ class MetalModelRunner:
 
         # ---- commit hybrid operator state at the accepted depth ----
         hybrid_runtime = self._paged_attention_runtime
+        verify_state_roots: list[mx.array] | None = None
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
-            hybrid_runtime.commit_verify_state(decode_token_ids)
+            if (
+                isinstance(self._drafter, Qwen4MTPProposer)
+                and target_hidden_states is not None
+                and len(decode_reqs) == 1
+                and not prefill_reqs
+                and not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+                and envs.VLLM_METAL_QWEN4_MTP_BATCH_RESCAN
+            ):
+                verify_state_roots = []
+            hybrid_runtime.commit_verify_state(
+                decode_token_ids, draft_roots=verify_state_roots
+            )
 
         # ---- postprocess: write results back into batch ----
         for i, entry in enumerate(batch.paged_prefill_entries):
@@ -2482,6 +2520,7 @@ class MetalModelRunner:
             draft_caps=self._hybrid_draft_caps(
                 decode_segments, decode_token_ids, prefill_reqs
             ),
+            verify_state_roots=verify_state_roots or (),
         )
         self._draft_token_ids = (
             self._drafter.propose(draft_ctx) if self._drafter is not None else None

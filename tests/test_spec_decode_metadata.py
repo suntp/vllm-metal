@@ -714,6 +714,29 @@ class TestVerifySampledQwen:
 
 class TestVerifyGreedySpecDecode:
     @pytest.mark.parametrize(
+        "params",
+        [
+            {"temperature": 0.7},
+            {"logprobs": 0},
+            {"prompt_logprobs": 0},
+            {"logprob_token_ids": [2, 3]},
+            {"min_tokens": 2},
+            {"structured_outputs": StructuredOutputsParams(choice=["yes", "no"])},
+        ],
+    )
+    def test_qwen4_graph_acceptance_defers_to_sampler(self, params):
+        spec = qwen_mtp_spec_config()
+        spec.draft_model_config.hf_config.model_type = "qwen4_exp_mtp"
+        controller = SpeculativeDecodeController(spec)
+        state = _request_state()
+        state.sampling_params = SamplingParams(**({"temperature": 0.0} | params))
+        segment = PagedDecodeSegment("r", (6, 7), 0, 2, (7,), 1, ((0,),))
+        assert (
+            controller.prepare_qwen4_greedy(_logits([7, 8]), [("r", state)], [segment])
+            is None
+        )
+
+    @pytest.mark.parametrize(
         ("overrides", "eligible"),
         [
             ({"logprobs": 0}, True),

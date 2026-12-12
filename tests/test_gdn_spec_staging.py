@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import numpy as np
@@ -29,10 +29,10 @@ def _require_metal() -> None:
         pytest.skip("Metal GPU required")
 
 
-def _state_cache(max_seqs: int = 4) -> PagedStateCache:
+def _state_cache(max_seqs: int = 4, *, num_layers: int = 1) -> PagedStateCache:
     """Create a state pool matching the input geometry below."""
     return make_state_cache(
-        num_layers=1,
+        num_layers=num_layers,
         max_seqs=max_seqs,
         conv_kernel_dim=4,
         conv_dim=64,
@@ -157,6 +157,76 @@ class TestVerifyStash:
 
 
 class TestAcceptanceFixup:
+    @pytest.mark.parametrize("keep", [1, 2])
+    @pytest.mark.parametrize("slim", [False, True])
+    def test_rescan_collects_every_layer_before_scatter(self, keep, slim):
+        cache = _state_cache(num_layers=2)
+        cache.spec_verify_stash = GDNSpecVerifyStep(slim_qwen4=slim)
+        slots = [2]
+        for i in range(cache.num_layers):
+            cache.recurrent_states[i] = cache.recurrent_states[i] + i
+            cache.set_pending_recurrent_state(
+                i, slots, cache.recurrent_states[i][:1] + 9
+            )
+            cache.set_pending_conv_state(i, slots, cache.conv_states[i][:1] + 9)
+            q, k, v, g, beta = _inputs(3)
+            stash_spec_verify_layer(
+                cache.spec_verify_stash,
+                cache_idx=i,
+                slot_ids=slots,
+                cu_seqlens=[0, 3],
+                num_decode_requests=1,
+                compute_dtype=None,
+                decode_threadgroup_dv=4,
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                mixed_qkv=mx.full((1, 3, 64), i + 1),
+            )
+
+        if slim:
+            # The shared storage already submits both pools. The remaining
+            # roots must cover every layer's pending updates and rescan inputs.
+            roots = cache.updated_state_arrays(include_pools=False)
+            expected = cache.pending_conv_states + cache.pending_recurrent_states
+            for layer in cache.spec_verify_stash.layers:
+                expected.extend(
+                    (layer.q, layer.k, layer.v, layer.g, layer.beta, layer.mixed_qkv)
+                )
+            assert {id(x) for x in roots} == {id(x) for x in expected}
+
+        def scan(request):
+            i = request.cache_idx
+            assert not cache.has_pending_recurrent_state(i)
+            if keep == 1:
+                assert request.compact_decode == slim
+            saved = cache.spec_verify_stash.layers[i]
+            for key in ("q", "k", "v", "g", "beta"):
+                np.testing.assert_array_equal(
+                    getattr(request, key), getattr(saved, key)[:, :keep]
+                )
+            update = cache.recurrent_states[i][2:3] + request.total_tokens
+            cache.set_pending_recurrent_state(i, slots, update)
+            return request.v
+
+        lazy = Mock(try_recurrent_decode=scan, try_recurrent_prefill=scan)
+        roots = []
+        with patch.object(mx, "eval", wraps=mx.eval) as wait:
+            assert apply_spec_decode_acceptance(cache, lazy, [keep], rescan_roots=roots)
+            wait.assert_not_called()
+        assert cache.spec_verify_stash is None
+        assert {id(x) for x in roots} == {
+            id(x) for x in cache.pending_conv_states + cache.pending_recurrent_states
+        }
+        mx.async_eval(*roots)
+        for i in range(cache.num_layers):
+            assert mx.all(cache.pending_recurrent_state(i, slots) == i + keep).item()
+            tail = cache.pending_conv_state(i, slots)[0, :, 0]
+            assert tail.tolist() == [0] * (3 - keep) + [i + 1] * keep
+            assert mx.all(cache.recurrent_states[i] == i).item()
+
     @pytest.mark.parametrize(
         "kept, expected_calls, expected_rescanned",
         [

@@ -76,6 +76,7 @@ class _GDNForwardState:
     compact_decode: bool = False
     fused_verify: bool = False
     varlen_prework: bool = False
+    slim_qwen4: bool = False
 
 
 @dataclass(frozen=True)
@@ -218,7 +219,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         return _verify_gdn.run(
             state.total_tokens,
             lambda: traced(probe, state),
-            lambda: traced(self, replace(state, fused_verify=False)),
+            lambda: traced(self, replace(state, fused_verify=False, slim_qwen4=False)),
         )[0]
 
     def _forward_gdn(self, state: _GDNForwardState) -> mx.array:
@@ -292,6 +293,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             state.slot_ids,
             state.cu_seqlens,
             compact_decode=state.compact_decode or state.fused_verify,
+            slim_verify=state.slim_qwen4,
         )
 
         if verify and result is not None:
@@ -314,7 +316,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         state_cache = self._gdn_state_cache
         stash = state_cache.spec_verify_stash
         if stash is None:
-            stash = GDNSpecVerifyStep()
+            stash = GDNSpecVerifyStep(slim_qwen4=state.slim_qwen4)
             state_cache.spec_verify_stash = stash
         stash_spec_verify_layer(
             stash,
@@ -334,21 +336,28 @@ class GDNPagedAttentionWrapper(nn.Module):
 
     def _can_fuse_verify(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
         inner = self._inner
-        return (
+        policy = ctx.qwen4_verify_policy
+        if policy is not None:
+            if not policy.fuse_gdn or not policy.matches(x, 2048):
+                return False
+        elif not (
             is_verify_window(ctx, x)
             and envs.VLLM_METAL_QWEN4_VERIFY_GDN_FUSED
-            and _verify_gdn.ready.get(x.shape[1]) is not False
+            and x.shape[-1] == 2048
+        ):
+            return False
+        return (
+            _verify_gdn.ready.get(x.shape[1]) is not False
             and type(inner) is Qwen4ExpGatedDeltaNet
             and not inner.training
-            and type(inner.norm) is Qwen4ExpRMSNormGated
-            and inner.norm.activation == "sigmoid"
-            and x.shape[-1] == 2048
+            and type(norm := inner["norm"]) is Qwen4ExpRMSNormGated
+            and norm.activation == "sigmoid"
             and (inner.num_k_heads, inner.num_v_heads) == (16, 32)
             and inner.head_k_dim == inner.head_v_dim == 128
             and inner.conv_kernel_size == 4
             and self._gdn_state_cache.dtype
-            == inner.conv1d.weight.dtype
-            == inner.norm.weight.dtype
+            == inner["conv1d"]["weight"].dtype
+            == norm["weight"].dtype
             == x.dtype
         )
 
@@ -364,7 +373,10 @@ class GDNPagedAttentionWrapper(nn.Module):
             ctx, self._gdn_cache_idx, num_requests
         )
 
-        verify = is_spec_verify_batch(ctx.num_decode_requests, cu_seqlens)
+        verify = ctx.qwen4_verify_policy is not None or is_spec_verify_batch(
+            ctx.num_decode_requests, cu_seqlens
+        )
+        fused_verify = verify and self._can_fuse_verify(ctx, x)
         inner = self._inner
         varlen = (
             num_requests > 1
@@ -401,7 +413,8 @@ class GDNPagedAttentionWrapper(nn.Module):
                 verify and isinstance(self._inner, Qwen4ExpGatedDeltaNet)
             ),
             is_spec_verify=verify,
-            fused_verify=verify and self._can_fuse_verify(ctx, x),
+            fused_verify=fused_verify,
+            slim_qwen4=fused_verify and ctx.qwen4_verify_graph is not None,
             varlen_prework=varlen,
             compact_decode=(
                 type(self._inner) is Qwen4ExpGatedDeltaNet
@@ -441,7 +454,8 @@ class GDNPagedAttentionWrapper(nn.Module):
                 inner.in_proj_qkv, x, state
             )  # [1, total_tokens, conv_dim]
             z = self._project(inner.in_proj_z, x, state)  # [1, total_tokens, Hv * Dv]
-            z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
+            if not state.slim_qwen4:
+                z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
             if state.fused_verify:
                 # mlx-vlm's gate projections use a singleton gather-QMM with
                 # all-zero indices. Retain its per-row qmv_fast reduction.
@@ -657,6 +671,7 @@ class GDNPagedAttentionWrapper(nn.Module):
                 compute_dtype=self._recurrent_prefill_compute_dtype(),
                 defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
                 compact_verify=state.fused_verify,
+                slim_verify=state.slim_qwen4,
                 qwen4_prefill=(
                     type(self._inner) is Qwen4ExpGatedDeltaNet
                     and not state.is_spec_verify
@@ -799,7 +814,15 @@ class GDNPagedAttentionWrapper(nn.Module):
     ) -> mx.array:
         # === Step 6: Output norm + projection ===
         inner = self._inner
-        out = y_flat.reshape(1, state.total_tokens, inner.num_v_heads, inner.head_v_dim)
+        # The fused gate reads y and z by flat row/head offsets. Keep their
+        # native contiguous layouts unless the stock grouped norm needs 4D.
+        out = y_flat
+        if not (state.slim_qwen4 and fused_prework):
+            out = y_flat.reshape(
+                1, state.total_tokens, inner.num_v_heads, inner.head_v_dim
+            )
+            if state.slim_qwen4:
+                z = z.reshape(out.shape)
         if fused_prework:
             out = self._gdn_lazy.qwen4_prefill_norm_gate(
                 out,

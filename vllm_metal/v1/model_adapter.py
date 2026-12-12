@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 
 from vllm_metal.attention.context import get_context
 from vllm_metal.attention.impls.affine_q6 import affine_q6_verify
+from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -913,6 +914,7 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
 
         text = self.text_model(model)
         if collect_hidden_states and is_qwen4_moe(getattr(text, "args", None)):
+            prepare_verify_window(get_context())
             # Qwen4 MTP sees the full HC streams; the target LM head still sees
             # the mixed hidden state. The pinned backbone exposes both at once.
             backbone = self._target_backbone(model)

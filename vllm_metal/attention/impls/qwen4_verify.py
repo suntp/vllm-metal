@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 
@@ -14,22 +15,96 @@ from vllm_metal.attention.context import PagedAttentionContext
 logger = logging.getLogger(__name__)
 
 
-def is_verify_window(ctx: PagedAttentionContext | None, x: mx.array) -> bool:
-    """Only the complete BF16 text window of a single target request."""
+@dataclass(frozen=True, slots=True)
+class VerifyPolicy:
+    """Forward-wide decisions. Layers still check their weights and activations."""
+
+    rows: int
+    mixed_hc: bool
+    project_hc: bool
+    fuse_hc: bool
+    fuse_gdn: bool
+    fuse_moe: bool
+    fuse_qsa: bool
+    metal_available: bool
+
+    def matches(self, x: mx.array, width: int) -> bool:
+        return x.shape == (1, self.rows, width) and x.dtype == mx.bfloat16
+
+
+@dataclass(slots=True)
+class VerifyGraph:
+    """Immutable index arrays shared by layers of this forward only."""
+
+    _slots: dict[tuple[int, ...], mx.array] = field(default_factory=dict)
+    _positions: dict[tuple[int, int], mx.array] = field(default_factory=dict)
+
+    def slot_ids(self, ids: list[int]) -> mx.array:
+        key = tuple(ids)
+        indices = self._slots.get(key)
+        if indices is None:
+            indices = self._slots[key] = mx.array(ids, dtype=mx.int32)
+        return indices
+
+    def position_span(self, positions: mx.array, start: int, stop: int) -> mx.array:
+        # All QSA layers see the same text positions, including at 8K where
+        # only some adjacent depths can share their compression groups.
+        key = start, stop
+        span = self._positions.get(key)
+        if span is None:
+            span = self._positions[key] = positions[..., start:stop]
+        return span
+
+
+def _single_text_window(ctx: PagedAttentionContext) -> bool:
     return (
-        ctx is not None
-        and ctx.verify_window_q in (2, 3)
+        ctx.verify_window_q in (2, 3)
         and ctx.num_decode_requests == len(ctx.offsets) == 1
         and ctx.num_decode_tokens == ctx.verify_window_q
         and ctx.cu_seqlens == [0, ctx.verify_window_q]
         and ctx.segment_positions is None
         and not ctx.all_rows_consumed
         and not ctx.qwen4_final_tail_rows
+        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        and mx.default_device() == mx.gpu
+    )
+
+
+def prepare_verify_window(ctx: PagedAttentionContext | None) -> None:
+    """Snapshot after the runner has finished setting positions and row layout."""
+    if ctx is None:
+        return
+    ctx.qwen4_verify_graph = None
+    ctx.qwen4_verify_policy = None
+    ctx.qwen4_verify_index_ple = False
+    if not _single_text_window(ctx) or envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP:
+        return
+    if envs.VLLM_METAL_QWEN4_MTP_SLIM_GRAPH:
+        ctx.qwen4_verify_graph = VerifyGraph()
+    ctx.qwen4_verify_index_ple = envs.VLLM_METAL_QWEN4_MTP_INDEX_PLE
+    if envs.VLLM_METAL_QWEN4_MTP_CACHE_VERIFY:
+        metal = mx.metal.is_available()
+        ctx.qwen4_verify_policy = VerifyPolicy(
+            rows=ctx.verify_window_q,
+            mixed_hc=envs.VLLM_METAL_QWEN4_MIXED_HC and not envs.VLLM_METAL_DISABLE_NAX,
+            project_hc=envs.VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION and metal,
+            fuse_hc=envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED,
+            fuse_gdn=envs.VLLM_METAL_QWEN4_VERIFY_GDN_FUSED,
+            fuse_moe=envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED,
+            fuse_qsa=envs.VLLM_METAL_QWEN4_VERIFY_QSA_FUSED,
+            metal_available=metal,
+        )
+
+
+def is_verify_window(ctx: PagedAttentionContext | None, x: mx.array) -> bool:
+    """Only the complete BF16 text window of a single target request."""
+    return (
+        ctx is not None
+        and ctx.verify_window_q in (2, 3)
         and x.ndim == 3
         and x.shape[:2] == (1, ctx.verify_window_q)
         and x.dtype == mx.bfloat16
-        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
-        and mx.default_device() == mx.gpu
+        and (ctx.qwen4_verify_policy is not None or _single_text_window(ctx))
     )
 
 

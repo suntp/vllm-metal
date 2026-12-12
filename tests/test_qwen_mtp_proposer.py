@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -728,16 +728,27 @@ def make_qwen4_proposer():
 
 
 @pytest.mark.parametrize(
-    ("depth", "accepted"), [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+    ("depth", "accepted", "async_single"),
+    [
+        (1, 0, False),
+        (1, 1, False),
+        (1, 1, True),
+        (2, 0, False),
+        (2, 1, False),
+        (2, 2, False),
+    ],
 )
-def test_qwen4_drafts_match_committed_history(make_qwen4_proposer, depth, accepted):
+def test_qwen4_drafts_match_committed_history(
+    make_qwen4_proposer, depth, accepted, async_single, monkeypatch
+):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE", str(int(async_single)))
     incremental, reference = make_qwen4_proposer(), make_qwen4_proposer()
     cfg = incremental._drafter.args
 
     def propose(proposer, ctx):
         out = proposer.propose(replace(ctx, num_speculative_tokens=depth))
         assert proposer._states["r"].draft_feedback_hc is None
-        assert isinstance(out, PendingDraftIds) == (depth == 2)
+        assert isinstance(out, PendingDraftIds) == (depth == 2 or async_single)
         runner = make_stub_runner()
         runner._draft_token_ids = out
         drafts = _drafts(runner.take_draft_token_ids())["r"]
@@ -828,3 +839,31 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
                 assert value == target
     assert set(expected) == {"reject", "accept"}
     assert drafts == (expected if mode == "per_row" else {})
+
+
+@pytest.mark.parametrize("remaining", [0, 1, 2, 3])
+def test_qwen4_submits_accepted_state_once_even_when_capped(
+    remaining, make_qwen4_proposer, monkeypatch
+):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE", "1")
+    proposer = make_qwen4_proposer()
+    cfg = proposer._drafter.args
+    request = _request_state(max_tokens=2 + remaining, generated_tokens=2)
+    hidden = mx.ones((3, cfg.hidden_size * cfg.hc_count))
+    ctx = _verify_ctx("r", 3, [4, 5], [6], 2, hidden, request_state=request)
+    root = mx.arange(2) + 7
+    with (
+        patch.object(mx, "eval", wraps=mx.eval) as wait,
+        patch.object(mx, "async_eval", wraps=mx.async_eval) as submit,
+    ):
+        out = proposer.propose(
+            replace(ctx, num_speculative_tokens=2, verify_state_roots=(root,))
+        )
+        wait.assert_not_called()
+        submit.assert_called_once()
+        assert any(x is root for x in submit.call_args.args)
+    if remaining < 2:
+        assert out is None
+    else:
+        assert isinstance(out, PendingDraftIds)
+        assert len(_drafts(out.resolve())["r"]) == remaining - 1

@@ -388,6 +388,46 @@ class SpeculativeDecodeController:
 
         return tuple(segments)
 
+    def prepare_qwen4_greedy(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+    ) -> mx.array | None:
+        """Build the accepted count and next token for an unscored singleton."""
+        if (
+            not self._qwen4_mtp
+            or len(decode_reqs) != 1
+            or len(decode_segments) != 1
+            or not envs.VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT
+            or envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+        ):
+            return None
+        req_id, state = decode_reqs[0]
+        segment = decode_segments[0]
+        rows = segment.num_query_tokens
+        params = state.sampling_params
+        if (
+            rows not in (2, 3)
+            or segment.req_id != req_id
+            or segment.start_row != 0
+            or logits.ndim != 3
+            or logits.shape[:2] != (1, rows)
+            or params.prompt_logprobs is not None
+            or has_structured_outputs(params)
+            or not params_allow_native_greedy([params], [state.generated_tokens])
+        ):
+            return None
+
+        # An impossible draft at the bonus row makes the first mismatch
+        # well-defined even when every real draft matches.
+        targets = mx.argmax(logits[0], axis=-1).astype(mx.int32)
+        drafts = mx.array((*segment.draft_token_ids, -1), dtype=mx.int32)
+        accepted = mx.min(
+            mx.where(targets == drafts, rows, mx.arange(rows)), keepdims=True
+        )
+        return mx.concatenate([accepted, targets[accepted]])
+
     def verify(
         self,
         logits: mx.array,

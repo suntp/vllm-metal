@@ -27,6 +27,7 @@ from vllm_metal import envs
 
 if TYPE_CHECKING:
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
+    from vllm_metal.attention.impls.qwen4_verify import VerifyGraph, VerifyPolicy
     from vllm_metal.attention.nax_split import NaxTileWork
 
 # ---------------------------------------------------------------------------
@@ -165,6 +166,11 @@ class PagedAttentionContext:
     # Next HC, raw state, norm, injection gate (absent for the final mixer),
     # and optional activated down projection.
     qwen4_mixed_hc_transition: tuple[Any, Any, Any, Any, Any] | None = None
+    # Installed only for a complete Qwen4 MTP text window. A replaced
+    # context must revalidate its layout before reusing any step metadata.
+    qwen4_verify_policy: VerifyPolicy | None = field(default=None, init=False)
+    qwen4_verify_graph: VerifyGraph | None = field(default=None, init=False)
+    qwen4_verify_index_ple: bool = field(default=False, init=False)
 
     @property
     def is_single_text_decode(self) -> bool:

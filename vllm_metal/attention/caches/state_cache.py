@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 import mlx.core as mx
 
+from vllm_metal.attention.context import get_context
+
 if TYPE_CHECKING:
     from vllm_metal.attention.context import PagedAttentionContext
     from vllm_metal.attention.impls.gdn_spec import GDNSpecVerifyStep
@@ -22,6 +24,15 @@ def _native_row_scatter() -> Callable[..., mx.array]:
     from vllm_metal.metal import get_ops
 
     return get_ops().gdn_state_scatter
+
+
+def _pending_indices(slots: list[int]) -> mx.array:
+    # The pending row may belong to the previous step, even after a slot
+    # change. Key by its actual mapping, never the current request number.
+    ctx = get_context()
+    if ctx is not None and ctx.qwen4_verify_graph is not None:
+        return ctx.qwen4_verify_graph.slot_ids(slots)
+    return mx.array(slots, dtype=mx.int32)
 
 
 @dataclass(frozen=True)
@@ -275,11 +286,12 @@ class PagedStateCache:
         """Return whether a layer has deferred recurrent updates."""
         return self.pending_recurrent_states[layer_idx] is not None
 
-    def updated_state_arrays(self) -> list[mx.array]:
+    def updated_state_arrays(self, *, include_pools: bool = True) -> list[mx.array]:
         """Return state views and deferred updates needed by this forward."""
-        arrays = list(self.conv_states)
+        arrays = list(self.conv_states) if include_pools else []
         arrays.extend(p for p in self.pending_conv_states if p is not None)
-        arrays.extend(self.recurrent_states)
+        if include_pools:
+            arrays.extend(self.recurrent_states)
         arrays.extend(p for p in self.pending_recurrent_states if p is not None)
         if self.spec_verify_stash is not None:
             # Materialize compact gathers with the forward so they release
@@ -321,9 +333,7 @@ class PagedStateCache:
             return
         self.require_allocated_slots(pending_slots)
 
-        self.write_conv_rows(
-            layer_idx, pending_state, mx.array(pending_slots, dtype=mx.int32)
-        )
+        self.write_conv_rows(layer_idx, pending_state, _pending_indices(pending_slots))
         self.clear_pending_conv_state(layer_idx)
 
     def apply_pending_conv_states(self) -> None:
@@ -340,7 +350,7 @@ class PagedStateCache:
         self.require_allocated_slots(pending_slots)
 
         self.write_recurrent_rows(
-            layer_idx, pending_state, mx.array(pending_slots, dtype=mx.int32)
+            layer_idx, pending_state, _pending_indices(pending_slots)
         )
         self.clear_pending_recurrent_state(layer_idx)
 

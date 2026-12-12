@@ -201,11 +201,13 @@ def try_fused_moe_decode(
     """Keep the one-token and verify checks and kill switches independent."""
     global _ready  # noqa: PLW0603
     if verify_reference is not None:
-        if not (
-            is_verify_window(ctx, x)
-            and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
-            and _verify.ready.get(x.shape[1]) is not False
-        ):
+        policy = ctx.qwen4_verify_policy
+        enabled = (
+            policy.fuse_moe
+            if policy is not None
+            else is_verify_window(ctx, x) and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
+        )
+        if not enabled or _verify.ready.get(ctx.num_decode_tokens) is False:
             return None
     elif (
         _ready is False
@@ -221,7 +223,7 @@ def try_fused_moe_decode(
         or block.num_experts != _EXPERTS
         or block.top_k != _TOP_K
         or not block.norm_topk_prob
-        or mx.default_device() != mx.gpu
+        or (verify_reference is None and mx.default_device() != mx.gpu)
     ):
         return None
     plan = _plan_for(block, unwrap)

@@ -8,7 +8,57 @@ import mlx.core as mx
 import pytest
 
 from vllm_metal.attention.context import PagedAttentionContext
-from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
+from vllm_metal.attention.impls.qwen4_verify import (
+    VerifyFusion,
+    is_verify_window,
+    prepare_verify_window,
+)
+
+
+def test_verify_metadata_expires_with_each_forward(monkeypatch):
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[8192],
+        num_decode_requests=1,
+        num_decode_tokens=3,
+        cu_seqlens=[0, 3],
+        verify_window_q=3,
+    )
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_SLIM_GRAPH", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_CACHE_VERIFY", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_INDEX_PLE", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_VERIFY_GDN_FUSED", "1")
+    prepare_verify_window(ctx)
+    graph = ctx.qwen4_verify_graph
+    slots = [7]
+    ids = graph.slot_ids(slots)
+    slots[0] = 3
+    assert graph.slot_ids(slots).tolist() == [3]
+    assert graph.slot_ids([7]) is ids and ids.tolist() == [7]
+    positions = mx.arange(8192, 8195)[None, None]
+    span = graph.position_span(positions, 1, 3)
+    assert span.tolist() == [[[8193, 8194]]]
+    assert graph.position_span(positions, 1, 3) is span
+
+    monkeypatch.setenv("VLLM_METAL_QWEN4_VERIFY_GDN_FUSED", "0")
+    assert ctx.qwen4_verify_policy.fuse_gdn
+    prepare_verify_window(ctx)
+    assert not ctx.qwen4_verify_policy.fuse_gdn
+    assert ctx.qwen4_verify_graph.slot_ids([7]) is not ids
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_CACHE_VERIFY", "0")
+    prepare_verify_window(ctx)
+    assert ctx.qwen4_verify_policy is None and ctx.qwen4_verify_graph is not None
+    assert ctx.qwen4_verify_index_ple
+    for other in (replace(ctx, offsets=[1, 2]), replace(ctx, all_rows_consumed=True)):
+        prepare_verify_window(other)
+        assert other.qwen4_verify_graph is None and not other.qwen4_verify_index_ple
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_SLIM_GRAPH", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_INDEX_PLE", "0")
+    prepare_verify_window(ctx)
+    assert ctx.qwen4_verify_graph is None and not ctx.qwen4_verify_index_ple
 
 
 @pytest.mark.parametrize("width", [2, 3])

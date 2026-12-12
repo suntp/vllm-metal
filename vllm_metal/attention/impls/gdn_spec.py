@@ -54,6 +54,7 @@ class GDNSpecVerifyStep:
     """The stash for one forward; owned by the state cache, cleared per step."""
 
     layers: list[GDNSpecVerifyStash] = field(default_factory=list)
+    slim_qwen4: bool = False
 
     def __bool__(self) -> bool:
         return bool(self.layers)
@@ -137,13 +138,16 @@ def apply_spec_decode_acceptance(
     state_cache: PagedStateCache,
     lazy: GDNLazyKernels,
     committed_rows: list[int],
+    *,
+    rescan_roots: list[mx.array] | None = None,
 ) -> bool:
     """Rewrite pending GDN state to the accepted depth after verification.
 
     ``committed_rows[i]`` is the number of span rows decode request ``i`` committed
     (accepted drafts plus the residual/bonus row). An all-full-span batch keeps
     its pending state; only partial verify requests need a re-scan in each
-    layer. Returns whether a re-scan ran.
+    layer. Returns whether a re-scan ran. A caller collecting roots must
+    order pool writes after these reads and submit them in this step.
     """
     stash = state_cache.spec_verify_stash
     if stash is None or not stash.layers:
@@ -161,7 +165,14 @@ def apply_spec_decode_acceptance(
         ):
             return False
         for layer_stash in stash.layers:
-            _rescan_layer_to_accepted(state_cache, lazy, layer_stash, committed_rows)
+            _rescan_layer_to_accepted(
+                state_cache,
+                lazy,
+                layer_stash,
+                committed_rows,
+                rescan_roots,
+                slim_qwen4=stash.slim_qwen4,
+            )
         return True
     finally:
         state_cache.spec_verify_stash = None
@@ -185,6 +196,9 @@ def _rescan_layer_to_accepted(
     lazy: GDNLazyKernels,
     layer_stash: GDNSpecVerifyStash,
     committed_rows: list[int],
+    rescan_roots: list[mx.array] | None,
+    *,
+    slim_qwen4: bool,
 ) -> None:
     partial = [
         i
@@ -203,6 +217,10 @@ def _rescan_layer_to_accepted(
     conv_slots = state_cache.pending_conv_slot_ids[layer_stash.cache_idx]
     state_cache.clear_pending_recurrent_state(layer_stash.cache_idx)
     state_cache.clear_pending_conv_state(layer_stash.cache_idx)
+    if rescan_roots is not None and recurrent_slots == conv_slots == slot_ids:
+        # Every staged row is being replaced. Drop the rejected slabs now
+        # instead of retaining one copy per layer for a redundant row merge.
+        recurrent = conv = None
 
     cu = [0]
     for length in committed_rows:
@@ -215,6 +233,9 @@ def _rescan_layer_to_accepted(
     original_starts = [layer_stash.cu_seqlens[i] for i in partial]
 
     def slice_span(arr: mx.array) -> mx.array:
+        if slim_qwen4:
+            # A single request already has the required leading batch axis.
+            return arr[:, :total]
         rows = [
             arr[0, start : start + length]
             for start, length in zip(original_starts, committed_rows, strict=True)
@@ -254,6 +275,7 @@ def _rescan_layer_to_accepted(
             slot_ids=slot_ids,
             output_dtype=layer_stash.q.dtype,
             threadgroup_dv=layer_stash.decode_threadgroup_dv,
+            compact_decode=slim_qwen4,
         )
         rescan = lazy.try_recurrent_decode(request)
     if rescan is None:
@@ -293,7 +315,11 @@ def _rescan_layer_to_accepted(
         updated_conv = _merge_state_rows(conv, conv_slots, updated_conv, slot_ids)
         slot_ids = conv_slots
     state_cache.set_pending_conv_state(layer_stash.cache_idx, slot_ids, updated_conv)
-    mx.eval(
+    roots = (
         state_cache.pending_recurrent_states[layer_stash.cache_idx],
-        state_cache.pending_conv_states[layer_stash.cache_idx],
+        updated_conv,
     )
+    if rescan_roots is None:
+        mx.eval(*roots)
+    else:
+        rescan_roots.extend(roots)

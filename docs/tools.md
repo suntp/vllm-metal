@@ -93,7 +93,10 @@ a recorded generation prefix, provide `tokens` beside each `input_ids` and set
 This replays a history as prefill, not as cached decode. Use `--text-only` on
 vision models to disable media and `--trust-remote-code` only for a trusted
 checkpoint. Each traced arm’s `run.json` counts drafts reaching each depth and those accepted
-there. Per-step `draw_samples_ms` includes `verify_tokens_ms`.
+there. Per-step `draw_samples_ms` includes `verify_tokens_ms`. On Qwen4 steps
+with `graph_accept=true`, the forward submits verification. The separate
+controller timer stays at zero. Use `forward_to_sample_return_ms` to include
+the wait for the device decision.
 
 The three fresh servers run target-only with async scheduling, target-only with
 sync scheduling, and synchronous MTP. Each serves the same greedy requests at

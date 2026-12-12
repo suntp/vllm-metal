@@ -121,6 +121,9 @@ def single_hc_step(ctx: PagedAttentionContext) -> bool:
 
 
 def can_project_hc(ctx: PagedAttentionContext, x: mx.array) -> bool:
+    policy = ctx.qwen4_verify_policy
+    if policy is not None:
+        return policy.project_hc and policy.matches(x, _WIDTH)
     return (
         single_hc_step(ctx)
         and not ctx.qwen4_final_tail_rows
