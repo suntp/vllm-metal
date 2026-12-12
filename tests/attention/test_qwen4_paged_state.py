@@ -1101,6 +1101,14 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
                 not mx.metal.is_available(), reason="requires Metal"
             ),
         ),
+        pytest.param(
+            (1, 2, 1, 2),
+            (2051, 2052, 2053, 2054),
+            id="paired",
+            marks=pytest.mark.skipif(
+                not mx.metal.is_available(), reason="requires Metal"
+            ),
+        ),
     ],
 )
 def test_qsa_verify_raw_tail_matches_serial_decode(
@@ -1128,6 +1136,7 @@ def test_qsa_verify_raw_tail_matches_serial_decode(
             },
         )
         monkeypatch.setenv("VLLM_METAL_QSA_PAGED_INDEX", "1")
+        monkeypatch.setenv("VLLM_METAL_QSA_PAIRED_ATTN", "1")
     mx.random.seed(81)
     hidden = [
         mx.random.normal((1, n + 4, cfg.hidden_size)).astype(dtype) for n in lengths
@@ -1262,7 +1271,9 @@ def test_qsa_verify_raw_tail_matches_serial_decode(
     for alternate in (False, True):
         with patch.object(qsa.logger, "info_once", wraps=qsa.logger.info_once) as route:
             first, raw, pooled, next_row = run(True, alternate)
-            if paged:
+            if len(lengths) == 4:
+                route.assert_any_call("Qwen4 C4 MTP native paired QSA active")
+            elif paged:
                 route.assert_any_call("Qwen4 multi-request verify paged index active")
         check_rows(first, reference[0])
         for observed, expected in zip(
