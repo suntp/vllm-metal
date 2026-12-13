@@ -123,7 +123,7 @@ class VerifyFusion:
             return fused() if ready else reference()
 
         expected = reference()
-        phase = "decode" if rows == 1 else "verify"
+        phase = "verify" if rows in (2, 3) else "decode"
         refs = expected if isinstance(expected, tuple) else (expected,)
         # Keep the reference (including GDN rollback state) independent of
         # a failed lazy dispatch, and surface errors in the reference itself.

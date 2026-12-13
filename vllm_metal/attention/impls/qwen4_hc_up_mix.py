@@ -188,11 +188,7 @@ def try_hc_up_mix(
 
 def _pure_decode(ctx: PagedAttentionContext, hidden: mx.array, rows: int) -> bool:
     return (
-        ctx.num_decode_requests == ctx.num_decode_tokens == len(ctx.offsets) == rows
-        and ctx.cu_seqlens == list(range(rows + 1))
-        and ctx.verify_window_q == 1
-        and ctx.segment_positions is None
-        and not ctx.all_rows_consumed
+        ctx.is_text_decode_batch(rows)
         and hidden.shape == (1, rows, _WIDTH)
         and hidden.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu

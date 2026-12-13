@@ -242,7 +242,7 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
 
     def __call__(self, x: mx.array) -> mx.array:
         ctx = get_context()
-        if ctx is not None and ctx.num_decode_tokens == 1:
+        if ctx is not None and ctx.num_decode_tokens in (1, 4, 8):
             decoded = try_fused_moe_decode(self, x, ctx, _unwrap_projection)
             if decoded is not None:
                 return decoded

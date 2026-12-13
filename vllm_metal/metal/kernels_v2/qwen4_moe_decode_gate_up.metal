@@ -9,13 +9,15 @@ const auto hidden = x + token * H;
 const auto routing = logits + token * 256;
 const auto ids = indices + token * TOPK;
 const auto probs = scores + token * TOPK;
-const auto act = activated + token * ((TOPK + 1) * I + 1);
+constexpr bool WITH_SHARED = SLOTS > TOPK;
+const auto act = activated + token * (SLOTS * I + uint(WITH_SHARED));
 constexpr uint BLOCKS = I / (2 * ROWS);
 
 if (block == 0) {
     // Only the *next* launch reads indices and scores. No inter-threadgroup
     // synchronization is needed: routed groups select their own expert.
     if (group == 0) {
+        if constexpr (!WITH_SHARED) return;
         const AffineBank bank[] = {{scale_w, scale_s, scale_b}};
         bfloat16_t logit[1];
         moe_qmv<H, 8, 64, 1>(hidden, bank, 0, lane, logit);
@@ -29,7 +31,7 @@ if (block == 0) {
 const uint row = ((block - 1) % BLOCKS * 2 + group) * ROWS;
 bfloat16_t result[2 * ROWS];
 uint slot;
-if (block <= BLOCKS) {
+if (WITH_SHARED && block <= BLOCKS) {
     slot = TOPK;
     const AffineBank banks[] = {
         {shared_gate_w, shared_gate_s, shared_gate_b},
@@ -37,7 +39,7 @@ if (block <= BLOCKS) {
     };
     moe_qmv<H, 8, 128, ROWS>(hidden, banks, row, lane, result);
 } else {
-    slot = (block - 1) / BLOCKS - 1;
+    slot = (block - 1) / BLOCKS - uint(WITH_SHARED);
     const uint expert = moe_select<false>(routing, lane, slot, ids, probs);
     const AffineBank banks[] = {{gate_w, gate_s, gate_b}, {up_w, up_s, up_b}};
     moe_qmv<H, 4, 64, ROWS>(hidden, banks, expert * I + row, lane, result);
