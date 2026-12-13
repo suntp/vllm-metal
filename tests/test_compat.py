@@ -1685,6 +1685,8 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
         ),
         speculative_config=SimpleNamespace(
             method="mtp",
+            disable_eagle_block_drop=False,
+            disable_lookahead_block_hashes=False,
             model=model,
             num_speculative_tokens=width,
             draft_model_config=SimpleNamespace(
@@ -1692,11 +1694,33 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
             ),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=1),
-        cache_config=SimpleNamespace(enable_prefix_caching=apc, prefix_match_unit=None),
+        kv_transfer_config=None,
+        kv_events_config=None,
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=apc, prefix_match_unit=None, kv_offloading_size=None
+        ),
     )
     if error is None:
+        original = config.speculative_config
         Qwen4MoeModelConfig.verify_and_update_config(config)
+        assert config.speculative_config.disable_eagle_block_drop is apc
+        assert not original.disable_eagle_block_drop
         if apc:
+            # External consumers and explicitly requested trailing-block
+            # fallback must keep vLLM's original cache key policy.
+            for owner, field, value in (
+                (config, "kv_transfer_config", object()),
+                (config, "kv_events_config", object()),
+                (config.cache_config, "kv_offloading_size", 1),
+                (original, "disable_lookahead_block_hashes", True),
+            ):
+                config.speculative_config = original
+                previous = getattr(owner, field)
+                setattr(owner, field, value)
+                Qwen4MoeModelConfig.verify_and_update_config(config)
+                assert not config.speculative_config.disable_eagle_block_drop
+                setattr(owner, field, previous)
+
             config.cache_config.prefix_match_unit = 5
             with pytest.raises(ValueError, match="compression ratio"):
                 Qwen4MoeModelConfig.verify_and_update_config(config)

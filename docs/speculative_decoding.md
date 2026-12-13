@@ -58,6 +58,12 @@ uncached position. It has no draft history for the reused prefix, so acceptance
 can change. Verification still uses the target's full context. Drafts stop at
 recurrent state checkpoints so the next request can reuse committed state.
 
+For local Qwen4 MTP, Metal sets vLLM's `disable_eagle_block_drop` because
+only the target uses the shared pages. Prompts that first differ immediately
+after a complete page can share that page. KV transfer, offloading and KV
+events retain the upstream hash policy. Setting `disable_lookahead_block_hashes`
+explicitly to true retains vLLM's trailing-block fallback.
+
 Use the same FP32 recurrent state for both sides of a greedy comparison.
 Use `num_speculative_tokens=2` to chain the same head twice. The second
 draft uses the raw hyper-connection state. Verification replaces speculative

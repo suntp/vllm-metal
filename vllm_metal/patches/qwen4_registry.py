@@ -95,6 +95,20 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 "multiple of the QSA compression ratio."
             )
 
+        # Only target state is paged here. The Metal drafter starts a private
+        # cache at the hit, so the next token cannot invalidate a target page.
+        # Leave shared hash formats and explicit upstream fallbacks alone.
+        if (
+            spec is not None
+            and vllm_config.kv_transfer_config is None
+            and not cache_config.kv_offloading_size
+            and vllm_config.kv_events_config is None
+            and not spec.disable_lookahead_block_hashes
+        ):
+            local_spec = copy.copy(spec)
+            local_spec.disable_eagle_block_drop = True
+            vllm_config.speculative_config = local_spec
+
 
 def register_qwen4_moe() -> None:
     from transformers import AutoConfig
