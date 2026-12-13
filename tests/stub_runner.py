@@ -73,6 +73,7 @@ def initialize_hybrid_runtime(
     from vllm.v1.core.kv_cache_planning import (
         get_kv_cache_config_from_groups,
         get_kv_cache_groups,
+        unify_kv_cache_spec_page_size,
     )
     from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec
 
@@ -92,6 +93,8 @@ def initialize_hybrid_runtime(
             specs.update(
                 plan.qsa_indexer.cache_specs(name, attention, pack_index=pack_index)
             )
+        # Resolve the index before the tiny fixture pads unrelated recurrent states.
+        specs = unify_kv_cache_spec_page_size(specs)
     for component in plan.state_components:
         state = component.state_cache_spec(
             mamba_block_size=block_size if mamba_cache_mode == "align" else 4096,

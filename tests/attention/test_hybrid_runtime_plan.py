@@ -144,6 +144,11 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     assert raw.num_states == 4
     assert compressed.tokens_per_state == 4
     if mode == "packed":
+        from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
+
+        assert compressed.page_size_padded is None
+        aligned = unify_kv_cache_spec_page_size({"kv": attention, "index": compressed})
+        compressed = aligned["index"]
         assert compressed.unpadded_page_size_bytes == attention.page_size_bytes
         assert compressed.block_size > attention.block_size
     else:
@@ -151,6 +156,23 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     assert (
         raw.page_size_bytes == compressed.page_size_bytes == attention.page_size_bytes
     )
+
+
+def test_qsa_keeps_index_alignment_for_nondivisible_pages():
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_metal.attention.caches.qsa import QSAIndexerConfig
+
+    attention = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
+    )
+    specs = QSAIndexerConfig(head_dim=24, compress_ratio=4).cache_specs(
+        "layer", attention, pack_index=True
+    )
+    index = specs["layer.indexer.compressed_key_cache"]
+    assert attention.page_size_bytes % index.unpadded_page_size_bytes
+    assert index.page_size_bytes == attention.page_size_bytes
+    assert index.block_size == attention.block_size
 
 
 def test_qwen4_tp_planner_and_local_layers_agree(monkeypatch):

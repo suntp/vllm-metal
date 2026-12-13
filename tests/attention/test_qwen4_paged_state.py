@@ -1157,6 +1157,7 @@ def _index_pages(raw: torch.Tensor) -> QSAPageView:
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
 def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages():
+    from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
     from vllm_metal.attention.caches.qsa import QSAIndexerConfig
@@ -1167,7 +1168,9 @@ def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages():
     specs = QSAIndexerConfig(head_dim=128, compress_ratio=4).cache_specs(
         "layer", kv, pack_index=True
     )
-    compressed = specs["layer.indexer.compressed_key_cache"]
+    assert specs["layer.indexer.compressed_key_cache"].page_size_bytes == 67584
+    aligned = unify_kv_cache_spec_page_size({"layer": kv, **specs})
+    compressed = aligned["layer.indexer.compressed_key_cache"]
     assert (
         compressed.page_size_bytes
         == compressed.unpadded_page_size_bytes

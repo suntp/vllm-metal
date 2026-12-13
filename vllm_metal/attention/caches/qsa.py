@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import mlx.core as mx
@@ -134,17 +134,20 @@ class QSAIndexerConfig:
         ratio = self.compress_ratio
         if self.head_dim < 1 or ratio < 1 or kv_spec.block_size % ratio:
             raise ValueError("QSA requires a whole number of index groups per KV page")
-        # The index stores one key per compression group and no values.
-        # Use whole multiples of a KV block so every index page ends at
-        # a KV boundary. Never grow the physical hybrid page.
-        index_tokens = kv_spec.block_size
-        if pack_index:
-            key_bytes = self.head_dim * kv_spec.dtype.itemsize
-            index_bytes = (kv_spec.block_size // ratio) * key_bytes
-            index_tokens *= max(1, kv_spec.page_size_bytes // index_bytes)
         raw_name, compressed_name = _indexer_names(name)
-        # Keep both side caches at the common hybrid page size. In particular,
-        # the allocator must keep the raw ring's logical capacity at one group.
+        compressed = MLAAttentionSpec(
+            block_size=kv_spec.block_size,
+            num_kv_heads=1,
+            head_size=self.head_dim,
+            dtype=kv_spec.dtype,
+            tokens_per_state=ratio,
+            cache_role=SparseCacheRole.INDEXER,
+        )
+        # Expose the real index size so vLLM's page unification can grow
+        # its logical block. MLA needs an exact divisor of the hybrid page.
+        if not pack_index or kv_spec.page_size_bytes % compressed.page_size_bytes:
+            compressed = replace(compressed, page_size_padded=kv_spec.page_size_bytes)
+        # A raw ring must retain exactly one compression group.
         return {
             raw_name: CircularBufferSpec(
                 block_size=ratio,
@@ -154,15 +157,7 @@ class QSAIndexerConfig:
                 dtype=kv_spec.dtype,
                 page_size_padded=kv_spec.page_size_bytes,
             ),
-            compressed_name: MLAAttentionSpec(
-                block_size=index_tokens,
-                num_kv_heads=1,
-                head_size=self.head_dim,
-                dtype=kv_spec.dtype,
-                tokens_per_state=ratio,
-                page_size_padded=kv_spec.page_size_bytes,
-                cache_role=SparseCacheRole.INDEXER,
-            ),
+            compressed_name: compressed,
         }
 
 
