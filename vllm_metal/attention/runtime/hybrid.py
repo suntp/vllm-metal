@@ -347,6 +347,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 )
             )
             if rescan_roots:
+                # Start all corrected rows together while the host builds the
+                # tail writes and draft graph. Keep the pool dependency below.
+                if len(counts) > 1:
+                    mx.async_eval(*rescan_roots)
                 # Every cache view follows its region's current buffer. Fence
                 # depth-zero reads before even the first in-place tail write.
                 self.storage.depend(rescan_roots)

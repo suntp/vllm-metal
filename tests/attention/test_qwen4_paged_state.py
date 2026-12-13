@@ -45,7 +45,7 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.impls import qsa
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
-from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
+from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForwardState
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qwen4_prefill import (
     _PackedProjection,
@@ -1236,7 +1236,7 @@ def test_decode_gates_preserve_fp32_decay_and_bf16_beta(monkeypatch):
         assert gdn_lazy.qwen4_decode_gates(log, a.astype(mx.float16), bias, b) is None
         assert gdn_lazy.qwen4_decode_gates(log, a, bias[:16], b) is None
         wrapper = SimpleNamespace(_inner=SimpleNamespace(A_log=log, dt_bias=bias))
-        state = SimpleNamespace(single_decode=True, x=a)
+        state = _GDNForwardState(a, [0, 1], 1, 1, [0], 1, single_decode=True)
         flag = "VLLM_METAL_QWEN4_GDN_DECODE_GATES"
         monkeypatch.setenv(flag, "0")
         ref_g, ref_beta = GDNPagedAttentionWrapper._compute_gates(wrapper, a, b, state)
@@ -1807,6 +1807,8 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(
         # The first write must already use the dependency on the rescan.
         current = runtime.storage.buffers[0]
         assert (current is not before) == (batch_rescan and rescanned)
+        if batch_rescan and rescanned:
+            submit.assert_called_once_with(corrected)
         runtime.storage.buffers[0] = current + 2
 
     with (
@@ -1823,7 +1825,7 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(
         commit_ple.assert_called_once_with(ple, counts)
         tail.commit.assert_called_once_with(counts[1])
         if batch_rescan and rescanned:
-            submit.assert_not_called()
+            submit.assert_called_once_with(corrected)
             assert draft_roots == runtime.storage.buffers
         else:
             assert not draft_roots
