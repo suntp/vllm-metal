@@ -821,7 +821,8 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         num_speculative_tokens=1,
         draft_caps={"plain": 0},
     )
-    serial = make_qwen4_proposer()
+    # Both sides ingest prompts under the same batched prefill policy.
+    serial = make_qwen4_proposer(max_num_seqs=3)
     expected = {}
     for row in rows:
         rid, _ = row.decode_reqs[0]
