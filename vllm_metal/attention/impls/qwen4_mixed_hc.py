@@ -32,6 +32,7 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
     try_hc_projection,
 )
 from vllm_metal.attention.impls.qwen4_hc_up_mix import (
+    BATCH_HC_ROWS,
     FusedHCUpMix,
     hc_rows_eligible,
     mix_normalized,
@@ -116,8 +117,8 @@ def _try_hc_norm_inject(hc, residual, branch, gate, *, fast_host=False):
     if residual.ndim != 3:
         return None
     rows = residual.shape[1]
-    # A prefill or verify call cannot validate the singleton QMV template.
-    key = rows if rows in (1, 2, 3) else 0
+    # Validate each small decode width independently of prefill and other widths.
+    key = rows if rows in (1, 2, 3) or rows in BATCH_HC_ROWS else 0
     ready = _ready.get(key)
     if (
         ready is False
@@ -162,7 +163,7 @@ def _try_hc_norm_inject(hc, residual, branch, gate, *, fast_host=False):
                 _ready[key] = False
                 logger.warning("Qwen4 HC fusion failed bitwise check, rows=%d", rows)
                 return None
-            logger.info_once("Qwen4 singleton HC fusion active, rows=%d", rows)
+            logger.info_once("Qwen4 decode HC fusion active, rows=%d", rows)
         _ready[key] = True
         logger.info("Qwen4 HC residual, norm, and injection fusion active")
     return raw, normed, injection
@@ -172,7 +173,7 @@ def _packed_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) ->
     return (
         input_ids is not None
         and input_ids.shape == hidden.shape[:2]
-        and hc_rows_eligible(ctx, hidden, allow_singleton=True)
+        and hc_rows_eligible(ctx, hidden, allow_decode=True)
     )
 
 

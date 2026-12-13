@@ -39,6 +39,7 @@ from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_wind
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _ROWS = 4
+BATCH_HC_ROWS = (4, 8)
 _prefill_ready: bool | None = None
 _decode_mix_ready: bool | None = None
 _decode_norm_ready: bool | None = None
@@ -185,18 +186,14 @@ def try_hc_up_mix(
     )[0]
 
 
-def _pure_c4(ctx: PagedAttentionContext | None, hidden: mx.array) -> bool:
+def _pure_decode(ctx: PagedAttentionContext, hidden: mx.array, rows: int) -> bool:
     return (
-        ctx is not None
-        and ctx.num_decode_requests
-        == ctx.num_decode_tokens
-        == len(ctx.offsets)
-        == _ROWS
-        and ctx.cu_seqlens == [0, 1, 2, 3, 4]
+        ctx.num_decode_requests == ctx.num_decode_tokens == len(ctx.offsets) == rows
+        and ctx.cu_seqlens == list(range(rows + 1))
         and ctx.verify_window_q == 1
         and ctx.segment_positions is None
         and not ctx.all_rows_consumed
-        and hidden.shape == (1, _ROWS, _WIDTH)
+        and hidden.shape == (1, rows, _WIDTH)
         and hidden.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
     )
@@ -206,28 +203,39 @@ def hc_rows_eligible(
     ctx: PagedAttentionContext | None,
     hidden: mx.array,
     *,
-    allow_singleton: bool = False,
+    allow_decode: bool = False,
 ) -> bool:
     """Eligibility for prefill up/mix and residual fusion."""
     if ctx is None or not ctx.cu_seqlens:
         return False
     if (step := ctx.qwen4_decode) is not None:
         return (
-            allow_singleton
+            allow_decode
             and step.mixed_hc
             and hidden.shape == (1, 1, _WIDTH)
             and hidden.dtype == mx.bfloat16
         )
     decode_rows = ctx.num_decode_tokens
     if (policy := ctx.qwen4_verify_policy) is not None:
-        return allow_singleton and policy.mixed_hc and policy.matches(hidden, _WIDTH)
+        return allow_decode and policy.mixed_hc and policy.matches(hidden, _WIDTH)
     enabled = (
         envs.VLLM_METAL_QWEN4_MIXED_HC
         if decode_rows
         else envs.VLLM_METAL_QWEN4_PREFILL_HC
     )
+    if (
+        allow_decode
+        and decode_rows in BATCH_HC_ROWS
+        and _pure_decode(ctx, hidden, decode_rows)
+    ):
+        return (
+            enabled
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+            and not ctx.qwen4_final_tail_rows
+        )
     single = (
-        allow_singleton
+        allow_decode
         # One-row decode is the same packed shape with or without MTP; the
         # two- and three-row verification windows stay with the experiment.
         and (envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or decode_rows == 1)
@@ -450,7 +458,10 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
             (step.hc_up_mix if step else envs.VLLM_METAL_QWEN4_HC_UP_MIX)
             and (
                 hc_rows_eligible(ctx, hyper_input)
-                or ("block_inject_weight" in self and _pure_c4(ctx, hyper_input))
+                or (
+                    "block_inject_weight" in self
+                    and _pure_decode(ctx, hyper_input, _ROWS)
+                )
             )
         ):
             normed = self.hc_norm(hyper_input)
