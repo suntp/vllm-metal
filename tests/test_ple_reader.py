@@ -490,6 +490,15 @@ def test_l1_does_not_allocate_for_resident_or_float_tables(
     allocate.assert_not_called()
 
 
+@pytest.mark.parametrize("count", [128, 129])
+def test_eight_token_gather_skips_threaded_reads(readers, monkeypatch, count):
+    base, reader = readers()
+    read = Mock(wraps=ple_reader.os.pread)
+    monkeypatch.setattr(ple_reader.os, "pread", read)
+    assert_same_rows(base, reader, np.arange(count, dtype=np.int64))
+    assert read.called == (count > 128)
+
+
 @pytest.mark.parametrize("count", [4, 130])
 @pytest.mark.parametrize("cache_rows", [0, 5])
 def test_l1_exact_misses_hits_and_filtered_prefetch(
@@ -512,7 +521,7 @@ def test_l1_exact_misses_hits_and_filtered_prefetch(
             assert_array_equal(actual, expected)
     sync.assert_called_once()
     assert_array_equal(sync.call_args.args[0], ids)
-    kind = "decode" if count <= ple_reader.SMALL_GATHER_ROWS else "prefill"
+    kind = "decode" if count <= ple_reader.DECODE_COUNTER_ROWS else "prefill"
     assert cache.stats()[f"{kind}_hits"] == cache.stats()[f"{kind}_misses"] == len(ids)
     reader.prefetch(ids)
     assert not reader._io_state.stages
