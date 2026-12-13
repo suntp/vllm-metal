@@ -103,7 +103,8 @@ def _qwen4_args():
     }
 
 
-def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
+@pytest.mark.parametrize("mode", ["packed", "prefix", "transfer", "disabled"])
+def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     args = _qwen4_args()
     plan = build_hybrid_runtime_plan(args, 3, STATE_DTYPES)
     runner = make_stub_runner(
@@ -116,6 +117,10 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
         kv_cache_dtype=mx.float16,
     )
 
+    runner.cache_config.enable_prefix_caching = mode == "prefix"
+    if mode == "transfer":
+        runner.vllm_config.kv_transfer_config = object()
+    monkeypatch.setenv("VLLM_METAL_QSA_PACK_INDEX_PAGES", str(int(mode != "disabled")))
     specs = runner.get_kv_cache_spec()
 
     assert set(specs) == {
@@ -137,7 +142,12 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs() -> None:
     compressed = specs["layers.1.self_attn.indexer.compressed_key_cache"]
     assert not raw.uses_slot_mapping
     assert raw.num_states == 4
-    assert compressed.num_states == attention.block_size // 4
+    assert compressed.tokens_per_state == 4
+    if mode == "packed":
+        assert compressed.unpadded_page_size_bytes == attention.page_size_bytes
+        assert compressed.block_size > attention.block_size
+    else:
+        assert compressed.num_states == attention.block_size // 4
     assert (
         raw.page_size_bytes == compressed.page_size_bytes == attention.page_size_bytes
     )

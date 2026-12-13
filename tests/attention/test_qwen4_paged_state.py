@@ -848,8 +848,10 @@ def test_grouped_qsa_prefill_reuses_ordered_blocks_across_head_groups() -> None:
 
 
 @pytest.mark.parametrize("with_image", [False, True])
+@pytest.mark.parametrize("pack_index", [False, True])
 def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     with_image: bool,
+    pack_index: bool,
 ) -> None:
     mx.random.seed(0)
     config = _tiny_qwen4_config()
@@ -877,7 +879,7 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     )
     runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
     cache_config = initialize_hybrid_runtime(
-        runtime, 16, block_size=16, head_dim=config.head_dim
+        runtime, 16, block_size=16, head_dim=config.head_dim, pack_index=pack_index
     )
     manager = KVCacheManager(
         cache_config,
@@ -1151,6 +1153,37 @@ def _index_pages(raw: torch.Tensor) -> QSAPageView:
     )
     pages._rows_per_page = raw.shape[1]
     return pages
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages():
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_metal.attention.caches.qsa import QSAIndexerConfig
+
+    kv = FullAttentionSpec(
+        block_size=1056, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
+    )
+    specs = QSAIndexerConfig(head_dim=128, compress_ratio=4).cache_specs(
+        "layer", kv, pack_index=True
+    )
+    compressed = specs["layer.indexer.compressed_key_cache"]
+    assert (
+        compressed.page_size_bytes
+        == compressed.unpadded_page_size_bytes
+        == kv.page_size_bytes
+    )
+    assert compressed.block_size == 33792
+    assert compressed.num_states == 8448
+    boundary = compressed.num_states
+    pages = _index_pages(torch.zeros((4, boundary, 128), dtype=torch.bfloat16))
+    table = [3, 1]
+    rows = mx.broadcast_to(mx.arange(1, 5)[:, None], (4, 128)).astype(mx.bfloat16)
+    pages.write(table, boundary - 2, rows[:3])
+    pages.write(table, boundary - 1, rows[1:], single_decode=True)
+    actual = pages.read_prefix(table, boundary + 2)[:, 0]
+    np.testing.assert_array_equal(actual[-4:].astype(mx.float32), [1, 2, 3, 4])
+    np.testing.assert_array_equal(pages.read_pages(mx.array([2])).astype(mx.float32), 0)
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")

@@ -119,7 +119,9 @@ class QSAIndexerConfig:
     head_dim: int
     compress_ratio: int
 
-    def cache_specs(self, name: str, kv_spec: KVCacheSpec) -> dict[str, KVCacheSpec]:
+    def cache_specs(
+        self, name: str, kv_spec: KVCacheSpec, *, pack_index: bool
+    ) -> dict[str, KVCacheSpec]:
         if not isinstance(kv_spec, FullAttentionSpec) or isinstance(
             kv_spec, MLAAttentionSpec
         ):
@@ -132,6 +134,14 @@ class QSAIndexerConfig:
         ratio = self.compress_ratio
         if self.head_dim < 1 or ratio < 1 or kv_spec.block_size % ratio:
             raise ValueError("QSA requires a whole number of index groups per KV page")
+        # The index stores one key per compression group and no values.
+        # Use whole multiples of a KV block so every index page ends at
+        # a KV boundary. Never grow the physical hybrid page.
+        index_tokens = kv_spec.block_size
+        if pack_index:
+            key_bytes = self.head_dim * kv_spec.dtype.itemsize
+            index_bytes = (kv_spec.block_size // ratio) * key_bytes
+            index_tokens *= max(1, kv_spec.page_size_bytes // index_bytes)
         raw_name, compressed_name = _indexer_names(name)
         # Keep both side caches at the common hybrid page size. In particular,
         # the allocator must keep the raw ring's logical capacity at one group.
@@ -145,7 +155,7 @@ class QSAIndexerConfig:
                 page_size_padded=kv_spec.page_size_bytes,
             ),
             compressed_name: MLAAttentionSpec(
-                block_size=kv_spec.block_size,
+                block_size=index_tokens,
                 num_kv_heads=1,
                 head_size=self.head_dim,
                 dtype=kv_spec.dtype,
