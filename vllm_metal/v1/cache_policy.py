@@ -538,6 +538,15 @@ class ModelCachePolicy:
         if self._runner.is_hybrid:
             hybrid_plan = self._hybrid_plan()
             state_spec = self._state_layer_spec(hybrid_plan)
+            # Wider index pages would change the prefix lookup granularity
+            # and the connector's transfer unit. Keep both layouts intact.
+            pack_index = (
+                hybrid_plan.qsa_indexer is not None
+                and not self._runner.cache_config.enable_prefix_caching
+                and getattr(self._runner.vllm_config, "kv_transfer_config", None)
+                is None
+                and envs.VLLM_METAL_QSA_PACK_INDEX_PAGES
+            )
             for layer_idx in range(num_spec_layers):
                 if hybrid_plan.layers.is_state_layer(layer_idx):
                     specs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
@@ -548,7 +557,11 @@ class ModelCachePolicy:
                     spec = attention_spec(layer_idx)
                     specs[name] = spec
                     if hybrid_plan.qsa_indexer is not None:
-                        specs.update(hybrid_plan.qsa_indexer.cache_specs(name, spec))
+                        specs.update(
+                            hybrid_plan.qsa_indexer.cache_specs(
+                                name, spec, pack_index=pack_index
+                            )
+                        )
             for component in hybrid_plan.auxiliary_states:
                 spec = self._state_layer_spec(component)
                 for layer_idx, name in zip(

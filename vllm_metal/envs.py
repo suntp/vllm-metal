@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_METAL_MODELSCOPE_CACHE: str | None = None
     VLLM_METAL_QSA_PAGED_INDEX: bool = True
     VLLM_METAL_QSA_BATCH_INDEX: bool = True
+    VLLM_METAL_QSA_PACK_INDEX_PAGES: bool = True
     VLLM_METAL_QSA_PAIRED_ATTN: bool = True
     VLLM_METAL_QSA_VARLEN_DECODE: bool = True
     VLLM_METAL_QSA_VARLEN_PROJECTIONS: bool = True
@@ -270,6 +271,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Custom cache directory for ModelScope downloads (None if unset).
     "VLLM_METAL_MODELSCOPE_CACHE": lambda: os.getenv("VLLM_METAL_MODELSCOPE_CACHE"),
+    "VLLM_METAL_QSA_PACK_INDEX_PAGES": _bool("VLLM_METAL_QSA_PACK_INDEX_PAGES", True),
     "VLLM_METAL_QSA_PAIRED_ATTN": _bool("VLLM_METAL_QSA_PAIRED_ATTN", True),
     "VLLM_METAL_QSA_VARLEN_DECODE": _bool("VLLM_METAL_QSA_VARLEN_DECODE", True),
     "VLLM_METAL_QSA_VARLEN_PROJECTIONS": _bool(
