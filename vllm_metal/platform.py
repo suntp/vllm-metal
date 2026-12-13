@@ -891,7 +891,7 @@ class MetalPlatform(Platform):
                         f"mamba_cache_mode {state_family.supported_cache_modes}, "
                         f"not {cache_config.mamba_cache_mode!r}",
                     )
-                # ngram and Qwen3.5 MTP on GDN keep align-mode prefix caching:
+                # ngram and native Qwen MTP on GDN keep align-mode prefix caching:
                 # verification stages GDN state per verify span and both
                 # proposers cap drafts at the state-block boundary (gdn_spec),
                 # keeping align-mode checkpoints exact. Every other

@@ -46,10 +46,16 @@ The draft cache, including QSA index keys, consumes part of the KV budget.
 
 ```bash
 VLLM_METAL_EXPERIMENT_QWEN4_MTP=1 vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
-  --trust-remote-code --max-num-seqs 1 --no-enable-prefix-caching \
+  --trust-remote-code --max-num-seqs 1 --enable-prefix-caching \
   --limit-mm-per-prompt '{"image":0,"video":0}' --mamba-ssm-cache-dtype float32 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
 ```
+
+The target can reuse [aligned prefixes](configuration.md#qwen4-prefix-caching).
+On a hit, the draft head starts a fresh request-local cache at the first
+uncached position. It has no draft history for the reused prefix, so acceptance
+can change. Verification still uses the target's full context. Drafts stop at
+recurrent state checkpoints so the next request can reuse committed state.
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.
 Use `num_speculative_tokens=2` to chain the same head twice. The second

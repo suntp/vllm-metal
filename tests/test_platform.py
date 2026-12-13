@@ -49,7 +49,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 import vllm_metal.compat as compat
 import vllm_metal.config as vm_config
 import vllm_metal.platform as platform_module
-from tests.stub_runner import make_gemma4_mixed_attention_runner
+from tests.stub_runner import make_gemma4_mixed_attention_runner, qwen_mtp_spec_config
 from tests.tiny_configs import TINY_QWEN3_CONFIG
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
@@ -2295,32 +2295,23 @@ print("admission_without_mlx_core")
             reset_config()
 
     @pytest.mark.parametrize(
-        "speculative_config",
+        ("target", "speculative_config"),
         [
-            SimpleNamespace(
-                method="ngram", custom_method=None, num_speculative_tokens=3
-            ),
-            SimpleNamespace(
-                method="mtp",
-                custom_method=None,
-                num_speculative_tokens=3,
-                draft_model_config=SimpleNamespace(
-                    hf_config=SimpleNamespace(model_type="qwen3_5_mtp")
-                ),
-            ),
+            ("qwen3_5", SimpleNamespace(method="ngram")),
+            ("qwen3_5", qwen_mtp_spec_config()),
+            ("qwen4_moe", qwen_mtp_spec_config(qwen4=True)),
         ],
-        ids=["ngram", "qwen_mtp"],
+        ids=["ngram", "qwen_mtp", "qwen4_mtp"],
     )
-    def test_check_and_update_config_accepts_hybrid_ngram_align_prefix_caching(
+    def test_check_and_update_config_accepts_hybrid_spec_align_prefix_caching(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        target: str,
         speculative_config: SimpleNamespace,
     ) -> None:
-        """ngram and Qwen3.5 MTP on a GDN hybrid keep align-mode prefix caching.
-
-        Verification stages GDN state per verify span and caps drafts at the
-        state-block boundary (gdn_spec), keeping align checkpoints exact.
-        """
+        """ngram and native Qwen MTP on GDN keep align-mode prefix caching."""
+        speculative_config.custom_method = None
+        speculative_config.num_speculative_tokens = 1 if target == "qwen4_moe" else 3
         self._patch_stt_resolution(monkeypatch, is_stt=False)
         reset_config()
         try:
@@ -2333,6 +2324,7 @@ print("admission_without_mlx_core")
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=speculative_config,
+                model_type=target,
             )
             vllm_config.cache_config.mamba_block_size = 16
             MetalPlatform.check_and_update_config(vllm_config)

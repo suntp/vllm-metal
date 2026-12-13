@@ -233,6 +233,8 @@ prefix through the last retained aligned checkpoint before a changed image or
 video. The default retention policy keeps the replay checkpoint and detected
 shared-prefix junctions.
 Use a new media UUID when the content changes.
+[Native Qwen4 MTP](speculative_decoding.md#qwen4-moe) can reuse these target
+checkpoints for text requests. Each request builds its own draft cache.
 If set, `--prefix-match-unit` must be a multiple of the QSA compression ratio.
 
 ## KV Cache Memory Settings

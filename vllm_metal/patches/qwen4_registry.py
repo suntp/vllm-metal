@@ -81,10 +81,6 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 raise NotImplementedError(
                     "Qwen4 MTP requires --max-num-seqs 1 or opt-in K=1 lockstep with 2–4 sequences."
                 )
-            if cache_config.enable_prefix_caching:
-                raise NotImplementedError(
-                    "Qwen4 MTP requires prefix caching to be off."
-                )
             mm = model_config.multimodal_config
             if mm is not None and any(
                 mm.get_limit_per_prompt(modality) for modality in ("image", "video")

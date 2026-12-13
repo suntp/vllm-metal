@@ -1665,7 +1665,8 @@ class TestD3WeightLayoutTransform:
         (False, 1, False, 0, "target", "opt-in native"),
         (True, 2, False, 0, "target", None),
         (True, 3, False, 0, "target", "one or two draft tokens"),
-        (True, 1, True, 0, "target", "prefix caching"),
+        (True, 1, True, 0, "target", None),
+        (True, 2, True, 0, "target", None),
         (True, 1, False, 1, "target", "text only"),
         (True, 1, False, 0, "other", "embedded target"),
     ],
@@ -1679,6 +1680,7 @@ def test_qwen4_mtp_limits_initial_admission(
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             model="target",
+            hf_text_config=SimpleNamespace(indexer_compress_ratio=4),
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda modality: (
                     image if modality == "image" else 0
@@ -1694,10 +1696,15 @@ def test_qwen4_mtp_limits_initial_admission(
             ),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=1),
-        cache_config=SimpleNamespace(enable_prefix_caching=apc),
+        cache_config=SimpleNamespace(enable_prefix_caching=apc, prefix_match_unit=None),
     )
     if error is None:
         Qwen4MoeModelConfig.verify_and_update_config(config)
+        if apc:
+            config.cache_config.prefix_match_unit = 5
+            with pytest.raises(ValueError, match="compression ratio"):
+                Qwen4MoeModelConfig.verify_and_update_config(config)
+            config.cache_config.prefix_match_unit = 1056
         config.speculative_config.revision = "other"
         with pytest.raises(NotImplementedError, match="target revision"):
             Qwen4MoeModelConfig.verify_and_update_config(config)
