@@ -879,7 +879,9 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=None,
     )
-    scheduler_block, hash_block = resolve_kv_cache_block_sizes(engine, cache_config)
+    scheduler_block, hash_block = resolve_kv_cache_block_sizes(
+        kv_cache_config=cache_config, vllm_config=engine
+    )
     manager = KVCacheManager(
         cache_config,
         max_model_len=4096,
