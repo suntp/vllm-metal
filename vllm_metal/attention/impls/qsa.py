@@ -36,6 +36,7 @@ from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qsa_prefill_scores import (
     MAX_SCORE_ROWS,
     MIN_SCORE_ROWS,
+    score_window_rows,
     try_qsa_nax_index_scores,
 )
 from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
@@ -1260,14 +1261,18 @@ def _try_windowed_topk(
     *,
     key_len: int,
     offset: int,
+    window_rows: int,
 ) -> SimpleNamespace | None:
-    """Select one long prefill in two windows over the same compressed keys."""
+    """Select each query window over the same compressed key prefix."""
     rows = query.shape[2]
-    # Leave enough rows for both kernels even just above the one-window limit.
-    split = min(MAX_SCORE_ROWS, rows - MIN_SCORE_ROWS)
     complete_counts = query_ends // indexer.compress_ratio
     parts = []
-    for start, stop in ((0, split), (split, rows)):
+    start = 0
+    while start < rows:
+        stop = min(start + window_rows, rows)
+        # Keep a final partial tile large enough for the scorer and selector.
+        if 0 < rows - stop < MIN_SCORE_ROWS:
+            stop = rows - MIN_SCORE_ROWS
         # The scorer and selector both need the original causal boundary.
         scores = try_qsa_nax_index_scores(
             query[:, :, start:stop],
@@ -1285,6 +1290,7 @@ def _try_windowed_topk(
         if indices is None:
             return None
         parts.append(indices)
+        start = stop
     return _make_selection(
         mx.concatenate(parts, axis=1),
         query_ends,
@@ -1362,13 +1368,20 @@ def _select_blocks(
     scores = None
     if offset is not None and not batch_single_queries:
         rows = query.shape[2]
-        if MAX_SCORE_ROWS < rows <= 2 * MAX_SCORE_ROWS and indexer.block_topk == 512:
+        window_rows = score_window_rows(keys.shape[0])
+        if 0 < window_rows < rows <= 2 * MAX_SCORE_ROWS and indexer.block_topk == 512:
             selection = _try_windowed_topk(
-                indexer, query, keys, query_ends, key_len=key_len, offset=offset
+                indexer,
+                query,
+                keys,
+                query_ends,
+                key_len=key_len,
+                offset=offset,
+                window_rows=window_rows,
             )
             if selection is not None:
                 return selection
-        elif rows <= MAX_SCORE_ROWS:
+        elif rows <= window_rows:
             scores = try_qsa_nax_index_scores(
                 query, keys, offset=offset, block_size=indexer.compress_ratio
             )
