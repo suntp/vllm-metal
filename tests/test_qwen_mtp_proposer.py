@@ -695,12 +695,6 @@ def test_wrong_split_drafter_fails_before_binding(
     drafter.bind.assert_not_called()
 
 
-def test_qwen4_skips_random_requests():
-    control = SpeculativeDecodeController(qwen_mtp_spec_config(qwen4=True))
-    assert control._allows_sampling(_request_state())
-    assert not control._allows_sampling(_request_state(temperature=0.6))
-
-
 @pytest.fixture
 def make_qwen4_proposer():
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
@@ -740,15 +734,25 @@ def make_qwen4_proposer():
         (2, 2, False),
     ],
 )
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
 @pytest.mark.parametrize("prefix_len", [0, 6336])
 def test_qwen4_drafts_match_committed_history(
-    make_qwen4_proposer, depth, accepted, async_single, prefix_len, monkeypatch
+    make_qwen4_proposer,
+    depth,
+    accepted,
+    async_single,
+    prefix_len,
+    temperature,
+    monkeypatch,
 ):
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE", str(int(async_single)))
     incremental, reference = make_qwen4_proposer(), make_qwen4_proposer()
     cfg = incremental._drafter.args
 
     def propose(proposer, ctx):
+        ctx.request_states["r"].sampling_params = SamplingParams(
+            temperature=temperature
+        )
         out = proposer.propose(replace(ctx, num_speculative_tokens=depth))
         assert proposer._states["r"].draft_feedback_hc is None
         assert isinstance(out, PendingDraftIds) == (depth == 2 or async_single)
