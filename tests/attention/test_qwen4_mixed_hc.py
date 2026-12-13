@@ -16,7 +16,7 @@ requires_metal = pytest.mark.skipif(
 
 
 @requires_metal
-@pytest.mark.parametrize("rows", [1, 2, 3, 5])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8])
 def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
     monkeypatch, rows
 ):
@@ -54,6 +54,33 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
         (mixed, expected_mix),
     ):
         np.testing.assert_array_equal(got.view(mx.uint16), expected.view(mx.uint16))
+
+
+@requires_metal
+@pytest.mark.parametrize("rows", [4, 8])
+def test_packed_decode_requires_one_token_per_request(monkeypatch, rows):
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=list(range(13, 13 + rows)),
+        cu_seqlens=list(range(rows + 1)),
+        num_decode_requests=rows,
+        num_decode_tokens=rows,
+    )
+    hidden = mx.zeros((1, rows, 8192), dtype=mx.bfloat16)
+    ids = mx.zeros((1, rows), dtype=mx.int32)
+    assert hc._packed_hc_eligible(ctx, hidden, ids)
+    for other in (
+        replace(ctx, cu_seqlens=[0, 0, *range(2, rows + 1)]),
+        replace(ctx, num_decode_requests=rows - 1),
+        replace(ctx, verify_window_q=2),
+        replace(ctx, qwen4_final_tail_rows=1),
+    ):
+        assert not hc._packed_hc_eligible(other, hidden, ids)
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    assert not hc._packed_hc_eligible(ctx, hidden, ids)
 
 
 @requires_metal

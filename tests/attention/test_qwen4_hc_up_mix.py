@@ -231,10 +231,10 @@ def test_cached_hc_routes_match_live_checks(monkeypatch, mixed, nax):
     cached.prepare_qwen4_decode()
     row = mx.zeros((1, 1, 8192), dtype=mx.bfloat16)
     for x in (row, row.astype(mx.float16), row[..., :256]):
-        for singleton in (True, False):
+        for allow_decode in (True, False):
             assert up_mix.hc_rows_eligible(
-                cached, x, allow_singleton=singleton
-            ) == up_mix.hc_rows_eligible(ctx, x, allow_singleton=singleton)
+                cached, x, allow_decode=allow_decode
+            ) == up_mix.hc_rows_eligible(ctx, x, allow_decode=allow_decode)
         assert projection.can_project_hc(cached, x) == projection.can_project_hc(ctx, x)
 
 
