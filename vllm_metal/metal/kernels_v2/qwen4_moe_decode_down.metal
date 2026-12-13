@@ -11,7 +11,7 @@ bfloat16_t result[ROWS];
 
 // Eight routed SIMD groups and an optional shared group own the same output rows.
 const device bfloat16_t* x = act + slot * I;
-if (slot == TOPK) {
+if (WITH_SHARED && slot == TOPK) {
     const AffineBank bank[] = {{shared_w, shared_s, shared_b}};
     moe_qmv<I, 8, 128, ROWS>(x, bank, row, lane, result);
 } else {
@@ -34,14 +34,14 @@ if (slot == 0 && lane < ROWS) {
     }
     if constexpr (!WITH_SHARED) {
         out[token * H + row + lane] = routed;
-        return;
+    } else {
+        // The standalone mx.sigmoid rounds exp, addition and division in BF16.
+        const float g = act[(TOPK + 1) * I];
+        const bfloat16_t exp_g = bfloat16_t(metal::precise::exp(metal::abs(g)));
+        const bfloat16_t denom = bfloat16_t(1.0f + float(exp_g));
+        const bfloat16_t tail = bfloat16_t(metal::precise::divide(1.0f, float(denom)));
+        const bfloat16_t sigmoid = g < 0.0f ? tail : bfloat16_t(1.0f - float(tail));
+        const bfloat16_t shared = bfloat16_t(float(sigmoid) * float(partial[TOPK][lane]));
+        out[token * H + row + lane] = bfloat16_t(float(routed) + float(shared));
     }
-    // The standalone mx.sigmoid rounds exp, addition and division in BF16.
-    const float g = act[(TOPK + 1) * I];
-    const bfloat16_t exp_g = bfloat16_t(metal::precise::exp(metal::abs(g)));
-    const bfloat16_t denom = bfloat16_t(1.0f + float(exp_g));
-    const bfloat16_t tail = bfloat16_t(metal::precise::divide(1.0f, float(denom)));
-    const bfloat16_t sigmoid = g < 0.0f ? tail : bfloat16_t(1.0f - float(tail));
-    const bfloat16_t shared = bfloat16_t(float(sigmoid) * float(partial[TOPK][lane]));
-    out[token * H + row + lane] = bfloat16_t(float(routed) + float(shared));
 }

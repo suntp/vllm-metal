@@ -188,6 +188,9 @@ def test_batch_decode_matches_packed_router_experts_and_scores(
             set_context(other)
             moe(x)
         set_context(batch)
+        monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+        moe(x)
+        monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
         monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", "0")
         moe(x)
         assert launch.call_count == 3
