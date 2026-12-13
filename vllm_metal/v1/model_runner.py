@@ -2512,11 +2512,12 @@ class MetalModelRunner:
             if (
                 isinstance(self._drafter, Qwen4MTPProposer)
                 and target_hidden_states is not None
-                and len(decode_reqs) == 1
+                and decode_reqs
                 and not prefill_reqs
-                and not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
                 and envs.VLLM_METAL_QWEN4_MTP_BATCH_RESCAN
             ):
+                # Each row keeps its own accepted depth. Only the submission of
+                # corrected state and the next proposal is shared across rows.
                 verify_state_roots = []
             hybrid_runtime.commit_verify_state(
                 decode_token_ids, draft_roots=verify_state_roots

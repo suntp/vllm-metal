@@ -1601,6 +1601,62 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert outside_top5
         assert runner._native_sampling_step == 0
 
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_qwen4_batch_passes_rescan_roots_at_distinct_accept_depths(
+        self, monkeypatch, enabled
+    ):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_BATCH_RESCAN", str(int(enabled)))
+        runner = self._make_runner()
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(
+            qwen_mtp_spec_config(qwen4=True)
+        )
+        runner._drafter = Mock(spec=mr.Qwen4MTPProposer)
+        runtime = Mock(spec=HybridPagedAttentionRuntime, state_checkpoint_stride=None)
+        runner._paged_attention_runtime = runtime
+        root = mx.array([41])
+
+        def commit(ids, *, draft_roots):
+            assert ids == [[7, 9], [4]]
+            if enabled:
+                draft_roots.append(root)
+            else:
+                assert draft_roots is None
+            return True
+
+        runtime.commit_verify_state.side_effect = commit
+        requests = [(rid, self._make_state([1, 6])) for rid in ("accept", "reject")]
+        segments = tuple(
+            mr.PagedDecodeSegment(
+                req_id=rid,
+                input_token_ids=(6, 7),
+                start_row=i * 2,
+                num_query_tokens=2,
+                draft_token_ids=(7,),
+                cache_start_pos=1,
+                block_ids=((i,),),
+            )
+            for i, (rid, _) in enumerate(requests)
+        )
+        self._install_paged_state(
+            runner,
+            requests,
+            segments,
+            self._make_logits([7, 9, 4, 3]),
+            self._make_scheduler_output(
+                {"accept": 2, "reject": 2}, {"accept": [7], "reject": [7]}
+            ),
+            target_hidden_states=mx.ones((4, 4)),
+        )
+        batch, _ = runner._sample_paged_batch()
+        assert batch.sampled_tokens == [[7, 9], [4]]
+        runtime.commit_verify_state.assert_called_once()
+        roots = runner._drafter.propose.call_args.args[0].verify_state_roots
+        assert len(roots) == int(enabled)
+        if enabled:
+            assert roots[0] is root
+
     def test_mixed_batch_keeps_plain_decode_request(self) -> None:
         runner = self._make_runner()
         draft_state = self._make_state([1, 6])

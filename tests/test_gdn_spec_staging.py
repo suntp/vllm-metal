@@ -501,7 +501,8 @@ class TestAcceptanceFixup:
         got = cache.pending_conv_states[0][0]
         np.testing.assert_allclose(np.array(got), np.array(expected), atol=1e-3)
 
-    def test_mixed_accept_depths_rescan_batched(self) -> None:
+    @pytest.mark.parametrize("defer", [False, True])
+    def test_mixed_accept_depths_rescan_batched(self, defer) -> None:
         _require_metal()
         mx.random.seed(3)
         lazy = GDNLazyKernels(enabled=True)
@@ -548,7 +549,15 @@ class TestAcceptanceFixup:
             beta=beta,
             mixed_qkv=mixed_qkv,
         )
-        assert apply_spec_decode_acceptance(cache, lazy, list(keep))
+        roots = [] if defer else None
+        with patch.object(mx, "eval", wraps=mx.eval) as evaluate:
+            assert apply_spec_decode_acceptance(
+                cache, lazy, list(keep), rescan_roots=roots
+            )
+        assert evaluate.call_count == (0 if defer else 1)
+        if roots is not None:
+            assert len(roots) == 2
+            mx.eval(*roots)
         got = cache.pending_recurrent_states[0]
         np.testing.assert_allclose(np.array(got), np.array(expected), atol=1e-4)
 
