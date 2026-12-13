@@ -1659,24 +1659,20 @@ class TestD3WeightLayoutTransform:
 
 
 @pytest.mark.parametrize(
-    "enabled,width,apc,image,model,error",
+    "width,apc,image,model,error",
     [
-        (True, 1, False, 0, "target", None),
-        (False, 1, False, 0, "target", "opt-in native"),
-        (True, 2, False, 0, "target", None),
-        (True, 3, False, 0, "target", "one or two draft tokens"),
-        (True, 1, True, 0, "target", None),
-        (True, 2, True, 0, "target", None),
-        (True, 1, False, 1, "target", "text only"),
-        (True, 1, False, 0, "other", "embedded target"),
+        (1, False, 0, "target", None),
+        (2, False, 0, "target", None),
+        (3, False, 0, "target", "one or two draft tokens"),
+        (1, True, 0, "target", None),
+        (2, True, 0, "target", None),
+        (1, False, 1, "target", "text only"),
+        (1, False, 0, "other", "embedded target"),
     ],
 )
-def test_qwen4_mtp_limits_initial_admission(
-    monkeypatch, enabled, width, apc, image, model, error
-):
+def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
     from vllm_metal.patches.qwen4_registry import Qwen4MoeModelConfig
 
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1" if enabled else "0")
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             model="target",
@@ -1709,18 +1705,36 @@ def test_qwen4_mtp_limits_initial_admission(
         with pytest.raises(NotImplementedError, match="target revision"):
             Qwen4MoeModelConfig.verify_and_update_config(config)
         config.speculative_config.revision = None
-        config.scheduler_config.max_num_seqs = 4
-        with pytest.raises(NotImplementedError, match="max-num-seqs"):
-            Qwen4MoeModelConfig.verify_and_update_config(config)
-        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
-        if width == 1:
-            Qwen4MoeModelConfig.verify_and_update_config(config)
-        config.scheduler_config.max_num_seqs = 5 if width == 1 else 4
-        with pytest.raises(NotImplementedError, match="max-num-seqs"):
+        for seqs in (2, 3, 4, 5):
+            config.scheduler_config.max_num_seqs = seqs
+            if width == 1 and seqs <= 4:
+                Qwen4MoeModelConfig.verify_and_update_config(config)
+            else:
+                with pytest.raises(NotImplementedError, match="max-num-seqs"):
+                    Qwen4MoeModelConfig.verify_and_update_config(config)
+        config.speculative_config.method = "ngram"
+        with pytest.raises(NotImplementedError, match="only native MTP"):
             Qwen4MoeModelConfig.verify_and_update_config(config)
     else:
         with pytest.raises(NotImplementedError, match=error):
             Qwen4MoeModelConfig.verify_and_update_config(config)
+
+
+def test_qwen4_without_speculative_config_keeps_ordinary_decode():
+    from vllm_metal.patches.qwen4_registry import Qwen4MoeModelConfig
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_match_unit=None
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        speculative_config=None,
+    )
+    Qwen4MoeModelConfig.verify_and_update_config(config)
+    assert config.speculative_config is None
+    assert config.scheduler_config.max_num_seqs == 8
+    assert config.cache_config.enable_prefix_caching
 
 
 def test_qwen4_draft_override_survives_engine_spawn(monkeypatch):
@@ -1730,7 +1744,6 @@ def test_qwen4_draft_override_survives_engine_spawn(monkeypatch):
 
     from vllm_metal.patches import qwen4_registry as registry
 
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     monkeypatch.setattr(
         SpeculativeConfig,
         "hf_config_override",

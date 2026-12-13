@@ -60,7 +60,6 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
 @pytest.mark.parametrize("rows", [4, 8])
 def test_packed_decode_requires_one_token_per_request(monkeypatch, rows):
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
     ctx = PagedAttentionContext(
         slot_mapping=[],
@@ -79,21 +78,15 @@ def test_packed_decode_requires_one_token_per_request(monkeypatch, rows):
         replace(ctx, qwen4_final_tail_rows=1),
     ):
         assert not hc._packed_hc_eligible(other, hidden, ids)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
-    assert not hc._packed_hc_eligible(ctx, hidden, ids)
+    assert not hc._packed_hc_eligible(replace(ctx, qwen4_mtp_max_seqs=4), hidden, ids)
 
 
 @requires_metal
 def test_four_verify_pairs_only_fuse_residuals_for_complete_windows(monkeypatch):
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
-    flags = (
-        "VLLM_METAL_QWEN4_MIXED_HC",
-        "VLLM_METAL_EXPERIMENT_QWEN4_MTP",
-        "VLLM_METAL_QWEN4_MTP_LOCKSTEP",
-    )
-    for flag in flags:
-        monkeypatch.setenv(flag, "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
     ctx = PagedAttentionContext(
+        qwen4_mtp_max_seqs=4,
         slot_mapping=[],
         offsets=[2051, 2054, 4095, 4099],
         cu_seqlens=[0, 2, 4, 6, 8],
@@ -115,10 +108,12 @@ def test_four_verify_pairs_only_fuse_residuals_for_complete_windows(monkeypatch)
         replace(ctx, qwen4_final_tail_rows=1),
     ):
         assert not hc._packed_hc_eligible(other, hidden, ids)
-    for flag in flags:
-        monkeypatch.setenv(flag, "0")
-        assert not hc._packed_hc_eligible(ctx, hidden, ids)
-        monkeypatch.setenv(flag, "1")
+    for count in (0, 1, 3):
+        assert not hc._packed_hc_eligible(
+            replace(ctx, qwen4_mtp_max_seqs=count), hidden, ids
+        )
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "0")
+    assert not hc._packed_hc_eligible(ctx, hidden, ids)
 
 
 @requires_metal
@@ -198,10 +193,9 @@ def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypat
         verify_window_q=width,
     )
     monkeypatch.setenv("VLLM_METAL_QWEN4_PREFILL_HC", "0")
-    monkeypatch.delenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", raising=False)
     # Plain one-row decode fuses without MTP; verify windows still need it.
     assert hc._packed_hc_eligible(ctx, hidden, tokens) == (width == 1)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    ctx.qwen4_mtp_max_seqs = 1
     assert not hc.hc_rows_eligible(ctx, hidden)
     assert not hc._packed_hc_eligible(ctx, hidden, None)
     assert hc._packed_hc_eligible(ctx, hidden, tokens)
@@ -230,7 +224,6 @@ def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypat
 
 
 def test_singleton_hc_rejects_four_rows(monkeypatch):
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
     ctx = PagedAttentionContext(
@@ -240,6 +233,7 @@ def test_singleton_hc_rejects_four_rows(monkeypatch):
         num_decode_requests=1,
         num_decode_tokens=4,
         verify_window_q=4,
+        qwen4_mtp_max_seqs=1,
     )
     assert not hc._packed_hc_eligible(
         ctx, mx.zeros((1, 4, 8192), dtype=mx.bfloat16), mx.zeros((1, 4), dtype=mx.int32)

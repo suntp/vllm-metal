@@ -268,7 +268,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
         return write_residual(residual, branch, gate)
 
 
-def install_qwen4_mixed_hc(body: Qwen4ExpModel) -> None:
+def install_qwen4_mixed_hc(body: Qwen4ExpModel, *, mtp: bool) -> None:
     if not (envs.VLLM_METAL_QWEN4_MIXED_HC or envs.VLLM_METAL_QWEN4_PREFILL_HC):
         return
     for layer in body.layers:
@@ -288,7 +288,7 @@ def install_qwen4_mixed_hc(body: Qwen4ExpModel) -> None:
         body.layers
         and type(body.layers[-1]) is _MixedHCDecoderLayer
         and envs.VLLM_METAL_QWEN4_HC_FINAL
-        and not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        and not mtp
         and "block_inject_weight" not in body.hyper_connection_mixer
     ):
         object.__setattr__(

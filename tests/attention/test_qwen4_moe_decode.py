@@ -63,7 +63,6 @@ def moe():
     with pytest.MonkeyPatch.context() as env:
         env.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "0")
         env.delenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", raising=False)
-        env.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
         install_qwen4_prefill(model)
     return block
 
@@ -152,7 +151,6 @@ def test_folded_router_keeps_argpartition_order_and_bf16_scores(
 def test_batch_decode_matches_packed_router_experts_and_scores(
     moe, ctx, width, monkeypatch
 ):
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
     monkeypatch.setattr(decode._batch, "ready", {})
     batch = replace(
         ctx,
@@ -187,10 +185,9 @@ def test_batch_decode_matches_packed_router_experts_and_scores(
         ):
             set_context(other)
             moe(x)
-        set_context(batch)
-        monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+        set_context(replace(batch, qwen4_mtp_max_seqs=4))
         moe(x)
-        monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+        set_context(batch)
         monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", "0")
         moe(x)
         assert launch.call_count == 3
@@ -272,7 +269,7 @@ def test_first_call_failure_disables_decode_and_returns_stock(moe, ctx, failure)
 def verify_moe(moe, ctx, monkeypatch):
     # Reuse the quantized 256-expert banks with the MTP installation class.
     monkeypatch.setattr(moe, "__class__", _VerifyMoe)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    ctx.qwen4_mtp_max_seqs = 1
     monkeypatch.setenv("VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", "1")
     monkeypatch.setattr(decode._verify, "ready", {})
     return moe

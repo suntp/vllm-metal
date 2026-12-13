@@ -367,7 +367,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             if tokens.size == 2 or (
                 tokens.size == 1
                 and len(ctx.decode_reqs) + len(ctx.prefill_reqs) == 1
-                and not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+                and self._controller.qwen4_mtp_max_seqs == 1
                 and envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
             ):
                 mx.async_eval(*roots, tokens)
@@ -714,7 +714,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
     ) -> bool:
         if (
             envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
-            or not envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+            or self._controller.qwen4_mtp_max_seqs <= 1
             or len(ctx.decode_reqs) < 2
         ):
             return True
@@ -734,7 +734,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         # A verification row would otherwise shrink the next prefill slice
         # and change the target-only mix of prefill and decode work.
         if (
-            envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+            self._controller.qwen4_mtp_max_seqs > 1
             and ctx.prefill_reqs
             and ctx.num_speculative_tokens == 1
         ):

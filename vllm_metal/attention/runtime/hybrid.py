@@ -56,8 +56,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         dtype: mx.Dtype,
         # Scheduler-side mamba caching strategy.
         mamba_cache_mode: str = "none",
+        qwen4_mtp_max_seqs: int = 0,
     ) -> None:
         self._hybrid_plan = hybrid_plan
+        self._qwen4_mtp_max_seqs = qwen4_mtp_max_seqs
         self._dtype = dtype
         for component in hybrid_plan.state_components:
             family = component.family
@@ -233,7 +235,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         attention_cache = self._require_initialized("patch_model")
         layer_plan = self._hybrid_plan.layers
         if isinstance(attention_cache, QSAPagedCache):
-            install_qwen4_prefill(model)
+            install_qwen4_prefill(model, mtp=self._qwen4_mtp_max_seqs > 0)
         patched = self.patch_state_layers(model)
 
         def wrap_layer(layer_idx: int, attn: Any) -> Any:
@@ -405,6 +407,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         state_block_ids: list[list[list[int]]] | None = None,
         step_positions: list[tuple[int, int]] | None = None,
     ) -> None:
+        ctx.qwen4_mtp_max_seqs = self._qwen4_mtp_max_seqs
         self.state_manager.populate_step_context(
             req_ids=req_ids,
             ctx=ctx,

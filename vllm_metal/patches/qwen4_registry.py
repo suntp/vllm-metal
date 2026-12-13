@@ -10,7 +10,6 @@ from transformers import Qwen4ExpConfig
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-from vllm_metal import envs
 from vllm_metal.v1.model_provider import QWEN4_MOE_ARCHITECTURE, is_qwen4_moe
 
 if TYPE_CHECKING:
@@ -56,9 +55,9 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if spec is not None:
-            if not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or not is_qwen4_mtp(spec):
+            if not is_qwen4_mtp(spec):
                 raise NotImplementedError(
-                    "Qwen4 MoE on Metal supports only opt-in native MTP speculation."
+                    "Qwen4 MoE on Metal supports only native MTP speculation."
                 )
             if (
                 spec.num_speculative_tokens not in (1, 2)
@@ -73,13 +72,9 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
             ):
                 raise NotImplementedError("Qwen4 MTP requires the target revision.")
             seqs = vllm_config.scheduler_config.max_num_seqs
-            if seqs != 1 and not (
-                envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
-                and 2 <= seqs <= 4
-                and spec.num_speculative_tokens == 1
-            ):
+            if seqs != 1 and not (2 <= seqs <= 4 and spec.num_speculative_tokens == 1):
                 raise NotImplementedError(
-                    "Qwen4 MTP requires --max-num-seqs 1 or opt-in K=1 lockstep with 2–4 sequences."
+                    "Qwen4 MTP requires --max-num-seqs 1, or 2–4 with one draft token."
                 )
             mm = model_config.multimodal_config
             if mm is not None and any(
@@ -111,10 +106,9 @@ def register_qwen4_moe() -> None:
     from vllm.tokenizers.registry import TokenizerRegistry
     from vllm.tool_parsers import ToolParserManager
 
-    if (
-        envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
-        and SpeculativeConfig.hf_config_override is _original_draft_override
-    ):
+    # The draft override runs only when vLLM constructs a speculative
+    # configuration. Registering this alias does not enable a draft head.
+    if SpeculativeConfig.hf_config_override is _original_draft_override:
         SpeculativeConfig.hf_config_override = staticmethod(_qwen4_draft_override)
 
     if Qwen4MoeConfig.model_type not in CONFIG_MAPPING:

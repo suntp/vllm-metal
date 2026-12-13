@@ -227,14 +227,14 @@ def hc_rows_eligible(
         return (
             enabled
             and not envs.VLLM_METAL_DISABLE_NAX
-            and not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+            and ctx.qwen4_mtp_max_seqs == 0
             and not ctx.qwen4_final_tail_rows
         )
     single = (
         allow_decode
         # One-row decode is the same packed shape with or without MTP; the
-        # two- and three-row verification windows stay with the experiment.
-        and (envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP or decode_rows == 1)
+        # two- and three-row windows require the native drafter.
+        and (ctx.qwen4_mtp_max_seqs > 0 or decode_rows == 1)
         and single_hc_step(ctx)
     )
     # Only the residual path may process four pairs as eight independent
@@ -246,8 +246,7 @@ def hc_rows_eligible(
         and decode_rows == 8
         and ctx.cu_seqlens == [0, 2, 4, 6, 8]
         and not ctx.qwen4_final_tail_rows
-        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
-        and envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
+        and ctx.qwen4_mtp_max_seqs == 4
     )
     prefill = (
         ctx.verify_window_q == 1

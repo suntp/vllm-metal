@@ -236,7 +236,7 @@ class TestV1MetalModelRunnerGenerate:
                 is_diffusion=False,
             ),
             cache_config=SimpleNamespace(),
-            scheduler_config=SimpleNamespace(async_scheduling=False),
+            scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=4),
             speculative_config=None,
             num_speculative_tokens=0,
         )
@@ -264,12 +264,27 @@ class TestV1MetalModelRunnerGenerate:
                 runner_type="generate",
             ),
             cache_config=SimpleNamespace(),
-            scheduler_config=SimpleNamespace(async_scheduling=False),
+            scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=4),
             speculative_config=None,
         )
 
         with pytest.raises(NotImplementedError, match="custom logits processors"):
             mr.MetalModelRunner(vllm_config)
+
+    @pytest.mark.parametrize(("enabled", "slots"), [(False, 4), (True, 1), (True, 4)])
+    def test_qwen4_mtp_uses_the_engine_sequence_limit(
+        self, monkeypatch, runner_config, enabled, slots
+    ):
+        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
+        runner_config.scheduler_config.max_num_seqs = slots
+        if enabled:
+            spec = qwen_mtp_spec_config(qwen4=True)
+            spec.uses_draft_model = lambda: False
+            runner_config.speculative_config = spec
+        runner = mr.MetalModelRunner(runner_config)
+        assert runner._spec_decode_controller.qwen4_mtp_max_seqs == (
+            slots if enabled else 0
+        )
 
     def test_init_enables_scored_drafts_for_qwen_mtp(self, monkeypatch, runner_config):
         monkeypatch.setattr(mr, "entry_points", lambda **_: ())
@@ -1389,7 +1404,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self, monkeypatch, targets, expected, stop, enabled
     ):
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT", str(int(enabled)))
-        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
         runner = self._make_runner()
         spec = qwen_mtp_spec_config(qwen4=True)
@@ -1605,12 +1619,11 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     def test_qwen4_batch_passes_rescan_roots_at_distinct_accept_depths(
         self, monkeypatch, enabled
     ):
-        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_BATCH_RESCAN", str(int(enabled)))
         runner = self._make_runner()
         runner._spec_decode_controller = mr.SpeculativeDecodeController(
-            qwen_mtp_spec_config(qwen4=True)
+            qwen_mtp_spec_config(qwen4=True), max_num_seqs=2
         )
         runner._drafter = Mock(spec=mr.Qwen4MTPProposer)
         runtime = Mock(spec=HybridPagedAttentionRuntime, state_checkpoint_stride=None)

@@ -65,7 +65,7 @@ def _single_text_window(ctx: PagedAttentionContext) -> bool:
         and ctx.segment_positions is None
         and not ctx.all_rows_consumed
         and not ctx.qwen4_final_tail_rows
-        and envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+        and ctx.qwen4_mtp_max_seqs > 0
         and mx.default_device() == mx.gpu
     )
 
@@ -77,7 +77,7 @@ def prepare_verify_window(ctx: PagedAttentionContext | None) -> None:
     ctx.qwen4_verify_graph = None
     ctx.qwen4_verify_policy = None
     ctx.qwen4_verify_index_ple = False
-    if not _single_text_window(ctx) or envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP:
+    if not _single_text_window(ctx) or ctx.qwen4_mtp_max_seqs != 1:
         return
     if envs.VLLM_METAL_QWEN4_MTP_SLIM_GRAPH:
         ctx.qwen4_verify_graph = VerifyGraph()

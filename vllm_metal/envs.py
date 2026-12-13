@@ -208,14 +208,12 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_VERIFY_MOE_FUSED: bool = True
     VLLM_METAL_QWEN4_VERIFY_QSA_FUSED: bool = True
     VLLM_METAL_QWEN4_VERIFY_HC_FUSED: bool = True
-    VLLM_METAL_EXPERIMENT_QWEN4_MTP: bool = False
     VLLM_METAL_QWEN4_MTP_BATCH_RESCAN: bool = True
     VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE: bool = False
     VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT: bool = True
     VLLM_METAL_QWEN4_MTP_SLIM_GRAPH: bool = True
     VLLM_METAL_QWEN4_MTP_CACHE_VERIFY: bool = True
     VLLM_METAL_QWEN4_MTP_INDEX_PLE: bool = True
-    VLLM_METAL_QWEN4_MTP_LOCKSTEP: bool = False
     VLLM_METAL_QWEN4_MTP_COMMIT: str = "per_row"
     VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB: bool = True
     VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE: int = 100_352
@@ -360,7 +358,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_METAL_QWEN4_MTP_CACHE_VERIFY", True
     ),
     "VLLM_METAL_QWEN4_MTP_INDEX_PLE": _bool("VLLM_METAL_QWEN4_MTP_INDEX_PLE", True),
-    "VLLM_METAL_QWEN4_MTP_LOCKSTEP": _bool("VLLM_METAL_QWEN4_MTP_LOCKSTEP", False),
     "VLLM_METAL_QWEN4_MTP_COMMIT": _choice(
         "VLLM_METAL_QWEN4_MTP_COMMIT", "per_row", QWEN4_MTP_COMMIT_MODES
     ),
@@ -380,7 +377,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_METAL_QWEN4_VERIFY_QSA_FUSED", True
     ),
     "VLLM_METAL_QWEN4_VERIFY_HC_FUSED": _bool("VLLM_METAL_QWEN4_VERIFY_HC_FUSED", True),
-    "VLLM_METAL_EXPERIMENT_QWEN4_MTP": _bool("VLLM_METAL_EXPERIMENT_QWEN4_MTP", False),
     # One-step-ahead decode pipelining (default on). Eligible pure-decode
     # native samples (including seeded requests) defer the sync one step so the
     # next graph build and submit overlap the in-flight GPU forward.

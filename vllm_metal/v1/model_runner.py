@@ -443,6 +443,7 @@ class MetalModelRunner:
         self._lora = MetalLoRARuntime()
         self._spec_decode_controller = SpeculativeDecodeController(
             vllm_config.speculative_config,
+            max_num_seqs=self.scheduler_config.max_num_seqs,
             use_async_scheduling=self.use_async_scheduling,
         )
 

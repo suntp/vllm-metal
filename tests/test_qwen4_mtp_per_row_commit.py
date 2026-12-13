@@ -29,7 +29,9 @@ def _decode(request_ids: dict[str, int], *, mtp: bool) -> dict[str, list[int]]:
         num_layers=0,
         _paged_block_size=4,
         _sampler=Sampler(),
-        _spec_decode_controller=SpeculativeDecodeController(spec),
+        _spec_decode_controller=SpeculativeDecodeController(
+            spec, max_num_seqs=len(request_ids)
+        ),
     )
     requests = [
         (
@@ -80,7 +82,6 @@ def _decode(request_ids: dict[str, int], *, mtp: bool) -> dict[str, list[int]]:
 
 
 def test_batched_mtp_matches_single_request_mtp_and_plain_greedy(monkeypatch):
-    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
     monkeypatch.setenv("VLLM_METAL_SPEC_VERIFY_WINDOW", "1")
     monkeypatch.delenv("VLLM_METAL_QWEN4_MTP_COMMIT", raising=False)
     requests = {"a": 0, "b": 1, "c": 2}

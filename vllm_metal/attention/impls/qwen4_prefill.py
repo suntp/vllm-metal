@@ -376,7 +376,7 @@ class _FinalPrefillMoE(_VerifyMoe):
         return mx.pad(tail, [(0, 0), (x.shape[1] - tail.shape[1], 0), (0, 0)])
 
 
-def install_qwen4_prefill(model: nn.Module) -> None:
+def install_qwen4_prefill(model: nn.Module, *, mtp: bool = False) -> None:
     """Patch only ordinary projections on the Qwen4 language backbone."""
     language = getattr(model, "language_model", model)
     body = getattr(language, "model", language)
@@ -476,7 +476,7 @@ def install_qwen4_prefill(model: nn.Module) -> None:
         mlp = layer.mlp
         if type(mlp) is not Qwen4ExpSparseMoeBlock:
             continue
-        if envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP:
+        if mtp:
             mlp.__class__ = _VerifyMoe
         elif (
             (
@@ -488,10 +488,10 @@ def install_qwen4_prefill(model: nn.Module) -> None:
             and type(mlp.switch_mlp) is _PrefillExperts
         ):
             mlp.__class__ = _PrefillMoE
-    install_qwen4_mixed_hc(body)
+    install_qwen4_mixed_hc(body, mtp=mtp)
     # The single-row kernels bind immutable operands at model setup. Keep
     # their switches and the MTP exclusion off the per-layer hot path.
-    decode = not envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+    decode = not mtp
     decode_down = decode and envs.VLLM_METAL_QWEN4_HC_DECODE_DOWN
     decode_up = decode and envs.VLLM_METAL_QWEN4_HC_DECODE_UP_MIX
     decode_final = decode and envs.VLLM_METAL_QWEN4_HC_FINAL
@@ -502,10 +502,7 @@ def install_qwen4_prefill(model: nn.Module) -> None:
         or envs.VLLM_METAL_QWEN4_HC_UP_MIX
         or envs.VLLM_METAL_QWEN4_COMPILED_HC
         or envs.VLLM_METAL_QWEN4_HC_DECODE_NORM
-        or (
-            envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
-            and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
-        )
+        or (mtp and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED)
         or envs.VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION
     ):
         # Include the final mixer, which has no injection projection.
