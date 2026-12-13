@@ -718,22 +718,32 @@ class TestNativeConstraints:
         params = [SamplingParams(logit_bias=bias)]
         assert apply_native_logit_bias(mx.array([[1.0]]), params) is None
 
-    def test_min_tokens_masks_all_stops_only_before_boundary(self):
+    @pytest.mark.parametrize("padded", [False, True])
+    def test_min_tokens_masks_all_stops_only_before_boundary(self, padded):
         controlled = SamplingParams(min_tokens=2, stop_token_ids=[1])
         controlled.all_stop_token_ids.add(3)  # Model EOS.
-        params = [controlled, controlled, SamplingParams()]
-        raw = [[1.0, 2.0, 3.0, 4.0]] * 3
-        logits = mx.array(raw, dtype=mx.bfloat16)
+        with_bad_word = SamplingParams(min_tokens=2, stop_token_ids=[0])
+        with_bad_word._bad_words_token_ids = [[1, 2]]
+        params = [controlled, with_bad_word, controlled, SamplingParams()]
+        raw = [[1.0, 2.0, 3.0, 4.0]] * len(params)
+        storage_rows = [row + [99.0] for row in raw] if padded else raw
+        storage = mx.array(storage_rows, dtype=mx.bfloat16)
+        logits = storage[:, :4]
 
-        masked = apply_native_constraints(logits, params, [[0], [0, 2], []])
+        masked = apply_native_constraints(logits, params, [[0], [1], [0, 2], []])
 
         assert masked is not None
         assert masked.tolist() == [
             [1.0, -float("inf"), 3.0, -float("inf")],
-            raw[1],
+            [-float("inf"), 2.0, -float("inf"), 4.0],
             raw[2],
+            raw[3],
         ]
+        assert controlled.all_stop_token_ids == {1, 3}
+        assert with_bad_word.all_stop_token_ids == {0}
+        assert masked.dtype == logits.dtype
         assert logits.tolist() == raw
+        assert storage.tolist() == storage_rows
 
     def test_min_tokens_detects_exhausted_allowlist(self):
         params = SamplingParams(allowed_token_ids=[1], min_tokens=1, stop_token_ids=[1])

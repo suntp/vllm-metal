@@ -89,6 +89,19 @@ def allowed_token_ids_fit_vocab(token_ids: Sequence[int], vocab_size: int) -> bo
     return bool(token_ids) and 0 <= min(token_ids) and max(token_ids) < vocab_size
 
 
+def native_token_mask_is_valid(
+    allowed: Sequence[int] | None, banned: set[int], vocab_size: int
+) -> bool:
+    """Check index bounds and that the allowlist and bans leave a candidate."""
+    if banned and not (0 <= min(banned) and max(banned) < vocab_size):
+        return False
+    if allowed:
+        return allowed_token_ids_fit_vocab(allowed, vocab_size) and (
+            not banned or any(token_id not in banned for token_id in allowed)
+        )
+    return len(banned) < vocab_size
+
+
 def has_logit_bias(params: SamplingParams) -> bool:
     return bool(params.logit_bias)
 
@@ -175,7 +188,13 @@ def _allows_logit_controls(
         # surviving stop token. Keep controlled grammar rows on that path.
         if allow_controls and not has_structured_outputs(params):
             continue
-        if min_tokens_pending(params, output_length):
+        if min_tokens_pending(params, output_length) and (
+            deferred_vocab_size is None
+            or has_structured_outputs(params)
+            or not native_token_mask_is_valid(
+                params.allowed_token_ids, params.all_stop_token_ids, deferred_vocab_size
+            )
+        ):
             return False
         if params.logit_bias and (
             deferred_vocab_size is None
@@ -204,7 +223,7 @@ def params_allow_native_greedy(
     Greedy temperature with no candidate filters (top-k/top-p).
     Synchronous callers can opt into score gathering, history processors,
     logit bias and the pending min-tokens mask. Passing a vocabulary size
-    admits validated allowlists and logit bias to deferred sampling. An omitted
+    admits verified allowlists, logit bias and minimum-length masks to deferred sampling. An omitted
     ``output_lengths`` counts every row as having generated nothing.
     """
     return _allows_logit_controls(
@@ -244,7 +263,7 @@ def params_allow_native_random(
     position). Requests with structured outputs stay on the torch path.
     Synchronous callers can opt into score gathering, history processors,
     logit bias and the pending min-tokens mask. Passing a vocabulary size
-    admits validated allowlists and logit bias to deferred sampling. An empty batch has no rows.
+    admits verified allowlists, logit bias and minimum-length masks to deferred sampling. An empty batch has no rows.
     """
     if not sampling_params_list:
         return False
