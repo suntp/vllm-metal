@@ -631,7 +631,17 @@ class TestVerifySampledQwen:
     @pytest.mark.parametrize("mode", ["per_row", "common_prefix"])
     @pytest.mark.parametrize(
         "event",
-        ["all", "sampled", "greedy", "plain", "stop", "eos", "budget", "greedy_budget"],
+        [
+            "all",
+            "sampled",
+            "greedy",
+            "plain",
+            "no_draft",
+            "stop",
+            "eos",
+            "budget",
+            "greedy_budget",
+        ],
     )
     def test_qwen4_sampled_commits_and_draws(self, monkeypatch, mode, event):
         monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
@@ -664,7 +674,12 @@ class TestVerifySampledQwen:
                 generator=None,
             )
             requests.append((rid, state))
-            segments.append(PagedDecodeSegment(rid, (0, i), 2 * i, 2, (i,), 1, ((0,),)))
+            drafts = () if i == 2 and event == "no_draft" else (i,)
+            segments.append(
+                PagedDecodeSegment(
+                    rid, (0, *drafts), 2 * i, 1 + len(drafts), drafts, 1, ((0,),)
+                )
+            )
         targets = [
             0,
             3,
@@ -691,7 +706,7 @@ class TestVerifySampledQwen:
         expected = [[0, 3], [0] if event == "greedy" else [1, 3], [2, 3]]
         if event == "greedy_budget":
             expected[1] = [1]
-        elif event in ("stop", "eos", "budget"):
+        elif event in ("stop", "eos", "budget", "no_draft"):
             expected[2] = [2]
         elif event == "sampled":
             expected[2] = [0]

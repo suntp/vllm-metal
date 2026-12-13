@@ -45,8 +45,9 @@ Enable it through vLLM's `--speculative-config` or the corresponding Python
 and output head. Greedy and plain random text requests can draft, including
 after a prefix hit. The head proposes deterministic tokens. The target draws
 from the requested distribution at each valid position. A mismatch emits
-the target draw and ends the window. See [sampling and request admission](#sampling-and-request-admission)
-for supported options and fallback behavior.
+the target draw and ends the window. See
+[sampling and request admission](#sampling-and-request-admission) for the
+supported options and fallback behavior.
 The draft cache, including QSA index keys, consumes part of the KV budget.
 
 ```bash
@@ -91,8 +92,8 @@ exit order for a fixed group. Drafting waits until every live peer can
 draft, and all requests advance by the shortest verified length. A peer
 without a draft, stopping on its first token, or reaching its output limit
 on that token limits the group to one token. The target samples the next
-position only if every peer can commit it. Dynamic arrivals and client-side string stops can still change the
-batch schedule.
+position only if every peer can commit it. Dynamic arrivals and client-side
+string stops can still change the batch schedule.
 
 ## Hybrid GDN targets
 
