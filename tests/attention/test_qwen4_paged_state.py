@@ -1050,6 +1050,22 @@ def test_qsa_radix_wide_failure_keeps_the_short_path(monkeypatch):
     assert run(32769) is None
 
 
+@pytest.fixture
+def prefill_indexer(monkeypatch):
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("QSA index scoring requires tensor units")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    return SimpleNamespace(
+        head_dim=128,
+        block_topk=512,
+        compress_ratio=4,
+        q_layernorm=lambda x: x,
+        _apply_rope=lambda x, positions: x,
+    )
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
 @pytest.mark.parametrize(
     "offset, rows, expected_windows",
@@ -1060,24 +1076,12 @@ def test_qsa_radix_wide_failure_keeps_the_short_path(monkeypatch):
     ],
 )
 def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
-    monkeypatch, offset, rows, expected_windows
+    monkeypatch, prefill_indexer, offset, rows, expected_windows
 ) -> None:
-    from vllm_metal.metal import get_ops
-
-    if not get_ops().nax_supported():
-        pytest.skip("QSA index scoring requires tensor units")
-    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     if rows == 129:
         # The first query of the second window completes block 1023.
         monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
     end = offset + rows
-    indexer = SimpleNamespace(
-        head_dim=128,
-        block_topk=512,
-        compress_ratio=4,
-        q_layernorm=lambda x: x,
-        _apply_rope=lambda x, positions: x,
-    )
     query = mx.ones((rows, 4, 128), dtype=mx.bfloat16)
     keys = mx.ones((end // 4, 128), dtype=mx.bfloat16)
     ends = mx.arange(offset + 1, end + 1, dtype=mx.int32)[None]
@@ -1087,7 +1091,7 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
         patch.object(qsa, "try_qsa_radix_topk", wraps=qsa.try_qsa_radix_topk) as radix,
     ):
         selected = qsa._select_blocks(
-            indexer, query, keys, positions, ends, key_len=end, offset=offset
+            prefill_indexer, query, keys, positions, ends, key_len=end, offset=offset
         )
     assert [call.args[0].shape[1] for call in radix.call_args_list] == expected_windows
     # Equal scores retain the last 512 complete blocks, in position order.
@@ -1095,6 +1099,45 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
     assert selected.in_position_order
     np.testing.assert_array_equal(selected.selected_blocks, expected)
     np.testing.assert_array_equal(selected.query_ends, ends)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_qsa_split_and_failed_window_match_single_pass(
+    monkeypatch, prefill_indexer, fail_second
+):
+    # Vary the rows so repeating a slice or returning only the first window fails.
+    end, rows = 4096, 193
+    start = end - rows
+    query = mx.random.randint(-3, 4, (rows, 4, 128), key=mx.random.key(11)).astype(
+        mx.bfloat16
+    )
+    keys = mx.random.randint(-3, 4, (end // 4, 128), key=mx.random.key(12)).astype(
+        mx.bfloat16
+    )
+    positions = qsa._positions(start, end)
+    ends = mx.arange(start + 1, end + 1, dtype=mx.int32)[None]
+
+    def select():
+        return qsa._select_blocks(
+            prefill_indexer, query, keys, positions, ends, key_len=end, offset=start
+        ).selected_blocks
+
+    score = qsa.try_qsa_nax_index_scores
+
+    def maybe_fail(q, k, *, offset, block_size):
+        if fail_second and offset != start:
+            return None
+        return score(q, k, offset=offset, block_size=block_size)
+
+    with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+        expected = select()
+        monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
+        monkeypatch.setattr(qsa, "try_qsa_nax_index_scores", maybe_fail)
+        with patch.object(qsa, "_index_scores", wraps=qsa._index_scores) as fallback:
+            actual = select()
+        assert fallback.call_count == int(fail_second)
+        np.testing.assert_array_equal(actual, expected)
 
 
 def _index_pages(raw: torch.Tensor) -> QSAPageView:
