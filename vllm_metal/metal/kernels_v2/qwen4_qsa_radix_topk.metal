@@ -72,25 +72,45 @@ for (int shift = 24; shift >= 0; shift -= 8) {
 // indices at the threshold when the top-K slice intersects a tie.
 const uint per_thread = (valid + THREADS - 1) / THREADS;
 const uint start = tid * per_thread;
-uint larger_mask = 0;
-uint equal_mask = 0;
-for (uint item = 0; item < per_thread && start + item < valid; ++item) {
-    const uint key = qsa_score_key(row_scores[start + item]);
-    const uint bit = 1u << item;
-    if (key > prefix) larger_mask |= bit;
-    if (key == prefix) equal_mask |= bit;
+const uint length = start < valid ? min(per_thread, valid - start) : 0;
+uint keep_masks[MASK_WORDS];
+uint equal_masks[MASK_WORDS];
+uint equals = 0;
+for (uint word = 0; word < MASK_WORDS; ++word) {
+    const uint base = word * 32;
+    uint larger = 0;
+    uint equal = 0;
+    for (uint bit = 0; bit < 32 && base + bit < length; ++bit) {
+        const uint key = qsa_score_key(row_scores[start + base + bit]);
+        if (key > prefix) larger |= 1u << bit;
+        if (key == prefix) equal |= 1u << bit;
+    }
+    keep_masks[word] = larger;
+    equal_masks[word] = equal;
+    equals += popcount(equal);
 }
-const uint equals = popcount(equal_mask);
 const uint earlier_equals = exclusive_sum(equals);
 uint equal_total = 0;
 for (uint i = 0; i < GROUPS; ++i) equal_total += group_totals[i];
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const uint skip = equal_total - rank;
-const uint remove = skip > earlier_equals ? min(skip - earlier_equals, equals) : 0;
-for (uint i = 0; i < remove; ++i) equal_mask &= equal_mask - 1;
-uint keep = larger_mask | equal_mask;
-uint pos = exclusive_sum(popcount(keep));
-while (keep) {
-    row_indices[pos++] = int(start + ctz(keep));
-    keep &= keep - 1;
+// Drop the earliest tied indices across all words of this thread's slice.
+uint remove = skip > earlier_equals ? min(skip - earlier_equals, equals) : 0;
+uint count = 0;
+for (uint word = 0; word < MASK_WORDS; ++word) {
+    uint equal = equal_masks[word];
+    while (remove && equal) {
+        equal &= equal - 1;
+        --remove;
+    }
+    keep_masks[word] |= equal;
+    count += popcount(keep_masks[word]);
+}
+uint pos = exclusive_sum(count);
+for (uint word = 0; word < MASK_WORDS; ++word) {
+    uint keep = keep_masks[word];
+    while (keep) {
+        row_indices[pos++] = int(start + word * 32 + ctz(keep));
+        keep &= keep - 1;
+    }
 }
