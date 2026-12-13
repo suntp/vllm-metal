@@ -257,9 +257,8 @@ class QSAPagedAttentionWrapper(nn.Module):
             output = self._forward_row(x, ctx, 0, ctx.offsets[0], fused_verify=True)
             assert output is not None
             return output
-        if self._pairs_enabled(ctx, x):
-            if ctx.verify_window_q == 1:
-                return self._forward_paired_decode(ctx, x)
+        paired = self._pairs_enabled(ctx, x)
+        if paired and ctx.verify_window_q == 2:
             return self._forward_paired_verify(ctx, x)
         decode = ctx.num_decode_requests == len(ctx.offsets) == x.shape[1]
         enabled = (
@@ -271,7 +270,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         if enabled and supports_packed_qsa(self._inner, ctx, x):
             if decode:
                 if ctx.verify_window_q == 1:
-                    output = self._try_varlen_decode(ctx, x)
+                    output = self._try_varlen_decode(ctx, x, paired=paired)
                     if output is not None:
                         return output
             elif self._can_pack_segments(ctx, x):
@@ -285,6 +284,8 @@ class QSAPagedAttentionWrapper(nn.Module):
                         inner.indexer.index_qk_proj,
                     )
                 )
+        if paired:
+            return self._forward_paired_decode(ctx, x)
         outputs = []
         spans = zip(pairwise(ctx.cu_seqlens), ctx.offsets, strict=True)
         for row, ((lo, hi), past) in enumerate(spans):
@@ -317,11 +318,13 @@ class QSAPagedAttentionWrapper(nn.Module):
         return True
 
     def _try_varlen_decode(
-        self, ctx: PagedAttentionContext, x: mx.array
+        self, ctx: PagedAttentionContext, x: mx.array, *, paired: bool
     ) -> mx.array | None:
         inner, pool = self._inner, self._layer_cache
         batch = plan_decode(inner, pool, ctx)
-        if batch is None:
+        # Paired decode partitions each request's unpadded score vector.
+        # Decline before any scatter if batching would change its length.
+        if batch is None or (paired and min(batch.complete) != max(batch.complete)):
             return None
         positions = mx.broadcast_to(
             mx.array(ctx.offsets, dtype=mx.int32)[None, None], (3, 1, len(ctx.offsets))
@@ -353,6 +356,21 @@ class QSAPagedAttentionWrapper(nn.Module):
             )
             scores = score_paged_index_batch(rotated, *bank, batch.complete)
             blocks = _index_topk(scores, indexer.block_topk)
+
+        if paired:
+            assert blocks is not None and ctx.kv_groups is not None
+            tables = ctx.kv_groups[pool.kv.group_index].block_tables
+            rows = [
+                _DecodeRow(
+                    q[:, :, i : i + 1],
+                    gate[:, i : i + 1],
+                    tables[i],
+                    past + 1,
+                    blocks[i],
+                )
+                for i, past in enumerate(ctx.offsets)
+            ]
+            return self._finish_paired_rows(rows, ctx.offsets)
 
         tokens, padding = decode_tokens(batch, blocks, indexer.compress_ratio)
         packed = pool.kv.read_batch(batch.kv, tokens)

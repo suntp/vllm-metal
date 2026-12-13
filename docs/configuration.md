@@ -13,7 +13,7 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QSA_PAGED_INDEX` | `1` | Score eligible Qwen4 batched text decode rows directly from compressed index pages. Set to `0` to gather before scoring. |
 | `VLLM_METAL_QSA_PAIRED_ATTN` | `1` | Share paged KV loads between adjacent heads in eligible four-row BF16 QSA text decode batches. Falls back to gather + MLX SDPA if the pipeline or rounding check fails. Set to `0` to disable. |
 | `VLLM_METAL_QSA_BATCH_INDEX` | `1` | Batch paged index scoring and Top-K for eligible QSA decode rows. Mask incomplete groups when the compressed histories differ. |
-| `VLLM_METAL_QSA_VARLEN_DECODE` | `1` | Batch Qwen4 BF16 text decode for 2–64 requests after the paired route. Sparse batches require both paged and batched indexing. |
+| `VLLM_METAL_QSA_VARLEN_DECODE` | `1` | Batch Qwen4 BF16 text decode for 2–64 requests. Four-row paired decode also batches projections, page updates and indexing when the compressed lengths agree. The paired attention kernel and its fallback are unchanged. Sparse batches require both paged and batched indexing. |
 | `VLLM_METAL_QSA_VARLEN_PROJECTIONS` | `1` | Batch compatible QSA projections for mixed text batches and multi-request verification. Keep the original reductions for short prefill tiles. |
 | `VLLM_METAL_QWEN4_QK_FUSION` | `1` | Fuse Qwen4 BF16 text prefill Q/K normalization and RoPE on supported GPUs. Set to `0` to use the stock path. |
 | `VLLM_METAL_QWEN4_GDN_DECODE_COMPACT` | `1` | Pass one GDN state row directly between single-token text decode steps. Flush pending state when the slot changes. |

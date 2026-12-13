@@ -187,7 +187,7 @@ def _run_qsa(inner, x, offsets, widths, decode, *, enabled, graph=None):
         clear_context()
 
 
-def _qsa_layer(*, quantized=False):
+def _qsa_layer(*, quantized=False, paired=False):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
 
     from tests.attention.test_qwen4_paged_state import _tiny_qwen4_config
@@ -196,6 +196,18 @@ def _qsa_layer(*, quantized=False):
     cfg = replace(_tiny_qwen4_config(), indexer_head_dim=128, indexer_n_heads=4)
     if quantized:
         cfg = replace(cfg, hidden_size=512, num_attention_heads=4)
+    if paired:
+        cfg = replace(
+            cfg,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            head_dim=256,
+            indexer_budget=2048,
+            rope_parameters={
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [12, 10, 10],
+            },
+        )
     inner = Qwen4ExpAttention(cfg).eval()
     inner.set_dtype(mx.bfloat16)
     if quantized:
@@ -250,6 +262,62 @@ def _compare_qsa(
         for a, b in zip(picks, batched, strict=True):
             assert mx.array_equal(a, b).item()
     return nodes, baseline
+
+
+@requires_metal
+@pytest.mark.parametrize("last", [2054, 2055])
+def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last):
+    from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
+    from vllm_metal.attention.context import clear_context, prepare_grouped
+    from vllm_metal.attention.impls import qsa
+
+    mx.random.seed(32)
+    inner = _qsa_layer(quantized=True, paired=True)
+    x = mx.random.normal((1, 4, 512), dtype=mx.bfloat16)
+    offsets = [2051, 2052, 2053, last]
+    for flag in ("PAIRED_ATTN", "BATCH_INDEX", "PAGED_INDEX"):
+        monkeypatch.setenv(f"VLLM_METAL_QSA_{flag}", "1")
+
+    def run(enabled):
+        monkeypatch.setenv("VLLM_METAL_QSA_VARLEN_DECODE", str(int(enabled)))
+        pool = QSAPagedLayerCache(
+            _qsa_view(0, (8, 1056, 2, 512)),
+            _qsa_view(1, (4, 4, 128)),
+            _qsa_view(2, (8, 264, 128)),
+        )
+        wrapper = qsa.QSAPagedAttentionWrapper(inner, pool)
+        prepare_grouped(
+            [
+                ([[7 - i, i], [3 - i], [i, 7 - i]], past, 1)
+                for i, past in enumerate(offsets)
+            ],
+            [],
+            (1056, 4, 1056),
+            slotless_groups=frozenset({1}),
+        )
+        try:
+            with (
+                patch.object(
+                    pool.kv, "write_batch", wraps=pool.kv.write_batch
+                ) as scatter,
+                patch.object(
+                    qsa, "run_paged_head_pairs", wraps=qsa.run_paged_head_pairs
+                ) as pairs,
+            ):
+                out = wrapper(x)
+            assert pairs.call_count == 1
+            assert scatter.call_count == int(enabled and last == 2054)
+            result = [out] + [
+                v.read_bank(0, v.layout[0][0])
+                for v in (pool.kv, pool.raw_keys, pool.compressed_keys)
+            ]
+            mx.eval(*result)
+            return result
+        finally:
+            clear_context()
+
+    for a, b in zip(run(False), run(True), strict=True):
+        assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
 
 
 @requires_metal
