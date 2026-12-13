@@ -84,6 +84,44 @@ def test_packed_decode_requires_one_token_per_request(monkeypatch, rows):
 
 
 @requires_metal
+def test_four_verify_pairs_only_fuse_residuals_for_complete_windows(monkeypatch):
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    flags = (
+        "VLLM_METAL_QWEN4_MIXED_HC",
+        "VLLM_METAL_EXPERIMENT_QWEN4_MTP",
+        "VLLM_METAL_QWEN4_MTP_LOCKSTEP",
+    )
+    for flag in flags:
+        monkeypatch.setenv(flag, "1")
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[2051, 2054, 4095, 4099],
+        cu_seqlens=[0, 2, 4, 6, 8],
+        num_decode_requests=4,
+        num_decode_tokens=8,
+        verify_window_q=2,
+    )
+    hidden = mx.zeros((1, 8, 8192), dtype=mx.bfloat16)
+    ids = mx.zeros((1, 8), dtype=mx.int32)
+    assert hc._packed_hc_eligible(ctx, hidden, ids)
+    assert not hc.hc_rows_eligible(ctx, hidden)
+    for other in (
+        replace(ctx, cu_seqlens=[0, 1, 4, 6, 8]),
+        replace(ctx, num_decode_requests=3),
+        replace(ctx, offsets=[*ctx.offsets, 0]),
+        replace(ctx, num_decode_tokens=7),
+        replace(ctx, verify_window_q=3),
+        replace(ctx, all_rows_consumed=True),
+        replace(ctx, qwen4_final_tail_rows=1),
+    ):
+        assert not hc._packed_hc_eligible(other, hidden, ids)
+    for flag in flags:
+        monkeypatch.setenv(flag, "0")
+        assert not hc._packed_hc_eligible(ctx, hidden, ids)
+        monkeypatch.setenv(flag, "1")
+
+
+@requires_metal
 def test_gate_uses_scheduler_metadata_and_supports_rollback(monkeypatch):
     monkeypatch.delenv("VLLM_METAL_QWEN4_MIXED_HC", raising=False)
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
