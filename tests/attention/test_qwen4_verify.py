@@ -23,10 +23,9 @@ def test_verify_metadata_expires_with_each_forward(monkeypatch):
         num_decode_tokens=3,
         cu_seqlens=[0, 3],
         verify_window_q=3,
+        qwen4_mtp_max_seqs=1,
     )
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
-    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_SLIM_GRAPH", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_CACHE_VERIFY", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_INDEX_PLE", "1")
@@ -73,9 +72,8 @@ def test_admit_only_the_complete_single_text_window(monkeypatch, width):
     )
     x = mx.zeros((1, width, 2048), dtype=mx.bfloat16)
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
     assert not is_verify_window(ctx, x)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
+    ctx.qwen4_mtp_max_seqs = 1
     assert is_verify_window(ctx, x)
     for rejected in (
         None,

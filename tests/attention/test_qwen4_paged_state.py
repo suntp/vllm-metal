@@ -2183,7 +2183,6 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
     from vllm_metal.attention.impls import linear
     from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
     monkeypatch.setattr(linear._verify_gdn, "ready", {})
     key = "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED"
@@ -2209,6 +2208,7 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
         num_decode_requests=1,
         num_decode_tokens=width,
         verify_window_q=width,
+        qwen4_mtp_max_seqs=1,
     )
 
     geometry = {
@@ -2343,7 +2343,6 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkey
     from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
     from vllm_metal.metal import get_ops
 
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     for check in (
         qsa._verify_inputs,
@@ -2414,8 +2413,11 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkey
                 slotless_groups=runtime.slotless_kv_groups,
             )
             try:
+                ctx = get_context()
+                assert ctx is not None
+                ctx.qwen4_mtp_max_seqs = 1
                 if enabled:
-                    prepare_verify_window(get_context())
+                    prepare_verify_window(ctx)
                 out = wrapper(x[:, j : j + count])
                 roots = [out]
                 runtime.extend_forward_eval_outputs(roots)

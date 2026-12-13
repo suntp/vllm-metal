@@ -203,6 +203,8 @@ class PagedAttentionContext:
     # Next HC, raw state, norm, injection gate (absent for the final mixer),
     # and optional activated down projection.
     qwen4_mixed_hc_transition: tuple[Any, Any, Any, Any, Any] | None = None
+    # Sequence limit of the active Qwen4 drafter, zero without Qwen4 MTP.
+    qwen4_mtp_max_seqs: int = 0
     # Installed only for a complete Qwen4 MTP text window. A replaced
     # context must revalidate its layout before reusing any step metadata.
     qwen4_verify_policy: VerifyPolicy | None = field(default=None, init=False)

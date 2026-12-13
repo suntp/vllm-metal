@@ -205,9 +205,14 @@ class SpeculativeDecodeController:
         speculative_config: SpeculativeConfig | None = None,
         *,
         use_async_scheduling: bool = False,
+        max_num_seqs: int = 1,
     ) -> None:
         self._qwen_mtp = is_qwen_mtp(speculative_config)
-        self._qwen4_mtp = is_qwen4_mtp(speculative_config)
+        # Bind both proposal and target kernels to the same engine policy.
+        # Zero selects ordinary decode, one selects singleton verification.
+        self.qwen4_mtp_max_seqs = (
+            max_num_seqs if is_qwen4_mtp(speculative_config) else 0
+        )
         self.async_ngram = (
             use_async_scheduling
             and speculative_config is not None
@@ -401,11 +406,10 @@ class SpeculativeDecodeController:
     ) -> mx.array | None:
         """Build the accepted count and next token for an unscored singleton."""
         if (
-            not self._qwen4_mtp
+            self.qwen4_mtp_max_seqs != 1
             or len(decode_reqs) != 1
             or len(decode_segments) != 1
             or not envs.VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT
-            or envs.VLLM_METAL_QWEN4_MTP_LOCKSTEP
         ):
             return None
         req_id, state = decode_reqs[0]
@@ -471,7 +475,9 @@ class SpeculativeDecodeController:
                 [decode_reqs[i] for i in greedy],
                 [decode_segments[i] for i in greedy],
             )
-            commit_mode = envs.VLLM_METAL_QWEN4_MTP_COMMIT if self._qwen4_mtp else None
+            commit_mode = (
+                envs.VLLM_METAL_QWEN4_MTP_COMMIT if self.qwen4_mtp_max_seqs else None
+            )
             if (
                 commit_mode == "common_prefix"
                 and (batch_decode_count or len(greedy_ids)) > 1
@@ -747,7 +753,7 @@ class SpeculativeDecodeController:
         if not is_greedy_temperature(params):
             return (
                 self._qwen_mtp
-                and not self._qwen4_mtp
+                and not self.qwen4_mtp_max_seqs
                 and not greedy_only
                 and params_allow_native_random(
                     [params], lengths, allow_seed=True, allow_logprobs=allow_logprobs

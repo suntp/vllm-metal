@@ -845,6 +845,7 @@ class ModelCachePolicy:
             hybrid_plan=self._hybrid_plan(),
             dtype=self._require_kv_cache_dtype(),
             mamba_cache_mode=self._runner.cache_config.mamba_cache_mode,
+            qwen4_mtp_max_seqs=self._runner._spec_decode_controller.qwen4_mtp_max_seqs,
         )
 
     def _build_mla_backend(self) -> MLAPagedAttentionRuntime:

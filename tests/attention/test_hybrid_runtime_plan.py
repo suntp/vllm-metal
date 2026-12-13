@@ -103,6 +103,43 @@ def _qwen4_args():
     }
 
 
+def test_qwen4_mtp_policy_follows_each_engine():
+    from unittest.mock import Mock
+
+    from tests.stub_runner import qwen_mtp_spec_config
+    from vllm_metal.attention.context import PagedAttentionContext
+    from vllm_metal.v1.spec_decode import SpeculativeDecodeController
+
+    plan = build_hybrid_runtime_plan(_qwen4_args(), 3, STATE_DTYPES)
+
+    def runtime(spec, limit):
+        controller = SpeculativeDecodeController(spec, max_num_seqs=limit)
+        runner = make_stub_runner(
+            is_hybrid=True,
+            hybrid_runtime_plan=plan,
+            kv_cache_dtype=mx.float16,
+            _spec_decode_controller=controller,
+        )
+        backend = runner._cache_policy._build_hybrid_backend()
+        backend._state_manager = Mock()
+        return backend
+
+    plain = runtime(None, 4)
+    single = runtime(qwen_mtp_spec_config(qwen4=True), 1)
+    batch = runtime(qwen_mtp_spec_config(qwen4=True), 4)
+    other = runtime(qwen_mtp_spec_config(), 4)
+    ctx = PagedAttentionContext(slot_mapping=[], offsets=[0])
+    for backend, expected in (
+        (batch, 4),
+        (single, 1),
+        (plain, 0),
+        (batch, 4),
+        (other, 0),
+    ):
+        backend.populate_step_context(req_ids=["r"], ctx=ctx)
+        assert ctx.qwen4_mtp_max_seqs == expected
+
+
 @pytest.mark.parametrize("mode", ["packed", "prefix", "transfer", "disabled"])
 def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     args = _qwen4_args()

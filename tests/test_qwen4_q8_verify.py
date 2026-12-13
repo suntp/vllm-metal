@@ -24,8 +24,6 @@ def test_verify_binding_rechecks_weights_format_and_width(monkeypatch):
     x = mx.zeros((1, 3, 512), dtype=mx.bfloat16)
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
-    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_CACHE_VERIFY", "1")
     builds = []
 
@@ -48,6 +46,7 @@ def test_verify_binding_rechecks_weights_format_and_width(monkeypatch):
                 num_decode_tokens=rows,
                 cu_seqlens=[0, rows],
                 verify_window_q=rows,
+                qwen4_mtp_max_seqs=1,
             )
             prepare_verify_window(ctx)
             set_context(ctx)

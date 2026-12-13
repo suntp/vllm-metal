@@ -715,10 +715,12 @@ def make_qwen4_proposer():
     head._input_embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
     head._lm_head_fn = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
-    def make():
+    def make(max_num_seqs=1):
         proposer = Qwen4MTPProposer(
             drafter=head,
-            controller=SpeculativeDecodeController(qwen_mtp_spec_config(qwen4=True)),
+            controller=SpeculativeDecodeController(
+                qwen_mtp_spec_config(qwen4=True), max_num_seqs=max_num_seqs
+            ),
         )
         proposer._kv_bytes_per_token()
         proposer.cache_budget.limit_bytes = 1 << 20
@@ -793,9 +795,8 @@ def test_qwen4_drafts_match_committed_history(
 def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
     monkeypatch, make_qwen4_proposer, mode
 ):
-    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_LOCKSTEP", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
-    proposer = make_qwen4_proposer()
+    proposer = make_qwen4_proposer(max_num_seqs=3)
     cfg = proposer._drafter.args
     hidden = mx.random.normal((5, cfg.hidden_size * cfg.hc_count))
     # The middle request has no draft and is at a state-block boundary.

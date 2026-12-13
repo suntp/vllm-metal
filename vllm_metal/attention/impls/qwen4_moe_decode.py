@@ -239,7 +239,7 @@ def try_fused_moe_decode(
     elif ctx.num_decode_tokens in (4, 8):
         if (
             not envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
-            or envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+            or ctx.qwen4_mtp_max_seqs > 0
             or not ctx.is_text_decode_batch(ctx.num_decode_tokens)
             or _batch.ready.get(ctx.num_decode_tokens) is False
         ):

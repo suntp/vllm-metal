@@ -38,11 +38,10 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_SUBMIT_WARMUP` | `6` | Submit after each of the first N layers. Accepts nonnegative integers. |
 | `VLLM_METAL_QWEN4_SUBMIT_INTERVAL` | `3` | After warmup submit when the zero-based layer index is a multiple of this positive integer. With zero warmup, layer 0 still qualifies. |
 | `VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION` | `1` | Project Qwen4-35B BF16 inputs through the affine8 HC down and injection weights in one dispatch for one-request decode and two- or three-row verification. When residual fusion already computed the gate, fuse down with SiLU instead. Check bitwise equality on first use. Set to `0` to disable this path when the fused decode kernel does not handle the projection. |
-| `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and injection in eligible mixed batches and Qwen4 text decode. Decode supports a single request and, with MTP off, batches of four or eight one-token requests. With `VLLM_METAL_EXPERIMENT_QWEN4_MTP=1`, also fuse single-request verification windows of two or three rows. With batched MTP (`VLLM_METAL_QWEN4_MTP_LOCKSTEP=1`), four complete two-row windows can share the residual kernel while the projections stay grouped by depth. Decode and verification check all three outputs bitwise on first use for each window size. Set to `0` to disable this fusion independently of the hybrid projection. |
+| `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and injection in eligible mixed batches and Qwen4 text decode. Decode supports a single request and, with MTP off, batches of four or eight one-token requests. With native Qwen4 MTP, also fuse single-request verification windows of two or three rows. With batched MTP, four complete two-row windows can share the residual kernel while the projections stay grouped by depth. Decode and verification check all three outputs bitwise on first use for each window size. Set to `0` to disable this fusion independently of the hybrid projection. |
 | `VLLM_METAL_QWEN4_PREFILL_HC` | `1` | Fuse Qwen4 hyper-connection residual writeback, grouped normalization and injection on eligible pure text prefills of 2,048–8,192 packed rows. |
-| `VLLM_METAL_EXPERIMENT_QWEN4_MTP` | `0` | Allow [embedded Qwen4 MTP](speculative_decoding.md#qwen4-moe) for text, with a single sequence by default. |
 | `VLLM_METAL_QWEN4_MTP_BATCH_RESCAN` | `1` | On decode-only Qwen4 MTP steps, collect GDN corrections across layers. Start multi-request corrections before building the next draft, then submit the accepted cache writes with the proposal. Each request keeps its own accepted depth. Set to `0` for blocking per-layer corrections. |
-| `VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE` | `0` | Defer reading one Qwen4 draft ID to the synchronous scheduler handoff, including a capped pair. Full pairs already use this handoff. Both switches leave lockstep batches unchanged. |
+| `VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE` | `0` | Defer reading one Qwen4 draft ID to the synchronous scheduler handoff, including a capped pair. Full pairs already use this handoff. Both switches leave batched MTP unchanged. |
 | `VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT` | `1` | Submit greedy acceptance with a single Qwen4 MTP verify window. Read the accepted count and correction or bonus ID together. Scored, structured and lockstep sampling keep the existing verifier. |
 | `VLLM_METAL_QWEN4_MTP_SLIM_GRAPH` | `1` | Reuse verify indices, bind single GDN slabs directly and omit redundant views for two or three Qwen4 MTP text rows. |
 | `VLLM_METAL_QWEN4_MTP_CACHE_VERIFY` | `1` | Snapshot Qwen4 MTP fusion switches per verify forward and reuse checked affine projection bindings. |
@@ -51,7 +50,6 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_VERIFY_MOE_FUSED` | `1` | Run routing, routed and shared experts, and their weighted sum in three launches per oQ4e MoE layer for the same MTP windows. |
 | `VLLM_METAL_QWEN4_VERIFY_QSA_FUSED` | `1` | Share affine8 projections, Q/K normalization and RoPE, page indices and the output gate across those MTP rows. Each query attends only to its own visible prefix. |
 | `VLLM_METAL_QWEN4_VERIFY_HC_FUSED` | `1` | Use grouped FP32 RMSNorm and fuse the affine8 up projection with the four-stream mix for those MTP rows. Existing residual fusion remains under `VLLM_METAL_QWEN4_MIXED_HC`. |
-| `VLLM_METAL_QWEN4_MTP_LOCKSTEP` | `0` | Allow two to four sequences in the [Qwen4 K=1 experiment](speculative_decoding.md#qwen4-moe). Pauses drafting on prefill steps. |
 | `VLLM_METAL_QWEN4_MTP_COMMIT` | `per_row` | Draft, commit and roll back independently for each Qwen4 MTP request. Use `common_prefix` for the original fixed-group exit order. |
 | `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB` | `1` | Limit eligible single-request [Qwen4 MTP](speculative_decoding.md#qwen4-moe) proposals to a prefix of the shared output head. The target always verifies over the full vocabulary. |
 | `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` | `100352` | Number of rows in the draft prefix. Values at or below zero or at least 248,320 disable the shortlist. |
@@ -235,6 +233,7 @@ shared-prefix junctions.
 Use a new media UUID when the content changes.
 [Native Qwen4 MTP](speculative_decoding.md#qwen4-moe) can reuse these target
 checkpoints for text requests. Each request builds its own draft cache.
+MTP is off by default. Enable it through vLLM’s speculative configuration.
 If set, `--prefix-match-unit` must be a multiple of the QSA compression ratio.
 
 ## KV Cache Memory Settings

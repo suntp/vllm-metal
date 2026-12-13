@@ -91,7 +91,6 @@ def decode_ctx(monkeypatch):
     _set_decode_fusions(monkeypatch, "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
     for check in (*decode._down_checks.values(), decode._up_check):
         monkeypatch.setattr(check, "ready", {})
     ctx = _single_request(1)
@@ -405,13 +404,13 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch):
 
 @pytest.mark.parametrize("width", [2, 3])
 def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, width):
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "1")
     monkeypatch.setattr(up_mix._verify_mix, "ready", {})
     monkeypatch.setattr(up_mix._verify_norm, "ready", {})
     mx.random.seed(483)
     body, hc = _affine8_hc(inject=True)
-    install_qwen4_prefill(body)
+    install_qwen4_prefill(body, mtp=True)
     ctx = PagedAttentionContext(
+        qwen4_mtp_max_seqs=1,
         slot_mapping=[],
         offsets=[17],
         cu_seqlens=[0, width],
@@ -516,7 +515,6 @@ def test_injection_cancellation_changes_the_rounded_gate(monkeypatch, q):
     inject.scales = mx.array(scales, dtype=mx.bfloat16)
     inject.biases = mx.zeros_like(inject.biases)
     monkeypatch.setenv("VLLM_METAL_QWEN4_HC_DECODE_DOWN", "1")
-    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
     monkeypatch.setattr(mixed_hc, "_ready", {})
     install_qwen4_prefill(body)
 

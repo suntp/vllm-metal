@@ -39,13 +39,14 @@ These methods currently have these Metal-specific constraints:
 
 ## Qwen4 MoE
 
-For a trusted checkpoint with a single embedded MTP layer, enable the
-experimental MLX path explicitly. It shares the target embedding and output
-head. Only greedy text requests draft. Random requests use ordinary sampling.
+MTP is off by default, including for checkpoints with an embedded MTP head.
+Enable it through vLLM's `--speculative-config` or the corresponding Python
+`speculative_config` argument. The native head shares the target embedding
+and output head. Only greedy text requests draft. Random requests use ordinary sampling.
 The draft cache, including QSA index keys, consumes part of the KV budget.
 
 ```bash
-VLLM_METAL_EXPERIMENT_QWEN4_MTP=1 vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
+vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
   --trust-remote-code --max-num-seqs 1 --enable-prefix-caching \
   --limit-mm-per-prompt '{"image":0,"video":0}' --mamba-ssm-cache-dtype float32 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
@@ -61,7 +62,7 @@ Use the same FP32 recurrent state for both sides of a greedy comparison.
 Use `num_speculative_tokens=2` to chain the same head twice. The second
 draft uses the raw hyper-connection state. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
-Both depths default to a single sequence and can run slower than ordinary decoding.
+Set `--max-num-seqs 1` for two drafts. Both depths can run slower than ordinary decoding.
 
 For a single decode request without prefill, Qwen4 MTP can propose from the
 first 100,352 rows of a 248,320-row affine Q6 head. After two generated tokens,
@@ -70,11 +71,11 @@ the prefix size up to but excluding 248,044. The target still verifies against
 the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable the
 shortlist or change `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` before startup.
 
-For experiments with two to four concurrent requests, keep
-`num_speculative_tokens=1`, set `VLLM_METAL_QWEN4_MTP_LOCKSTEP=1` in
-addition to the MTP flag, and set `--max-num-seqs` to the group size.
-On prefill steps the drafter updates its cache without issuing drafts.
-Keep the flag off for single-request use.
+For two to four concurrent requests, set `--max-num-seqs` to the group
+size and keep `num_speculative_tokens=1`. The runner selects batched MTP
+from the sequence limit. On prefill steps it updates the draft cache
+without issuing drafts. No Metal-specific enable or batching flag is needed.
+Omit the speculative configuration to turn MTP off.
 
 With the default `VLLM_METAL_QWEN4_MTP_COMMIT=per_row`, each eligible
 request drafts independently. A request that accepts its draft can emit
