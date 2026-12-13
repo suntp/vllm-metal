@@ -225,16 +225,24 @@ class PagedAttentionContext:
         ):
             self.qwen4_decode = Qwen4Decode.snapshot()
 
-    @property
-    def is_single_text_decode(self) -> bool:
-        """One ordinary text decode row, excluding prefill and verify windows."""
-        return self.qwen4_decode is not None or (
-            self.num_decode_requests == self.num_decode_tokens == len(self.offsets) == 1
-            and self.cu_seqlens == [0, 1]
+    def is_text_decode_batch(self, rows: int) -> bool:
+        """One text token per request, without a prefill tail or verification."""
+        return (
+            rows > 0
+            and self.num_decode_requests
+            == self.num_decode_tokens
+            == len(self.offsets)
+            == rows
+            and self.cu_seqlens == list(range(rows + 1))
             and self.verify_window_q == 1
             and self.segment_positions is None
             and not self.all_rows_consumed
         )
+
+    @property
+    def is_single_text_decode(self) -> bool:
+        """One ordinary text decode row, excluding prefill and verify windows."""
+        return self.qwen4_decode is not None or self.is_text_decode_batch(1)
 
 
 def set_context(ctx: PagedAttentionContext) -> None:

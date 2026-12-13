@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bitwise parity with the one-row and original MTP MoE paths."""
+"""Bitwise parity with ordinary decode and original MTP MoE paths."""
 
 from dataclasses import replace
 from unittest.mock import patch
@@ -148,7 +148,52 @@ def test_folded_router_keeps_argpartition_order_and_bf16_scores(
     np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
 
 
-def test_only_pure_singleton_decode_replaces_the_stock_call(moe, ctx, monkeypatch):
+@pytest.mark.parametrize("width", [4, 8])
+def test_batch_decode_matches_packed_router_experts_and_scores(
+    moe, ctx, width, monkeypatch
+):
+    monkeypatch.setenv("VLLM_METAL_EXPERIMENT_QWEN4_MTP", "0")
+    monkeypatch.setattr(decode._batch, "ready", {})
+    batch = replace(
+        ctx,
+        slot_mapping=list(range(width)),
+        offsets=list(range(15, 15 + width)),
+        num_decode_requests=width,
+        num_decode_tokens=width,
+        cu_seqlens=list(range(width + 1)),
+    )
+    set_context(batch)
+    plan = decode._plan_for(moe, _unwrap_projection)
+    with patch.object(decode, "_batch_decode", wraps=decode._batch_decode) as launch:
+        for seed in (3, 79, 2026):
+            mx.random.seed(seed)
+            x = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
+            ref = Qwen4ExpSparseMoeBlock.__call__(moe, x)
+            actual = moe(x)
+            assert decode._batch.ready[width]
+            np.testing.assert_array_equal(actual.view(mx.uint16), ref.view(mx.uint16))
+            logits = moe.gate(x)
+            _, indices, scores = decode._gate_up(plan, x, logits, decode._TOP_K)
+            expected_ids, expected_scores = _router_reference(logits)
+            np.testing.assert_array_equal(indices, expected_ids)
+            np.testing.assert_array_equal(
+                scores.view(mx.uint16), expected_scores.view(mx.uint16)
+            )
+        assert launch.call_count == 3
+        for other in (
+            replace(batch, verify_window_q=2),
+            replace(batch, num_decode_requests=width - 1),
+            replace(batch, segment_positions=[]),
+        ):
+            set_context(other)
+            moe(x)
+        set_context(batch)
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", "0")
+        moe(x)
+        assert launch.call_count == 3
+
+
+def test_mixed_and_verify_steps_keep_the_stock_call(moe, ctx, monkeypatch):
     x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
     mixed = replace(ctx, offsets=[17, 0], cu_seqlens=[0, 1, 2])
     with (

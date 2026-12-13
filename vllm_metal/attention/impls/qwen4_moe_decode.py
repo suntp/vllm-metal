@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Three-launch BF16 decode and MTP verification for the Qwen4-35B oQ4e MoE block.
+"""BF16 decode and MTP verification for the Qwen4-35B oQ4e MoE block.
 
 Adapted from oMLX 5872dbca, qwen35_moe_routed_decode.py and
 qwen35_moe_router.py (Apache-2.0). mlx-vlm 0.8.3 has separate gate/up
@@ -36,12 +36,16 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 logger = logging.getLogger(__name__)
 _ready: bool | None = None
 _verify = VerifyFusion("MoE")
+_batch = VerifyFusion("routed MoE")
 _Unwrap = Callable[[nn.Module], nn.Module]
 # Two output rows per SIMD group, two groups per gate/up threadgroup.
 _ROWS = 2
 _GROUPS = 2
 _SLOTS = _TOP_K + 1  # The last slot is the shared expert.
-_TEMPLATE = [("H", _HIDDEN), ("I", _WIDTH), ("TOPK", _TOP_K), ("ROWS", _ROWS)]
+_TEMPLATES = {
+    n: [("H", _HIDDEN), ("I", _WIDTH), ("TOPK", _TOP_K), ("ROWS", _ROWS), ("SLOTS", n)]
+    for n in (_TOP_K, _SLOTS)
+}
 
 
 class _Plan(NamedTuple):
@@ -173,31 +177,43 @@ def _router(x: mx.array, weight: mx.array) -> mx.array:
     )[0]
 
 
-def _gate_up(plan: _Plan, x: mx.array, logits: mx.array):
-    # Block zero computes the shared gate and writes routing for the down pass.
+def _gate_up(plan: _Plan, x: mx.array, logits: mx.array, slots: int = _SLOTS):
+    # Only the full decode kernel needs a slot and scalar for the shared expert.
     tokens = x.shape[1]
     routes = (1, tokens, _TOP_K)
-    blocks = 1 + _SLOTS * _WIDTH // (_GROUPS * _ROWS)
+    blocks = 1 + slots * _WIDTH // (_GROUPS * _ROWS)
+    stride = slots * _WIDTH + int(slots > _TOP_K)
     return _gate_up_kernel()(
         inputs=[x, logits, *plan.gate_up],
-        template=_TEMPLATE,
+        template=_TEMPLATES[slots],
         grid=(32, blocks * _GROUPS, tokens),
         threadgroup=(32, _GROUPS, 1),
-        output_shapes=[(tokens * (_SLOTS * _WIDTH + 1),), routes, routes],
+        output_shapes=[(tokens * stride,), routes, routes],
         output_dtypes=[mx.bfloat16, mx.uint32, mx.bfloat16],
     )
 
 
-def _decode(plan: _Plan, x: mx.array) -> mx.array:
-    activated, indices, scores = _gate_up(plan, x, _router(x, plan.router))
+def _experts(plan: _Plan, x: mx.array, logits: mx.array, slots: int) -> mx.array:
+    activated, indices, scores = _gate_up(plan, x, logits, slots)
     return _down_kernel()(
         inputs=[activated, indices, scores, *plan.down],
-        template=_TEMPLATE,
-        grid=(32, _SLOTS * _HIDDEN // _ROWS, x.shape[1]),
-        threadgroup=(32, _SLOTS, 1),
+        template=_TEMPLATES[slots],
+        grid=(32, slots * _HIDDEN // _ROWS, x.shape[1]),
+        threadgroup=(32, slots, 1),
         output_shapes=[x.shape],
         output_dtypes=[x.dtype],
     )[0]
+
+
+def _decode(plan: _Plan, x: mx.array) -> mx.array:
+    return _experts(plan, x, _router(x, plan.router), _SLOTS)
+
+
+def _batch_decode(block: Qwen4ExpSparseMoeBlock, plan: _Plan, x: mx.array) -> mx.array:
+    # MLX can change the router and shared QMV reductions at these widths.
+    # Keep both at their original batch shape and fuse only the selected experts.
+    routed = _experts(plan, x, block.gate(x), _TOP_K)
+    return routed + block._shared_expert_scale(x) * block.shared_expert(x)
 
 
 def try_fused_moe_decode(
@@ -208,7 +224,7 @@ def try_fused_moe_decode(
     *,
     verify_reference: Callable[[], mx.array] | None = None,
 ) -> mx.array | None:
-    """Keep the one-token and verify checks and kill switches independent."""
+    """Select a checked kernel for singleton, packed decode or MTP verification."""
     global _ready  # noqa: PLW0603
     step = ctx.qwen4_decode
     if verify_reference is not None:
@@ -219,6 +235,14 @@ def try_fused_moe_decode(
             else is_verify_window(ctx, x) and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
         )
         if not enabled or _verify.ready.get(ctx.num_decode_tokens) is False:
+            return None
+    elif ctx.num_decode_tokens in (4, 8):
+        if (
+            not envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
+            or envs.VLLM_METAL_EXPERIMENT_QWEN4_MTP
+            or not ctx.is_text_decode_batch(ctx.num_decode_tokens)
+            or _batch.ready.get(ctx.num_decode_tokens) is False
+        ):
             return None
     elif (
         _ready is False
@@ -242,6 +266,12 @@ def try_fused_moe_decode(
         return None
     if verify_reference is not None:
         return _verify.run(x.shape[1], lambda: _decode(plan, x), verify_reference)
+    if ctx.num_decode_tokens > 1:
+        return _batch.run(
+            ctx.num_decode_tokens,
+            lambda: _batch_decode(block, plan, x),
+            lambda: Qwen4ExpSparseMoeBlock.__call__(block, x),
+        )
     try:
         y = _decode(plan, x)
         if _ready is None:
