@@ -959,8 +959,30 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     )
 
 
+@pytest.mark.parametrize(
+    "keys, window",
+    [
+        (0, 0),
+        (8192, 4096),
+        (8193, 2048),
+        (16384, 2048),
+        (16385, 1024),
+        (32768, 1024),
+        (32769, 0),
+    ],
+)
+def test_qsa_score_windows_bound_fp32_scratch(keys, window):
+    assert qsa.score_window_rows(keys) == window
+    assert keys * window * 4 <= 128 * 1024**2
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
-def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(monkeypatch):
+@pytest.mark.parametrize(
+    "columns, offset", [(101, 258), (8193, 32705), (16385, 65473), (32768, 131005)]
+)
+def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(
+    monkeypatch, columns, offset
+):
     from vllm_metal.attention.impls.qsa_prefill_scores import try_qsa_nax_index_scores
     from vllm_metal.metal import get_ops
 
@@ -968,16 +990,16 @@ def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(monkeypatch):
         pytest.skip("QSA index scoring requires tensor units")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     q = mx.random.randint(-3, 4, (1, 4, 67, 128), key=mx.random.key(39))
-    k = mx.random.randint(-3, 4, (101, 128), key=mx.random.key(48))
+    k = mx.random.randint(-3, 4, (columns, 128), key=mx.random.key(48))
     q, k = q.astype(mx.bfloat16), k.astype(mx.bfloat16)
     dots = q.astype(mx.float32) @ k.astype(mx.float32).T
     expected = mx.maximum(dots, 0).sum(axis=1)
-    visible = (mx.arange(67) + 259) // 4
-    expected = mx.where(mx.arange(101) < visible[:, None], expected, -mx.inf)
+    visible = (mx.arange(67) + offset + 1) // 4
+    expected = mx.where(mx.arange(columns) < visible[:, None], expected, -mx.inf)
     with mx.config.scoped_update(MLX_ENABLE_TF32=0):
-        assert try_qsa_nax_index_scores(q, k, offset=258, block_size=4) is None
+        assert try_qsa_nax_index_scores(q, k, offset=offset, block_size=4) is None
     with mx.config.scoped_update(MLX_ENABLE_TF32=1):
-        got = try_qsa_nax_index_scores(q, k, offset=258, block_size=4)
+        got = try_qsa_nax_index_scores(q, k, offset=offset, block_size=4)
     assert got is not None
     np.testing.assert_array_equal(got, expected)
 
@@ -1029,16 +1051,25 @@ def test_qsa_radix_wide_failure_keeps_the_short_path(monkeypatch):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
-def test_qsa_windowed_topk_preserves_absolute_causal_boundary(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "offset, rows, expected_windows",
+    [
+        (4030, 129, [65, 64]),
+        (4 * 8193 - 2049, 2049, [1985, 64]),
+        (4 * 16385 - 2113, 2113, [1024, 1024, 65]),
+    ],
+)
+def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
+    monkeypatch, offset, rows, expected_windows
+) -> None:
     from vllm_metal.metal import get_ops
 
     if not get_ops().nax_supported():
         pytest.skip("QSA index scoring requires tensor units")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
-    # Shrink the window for this test. A one-row overflow splits into 65 + 64.
-    # The first query of the second window completes block 1023.
-    monkeypatch.setattr(qsa, "MAX_SCORE_ROWS", 128)
-    offset, rows = 4030, 129
+    if rows == 129:
+        # The first query of the second window completes block 1023.
+        monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
     end = offset + rows
     indexer = SimpleNamespace(
         head_dim=128,
@@ -1058,7 +1089,7 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(monkeypatch) -> No
         selected = qsa._select_blocks(
             indexer, query, keys, positions, ends, key_len=end, offset=offset
         )
-    assert [call.args[0].shape[1] for call in radix.call_args_list] == [65, 64]
+    assert [call.args[0].shape[1] for call in radix.call_args_list] == expected_windows
     # Equal scores retain the last 512 complete blocks, in position order.
     expected = (ends // 4)[..., None] + mx.arange(-512, 0, dtype=mx.int32)
     assert selected.in_position_order

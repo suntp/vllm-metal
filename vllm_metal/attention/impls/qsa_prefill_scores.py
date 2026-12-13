@@ -27,6 +27,15 @@ using namespace mpp::tensor_ops;
 """
 
 
+def score_window_rows(key_count: int) -> int:
+    """Bound each FP32 score matrix to 128 MiB, including long prefixes."""
+    if not 1 <= key_count <= 32768:
+        return 0
+    if key_count <= 8192:
+        return MAX_SCORE_ROWS
+    return MAX_SCORE_ROWS // (2 if key_count <= 16384 else 4)
+
+
 @cache
 def _indexer_kernel():
     return mx.fast.metal_kernel(
@@ -56,9 +65,7 @@ def try_qsa_nax_index_scores(
         _ready is False
         or envs.VLLM_METAL_DISABLE_NAX
         or not mx.config.get("MLX_ENABLE_TF32", 1)
-        or not MIN_SCORE_ROWS <= rows <= MAX_SCORE_ROWS
-        # The largest qualified matrix is 4096 x 8192 FP32 scores (128 MiB).
-        or not 1 <= key_count <= 8192
+        or not MIN_SCORE_ROWS <= rows <= score_window_rows(key_count)
         or query.shape != (1, 4, rows, 128)
         or keys.shape != (key_count, 128)
         or offset < 0
