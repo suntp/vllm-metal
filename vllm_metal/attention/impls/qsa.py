@@ -257,8 +257,9 @@ class QSAPagedAttentionWrapper(nn.Module):
             output = self._forward_row(x, ctx, 0, ctx.offsets[0], fused_verify=True)
             assert output is not None
             return output
-        paired = self._pairs_enabled(ctx, x)
-        if paired and ctx.verify_window_q == 2:
+        if self._pairs_enabled(ctx, x):
+            if ctx.verify_window_q == 1:
+                return self._forward_paired_decode(ctx, x)
             return self._forward_paired_verify(ctx, x)
         decode = ctx.num_decode_requests == len(ctx.offsets) == x.shape[1]
         enabled = (
@@ -270,7 +271,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         if enabled and supports_packed_qsa(self._inner, ctx, x):
             if decode:
                 if ctx.verify_window_q == 1:
-                    output = self._try_varlen_decode(ctx, x, paired=paired)
+                    output = self._try_varlen_decode(ctx, x)
                     if output is not None:
                         return output
             elif self._can_pack_segments(ctx, x):
@@ -284,8 +285,6 @@ class QSAPagedAttentionWrapper(nn.Module):
                         inner.indexer.index_qk_proj,
                     )
                 )
-        if paired:
-            return self._forward_paired_decode(ctx, x)
         outputs = []
         spans = zip(pairwise(ctx.cu_seqlens), ctx.offsets, strict=True)
         for row, ((lo, hi), past) in enumerate(spans):
@@ -318,13 +317,11 @@ class QSAPagedAttentionWrapper(nn.Module):
         return True
 
     def _try_varlen_decode(
-        self, ctx: PagedAttentionContext, x: mx.array, *, paired: bool
+        self, ctx: PagedAttentionContext, x: mx.array, *, paired: bool = False
     ) -> mx.array | None:
         inner, pool = self._inner, self._layer_cache
         batch = plan_decode(inner, pool, ctx)
-        # Paired decode partitions each request's unpadded score vector.
-        # Decline before any scatter if batching would change its length.
-        if batch is None or (paired and min(batch.complete) != max(batch.complete)):
+        if batch is None:
             return None
         positions = mx.broadcast_to(
             mx.array(ctx.offsets, dtype=mx.int32)[None, None], (3, 1, len(ctx.offsets))
@@ -407,17 +404,13 @@ class QSAPagedAttentionWrapper(nn.Module):
         )
 
     def _prepare_batched_index(
-        self, ctx: PagedAttentionContext, x: mx.array
+        self, ctx: PagedAttentionContext, x: mx.array, complete: int
     ) -> tuple[list[mx.array], mx.array | None] | None:
         """Under the pure four-row text route, finish all index writes before reading."""
         if not (envs.VLLM_METAL_QSA_BATCH_INDEX and envs.VLLM_METAL_QSA_PAGED_INDEX):
             return None
         indexer = self._inner.indexer
         if (indexer.n_heads, indexer.head_dim) != (4, 128):
-            return None
-        ends = [past + 1 for past in ctx.offsets]
-        complete = ends[0] // indexer.compress_ratio
-        if any(end // indexer.compress_ratio != complete for end in ends):
             return None
         groups = ctx.kv_groups
         assert groups is not None
@@ -450,8 +443,20 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _forward_paired_decode(
         self, ctx: PagedAttentionContext, x: mx.array
     ) -> mx.array:
+        # Equal compressed lengths keep the original batched scores and
+        # argpartition order. Skip page planning entirely for unequal lengths.
+        ratio = self._inner.indexer.compress_ratio
+        complete = (min(ctx.offsets) + 1) // ratio
+        batch_index = None
+        if (max(ctx.offsets) + 1) // ratio == complete:
+            if envs.VLLM_METAL_QSA_VARLEN_DECODE and supports_packed_qsa(
+                self._inner, ctx, x
+            ):
+                output = self._try_varlen_decode(ctx, x, paired=True)
+                if output is not None:
+                    return output
+            batch_index = self._prepare_batched_index(ctx, x, complete)
         deferred: list[_DecodeRow] = []
-        batch_index = self._prepare_batched_index(ctx, x)
         for row, past in enumerate(ctx.offsets):
             self._forward_row(
                 x[:, row : row + 1],
