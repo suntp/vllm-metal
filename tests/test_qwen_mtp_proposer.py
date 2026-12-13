@@ -738,8 +738,9 @@ def make_qwen4_proposer():
         (2, 2, False),
     ],
 )
+@pytest.mark.parametrize("prefix_len", [0, 6336])
 def test_qwen4_drafts_match_committed_history(
-    make_qwen4_proposer, depth, accepted, async_single, monkeypatch
+    make_qwen4_proposer, depth, accepted, async_single, prefix_len, monkeypatch
 ):
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE", str(int(async_single)))
     incremental, reference = make_qwen4_proposer(), make_qwen4_proposer()
@@ -758,20 +759,32 @@ def test_qwen4_drafts_match_committed_history(
 
     hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
     prompt = [1, 2, 3, 4, 5, 6, 7]
-    drafts = propose(incremental, _prefill_ctx("r", prompt, 0, hidden[:7], 8))
+    drafts = propose(incremental, _prefill_ctx("r", prompt, prefix_len, hidden[:7], 8))
     last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < depth else 9
     result = propose(
         incremental,
         _verify_ctx(
-            "r", 8, drafts, [*drafts[:accepted], last], 7, hidden[7 : 8 + depth]
+            "r",
+            8,
+            drafts,
+            [*drafts[:accepted], last],
+            prefix_len + len(prompt),
+            hidden[7 : 8 + depth],
         ),
     )
     committed = [*prompt, 8, *drafts[:accepted]]
     assert result == propose(
-        reference, _prefill_ctx("r", committed, 0, hidden[: len(committed)], last)
+        reference,
+        _prefill_ctx("r", committed, prefix_len, hidden[: len(committed)], last),
     )
     for proposer in (incremental, reference):
-        assert proposer.cache_budget.used_bytes == proposer._states["r"].cache[0].nbytes
+        state = proposer._states["r"]
+        (cache,) = state.cache
+        assert proposer.cache_budget.used_bytes == cache.nbytes
+        assert cache.offset == len(committed) + state.round_appended
+        assert state.next_position == prefix_len + cache.offset
+        positions = cache.index_position_ids.reshape(-1, cache.offset)
+        assert mx.all(positions == mx.arange(prefix_len, state.next_position)).item()
         proposer.release_requests({"r"})
         assert proposer.cache_budget.used_bytes == 0
 
