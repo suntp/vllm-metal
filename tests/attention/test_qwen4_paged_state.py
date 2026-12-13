@@ -27,6 +27,7 @@ from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
 from mlx_vlm.speculative.drafters.qwen4_exp_mtp.config import Qwen4ExpMTPConfig
 from vllm import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.request import Request
 
 from tests.stub_runner import (
@@ -859,7 +860,38 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     layer = layers[1]
     layer.eval()
     layer.set_dtype(mx.float16)
-    hidden = mx.random.normal((1, 25, config.hidden_size)).astype(mx.float16)
+    plan = build_hybrid_runtime_plan(
+        asdict(config), config.num_hidden_layers, (torch.float16, torch.float32)
+    )
+    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
+    cache_config = initialize_hybrid_runtime(
+        runtime, 48, block_size=16, head_dim=config.head_dim, pack_index=pack_index
+    )
+    index_group = next(
+        i
+        for i, group in enumerate(cache_config.kv_cache_groups)
+        if "layers.1.self_attn.indexer.compressed_key_cache" in group.layer_names
+    )
+    index_block = cache_config.kv_cache_groups[index_group].kv_cache_spec.block_size
+    # Exercise the same LCM resolution and divisibility checks as EngineCore.
+    engine = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        kv_transfer_config=None,
+    )
+    scheduler_block, hash_block = resolve_kv_cache_block_sizes(engine, cache_config)
+    manager = KVCacheManager(
+        cache_config,
+        max_model_len=4096,
+        scheduler_block_size=scheduler_block,
+        hash_block_size=hash_block,
+        enable_caching=False,
+    )
+    # Keep the split image fixture and cross both logical page boundaries on text.
+    prompt_len = 23 if with_image else index_block + 7
+    hidden = mx.random.normal((1, prompt_len + 2, config.hidden_size)).astype(
+        mx.float16
+    )
     positions = None
     if with_image:
         # A 4 x 5 image starts after two text tokens. Both the chunk at 9
@@ -874,25 +906,11 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     )
     mx.eval(expected)
 
-    plan = build_hybrid_runtime_plan(
-        asdict(config), config.num_hidden_layers, (torch.float16, torch.float32)
-    )
-    runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float16)
-    cache_config = initialize_hybrid_runtime(
-        runtime, 16, block_size=16, head_dim=config.head_dim, pack_index=pack_index
-    )
-    manager = KVCacheManager(
-        cache_config,
-        max_model_len=4096,
-        scheduler_block_size=4096,
-        hash_block_size=4096,
-        enable_caching=False,
-    )
     assert runtime.patch_model(SimpleNamespace(layers=layers)) == 3
     params = SamplingParams(max_tokens=2)
-    request = Request("a", list(range(23)), params, None)
+    request = Request("a", [3] * prompt_len, params, None)
     ratio = config.indexer_compress_ratio
-    mrope = QSAMRoPE(positions[..., :23], -15, ratio) if with_image else None
+    mrope = QSAMRoPE(positions[..., :prompt_len], -15, ratio) if with_image else None
 
     def step(count: int, *, decode: bool = False) -> mx.array:
         start = request.num_computed_tokens
@@ -944,16 +962,20 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     # Give B its own allocation before A crosses the logical page boundary.
     other = Request("b", [3, 1], SamplingParams(max_tokens=1), None)
     assert manager.allocate_slots(other, 2) is not None
-    rest = step(14)
+    rest = step(prompt_len - 9)
     attention_group = next(
         i
         for i, group in enumerate(cache_config.kv_cache_groups)
         if "layers.1.self_attn" in group.layer_names
     )
-    first_block, second_block = manager.get_block_ids("a")[attention_group]
+    blocks = manager.get_block_ids("a")
+    if not with_image:
+        index_first, index_second = blocks[index_group]
+        assert index_second != index_first + 1
+    first_block, second_block = blocks[attention_group][:2]
     assert second_block != first_block + 1
     outputs = [first, rest]
-    for token in (23, 24):
+    for token in (4, 5):
         request.append_output_token_ids(token)
         outputs.append(step(1, decode=True))
     np.testing.assert_allclose(
@@ -1156,7 +1178,8 @@ def _index_pages(raw: torch.Tensor) -> QSAPageView:
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
-def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages():
+@pytest.mark.parametrize("single_decode", [False, True])
+def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages(single_decode):
     from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
@@ -1181,11 +1204,10 @@ def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages():
     boundary = compressed.num_states
     pages = _index_pages(torch.zeros((4, boundary, 128), dtype=torch.bfloat16))
     table = [3, 1]
-    rows = mx.broadcast_to(mx.arange(1, 5)[:, None], (4, 128)).astype(mx.bfloat16)
-    pages.write(table, boundary - 2, rows[:3])
-    pages.write(table, boundary - 1, rows[1:], single_decode=True)
+    rows = mx.broadcast_to(mx.arange(1, 4)[:, None], (3, 128)).astype(mx.bfloat16)
+    pages.write(table, boundary - 1, rows, single_decode=single_decode)
     actual = pages.read_prefix(table, boundary + 2)[:, 0]
-    np.testing.assert_array_equal(actual[-4:].astype(mx.float32), [1, 2, 3, 4])
+    np.testing.assert_array_equal(actual[-3:].astype(mx.float32), [1, 2, 3])
     np.testing.assert_array_equal(pages.read_pages(mx.array([2])).astype(mx.float32), 0)
 
 
