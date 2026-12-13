@@ -101,7 +101,8 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
         if (
             spec is not None
             and vllm_config.kv_transfer_config is None
-            and not cache_config.kv_offloading_size
+            # Metal consumes an explicit zero before vLLM creates a connector.
+            and cache_config.kv_offloading_size in (None, 0)
             and vllm_config.kv_events_config is None
             and not spec.disable_lookahead_block_hashes
         ):
