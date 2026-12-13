@@ -20,7 +20,10 @@ from typing import Any
 
 import numpy as np
 
-SMALL_GATHER_ROWS = 64
+# Keep an eight-request Qwen4 decode (16 IDs per token) on the mmap path.
+SMALL_GATHER_ROWS = 128
+# Preserve the existing cache counter buckets independently of I/O policy.
+DECODE_COUNTER_ROWS = 64
 # Bound warm-gather overhead to eight syscalls per mapping per minute.
 RESIDENCY_PROBE_INTERVAL = 60.0
 RESIDENCY_PROBE_PAGES = 8
@@ -86,8 +89,8 @@ class _RowCache:
             np.maximum.at(self.stamps, slots, self.clock + np.flatnonzero(hits) + 1)
             self.clock += ids.size
             small = (
-                ids.size <= SMALL_GATHER_ROWS
-                or np.unique(ids).size <= SMALL_GATHER_ROWS
+                ids.size <= DECODE_COUNTER_ROWS
+                or np.unique(ids).size <= DECODE_COUNTER_ROWS
             )
             kind = "decode" if small else "prefill"
             hit_count = int(hits.sum())

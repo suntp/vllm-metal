@@ -63,8 +63,10 @@ This option alone retains automatic storage selection.
 
 Following [oMLX's Qwen4 PLE reader](https://github.com/jundot/omlx/blob/main/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py),
 each file uses a read-only mmap with `MADV_RANDOM` and a seen-page bitmap.
-Small gathers advise only unseen pages with `MADV_WILLNEED`; large gathers
-coalesce cold rows into `os.pread` runs in a lazy thread pool. Warm pages use mmap.
+Gathers of up to 128 missing rows use mmap and advise only unseen pages with
+`MADV_WILLNEED`. This covers eight simultaneous Qwen4 tokens at 16 IDs per token.
+Larger gathers coalesce cold rows into `os.pread` runs in a lazy thread pool.
+Warm pages use mmap. Cache reporting keeps the 64-ID cutoff described below.
 Fully seen gathers use `mincore` on up to eight evenly spaced pages including endpoints,
 once per mapping per minute. Eviction clears the bitmap and restores prefetch immediately,
 logging a re-arm counter at INFO. Unavailable or failing `mincore` disables probing silently.
