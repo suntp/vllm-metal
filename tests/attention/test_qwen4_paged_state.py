@@ -1807,6 +1807,8 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(
         # The first write must already use the dependency on the rescan.
         current = runtime.storage.buffers[0]
         assert (current is not before) == (batch_rescan and rescanned)
+        if batch_rescan and rescanned:
+            submit.assert_called_once_with(corrected)
         runtime.storage.buffers[0] = current + 2
 
     with (
@@ -1823,7 +1825,7 @@ def test_hybrid_commit_propagates_the_same_prefix_to_all_caches(
         commit_ple.assert_called_once_with(ple, counts)
         tail.commit.assert_called_once_with(counts[1])
         if batch_rescan and rescanned:
-            submit.assert_not_called()
+            submit.assert_called_once_with(corrected)
             assert draft_roots == runtime.storage.buffers
         else:
             assert not draft_roots
