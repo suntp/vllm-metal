@@ -983,22 +983,49 @@ def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(monkeypatch):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-def test_qsa_radix_prefill_preserves_order_ties_and_invisible_blocks(monkeypatch):
+@pytest.mark.parametrize("width", [8191, 8192, 8193, 16384, 16385, 24577, 32768])
+def test_qsa_radix_prefill_preserves_order_ties_and_invisible_blocks(
+    monkeypatch, width
+):
     from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
 
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
-    # 8191 exercises the high bit of each 32-position mask and a ragged final lane.
-    columns = mx.arange(8191, dtype=mx.int32)
+    # Cross word boundaries and keep a ragged last thread in the same launch.
+    columns = mx.arange(width, dtype=mx.int32)
     scores = ((columns * 197 + mx.arange(64)[:, None] * 7) % 57).astype(mx.float32)[
         None
     ]
-    visible = mx.array([[497, 512, 513, 8191] * 16], dtype=mx.int32)
+    visible = mx.array(
+        [[497, 512, 513, width - 1, width, 8191, width - 31, width] * 8],
+        dtype=mx.int32,
+    )
+    # The threshold tie can cover several words of the same thread.
+    scores = mx.where(mx.arange(64)[None, :, None] >= 32, 0.0, scores)
     masked = mx.where(columns < visible[..., None], scores, -mx.inf)
     expected = mx.argpartition(masked, kth=-512, axis=-1)[..., -512:].astype(mx.int32)
     expected = mx.where(expected < visible[..., None], expected, -1)
     selected = try_qsa_radix_topk(scores, visible, topk=512)
     assert selected is not None
     np.testing.assert_array_equal(selected, mx.sort(expected, axis=-1))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_qsa_radix_wide_failure_keeps_the_short_path(monkeypatch):
+    from vllm_metal.attention.impls import qsa_prefill_topk as topk
+
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setattr(topk, "_topk_ready", {})
+    visible = mx.full((1, 64), 1024, dtype=mx.int32)
+
+    def run(width):
+        return topk.try_qsa_radix_topk(mx.zeros((1, 64, width)), visible, topk=512)
+
+    assert run(8192) is not None
+    with patch.object(topk, "_radix_topk_kernel", side_effect=RuntimeError("wide")):
+        assert run(8193) is None
+    assert run(8193) is None
+    assert run(8192) is not None
+    assert run(32769) is None
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
