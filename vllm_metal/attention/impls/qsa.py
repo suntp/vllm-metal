@@ -317,7 +317,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         return True
 
     def _try_varlen_decode(
-        self, ctx: PagedAttentionContext, x: mx.array
+        self, ctx: PagedAttentionContext, x: mx.array, *, paired: bool = False
     ) -> mx.array | None:
         inner, pool = self._inner, self._layer_cache
         batch = plan_decode(inner, pool, ctx)
@@ -354,6 +354,21 @@ class QSAPagedAttentionWrapper(nn.Module):
             scores = score_paged_index_batch(rotated, *bank, batch.complete)
             blocks = _index_topk(scores, indexer.block_topk)
 
+        if paired:
+            assert blocks is not None and ctx.kv_groups is not None
+            tables = ctx.kv_groups[pool.kv.group_index].block_tables
+            rows = [
+                _DecodeRow(
+                    q[:, :, i : i + 1],
+                    gate[:, i : i + 1],
+                    tables[i],
+                    past + 1,
+                    blocks[i],
+                )
+                for i, past in enumerate(ctx.offsets)
+            ]
+            return self._finish_paired_rows(rows, ctx.offsets)
+
         tokens, padding = decode_tokens(batch, blocks, indexer.compress_ratio)
         packed = pool.kv.read_batch(batch.kv, tokens)
         keys, values = mx.split(packed.transpose(0, 2, 1, 3), 2, axis=-1)
@@ -389,17 +404,13 @@ class QSAPagedAttentionWrapper(nn.Module):
         )
 
     def _prepare_batched_index(
-        self, ctx: PagedAttentionContext, x: mx.array
+        self, ctx: PagedAttentionContext, x: mx.array, complete: int
     ) -> tuple[list[mx.array], mx.array | None] | None:
         """Under the pure four-row text route, finish all index writes before reading."""
         if not (envs.VLLM_METAL_QSA_BATCH_INDEX and envs.VLLM_METAL_QSA_PAGED_INDEX):
             return None
         indexer = self._inner.indexer
         if (indexer.n_heads, indexer.head_dim) != (4, 128):
-            return None
-        ends = [past + 1 for past in ctx.offsets]
-        complete = ends[0] // indexer.compress_ratio
-        if any(end // indexer.compress_ratio != complete for end in ends):
             return None
         groups = ctx.kv_groups
         assert groups is not None
@@ -432,8 +443,20 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _forward_paired_decode(
         self, ctx: PagedAttentionContext, x: mx.array
     ) -> mx.array:
+        # Equal compressed lengths keep the original batched scores and
+        # argpartition order. Skip page planning entirely for unequal lengths.
+        ratio = self._inner.indexer.compress_ratio
+        complete = (min(ctx.offsets) + 1) // ratio
+        batch_index = None
+        if (max(ctx.offsets) + 1) // ratio == complete:
+            if envs.VLLM_METAL_QSA_VARLEN_DECODE and supports_packed_qsa(
+                self._inner, ctx, x
+            ):
+                output = self._try_varlen_decode(ctx, x, paired=True)
+                if output is not None:
+                    return output
+            batch_index = self._prepare_batched_index(ctx, x, complete)
         deferred: list[_DecodeRow] = []
-        batch_index = self._prepare_batched_index(ctx, x)
         for row, past in enumerate(ctx.offsets):
             self._forward_row(
                 x[:, row : row + 1],

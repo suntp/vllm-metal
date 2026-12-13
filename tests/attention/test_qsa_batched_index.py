@@ -100,7 +100,7 @@ def test_batched_index_reads_the_key_completed_by_this_step(completed_row):
         offsets=offsets, kv_groups=[SimpleNamespace(block_tables=tables)]
     )
     _, picked = QSAPagedAttentionWrapper._prepare_batched_index(
-        wrapper, ctx, mx.zeros((1, 4, 1), dtype=mx.bfloat16)
+        wrapper, ctx, mx.zeros((1, 4, 1), dtype=mx.bfloat16), length
     )
     # No eval between the append and Top-K: the batch view must keep the
     # latest storage dependency, even when the completed row is last.
