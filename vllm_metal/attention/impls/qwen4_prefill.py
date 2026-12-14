@@ -25,11 +25,13 @@ from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 from vllm_metal.attention.impls.qwen4_moe import can_fuse_experts, try_fused_experts
 from vllm_metal.attention.impls.qwen4_moe_decode import try_fused_moe_decode
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
 
 logger = init_logger(__name__)
+_prefill_experts = VerifyFusion("segmented experts")
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -259,6 +261,12 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         ):
             return super().__call__(x)
 
+        n = ctx.num_decode_tokens
+        rows = x.shape[1] - n
+        ready = _prefill_experts.ready.get(rows)
+        if ready is False:
+            return super().__call__(x)
+
         # Keep mlx-vlm's precise softmax and unsorted top-k selection. Compute
         # the gate on the full packed input so _PrefillLinear splits it once.
         gates = mx.softmax(self.gate(x), axis=-1, precise=True)
@@ -271,7 +279,6 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         if self.norm_topk_prob:
             scores = scores / scores.sum(axis=-1, keepdims=True)
 
-        n = ctx.num_decode_tokens
         experts = self.switch_mlp.inner
         routed = try_fused_experts(experts, x[:, n:], indices[:, n:], scores[:, n:])
         if routed is None:
@@ -281,7 +288,15 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
             decode = (decode * scores[:, :n, :, None]).sum(axis=-2)
             routed = mx.concatenate([decode, routed], axis=1)
         shared = self.shared_expert(x)
-        return routed + self._shared_expert_scale(x) * shared
+        output = routed + self._shared_expert_scale(x) * shared
+        if ready:
+            return output
+        # A short tail may use a different reduction in the wrapped expert
+        # projection. Check the complete result before reusing this shape.
+        stock = super().__call__
+        return _prefill_experts.run(
+            rows, lambda: output, lambda: stock(x), phase="prefill"
+        )
 
 
 class _VerifyMoe(_PrefillMoE):
