@@ -165,6 +165,20 @@ def test_decode_input_bank_preserves_linears_and_shares_each_row(monkeypatch, ki
         )
     assert bank.try_input_bank(inner, x) is not None
     assert inner._decode_input_bank is packed
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        for width in (2, 3):
+            window = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
+            for _ in range(2):
+                got_rows = bank.try_input_bank(inner, window)
+                assert got_rows is not None and check.ready[width]
+                for layer, actual in zip(linears, got_rows, strict=True):
+                    reference = mx.concatenate(
+                        [layer(row) for row in mx.split(window, width, axis=1)], axis=1
+                    )
+                    np.testing.assert_array_equal(
+                        actual.view(mx.uint16), reference.view(mx.uint16)
+                    )
+        assert inner._decode_input_bank is packed
     linears[-1].scales = mx.zeros_like(linears[-1].scales)
     assert bank.try_input_bank(inner, x) is None
 
@@ -2230,12 +2244,16 @@ def _assert_same_bits(actual, expected):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
 @pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("use_bank", [False, True])
 def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
-    width, monkeypatch
+    width, monkeypatch, use_bank
 ):
-    from vllm_metal.attention.impls import linear
+    from vllm_metal.attention.impls import linear, qwen4_decode_input
     from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 
+    bank = qwen4_decode_input._gdn
+    monkeypatch.setattr(bank, "ready", {})
+    monkeypatch.setenv("VLLM_METAL_QWEN4_GDN_DECODE_INPUT_BANK", str(int(use_bank)))
     monkeypatch.setenv("VLLM_METAL_GDN_LAZY_KERNELS", "1")
     monkeypatch.setattr(linear._verify_gdn, "ready", {})
     key = "VLLM_METAL_QWEN4_VERIFY_GDN_FUSED"
@@ -2325,7 +2343,13 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
             assert scan.call_args.kwargs["compact_decode"]
             assert gate.call_args.kwargs["compact_decode"]
             if committed < width:
-                assert (qmv.call_count, gate.call_count, scan.call_count) == (5, 1, 1)
+                assert (qmv.call_count, gate.call_count, scan.call_count) == (
+                    1 if use_bank else 5,
+                    1,
+                    1,
+                )
+                if use_bank:
+                    assert bank.ready[width]
             roots = [actual]
             runtime.extend_forward_eval_outputs(roots)
             mx.eval(*roots)
@@ -2391,11 +2415,17 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
 @pytest.mark.parametrize("width", [2, 3])
-def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkeypatch):
-    from vllm_metal.attention.impls import qsa_qk
+@pytest.mark.parametrize("use_bank", [False, True])
+def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(
+    width, monkeypatch, use_bank
+):
+    from vllm_metal.attention.impls import qsa_qk, qwen4_decode_input
     from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
     from vllm_metal.metal import get_ops
 
+    bank = qwen4_decode_input._qsa
+    monkeypatch.setattr(bank, "ready", {})
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_INPUT_BANK", str(int(use_bank)))
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     for check in (
         qsa._verify_inputs,
@@ -2504,9 +2534,10 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(width, monkey
         expected = run(past, committed)
         with patch.object(qsa, "affine_q8_verify", wraps=qsa.affine_q8_verify) as qmv:
             actual = run(past, committed, enabled=True)
-        assert qmv.call_count == 5
+        assert qmv.call_count == (1 if use_bank else 5)
         check = qsa._verify_dense if past + width < 2052 else qsa._verify_sparse
-        assert qsa._verify_inputs.ready[width] and check.ready[width]
+        inputs = bank if use_bank else qsa._verify_inputs
+        assert inputs.ready[width] and check.ready[width]
         if get_ops().nax_supported():
             assert qsa_qk._verify_qk.ready[width]
         for got, ref in zip(actual, expected, strict=True):
