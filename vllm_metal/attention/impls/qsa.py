@@ -103,7 +103,7 @@ class _DecodeRow:
     blocks: mx.array | None = None
 
     def tokens(self, ratio: int) -> mx.array:
-        """Expand only for the paired kernel or the sparse gather fallback."""
+        """Expand only for the sparse gather fallback."""
         assert self.blocks is not None
         starts = self.blocks.reshape(-1, 1) * ratio
         picked = (starts + mx.arange(ratio, dtype=mx.int32)).reshape(-1)
@@ -621,9 +621,6 @@ class QSAPagedAttentionWrapper(nn.Module):
         shape, _, _ = kv.layout
         used = [(p // shape[1]) + 1 for p in pasts]
         tables = [r.table[:n] for r, n in zip(deferred, used, strict=True)]
-        tokens = [r.tokens(self._inner.indexer.compress_ratio) for r in deferred]
-        lengths = [ids.size for ids in tokens]
-        width = max(lengths)
         if all(len(table) == n for table, n in zip(tables, used, strict=True)):
             first, last = min(map(min, tables)), max(map(max, tables))
             if 0 <= first <= last < shape[0]:
@@ -636,14 +633,17 @@ class QSAPagedAttentionWrapper(nn.Module):
                     ],
                     dtype=mx.int32,
                 )
-                picks = mx.stack(
-                    [mx.pad(ids, [(0, width - ids.size)]) for ids in tokens]
-                )
+                # The kernel expands each pick in-place at its original
+                # reduction position, including each request's private tail.
+                blocks = []
+                for row in deferred:
+                    assert row.blocks is not None
+                    blocks.append(row.blocks.reshape(-1))
                 output = run_paged_head_pairs(
                     mx.concatenate([r.query for r in deferred], axis=0),
                     kv.read_bank(first, last + 1),
-                    picks,
-                    lengths,
+                    mx.stack(blocks),
+                    [row.end for row in deferred],
                     page_ids,
                     self._inner.scale,
                 )
