@@ -81,11 +81,13 @@ draft uses the raw hyper-connection state. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
 Both depths can run slower than ordinary decoding, especially at low acceptance.
 
-For a single decode request without prefill, Qwen4 MTP can propose from the
-first 100,352 rows of a 248,320-row affine Q6 head. After two generated tokens,
-the shortlist applies when the last 256 tokens contain at most three IDs from
-the prefix size up to but excluding 248,044. The target still verifies against
-the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable the
+During decode, Qwen4 MTP can propose from the first 100,352 rows of a
+248,320-row affine Q6 head. All requests projecting drafts together must
+have generated at least two tokens. For each, at most 3/256 of its last
+256 tokens (or the available history if shorter) may have IDs from the
+prefix size up to but excluding 248,044. Otherwise the shared projection
+uses the full head. Paused requests do not participate. The target always
+verifies against the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable the
 shortlist or change `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` before startup.
 
 Set `--max-num-seqs` to the desired concurrency within the available KV
