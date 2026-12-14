@@ -3256,3 +3256,61 @@ class TestAutoFitMaxModelLenChain:
 
         with pytest.raises(ValueError, match="Cannot auto-fit max_model_len"):
             get_kv_cache_configs(vllm_config, [specs], [available], groups)
+
+
+@pytest.mark.parametrize(
+    ("block", "scheduled", "threshold", "original", "expected"),
+    [
+        (1056, None, 0, 0, 3168),
+        (1056, 2048, 0, 0, 1056),
+        (640, 3600, 1800, 0, 1280),
+        (768, 512, 0, 0, 768),
+        (1056, 4096, 0, 6336, 6336),
+        (1056, 4096, 0, None, None),
+    ],
+)
+def test_qwen4_prefix_retention_uses_aligned_scheduler_chunks(
+    block, scheduled, threshold, original, expected
+):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_hybrid=True, hf_config=SimpleNamespace(model_type="qwen4_moe")
+        ),
+        cache_config=SimpleNamespace(
+            block_size=block,
+            mamba_cache_mode="align",
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=original,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_scheduled_tokens=scheduled,
+            max_num_batched_tokens=4096,
+            long_prefill_token_threshold=threshold,
+        ),
+    )
+    MetalPlatform._retain_qwen4_prefill_checkpoints(config)
+    assert config.cache_config.prefix_cache_retention_interval == expected
+
+
+@pytest.mark.parametrize(
+    ("model_type", "apc", "mode"),
+    [
+        ("qwen3_5", True, "align"),
+        ("qwen4_moe", False, "align"),
+        ("qwen4_moe", True, "all"),
+    ],
+)
+def test_prefix_retention_leaves_other_cache_policies_intact(model_type, apc, mode):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_hybrid=True, hf_config=SimpleNamespace(model_type=model_type)
+        ),
+        cache_config=SimpleNamespace(
+            block_size=128,
+            mamba_cache_mode=mode,
+            enable_prefix_caching=apc,
+            prefix_cache_retention_interval=0,
+        ),
+    )
+    MetalPlatform._retain_qwen4_prefill_checkpoints(config)
+    assert config.cache_config.prefix_cache_retention_interval == 0
