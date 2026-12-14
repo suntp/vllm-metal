@@ -15,11 +15,14 @@ def test_qsa_pairs_verify_at_distinct_offsets_in_request_order():
     offsets = [2051, 2054, 4095, 4099]
     keys = SimpleNamespace(group_index=0)
     ctx = SimpleNamespace(
-        offsets=offsets, kv_groups=[SimpleNamespace(block_tables=tables)]
+        is_qwen4_verify_pairs=False,
+        offsets=offsets,
+        kv_groups=[SimpleNamespace(block_tables=tables)],
     )
     visits = []
 
-    def update(part, past, raw, compressed, positions, *, verify_row):
+    def update(part, past, raw, compressed, positions, *, verify_row, projected=None):
+        assert projected is None
         assert raw == compressed == tables[verify_row]
         assert past == offsets[verify_row] and positions is None
         visits.append(verify_row)

@@ -266,14 +266,15 @@ def _compare_qsa(
 
 @requires_metal
 @pytest.mark.parametrize("last", [2054, 2055])
-def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last):
+@pytest.mark.parametrize("width", [1, 2])
+def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last, width):
     from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
-    from vllm_metal.attention.context import clear_context, prepare_grouped
+    from vllm_metal.attention.context import clear_context, get_context, prepare_grouped
     from vllm_metal.attention.impls import qsa
 
     mx.random.seed(32)
     inner = _qsa_layer(quantized=True, paired=True)
-    x = mx.random.normal((1, 4, 512), dtype=mx.bfloat16)
+    x = mx.random.normal((1, 4 * width, 512), dtype=mx.bfloat16)
     offsets = [2051, 2052, 2053, last]
     for flag in ("PAIRED_ATTN", "BATCH_INDEX", "PAGED_INDEX"):
         monkeypatch.setenv(f"VLLM_METAL_QSA_{flag}", "1")
@@ -288,15 +289,24 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last):
         wrapper = qsa.QSAPagedAttentionWrapper(inner, pool)
         prepare_grouped(
             [
-                ([[7 - i, i], [3 - i], [i, 7 - i]], past, 1)
+                ([[7 - i, i], [3 - i], [i, 7 - i]], past, width)
                 for i, past in enumerate(offsets)
             ],
             [],
             (1056, 4, 1056),
+            merge_verify_windows=True,
             slotless_groups=frozenset({1}),
         )
         try:
+            if width == 2:
+                get_context().qwen4_mtp_max_seqs = 4
             with (
+                patch.object(
+                    qsa, "score_paged_index_batch", wraps=qsa.score_paged_index_batch
+                ) as scores,
+                patch.object(
+                    wrapper, "_finish_paired_rows", wraps=wrapper._finish_paired_rows
+                ) as finish,
                 patch.object(
                     pool.kv, "write_batch", wraps=pool.kv.write_batch
                 ) as scatter,
@@ -305,12 +315,25 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last):
                 ) as pairs,
             ):
                 out = wrapper(x)
-            assert pairs.call_count == 1
-            assert scatter.call_count == int(enabled and last == 2054)
-            result = [out] + [
-                v.read_bank(0, v.layout[0][0])
-                for v in (pool.kv, pool.raw_keys, pool.compressed_keys)
-            ]
+            assert pairs.call_count == width
+            assert scatter.call_count == int(width == 1 and enabled and last == 2054)
+            result = [out]
+            if width == 2:
+                # The second depth may close a group that the first cannot read.
+                packed = [c for c in scores.call_args_list if c.args[0].shape[0] == 8]
+                assert len(packed) == int(enabled)
+                for call in finish.call_args_list:
+                    result.extend(row.blocks for row in call.args[0])
+                assert [tail.row for tail in pool.verify_tails] == list(range(4))
+                for tail, count in zip(pool.verify_tails, (1, 2, 1, 2), strict=True):
+                    result.append(tail.raw_keys)
+                    tail.commit(count)
+            result.extend(
+                [
+                    v.read_bank(0, v.layout[0][0])
+                    for v in (pool.kv, pool.raw_keys, pool.compressed_keys)
+                ]
+            )
             mx.eval(*result)
             return result
         finally:
