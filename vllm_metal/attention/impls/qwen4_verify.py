@@ -116,14 +116,19 @@ class VerifyFusion:
         self.ready: dict[int, bool] = {}
 
     def run[T: (mx.array, tuple[mx.array, ...])](
-        self, rows: int, fused: Callable[[], T], reference: Callable[[], T]
+        self,
+        rows: int,
+        fused: Callable[[], T],
+        reference: Callable[[], T],
+        *,
+        phase: str | None = None,
     ) -> T:
         ready = self.ready.get(rows)
         if ready is not None:
             return fused() if ready else reference()
 
         expected = reference()
-        phase = "verify" if rows in (2, 3) else "decode"
+        phase = phase or ("verify" if rows in (2, 3) else "decode")
         refs = expected if isinstance(expected, tuple) else (expected,)
         # Keep the reference (including GDN rollback state) independent of
         # a failed lazy dispatch, and surface errors in the reference itself.

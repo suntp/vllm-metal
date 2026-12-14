@@ -239,15 +239,7 @@ def hc_rows_eligible(
     )
     # Only the residual path may process four pairs as eight independent
     # rows. Keep both projections grouped by verification depth.
-    verify_pairs = (
-        allow_decode
-        and ctx.verify_window_q == 2
-        and ctx.num_decode_requests == len(ctx.offsets) == 4
-        and decode_rows == 8
-        and ctx.cu_seqlens == [0, 2, 4, 6, 8]
-        and not ctx.qwen4_final_tail_rows
-        and ctx.qwen4_mtp_max_seqs == 4
-    )
+    verify_pairs = allow_decode and ctx.is_qwen4_verify_pairs
     prefill = (
         ctx.verify_window_q == 1
         and decode_rows == ctx.num_decode_requests < len(ctx.offsets)
