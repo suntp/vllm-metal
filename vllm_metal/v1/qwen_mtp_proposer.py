@@ -264,6 +264,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             **asdict(self._stats),
             "draft_kv_limit_bytes": self.cache_budget.limit_bytes,
             "draft_kv_used_bytes": self.cache_budget.used_bytes,
+            "draft_kv_denied_growths": self.cache_budget.denied_growths,
         }
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:

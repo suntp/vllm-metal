@@ -177,6 +177,12 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     attention = specs["layers.1.self_attn"]
     raw = specs["layers.1.self_attn.indexer.raw_key_cache"]
     compressed = specs["layers.1.self_attn.indexer.compressed_key_cache"]
+    # Include both growing attention specs at their true block cost.
+    # The raw ring remains scheduled, once per request, in every layout.
+    assert runner.get_cache_block_size_bytes() == (
+        attention.page_size_bytes + compressed.page_size_bytes
+    )
+    assert raw.max_num_blocks_per_req(runner.vllm_config, 131072) == 1
     assert not raw.uses_slot_mapping
     assert raw.num_states == 4
     assert compressed.tokens_per_state == 4
@@ -193,6 +199,44 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     assert (
         raw.page_size_bytes == compressed.page_size_bytes == attention.page_size_bytes
     )
+
+
+def test_qwen4_mtp_retains_a_full_long_prompt_in_the_shared_allowance(monkeypatch):
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_metal.attention.caches.qsa import QSAIndexerConfig
+    from vllm_metal.v1.qwen_mtp_cache import QwenMTPKVCacheBudget
+
+    # Use the actual 35B attention layout without allocating model weights.
+    kv = FullAttentionSpec(
+        block_size=1056, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
+    )
+    index = QSAIndexerConfig(head_dim=128, compress_ratio=4)
+    specs = {}
+    for i in range(10):
+        name = f"layers.{i}.self_attn"
+        specs[name] = kv
+        specs.update(index.cache_specs(name, kv, pack_index=True))
+    runner = make_stub_runner()
+    monkeypatch.setattr(runner._cache_policy, "get_kv_cache_spec", lambda: specs)
+    per_block = runner.get_cache_block_size_bytes()
+    assert per_block == kv.block_size * 10 * (2048 + 64)
+    budget = QwenMTPKVCacheBudget()
+    total = 3456 << 20
+    target = budget.plan(
+        total,
+        target_block_bytes=per_block,
+        block_size=kv.block_size,
+        draft_token_bytes=2372,
+        max_model_len=135168,
+        max_num_seqs=1,
+        lookahead=0,
+    )
+    assert budget.limit_bytes >= (131072 + 128) * 2372
+    assert target + budget.limit_bytes == total
+    # A larger physical target allocation still takes precedence.
+    budget.bind_target(target + kv.page_size_bytes)
+    assert target + kv.page_size_bytes + budget.limit_bytes == total
 
 
 def test_qsa_keeps_index_alignment_for_nondivisible_pages():

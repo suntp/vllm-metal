@@ -49,6 +49,9 @@ the target draw and ends the window. See
 [sampling and request admission](#sampling-and-request-admission) for the
 supported options and fallback behavior.
 The draft cache, including QSA index keys, consumes part of the KV budget.
+vLLM allocates one raw QSA ring per request. The draft budget estimate counts
+only growing attention pages per block. Actual target storage, including those
+rings, still takes priority when the worker binds the shared allocation.
 
 ```bash
 vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
@@ -234,7 +237,9 @@ produced target output. Sampling eligibility is checked before the scheduled
 width and boundary caps. A partial clip can still lead to a proposal or a
 draft KV fallback. Terminal token steps and intermediate prefill chunks do
 not contribute to these counters. The snapshot also includes
-`draft_kv_limit_bytes` and `draft_kv_used_bytes`. Counters survive request
+`draft_kv_limit_bytes`, `draft_kv_used_bytes` and `draft_kv_denied_growths`.
+The last field counts all failed cache growth attempts, including prompt
+ingestion while proposals are paused. Counters survive request
 cleanup and snapshot reads, and reset when the proposer is recreated. Workers
 without Qwen MTP return `None`. vLLM continues to report verification and
 acceptance through its scheduler metrics.
