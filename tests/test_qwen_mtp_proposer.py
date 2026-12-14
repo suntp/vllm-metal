@@ -810,9 +810,12 @@ def test_qwen4_drafts_match_committed_history(
 
 
 @pytest.mark.parametrize("mode", ["per_row", "common_prefix"])
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("width", [1, 2])
 def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
-    monkeypatch, make_qwen4_proposer, mode
+    monkeypatch, make_qwen4_proposer, mode, defer, width
 ):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE", str(int(defer)))
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
     proposer = make_qwen4_proposer(max_num_seqs=3)
     cfg = proposer._drafter.args
@@ -836,8 +839,9 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         decode_token_ids=[row.decode_token_ids[0] for row in rows],
         cu_seqlens=[0, 2, 3, 5],
         num_decode_segments=3,
-        num_speculative_tokens=1,
-        draft_caps={"plain": 0},
+        num_speculative_tokens=width,
+        draft_caps={"plain": 0, "accept": 1},
+        verify_state_roots=(mx.arange(3) + 2,),
     )
     # Ingest without reserving drafts before comparing the decode step.
     serial = make_qwen4_proposer(max_num_seqs=3)
@@ -850,18 +854,55 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         prompt = _prefill_ctx(rid, range(n), 0, prefix, segment.input_token_ids[0])
         for worker in (proposer, serial):
             assert worker.propose(replace(prompt, num_speculative_tokens=0)) is None
-        single = replace(row, num_speculative_tokens=1, draft_caps=ctx.draft_caps)
-        expected.update(_drafts(serial.propose(single)))
+        # A common-prefix batch with a capped peer ingests committed rows
+        # only. A single isolated draft has no speculative cache append.
+        single = replace(
+            row,
+            num_speculative_tokens=width if mode == "per_row" else 1,
+            draft_caps=ctx.draft_caps,
+        )
+        result = serial.propose(single)
+        expected.update(
+            _drafts(result.resolve() if isinstance(result, PendingDraftIds) else result)
+        )
 
-    drafts = _drafts(proposer.propose(ctx))
+    with (
+        patch.object(mx, "eval", wraps=mx.eval) as wait,
+        patch.object(mx, "async_eval", wraps=mx.async_eval) as submit,
+    ):
+        result = proposer.propose(ctx)
+        if mode == "per_row" and not defer:
+            wait.assert_called_once()
+            submit.assert_not_called()
+        else:
+            wait.assert_not_called()
+            submit.assert_called_once()
+            submitted = submit.call_args.args
+            assert any(x is ctx.verify_state_roots[0] for x in submitted)
+        if mode == "per_row":
+            assert isinstance(result, PendingDraftIds) == defer
+            if isinstance(result, PendingDraftIds):
+                assert list(result.rows) == ["reject", "accept"]
+                for tokens in result.rows.values():
+                    assert any(x is tokens for x in submitted)
+        else:
+            assert result is None
+    runner = make_stub_runner()
+    runner._draft_token_ids = result
+    handoff = runner.take_draft_token_ids()
+    assert runner.take_draft_token_ids() is None
+    if mode == "per_row":
+        assert handoff.req_ids == ["reject", "accept"]
+        assert list(map(len, handoff.draft_token_ids)) == [width, 1]
+    drafts = _drafts(handoff)
     for rid, reference in serial._states.items():
         actual = proposer._states[rid]
         assert (
             actual.next_position
-            == reference.next_position
-            == (7 if rid == "reject" else 8)
+            == (7 if rid == "reject" else 8) + actual.round_appended
         )
         assert actual.draft_feedback_hc is None
+        assert actual.next_position == reference.next_position
         assert actual.cache[0].offset == reference.cache[0].offset
         for value, target in zip(
             actual.cache[0].state, reference.cache[0].state, strict=True
