@@ -17,8 +17,7 @@ logger = logging.getLogger(__name__)
 _TILE_QUERIES = 64
 _TILE_KEYS = 64
 _THREADS = 128
-MIN_SCORE_ROWS = 64
-MAX_SCORE_ROWS = 4096
+_SCORE_BYTES = 128 * 1024**2
 _ready: bool | None = None
 
 _HEADER = """
@@ -29,11 +28,12 @@ using namespace mpp::tensor_ops;
 
 def score_window_rows(key_count: int) -> int:
     """Bound each FP32 score matrix to 128 MiB, including long prefixes."""
-    if not 1 <= key_count <= 32768:
+    if key_count <= 0:
         return 0
-    if key_count <= 8192:
-        return MAX_SCORE_ROWS
-    return MAX_SCORE_ROWS // (2 if key_count <= 16384 else 4)
+    # Only whole query tiles count towards capacity. A partial final
+    # tile is masked by the scorer and needs no separate allocation.
+    tiles = _SCORE_BYTES // (key_count * mx.float32.size * _TILE_QUERIES)
+    return tiles * _TILE_QUERIES
 
 
 @cache
@@ -65,7 +65,7 @@ def try_qsa_nax_index_scores(
         _ready is False
         or envs.VLLM_METAL_DISABLE_NAX
         or not mx.config.get("MLX_ENABLE_TF32", 1)
-        or not MIN_SCORE_ROWS <= rows <= score_window_rows(key_count)
+        or not 0 < rows <= score_window_rows(key_count)
         or query.shape != (1, 4, rows, 128)
         or keys.shape != (key_count, 128)
         or offset < 0

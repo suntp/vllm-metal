@@ -34,8 +34,6 @@ from vllm_metal.attention.impls.qsa_paged_scores import (
 )
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qsa_prefill_scores import (
-    MAX_SCORE_ROWS,
-    MIN_SCORE_ROWS,
     score_window_rows,
     try_qsa_nax_index_scores,
 )
@@ -136,13 +134,9 @@ def _dense_prefix_length(
     return min(length, max(0, last_dense_end - past))
 
 
-def _prefill_qk_candidate(
-    ctx: PagedAttentionContext, row: int, length: int, end: int
-) -> bool:
+def _prefill_qk_candidate(ctx: PagedAttentionContext, row: int) -> bool:
     return (
-        length >= 2048
-        and end <= 32768
-        and ctx.segment_positions is None
+        ctx.segment_positions is None
         and row >= ctx.num_decode_requests
         and ctx.num_decode_tokens == ctx.num_decode_requests
         and not ctx.all_rows_consumed
@@ -329,9 +323,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         for row in range(ctx.num_decode_requests, len(ctx.offsets)):
             length = cu[row + 1] - cu[row]
             past = ctx.offsets[row]
-            if self._short_prefill(ctx, x, row, length, past) or _prefill_qk_candidate(
-                ctx, row, length, past + length
-            ):
+            if self._short_prefill(ctx, x, row, length, past):
                 return False
         return True
 
@@ -975,11 +967,11 @@ class QSAPagedAttentionWrapper(nn.Module):
                 step=ctx.qwen4_decode,
             )
         elif (
-            _prefill_qk_candidate(ctx, row, length, end)
+            _prefill_qk_candidate(ctx, row)
             and value.shape == key.shape
             and value.dtype == key.dtype
         ):
-            prepared = try_prefill_qk(inner, query, key, positions)
+            prepared = try_prefill_qk(inner, query, key, value, positions)
         if isinstance(prepared, PackedDecodeQK):
             q, kv_rows, gate = prepared
         else:
@@ -1328,7 +1320,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         return query
 
 
-def _try_windowed_topk(
+def _prefill_topk(
     indexer: Qwen4ExpQSAIndexer,
     query: mx.array,
     keys: mx.array,
@@ -1336,38 +1328,33 @@ def _try_windowed_topk(
     *,
     key_len: int,
     offset: int,
-    window_rows: int,
-) -> SimpleNamespace | None:
-    """Select each query window over the same compressed key prefix."""
+) -> SimpleNamespace:
+    """Limit FP32 scratch by the compressed key span, even on fallback."""
     rows = query.shape[2]
+    window = max(1, score_window_rows(keys.shape[0]))
     complete_counts = query_ends // indexer.compress_ratio
     parts = []
-    start = 0
-    while start < rows:
-        stop = min(start + window_rows, rows)
-        # Keep a final partial tile large enough for the scorer and selector.
-        if 0 < rows - stop < MIN_SCORE_ROWS:
-            stop = rows - MIN_SCORE_ROWS
-        # The scorer and selector both need the original causal boundary.
+    for start in range(0, rows, window):
+        stop = min(start + window, rows)
+        chunk = query[:, :, start:stop]
+        visible = complete_counts[:, start:stop]
         scores = try_qsa_nax_index_scores(
-            query[:, :, start:stop],
-            keys,
-            offset=offset + start,
-            block_size=indexer.compress_ratio,
+            chunk, keys, offset=offset + start, block_size=indexer.compress_ratio
         )
         if scores is None:
-            return None
-        indices = try_qsa_radix_topk(
-            scores / math.sqrt(indexer.head_dim),
-            complete_counts[:, start:stop],
-            topk=indexer.block_topk,
-        )
+            scores = _index_scores(chunk, keys)
+        scores = scores / math.sqrt(indexer.head_dim)
+        indices = try_qsa_radix_topk(scores, visible, topk=indexer.block_topk)
         if indices is None:
-            return None
+            # Match the position order of adjacent radix windows. A partial
+            # group can leave some of the selected slots invalid.
+            indices = _visible_topk(scores, visible, indexer.block_topk)
+            indices = mx.sort(
+                mx.where(indices < visible[..., None], indices, -1), axis=-1
+            )
         parts.append(indices)
-        start = stop
     return _make_selection(
-        mx.concatenate(parts, axis=1),
+        parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1),
         query_ends,
         complete_counts,
         key_len,
@@ -1438,47 +1425,27 @@ def _select_blocks(
     batch_single_queries: bool = False,
 ) -> SimpleNamespace:
     query = _rotate_index_query(indexer, query, positions)
+    if offset is not None and not batch_single_queries and indexer.block_topk == 512:
+        return _prefill_topk(
+            indexer, query, keys, query_ends, key_len=key_len, offset=offset
+        )
     if batch_single_queries:
         query = query.swapaxes(0, 2)
-    scores = None
-    if offset is not None and not batch_single_queries:
-        rows = query.shape[2]
-        window_rows = score_window_rows(keys.shape[0])
-        if 0 < window_rows < rows <= 2 * MAX_SCORE_ROWS and indexer.block_topk == 512:
-            selection = _try_windowed_topk(
-                indexer,
-                query,
-                keys,
-                query_ends,
-                key_len=key_len,
-                offset=offset,
-                window_rows=window_rows,
-            )
-            if selection is not None:
-                return selection
-        elif rows <= window_rows:
-            scores = try_qsa_nax_index_scores(
-                query, keys, offset=offset, block_size=indexer.compress_ratio
-            )
-    if scores is None:
-        scores = _index_scores(query, keys)
-    scores = scores / math.sqrt(indexer.head_dim)
+    scores = _index_scores(query, keys) / math.sqrt(indexer.head_dim)
     if batch_single_queries:
         scores = scores.swapaxes(0, 1)
     return _pick_blocks(indexer, scores, query_ends, key_len=key_len)
 
 
-def _pick_blocks(indexer, scores, query_ends, *, key_len):
-    complete_counts = query_ends // indexer.compress_ratio
-    if scores.shape[1] >= MIN_SCORE_ROWS:
-        selected = try_qsa_radix_topk(scores, complete_counts, topk=indexer.block_topk)
-        if selected is not None:
-            return _make_selection(
-                selected, query_ends, complete_counts, key_len, in_position_order=True
-            )
+def _visible_topk(scores, complete_counts, topk):
     valid = mx.arange(scores.shape[-1], dtype=mx.int32) < complete_counts[..., None]
-    scores = mx.where(valid, scores, -mx.inf)
-    selected = _index_topk(scores, indexer.block_topk)
+    return _index_topk(mx.where(valid, scores, -mx.inf), topk)
+
+
+def _pick_blocks(indexer, scores, query_ends, *, key_len):
+    # Decode and verification consume rank order, even for many rows.
+    complete_counts = query_ends // indexer.compress_ratio
+    selected = _visible_topk(scores, complete_counts, indexer.block_topk)
     return _make_selection(selected, query_ends, complete_counts, key_len)
 
 

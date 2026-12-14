@@ -9,13 +9,12 @@ from functools import cache
 import mlx.core as mx
 
 from vllm_metal import envs
-from vllm_metal.attention.impls.qsa_prefill_scores import MAX_SCORE_ROWS, MIN_SCORE_ROWS
+from vllm_metal.attention.impls.qsa_prefill_scores import score_window_rows
 from vllm_metal.metal import _read_v2_metal_source
 
 logger = logging.getLogger(__name__)
 _THREADS = 256
 _COLUMNS_PER_WORD = _THREADS * 32
-_MAX_MASK_WORDS = 4
 _topk_ready: dict[int, bool] = {}
 
 _RADIX_HEADER = """
@@ -43,15 +42,15 @@ def _radix_topk_kernel():
 def try_qsa_radix_topk(
     scores: mx.array, visible: mx.array, *, topk: int
 ) -> mx.array | None:
-    """Select visible blocks in position order for up to 32,768 columns."""
+    """Compact visible blocks in position order, sizing masks to the score tile."""
     if (
         envs.VLLM_METAL_DISABLE_NAX
         or mx.default_device() != mx.gpu
         or topk != 512
         or scores.ndim != 3
         or scores.shape[0] != 1
-        or not MIN_SCORE_ROWS <= scores.shape[1] <= MAX_SCORE_ROWS
-        or not 1024 <= scores.shape[2] <= _MAX_MASK_WORDS * _COLUMNS_PER_WORD
+        or scores.shape[2] < topk
+        or not 0 < scores.shape[1] <= score_window_rows(scores.shape[2])
         or scores.dtype != mx.float32
         or visible.shape != scores.shape[:2]
         or visible.dtype != mx.int32

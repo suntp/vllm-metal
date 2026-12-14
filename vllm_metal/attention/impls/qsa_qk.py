@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import logging
 from functools import cache
 from typing import NamedTuple
 
@@ -15,9 +14,7 @@ from vllm_metal.attention.context import Qwen4Decode
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
-logger = logging.getLogger(__name__)
-_ready: bool | None = None
-_decode_ready: bool | None = None
+_prefill_qk = VerifyFusion("QSA Q/K norm and RoPE")
 _verify_qk = VerifyFusion("QSA Q/K norm and RoPE")
 _packed_qk = VerifyFusion("QSA packed K/V and gate")
 
@@ -166,12 +163,19 @@ def _pack_decode(inner, query, key, value, positions) -> PackedDecodeQK:
     )
 
 
-def _nax_supported() -> bool:
-    try:
-        return get_ops().nax_supported()
-    except RuntimeError as exc:
-        logger.warning("Qwen4 Q/K capability check failed: %s", exc)
-        return False
+def _checked_qk(check, inner, query, key, value, positions, *, width, phase):
+    # A SIMD group owns an entire head and performs the same row reduction
+    # at any position. No tensor-unit instructions are used here.
+    if check.ready.get(width):
+        return _text_qk(inner, query, key, positions)
+    return check.run(
+        width,
+        lambda: _text_qk(inner, query, key, positions),
+        lambda: inner._prepare_projected_qkv(
+            query, key, value, None, positions, None, None
+        )[:2],
+        phase=phase,
+    )
 
 
 def try_decode_qk(
@@ -186,90 +190,60 @@ def try_decode_qk(
     pack: bool = False,
 ) -> tuple[mx.array, mx.array] | PackedDecodeQK | None:
     """Reuse the text kernel with independent checks for each decode width."""
-    global _decode_ready  # noqa: PLW0603
-    if verify:
-        rows = query.shape[1]
-        if (
-            rows not in (2, 3)
-            or _verify_qk.ready.get(rows) is False
-            or not _supports_text_qk(inner, query, key, positions)
-        ):
-            return None
-        if _verify_qk.ready.get(rows):
-            return _text_qk(inner, query, key, positions)
-        if not _nax_supported():
-            _verify_qk.ready[rows] = False
-            return None
-        return _verify_qk.run(
-            rows,
-            lambda: _text_qk(inner, query, key, positions),
-            lambda: inner._prepare_projected_qkv(
-                query, key, value, None, positions, None, None
-            )[:2],
-        )
+    rows = query.shape[1]
     if (
-        _decode_ready is False
-        or query.shape[1] != 1
-        or not (step.qsa_qk if step else envs.VLLM_METAL_QWEN4_QSA_DECODE_QK)
+        _verify_qk.ready.get(rows) is False
+        or (rows not in (2, 3) if verify else rows != 1)
+        or (
+            not verify
+            and not (step.qsa_qk if step else envs.VLLM_METAL_QWEN4_QSA_DECODE_QK)
+        )
         or not _supports_text_qk(inner, query, key, positions, step=step)
     ):
         return None
-    if _decode_ready is None and 1 not in _packed_qk.ready and not _nax_supported():
-        _decode_ready = False
-        return None
     if (
         pack
+        and not verify
         and envs.VLLM_METAL_QWEN4_QSA_DECODE_PACKED_QK
         and value.shape == key.shape
         and value.dtype == key.dtype
         and _packed_qk.ready.get(1) is not False
     ):
         return _pack_decode(inner, query, key, value, positions)
-    if _decode_ready:
-        return _text_qk(inner, query, key, positions)
-    # Check the installed singleton reduction and MRoPE before trusting it.
-    ref_q, ref_k, *_ = inner._prepare_projected_qkv(
-        query, key, value, None, positions, None, None
+    return _checked_qk(
+        _verify_qk,
+        inner,
+        query,
+        key,
+        value,
+        positions,
+        width=rows,
+        phase="verify" if verify else "decode",
     )
-    try:
-        q, k = _text_qk(inner, query, key, positions)
-        matches = mx.array_equal(
-            q.view(mx.uint16), ref_q.view(mx.uint16)
-        ) & mx.array_equal(k.view(mx.uint16), ref_k.view(mx.uint16))
-        _decode_ready = bool(matches.item())
-    except RuntimeError as exc:
-        _decode_ready = False
-        logger.warning("Qwen4 decode Q/K preparation unavailable: %s", exc)
-        return None
-    if not _decode_ready:
-        logger.warning("Qwen4 decode Q/K differs from mlx-vlm, keeping the stock path")
-        return None
-    return q, k
 
 
 def try_prefill_qk(
-    inner: Qwen4ExpAttention, query: mx.array, key: mx.array, positions: mx.array
+    inner: Qwen4ExpAttention,
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    positions: mx.array,
 ) -> tuple[mx.array, mx.array] | None:
-    """Normalize and rotate one ordinary text segment using its absolute positions."""
-    global _ready  # noqa: PLW0603
+    """Normalize and rotate each ordinary text row at its absolute position."""
     if (
-        not 2048 <= query.shape[1] <= 8192
-        or _ready is False
+        query.shape[1] == 0
+        or _prefill_qk.ready.get(1) is False
         or not envs.VLLM_METAL_QWEN4_QK_FUSION
         or not _supports_text_qk(inner, query, key, positions)
     ):
         return None
-    if _ready is None and not _nax_supported():
-        _ready = False
-        return None
-    try:
-        q, k = _text_qk(inner, query, key, positions)
-        if _ready is None:
-            mx.eval(q, k)
-            logger.info("Qwen4 QSA prefill is fusing Q/K normalization and RoPE")
-        _ready = True
-    except RuntimeError as exc:
-        _ready = False
-        logger.warning("Qwen4 prefill Q/K preparation unavailable: %s", exc)
-        return None
-    return q, k
+    return _checked_qk(
+        _prefill_qk,
+        inner,
+        query,
+        key,
+        value,
+        positions,
+        width=1,
+        phase="prefill",
+    )

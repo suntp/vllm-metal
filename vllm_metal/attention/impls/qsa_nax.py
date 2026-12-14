@@ -19,7 +19,6 @@ _TOPK = 512
 _HEAD_DIM = 256
 _KV_HEADS = 2
 _GQA = 8
-_MIN_QUERY_ROWS = 24
 _nax_ready: bool | None = None
 
 _ATTN_HEADER = r"""
@@ -353,7 +352,7 @@ def try_qsa_nax_prefill(
         or _nax_ready is False
         or envs.VLLM_METAL_DISABLE_NAX
         or block_size != 4
-        or length < _MIN_QUERY_ROWS
+        or length <= 0
         or queries.shape != (1, _KV_HEADS * _GQA, length, _HEAD_DIM)
         or keys.shape != (1, _KV_HEADS, key_length, _HEAD_DIM)
         or values.shape != keys.shape
