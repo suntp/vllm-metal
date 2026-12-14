@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Keep the v0.32.5 affine qmv_wide fold for M=4, K=256, N=8192:
+// Keep the v0.32.5 affine qmv_wide fold for K=256, N=8192:
 // one 8-lane subgroup per quantized output, one group of 64 per live lane.
 #pragma clang fp reassociate(off)
 #pragma clang fp contract(on)
@@ -9,7 +9,8 @@ constexpr uint Streams = 4;
 constexpr uint Width = Hidden * Streams;
 constexpr uint Rank = 256;
 constexpr uint QuantGroup = 64;
-constexpr uint Rows = 4;
+const uint start = threadgroup_position_in_grid.y * Rows;
+const uint count = metal::min(uint(Rows), uint(low_shape[1]) - start);
 constexpr uint KLanes = 8;
 constexpr uint Groups = Rank / QuantGroup;
 
@@ -33,17 +34,17 @@ if (k_lane < Groups) {
         for (uint i = 0; i < 8; ++i) {
             decoded[i] = s * w[chunk + i] + b;
         }
-        for (uint row = 0; row < Rows; ++row) {
+        for (uint row = 0; row < count; ++row) {
             float accum = 0.0f;
             for (uint i = 0; i < 8; ++i) {
-                accum += float(low[row * Rank + qbase + chunk + i]) * decoded[i];
+                accum += float(low[(start + row) * Rank + qbase + chunk + i]) * decoded[i];
             }
             result[row] += accum;
         }
     }
 }
 
-for (uint row = 0; row < Rows; ++row) {
+for (uint row = 0; row < count; ++row) {
     float x = result[row];
     x += simd_shuffle_down(x, ushort(4));
     x += simd_shuffle_down(x, ushort(2));
@@ -54,7 +55,7 @@ for (uint row = 0; row < Rows; ++row) {
     const T gate = T(x);
     const auto tail = 1 / (1 + metal::precise::exp(metal::abs(gate)));
     const T sig = gate < 0 ? tail : 1 - tail;
-    const T product = sig * normed[row * Width + weight_row];
+    const T product = sig * normed[(start + row) * Width + weight_row];
     const float f = float(product);
     const T p0 = T(simd_shuffle(f, ushort(0)));
     const T p1 = T(simd_shuffle(f, ushort(8)));
@@ -62,6 +63,6 @@ for (uint row = 0; row < Rows; ++row) {
     const T p3 = T(simd_shuffle(f, ushort(24)));
     if (lane == 0) {
         const T sum = p3 + T(p2 + T(p1 + T(p0 + T(0))));
-        mixed[row * Hidden + col] = sum * T(0.25f);
+        mixed[(start + row) * Hidden + col] = sum * T(0.25f);
     }
 }

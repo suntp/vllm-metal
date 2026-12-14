@@ -8,22 +8,23 @@ from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
-def test_decode_head_pairs_preserve_two_pass_rounding_with_ragged_sparse_pages():
+@pytest.mark.parametrize("count", [2, 3, 4, 5, 9])
+def test_decode_head_pairs_preserve_two_pass_rounding_with_ragged_sparse_pages(count):
     per_request = 256
     block_rows = 16
     # Reverse the physical page mapping and select only every second 4-token
     # block. Keep distinct pages per request and a padded backing stride.
-    table = mx.arange(4 * per_request, dtype=mx.int32).reshape((4, per_request))
+    table = mx.arange(count * per_request, dtype=mx.int32).reshape((count, per_request))
     table = mx.contiguous(table[:, ::-1])
-    bank = mx.random.normal((4 * per_request, 17, 2, 512), key=mx.random.key(14))
+    bank = mx.random.normal((count * per_request, 17, 2, 512), key=mx.random.key(14))
     bank = bank.astype(mx.bfloat16)[:, :block_rows]
-    q = mx.random.normal((4, 16, 1, 256), key=mx.random.key(15)).astype(mx.bfloat16)
+    q = mx.random.normal((count, 16, 1, 256), key=mx.random.key(15)).astype(mx.bfloat16)
     picks = (8 * mx.arange(512)[:, None] + mx.arange(4)[None]).flatten()
     rows = [
-        mx.concatenate([picks, mx.arange(4092, 4092 + i, dtype=mx.int32)])
-        for i in range(4)
+        mx.concatenate([picks, mx.arange(4092, 4092 + i % 4, dtype=mx.int32)])
+        for i in range(count)
     ]
-    lengths = [2048 + i for i in range(4)]
+    lengths = [2048 + i % 4 for i in range(count)]
     references = []
     for i, tokens in enumerate(rows):
         physical = table[i, tokens // block_rows]
@@ -42,7 +43,7 @@ def test_decode_head_pairs_preserve_two_pass_rounding_with_ragged_sparse_pages()
     assert mx.array_equal(reference.view(mx.uint16), candidate.view(mx.uint16)).item()
 
 
-def test_decode_head_pairs_declines_smaller_decode_batch():
+def test_decode_head_pairs_declines_malformed_bank():
     unsupported = mx.zeros((1, 16, 1, 256), dtype=mx.bfloat16)
     dummy = mx.zeros((1,), dtype=mx.int32)
     assert (

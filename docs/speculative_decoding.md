@@ -62,6 +62,9 @@ On a hit, the draft head starts a fresh request-local cache at the first
 uncached position. It has no draft history for the reused prefix, so acceptance
 can change. Verification still uses the target's full context. Drafts stop at
 recurrent state checkpoints so the next request can reuse committed state.
+During prefill, the head updates its cache without requesting lookahead.
+It starts proposing on the first decode-only step. This keeps a new prompt
+admitted on the next scheduler tick on the same prefill path at either depth.
 
 For local Qwen4 MTP, Metal sets vLLM's `disable_eagle_block_drop` because
 only the target uses the shared pages. Prompts that first differ immediately
@@ -73,7 +76,7 @@ Use the same FP32 recurrent state for both sides of a greedy comparison.
 Use `num_speculative_tokens=2` to chain the same head twice. The second
 draft uses the raw hyper-connection state. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
-Set `--max-num-seqs 1` for two drafts. Both depths can run slower than ordinary decoding.
+Both depths can run slower than ordinary decoding, especially at low acceptance.
 
 For a single decode request without prefill, Qwen4 MTP can propose from the
 first 100,352 rows of a 248,320-row affine Q6 head. After two generated tokens,
@@ -82,15 +85,15 @@ the prefix size up to but excluding 248,044. The target still verifies against
 the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable the
 shortlist or change `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` before startup.
 
-For two to four concurrent requests, set `--max-num-seqs` to the group
-size and keep `num_speculative_tokens=1`. The runner selects batched MTP
-from the sequence limit. On prefill steps it updates the draft cache
-without issuing drafts. No Metal-specific enable or batching flag is needed.
-Omit the speculative configuration to turn MTP off.
+Set `--max-num-seqs` to the desired concurrency within the available KV
+and draft cache budgets. Metal uses the active text windows for both draft
+depths. When prefill shares the step with other requests, the runner updates
+the draft cache without reserving new verification rows. Omit the speculative
+configuration to turn MTP off.
 
 With the default `VLLM_METAL_QWEN4_MTP_COMMIT=per_row`, each eligible
 request drafts independently. A request that accepts its draft can emit
-two tokens while another rejects its draft or decodes one token without
+multiple tokens while another rejects its draft or decodes one token without
 drafting. A token stop or output limit truncates only that request.
 
 Set `VLLM_METAL_QWEN4_MTP_COMMIT=common_prefix` to reproduce the original

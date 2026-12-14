@@ -15,7 +15,8 @@ def test_qsa_pairs_verify_at_distinct_offsets_in_request_order():
     offsets = [2051, 2054, 4095, 4099]
     keys = SimpleNamespace(group_index=0)
     ctx = SimpleNamespace(
-        is_qwen4_verify_pairs=False,
+        is_qwen4_verify_batch=False,
+        verify_window_q=2,
         offsets=offsets,
         kv_groups=[SimpleNamespace(block_tables=tables)],
     )

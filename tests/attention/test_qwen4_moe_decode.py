@@ -147,7 +147,7 @@ def test_folded_router_keeps_argpartition_order_and_bf16_scores(
     np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
 
 
-@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 8])
 def test_batch_decode_matches_packed_router_experts_and_scores(
     moe, ctx, width, monkeypatch
 ):
@@ -185,12 +185,12 @@ def test_batch_decode_matches_packed_router_experts_and_scores(
         ):
             set_context(other)
             moe(x)
-        set_context(replace(batch, qwen4_mtp_max_seqs=4))
+        set_context(replace(batch, qwen4_mtp_max_seqs=width + 1))
         moe(x)
         set_context(batch)
         monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_DECODE_FUSED", "0")
         moe(x)
-        assert launch.call_count == 3
+        assert launch.call_count == 4
 
 
 def test_mixed_and_verify_steps_keep_the_stock_call(moe, ctx, monkeypatch):
@@ -214,7 +214,13 @@ def test_mixed_and_verify_steps_keep_the_stock_call(moe, ctx, monkeypatch):
                 mx.tile(x, (1, 2, 1)),
             ),
             (
-                replace(mixed, num_decode_tokens=2, num_decode_requests=2),
+                replace(
+                    mixed,
+                    num_decode_tokens=2,
+                    num_decode_requests=2,
+                    offsets=[17, 19, 0],
+                    cu_seqlens=[0, 1, 2, 3],
+                ),
                 mx.tile(x, (1, 2, 1)),
             ),
             (ctx, x.astype(mx.float16)),
@@ -272,6 +278,8 @@ def verify_moe(moe, ctx, monkeypatch):
     ctx.qwen4_mtp_max_seqs = 1
     monkeypatch.setenv("VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", "1")
     monkeypatch.setattr(decode._verify, "ready", {})
+    for width in (2, 3):
+        monkeypatch.setattr(decode._batch_verify(width), "ready", {})
     return moe
 
 
@@ -351,14 +359,28 @@ def paired_window(ctx):
     )
 
 
+@pytest.mark.parametrize(
+    ("requests", "width"), [(2, 3), (3, 2), (4, 2), (5, 2), (5, 3)]
+)
 def test_verify_pairs_preserve_depth_projections_and_request_order(
-    verify_moe, paired_window, monkeypatch
+    verify_moe, paired_window, monkeypatch, requests, width
 ):
-    set_context(paired_window)
+    total = requests * width
+    window = replace(
+        paired_window,
+        offsets=list(range(requests)),
+        slot_mapping=list(range(total)),
+        num_decode_requests=requests,
+        num_decode_tokens=total,
+        verify_window_q=width,
+        cu_seqlens=list(range(0, total + 1, width)),
+        qwen4_mtp_max_seqs=requests + 2,
+    )
+    set_context(window)
     key = "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED"
     for seed in (53, 86, 227):
         mx.random.seed(seed)
-        x = mx.random.normal((1, 8, 2048), dtype=mx.bfloat16)
+        x = mx.random.normal((1, total, 2048), dtype=mx.bfloat16)
         with patch.object(decode, "_gate_up", wraps=decode._gate_up) as gate:
             monkeypatch.setenv(key, "0")
             expected = verify_moe(x)
@@ -366,28 +388,28 @@ def test_verify_pairs_preserve_depth_projections_and_request_order(
             monkeypatch.setenv(key, "1")
             actual = verify_moe(x)
             gate.assert_called_once()
-        assert decode._verify.ready[8]
+        assert decode._batch_verify(width).ready[total]
         np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
         plan, inputs, logits, slots = gate.call_args.args
         assert slots == decode._TOP_K and inputs is x
         _, ids, scores = decode._gate_up(plan, x, logits, slots)
-        for depth in (0, 1):
-            rows = mx.take(x, mx.arange(depth, 8, 2), axis=1)
+        for depth in range(width):
+            rows = mx.take(x, mx.arange(depth, total, width), axis=1)
             ref = verify_moe.gate(rows)
             ref_ids, ref_scores = _router_reference(ref)
             np.testing.assert_array_equal(
-                logits[:, depth::2].view(mx.uint16), ref.view(mx.uint16)
+                logits[:, depth::width].view(mx.uint16), ref.view(mx.uint16)
             )
-            np.testing.assert_array_equal(ids[:, depth::2], ref_ids)
+            np.testing.assert_array_equal(ids[:, depth::width], ref_ids)
             np.testing.assert_array_equal(
-                scores[:, depth::2].view(mx.uint16), ref_scores.view(mx.uint16)
+                scores[:, depth::width].view(mx.uint16), ref_scores.view(mx.uint16)
             )
 
 
 def test_verify_pairs_require_a_complete_text_window(verify_moe, paired_window):
     x = mx.random.normal((1, 8, 2048), dtype=mx.bfloat16)
     with patch.object(
-        decode, "_paired_verify", side_effect=AssertionError("unexpected fusion")
+        decode, "_verify_by_depth", side_effect=AssertionError("unexpected fusion")
     ):
         for ctx in (
             replace(paired_window, cu_seqlens=[0, 1, 4, 6, 8]),
@@ -399,7 +421,7 @@ def test_verify_pairs_require_a_complete_text_window(verify_moe, paired_window):
         ):
             set_context(ctx)
             verify_moe(x)
-    assert not decode._verify.ready
+    assert not decode._batch_verify(2).ready
 
 
 def test_verify_pair_mismatch_disables_only_that_width(
@@ -410,10 +432,10 @@ def test_verify_pair_mismatch_disables_only_that_width(
     with monkeypatch.context() as env:
         env.setenv("VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", "0")
         expected = verify_moe(x)
-    with patch.object(decode, "_paired_verify", return_value=expected + 1) as launch:
+    with patch.object(decode, "_verify_by_depth", return_value=expected + 1) as launch:
         for _ in range(2):
             np.testing.assert_array_equal(
                 verify_moe(x).view(mx.uint16), expected.view(mx.uint16)
             )
         launch.assert_called_once()
-    assert decode._verify.ready == {8: False}
+    assert decode._batch_verify(2).ready == {8: False}

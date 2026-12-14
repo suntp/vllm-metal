@@ -71,11 +71,6 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 getattr(model_config, "revision", None),
             ):
                 raise NotImplementedError("Qwen4 MTP requires the target revision.")
-            seqs = vllm_config.scheduler_config.max_num_seqs
-            if seqs != 1 and not (2 <= seqs <= 4 and spec.num_speculative_tokens == 1):
-                raise NotImplementedError(
-                    "Qwen4 MTP requires --max-num-seqs 1, or 2–4 with one draft token."
-                )
             mm = model_config.multimodal_config
             if mm is not None and any(
                 mm.get_limit_per_prompt(modality) for modality in ("image", "video")
