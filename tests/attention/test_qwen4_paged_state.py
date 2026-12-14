@@ -1006,11 +1006,13 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     [
         (0, 0),
         (8192, 4096),
-        (8193, 2048),
+        (8193, 4032),
         (16384, 2048),
-        (16385, 1024),
+        (16385, 1984),
         (32768, 1024),
-        (32769, 0),
+        (32769, 960),
+        (524288, 64),
+        (524289, 0),
     ],
 )
 def test_qsa_score_windows_bound_fp32_scratch(keys, window):
@@ -1047,7 +1049,9 @@ def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-@pytest.mark.parametrize("width", [8191, 8192, 8193, 16384, 16385, 24577, 32768])
+@pytest.mark.parametrize(
+    "width", [513, 8191, 8192, 8193, 16384, 16385, 24577, 32768, 32769]
+)
 def test_qsa_radix_prefill_preserves_order_ties_and_invisible_blocks(
     monkeypatch, width
 ):
@@ -1089,7 +1093,7 @@ def test_qsa_radix_wide_failure_keeps_the_short_path(monkeypatch):
         assert run(8193) is None
     assert run(8193) is None
     assert run(8192) is not None
-    assert run(32769) is None
+    assert run(32769) is not None
 
 
 @pytest.fixture
@@ -1112,16 +1116,16 @@ def prefill_indexer(monkeypatch):
 @pytest.mark.parametrize(
     "offset, rows, expected_windows",
     [
-        (4030, 129, [65, 64]),
-        (4 * 8193 - 2049, 2049, [1985, 64]),
-        (4 * 16385 - 2113, 2113, [1024, 1024, 65]),
+        (4030, 129, [128, 1]),
+        (4 * 8193 - 4033, 4033, [4032, 1]),
+        (4 * 16385 - 2113, 2113, [1984, 129]),
     ],
 )
 def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
     monkeypatch, prefill_indexer, offset, rows, expected_windows
 ) -> None:
     if rows == 129:
-        # The first query of the second window completes block 1023.
+        # A one-row last window must use the original absolute position.
         monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
     end = offset + rows
     query = mx.ones((rows, 4, 128), dtype=mx.bfloat16)
@@ -1144,9 +1148,9 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
-@pytest.mark.parametrize("fail_second", [False, True])
+@pytest.mark.parametrize("failure", [None, "scores", "topk"])
 def test_qsa_split_and_failed_window_match_single_pass(
-    monkeypatch, prefill_indexer, fail_second
+    monkeypatch, prefill_indexer, failure
 ):
     # Vary the rows so repeating a slice or returning only the first window fails.
     end, rows = 4096, 193
@@ -1168,18 +1172,43 @@ def test_qsa_split_and_failed_window_match_single_pass(
     score = qsa.try_qsa_nax_index_scores
 
     def maybe_fail(q, k, *, offset, block_size):
-        if fail_second and offset != start:
+        if failure == "scores" and offset != start:
             return None
         return score(q, k, offset=offset, block_size=block_size)
+
+    radix = qsa.try_qsa_radix_topk
+
+    def pick(scores, visible, *, topk):
+        if failure == "topk" and scores.shape[1] != 128:
+            return None
+        return radix(scores, visible, topk=topk)
 
     with mx.config.scoped_update(MLX_ENABLE_TF32=1):
         expected = select()
         monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
         monkeypatch.setattr(qsa, "try_qsa_nax_index_scores", maybe_fail)
-        with patch.object(qsa, "_index_scores", wraps=qsa._index_scores) as fallback:
+        monkeypatch.setattr(qsa, "try_qsa_radix_topk", pick)
+        with (
+            patch.object(qsa, "_index_scores", wraps=qsa._index_scores) as fallback,
+            patch.object(qsa, "_visible_topk", wraps=qsa._visible_topk) as sort,
+        ):
             actual = select()
-        assert fallback.call_count == int(fail_second)
+        for operation, name in ((fallback, "scores"), (sort, "topk")):
+            assert operation.call_count == int(failure == name)
+            if failure == name:
+                assert operation.call_args.args[0].shape[-2] == rows - 128
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_qsa_decode_selection_preserves_rank_across_a_full_tile():
+    scores = mx.broadcast_to(mx.arange(1024, dtype=mx.float32), (1, 65, 1024))
+    ends = mx.full((1, 65), 4096, dtype=mx.int32)
+    indexer = SimpleNamespace(block_topk=512, compress_ratio=4)
+    selected = qsa._pick_blocks(indexer, scores, ends, key_len=4096)
+    assert not selected.in_position_order
+    np.testing.assert_array_equal(
+        selected.selected_blocks, qsa._index_topk(scores, 512)
+    )
 
 
 def _index_pages(raw: torch.Tensor) -> QSAPageView:
@@ -1328,13 +1357,10 @@ def test_decode_index_declines_inexact_scores_even_if_the_blocks_match(monkeypat
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
 def test_decode_packed_qk_writes_the_same_cache_and_gate(monkeypatch):
     from vllm_metal.attention.impls import qsa_qk
-    from vllm_metal.metal import get_ops
 
-    if not get_ops().nax_supported():
-        pytest.skip("Requires the Qwen4 decode Q/K path")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_QK", "1")
-    monkeypatch.setattr(qsa_qk, "_decode_ready", None)
+    monkeypatch.setattr(qsa_qk._verify_qk, "ready", {})
     monkeypatch.setattr(qsa_qk._packed_qk, "ready", {})
     cfg = replace(
         _tiny_qwen4_config(),
@@ -1369,7 +1395,7 @@ def test_decode_packed_qk_writes_the_same_cache_and_gate(monkeypatch):
         fallback = qsa_qk.try_decode_qk(*args, pack=True)
     for got, want in zip(fallback, expected, strict=True):
         _assert_same_bits(got, want)
-    assert not qsa_qk._packed_qk.ready[1] and qsa_qk._decode_ready
+    assert not qsa_qk._packed_qk.ready[1] and qsa_qk._verify_qk.ready.get(1)
 
 
 def test_gdn_flat_decode_gate_keeps_metal_layout_and_restores_grouped_norm():
@@ -1485,10 +1511,9 @@ def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions(rows):
 
     from vllm_metal import envs
     from vllm_metal.attention.impls.qsa_qk import _normalize_and_rotate
-    from vllm_metal.metal import get_ops
 
-    if envs.VLLM_METAL_DISABLE_NAX or not get_ops().nax_supported():
-        pytest.skip("Requires Metal tensor units")
+    if envs.VLLM_METAL_DISABLE_NAX:
+        pytest.skip("Q/K fusion disabled")
     # One SIMD lane reads two four-value blocks. Summing each separately
     # crosses a BF16 rounding boundary on channel 2 after normalization.
     row = np.zeros(256, dtype=np.float32)
@@ -1521,12 +1546,12 @@ def test_qsa_text_qk_matches_the_mlx_row_reduction_and_rotary_positions(rows):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-def test_qsa_prefill_qk_fusion_defaults_on_with_explicit_rollback(monkeypatch):
+@pytest.mark.parametrize("rows", [1, 2048, 8201])
+def test_qsa_prefill_qk_fusion_defaults_on_with_explicit_rollback(monkeypatch, rows):
+    from vllm_metal.attention.impls import qsa_qk
     from vllm_metal.attention.impls.qsa_qk import try_prefill_qk
-    from vllm_metal.metal import get_ops
 
-    if not get_ops().nax_supported():
-        pytest.skip("Requires Metal tensor units")
+    monkeypatch.setattr(qsa_qk._prefill_qk, "ready", {})
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     cfg = replace(
         _tiny_qwen4_config(),
@@ -1538,31 +1563,40 @@ def test_qsa_prefill_qk_fusion_defaults_on_with_explicit_rollback(monkeypatch):
     attn = Qwen4ExpAttention(cfg)
     attn.eval()
     attn.set_dtype(mx.bfloat16)
-    rows = 2048
     q = mx.zeros((1, rows, 8192), dtype=mx.bfloat16)
     k = mx.zeros((1, rows, 512), dtype=mx.bfloat16)
     positions = mx.broadcast_to(mx.arange(rows, dtype=mx.int32), (3, 1, rows))
     monkeypatch.delenv("VLLM_METAL_QWEN4_QK_FUSION", raising=False)
-    fused = try_prefill_qk(attn, q, k, positions)
+    fused = try_prefill_qk(attn, q, k, k, positions)
     assert fused is not None
     mx.eval(*fused)
+    assert qsa_qk._prefill_qk.ready[1]
+    if rows == 1:
+        qsa_qk._prefill_qk.ready.clear()
+        bad = fused[0] + 1, fused[1]
+        with patch.object(qsa_qk, "_text_qk", return_value=bad):
+            recovered = try_prefill_qk(attn, q, k, k, positions)
+        assert not qsa_qk._prefill_qk.ready[1]
+        _assert_same_bits(recovered[0], fused[0])
+        assert try_prefill_qk(attn, q, k, k, positions) is None
+        qsa_qk._prefill_qk.ready.clear()
     monkeypatch.setenv("VLLM_METAL_QWEN4_QK_FUSION", "0")
-    assert try_prefill_qk(attn, q, k, positions) is None
+    assert try_prefill_qk(attn, q, k, k, positions) is None
     monkeypatch.delenv("VLLM_METAL_QWEN4_QK_FUSION")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "1")
-    assert try_prefill_qk(attn, q, k, positions) is None
+    assert try_prefill_qk(attn, q, k, k, positions) is None
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
-def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> None:
+@pytest.mark.parametrize("count", [7, 2048])
+def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(
+    monkeypatch, count
+) -> None:
     from vllm_metal.attention.impls import qsa_qk
-    from vllm_metal.metal import get_ops
 
-    if not get_ops().nax_supported():
-        pytest.skip("Requires Metal tensor units")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_QK", "0")
-    monkeypatch.setattr(qsa_qk, "_ready", None)
+    monkeypatch.setattr(qsa_qk._prefill_qk, "ready", {})
     config = replace(
         _tiny_qwen4_config(),
         head_dim=256,
@@ -1572,7 +1606,7 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
         rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10]},
     )
     mx.random.seed(17)
-    start, count = 7, 2048
+    start = 7
     end = start + count
     hidden = mx.random.normal((1, end + 1, config.hidden_size), dtype=mx.bfloat16)
 
@@ -1638,7 +1672,10 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
         qsa_qk, "_normalize_and_rotate", wraps=qsa_qk._normalize_and_rotate
     ) as fused:
         candidate = run(True)
-        fused.assert_called_once()
+        assert [call.args[0].shape[1] for call in fused.call_args_list] == [
+            start,
+            count,
+        ]
     for actual, reference in zip(candidate, baseline, strict=True):
         np.testing.assert_array_equal(actual, reference)
 
@@ -1646,7 +1683,6 @@ def test_qsa_fused_prefill_writes_stock_kv_at_nonzero_offset(monkeypatch) -> Non
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires a Metal GPU")
 def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
     from vllm_metal.attention.impls import qsa_qk
-    from vllm_metal.metal import get_ops
 
     # Exercise the gather fallback and its decode-index optimization.
     monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_PAGED_DECODE", "0")
@@ -1676,7 +1712,7 @@ def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
                 monkeypatch.delenv(key, raising=False)
             else:
                 monkeypatch.setenv(key, "0")
-        monkeypatch.setattr(qsa_qk, "_decode_ready", None)
+        monkeypatch.setattr(qsa_qk._verify_qk, "ready", {})
         runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.bfloat16)
         initialize_hybrid_runtime(
             runtime, 16, block_size=16, num_kv_heads=2, head_dim=256
@@ -1727,8 +1763,7 @@ def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
                     clear_context()
         assert gate.call_count == (12 if "GATE" in enabled else 0)
         assert blocks.call_count == (9 if "INDICES" in enabled else 0)
-        if get_ops().nax_supported():
-            assert qsa_qk._decode_ready is (True if "QK" in enabled else None)
+        assert qsa_qk._verify_qk.ready.get(1) is (True if "QK" in enabled else None)
         return snapshots
 
     expected = run(())

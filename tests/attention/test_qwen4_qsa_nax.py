@@ -48,6 +48,8 @@ def _f32(x: mx.array) -> np.ndarray:
 @pytest.mark.parametrize(
     ("offset", "length", "packed", "qmul"),
     [
+        (2047, 2, True, 1.0),
+        (2050, 23, False, 1.0),
         (2047, 24, False, 1.0),
         (2052, 37, True, 1.0),
         (2049, 64, True, 6.0),
@@ -87,15 +89,19 @@ def test_nax_qsa_prefill_ignores_selection_order():
     assert mx.array_equal(a, c).item()
 
 
-def test_nax_qsa_prefill_keeps_the_causal_tail():
+@pytest.mark.parametrize("length", [1, 24])
+def test_nax_qsa_prefill_keeps_the_causal_tail(length):
     _requires_nax()
-    offset, length = 2052, 24
+    offset = 2052
     q, k, v, _, ends = _inputs(offset, length, 0, packed=False)
     # Make dropping a tail token visible after the softmax over 2,048 keys.
     v[:, :, offset:, :] *= 32
     blocks = (ends[..., None] // 4 - 512) + mx.arange(511, -1, -1, dtype=mx.int32)
     kwargs = {"scale": _SCALE, "block_size": 4}
-    expected = qsa_sparse_attention(q, k, v, blocks, ends, **kwargs)
+    # The reference otherwise classifies the one-row prefill tail as decode.
+    expected = qsa_sparse_attention(
+        q, k, v, blocks, ends, allow_sparse_decode=True, **kwargs
+    )
     actual = try_qsa_nax_prefill(q, k, v, blocks, q_offset=offset, **kwargs)
     assert actual is not None
     np.testing.assert_allclose(_f32(actual), _f32(expected), atol=1e-3, rtol=1e-2)
@@ -105,9 +111,9 @@ def test_nax_qsa_prefill_declines_unsupported_inputs(monkeypatch):
     _requires_nax()
     q, k, v, blocks, _ = _inputs(2052, 24, 0, packed=False)
     kwargs = {"scale": _SCALE, "block_size": 4}
-    # Too few query rows, a prefix below the selection budget, FP16 and block 8.
+    # Empty input, incomplete selection budget, FP16 and block 8.
     assert (
-        try_qsa_nax_prefill(q[:, :, :23], k, v, blocks[:, :23], q_offset=2052, **kwargs)
+        try_qsa_nax_prefill(q[:, :, :0], k, v, blocks[:, :0], q_offset=2052, **kwargs)
         is None
     )
     assert try_qsa_nax_prefill(q, k, v, blocks, q_offset=2046, **kwargs) is None
