@@ -143,17 +143,14 @@ def _prefill_qk_candidate(ctx: PagedAttentionContext, row: int) -> bool:
     )
 
 
-def _share_verify_scores(
-    ctx: PagedAttentionContext, indexer: Qwen4ExpQSAIndexer, query: mx.array, past: int
-) -> bool:
-    # The cold 2K crossover is too small to justify sharing. At 8K the
-    # index holds 2048 complete keys for the tested four-token compression.
+def _share_verify_scores(indexer: Qwen4ExpQSAIndexer, query: mx.array) -> bool:
+    # The caller already isolated this request. _verify_score_end splits
+    # the window whenever an additional group becomes visible.
     return (
-        past >= 8192
-        and ctx.num_decode_requests == len(ctx.offsets) == 1
-        and ctx.cu_seqlens == [0, 3]
-        and (indexer.compress_ratio, indexer.block_topk) == (4, 512)
-        and query.shape == (3, 4, 128)
+        (indexer.compress_ratio, indexer.block_topk) == (4, 512)
+        and query.ndim == 3
+        and query.shape[0] > 1
+        and query.shape[1:] == (4, 128)
         and query.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
     )
@@ -759,7 +756,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             keys = pool.compressed_keys.read_prefix(
                 compressed_table, (past + rows) // ratio, single_decode=True
             )
-            share = _share_verify_scores(ctx, indexer, index_query, past)
+            share = _share_verify_scores(indexer, index_query)
             start = dense
             while start < rows:
                 stop = _verify_score_end(past, start, rows, ratio, share=share)
@@ -803,14 +800,16 @@ class QSAPagedAttentionWrapper(nn.Module):
         positions: mx.array,
         complete: int,
     ) -> mx.array | None:
-        """Use the same paged reduction for one visible query at each depth."""
+        """Keep the paged reduction for every query sharing a visible prefix."""
         indexer = self._inner.indexer
         if not (
-            2 <= ctx.num_decode_requests == len(ctx.offsets)
+            ctx.num_decode_requests == len(ctx.offsets)
             and envs.VLLM_METAL_QSA_PAGED_INDEX
             and ctx.segment_positions is None
             and complete > indexer.block_topk
-            and query.shape == (1, 4, 128)
+            and query.ndim == 3
+            and query.shape[0] > 0
+            and query.shape[1:] == (4, 128)
             and query.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
         ):
@@ -819,7 +818,29 @@ class QSAPagedAttentionWrapper(nn.Module):
         if bank is None:
             return None
         rotated = _rotate_index_query(indexer, query, positions)
-        return score_paged_index(rotated, *bank, complete)
+        width = query.shape[0]
+        if width == 1:
+            return score_paged_index(rotated, *bank, complete)
+        # The caller splits at each newly visible group. Keep the exact
+        # score reduction even when the queries come from one request.
+        if not envs.VLLM_METAL_QSA_BATCH_INDEX:
+            return mx.concatenate(
+                [
+                    score_paged_index(row, *bank, complete)
+                    for row in mx.split(rotated, width, axis=2)
+                ],
+                axis=1,
+            )
+        keys, pages, page_stride, row_stride = bank
+        scores = score_paged_index_batch(
+            rotated.swapaxes(0, 2),
+            keys,
+            mx.broadcast_to(pages, (width, pages.size)),
+            page_stride,
+            row_stride,
+            [complete] * width,
+        )
+        return scores.swapaxes(0, 1)
 
     def _short_prefill(
         self, ctx: PagedAttentionContext, x: mx.array, row: int, length: int, past: int
@@ -1045,7 +1066,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             group_picks = None
             group_start = dense
             group_end = dense
-            share = _share_verify_scores(ctx, indexer, index_query, past)
+            share = _share_verify_scores(indexer, index_query)
             pieces = []
             for j in range(length):
                 qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
@@ -1084,7 +1105,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                             self._paged_decode_scores(
                                 ctx, compressed_table, queries, pos, groups_j
                             )
-                            if ctx.num_decode_requests > 1
+                            if not is_verify_window(ctx, x)
                             else None
                         )
                         if paged is not None:
@@ -1149,7 +1170,11 @@ class QSAPagedAttentionWrapper(nn.Module):
                     precomputed[row : row + 1], query_ends, query_ends // ratio, end
                 )
             else:
-                if decode and ctx.num_decode_tokens == ctx.num_decode_requests:
+                if (
+                    decode
+                    and ctx.num_decode_tokens == ctx.num_decode_requests
+                    and not ctx.is_single_text_decode
+                ):
                     scores = self._paged_decode_scores(
                         ctx, compressed_table, index_query, positions, complete
                     )

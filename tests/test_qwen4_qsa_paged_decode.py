@@ -152,3 +152,58 @@ def test_unsupported_decode_view_falls_back(metal):
     _, shape, strides, _, dtype = kv._views.descriptors[0]
     kv._views.descriptors[0] = (0, shape, strides, 1, dtype)
     assert try_paged_decode(q, kv, table, 17, scale=0.1) is None
+
+
+@pytest.mark.parametrize(
+    "flags,expected",
+    [
+        ([1, 1, 1, 1, 1, 1, 1], (32, "float32")),
+        ([1, 0, 0, 0, 0, 0, 1], (64, "bfloat16")),
+        ([1, 1, 0, 0, 0, 0, 1], (128, "bfloat16")),
+        ([1, 0, 1, 0, 0, 0, 1], None),
+        ([0, 0, 0, 0, 0, 0, 0], None),
+    ],
+)
+def test_reduction_is_cached_without_device_names(metal, monkeypatch, flags, expected):
+    from vllm_metal.attention.impls import qsa_paged_decode as paged
+
+    mx = metal
+    calls = []
+
+    def reference(q, k, v, *, scale):
+        calls.append((q.shape, k.shape))
+        return mx.array(flags, dtype=q.dtype)[None, None, None]
+
+    monkeypatch.setattr(mx, "device_info", lambda: pytest.fail("chip lookup"))
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", reference)
+    paged._sdpa_reduction.cache_clear()
+    try:
+        for visible in (2048, 2048):
+            result = paged._sdpa_reduction(
+                8, 128, mx.bfloat16, paged._reduction_size(visible)
+            )
+            if expected is None:
+                assert result is None
+            else:
+                assert result == (expected[0], getattr(mx, expected[1]))
+        assert calls == [((1, 8, 1, 128), (1, 1, 2048, 128))]
+    finally:
+        paged._sdpa_reduction.cache_clear()
+
+
+@pytest.mark.parametrize("count", [1023, 1024, 1025, 2047, 2048, 2051])
+@pytest.mark.parametrize("heads,kv_heads,dim", [(4, 1, 128), (8, 1, 128), (16, 2, 256)])
+def test_reduction_matches_mlx_rounding_on_uniform_attention(
+    metal, count, heads, kv_heads, dim
+):
+    from vllm_metal.attention.impls.qsa_paged_decode import try_paged_decode
+
+    mx = metal
+    q, kv, table, _ = _case(mx, count, 256, heads, kv_heads, dim, mx.bfloat16, 0)
+    packed = kv.read_prefix(table, count, single_decode=True)
+    k, v = mx.split(packed.transpose(1, 0, 2)[None], 2, axis=-1)
+    q = mx.zeros_like(q)
+    expected = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0)
+    y = try_paged_decode(q, kv, table, count, scale=1.0)
+    assert y is not None
+    np.testing.assert_array_equal(y.view(mx.uint16), expected.view(mx.uint16))
