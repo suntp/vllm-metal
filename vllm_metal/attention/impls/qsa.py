@@ -808,14 +808,16 @@ class QSAPagedAttentionWrapper(nn.Module):
         positions: mx.array,
         complete: int,
     ) -> mx.array | None:
-        """Use the same paged reduction for one visible query at each depth."""
+        """Keep the paged reduction for every query sharing a visible prefix."""
         indexer = self._inner.indexer
         if not (
-            2 <= ctx.num_decode_requests == len(ctx.offsets)
+            ctx.num_decode_requests == len(ctx.offsets)
             and envs.VLLM_METAL_QSA_PAGED_INDEX
             and ctx.segment_positions is None
             and complete > indexer.block_topk
-            and query.shape == (1, 4, 128)
+            and query.ndim == 3
+            and query.shape[0] > 0
+            and query.shape[1:] == (4, 128)
             and query.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
         ):
@@ -824,7 +826,29 @@ class QSAPagedAttentionWrapper(nn.Module):
         if bank is None:
             return None
         rotated = _rotate_index_query(indexer, query, positions)
-        return score_paged_index(rotated, *bank, complete)
+        width = query.shape[0]
+        if width == 1:
+            return score_paged_index(rotated, *bank, complete)
+        # The caller splits at each newly visible group. Keep the exact
+        # score reduction even when the queries come from one request.
+        if not envs.VLLM_METAL_QSA_BATCH_INDEX:
+            return mx.concatenate(
+                [
+                    score_paged_index(row, *bank, complete)
+                    for row in mx.split(rotated, width, axis=2)
+                ],
+                axis=2,
+            )
+        keys, pages, page_stride, row_stride = bank
+        scores = score_paged_index_batch(
+            rotated.swapaxes(0, 2),
+            keys,
+            mx.broadcast_to(pages, (width, pages.size)),
+            page_stride,
+            row_stride,
+            [complete] * width,
+        )
+        return scores.swapaxes(0, 1)
 
     def _short_prefill(
         self, ctx: PagedAttentionContext, x: mx.array, row: int, length: int, past: int
@@ -1089,13 +1113,11 @@ class QSAPagedAttentionWrapper(nn.Module):
                             self._paged_decode_scores(
                                 ctx, compressed_table, queries, pos, groups_j
                             )
-                            if ctx.num_decode_requests > 1
+                            if not fused_verify
                             else None
                         )
                         if paged is not None:
-                            logger.info_once(
-                                "Qwen4 multi-request verify paged index active"
-                            )
+                            logger.info_once("Qwen4 verify paged index active")
                             group_picks = _pick_blocks(
                                 indexer, paged, ends, key_len=visible
                             ).selected_blocks

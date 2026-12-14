@@ -112,3 +112,57 @@ def test_batched_index_reads_the_key_completed_by_this_step(completed_row):
         expected = mx.argpartition(score, kth=-512)[..., -512:]
         assert mx.array_equal(picked[i : i + 1], expected).item()
         assert mx.any(picked[i] == length - 1).item() == (i == completed_row)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+@pytest.mark.parametrize("batch_index", [True, False])
+@pytest.mark.parametrize("width", [2, 3])
+def test_verify_span_keeps_paged_score_reduction(monkeypatch, batch_index, width):
+    from types import SimpleNamespace
+
+    from vllm_metal.attention.impls.qsa import QSAPagedAttentionWrapper
+
+    monkeypatch.setenv("VLLM_METAL_QSA_PAGED_INDEX", "1")
+    monkeypatch.setenv("VLLM_METAL_QSA_BATCH_INDEX", str(int(batch_index)))
+    rows, stride = 16, 144
+    keys = mx.random.normal((40, rows, stride), key=mx.random.key(45)).astype(
+        mx.bfloat16
+    )[..., :128]
+    pages = (mx.arange(40, dtype=mx.int32) * 7) % 40
+    length = 515
+    indexer = SimpleNamespace(
+        block_topk=512, q_layernorm=lambda x: x, _apply_rope=lambda x, positions: x
+    )
+
+    def view(table, n):
+        assert n == length and table == [2]
+        return keys, pages, rows * stride, stride
+
+    obj = SimpleNamespace(
+        _inner=SimpleNamespace(indexer=indexer),
+        _layer_cache=SimpleNamespace(
+            compressed_keys=SimpleNamespace(index_prefix_view=view)
+        ),
+    )
+    ctx = SimpleNamespace(
+        num_decode_requests=3, offsets=[2060] * 3, segment_positions=None
+    )
+    query = mx.random.normal((width, 4, 128), key=mx.random.key(44)).astype(mx.bfloat16)
+    result = QSAPagedAttentionWrapper._paged_decode_scores(
+        obj, ctx, [2], query, mx.arange(2060, 2060 + width)[None], length
+    )
+    reference = mx.concatenate(
+        [
+            score_paged_index(
+                q[:, :, None, :], keys, pages, rows * stride, stride, length
+            )
+            for q in mx.split(query, width, axis=0)
+        ],
+        axis=2,
+    )
+    assert result is not None and result.shape == reference.shape
+    assert mx.array_equal(result, reference).item()
+    assert mx.array_equal(
+        mx.argpartition(result, kth=-512, axis=-1),
+        mx.argpartition(reference, kth=-512, axis=-1),
+    ).item()
