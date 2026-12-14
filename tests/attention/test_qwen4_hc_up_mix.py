@@ -384,7 +384,19 @@ def test_same_packed_width_changes_only_pure_decode_and_preserves_mixed_path(
 
 @pytest.mark.parametrize(
     "rows,offset",
-    [(1, 0), (1, 901), (31, 901), (63, 901), (64, 901), (65, 0), (513, 0), (8193, 0)],
+    [
+        (1, 0),
+        (1, 901),
+        (31, 901),
+        (32, 901),
+        (33, 901),
+        (48, 901),
+        (63, 901),
+        (64, 901),
+        (65, 0),
+        (513, 0),
+        (8193, 0),
+    ],
 )
 def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows, offset):
     from vllm_metal.attention.impls.qwen4_prefill import _PackedProjection
@@ -421,7 +433,7 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows, 
     try:
         expected = mix(hc.input_mix_weight_up(low), normed)
         actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
-        if offset and rows < 64:
+        if offset and rows <= 32:
             assert not up_mix._prefill_mix.ready
             assert 64 in up_mix._tiled_prefill_mix.ready
         else:

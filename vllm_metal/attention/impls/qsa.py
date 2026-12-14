@@ -59,8 +59,8 @@ from vllm_metal.attention.impls.qwen4_decode_input import (
 )
 from vllm_metal.attention.impls.qwen4_prefill import (
     _unwrap_projection,
+    needs_sparse_tail_padding,
     project_prefill_tile,
-    sparse_partial_tile,
     supports_qsa_tail,
 )
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
@@ -841,7 +841,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             and x.shape[-1] == 2048
             and not self._inner.training
             and supports_qsa_tail(self._inner)
-            and sparse_partial_tile(
+            and needs_sparse_tail_padding(
                 length,
                 past,
                 self._inner.indexer.block_topk * self._inner.indexer.compress_ratio,

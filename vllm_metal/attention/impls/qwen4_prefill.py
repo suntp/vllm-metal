@@ -60,9 +60,12 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
     return linear(mx.pad(x, [(0, 0), (0, lower - rows), (0, 0)]))[:, :rows]
 
 
-def sparse_partial_tile(rows: int, past: int, budget: int) -> bool:
-    """Only sparse continuations need the long prompt's matrix reduction."""
-    return 0 < rows < PREFILL_TILE_ROWS and past >= budget
+def needs_sparse_tail_padding(rows: int, past: int, budget: int) -> bool:
+    """Preserve the reference BF16 projection for each sparse suffix."""
+    # A 64-row tile can also hold 33–63 rows, but extending the original
+    # padding range changes projection rounding and even the first token.
+    # Both paths can fuse after checking their own reference reduction.
+    return 0 < rows <= 32 and past >= budget
 
 
 def _short_tail(ctx: PagedAttentionContext, x: mx.array, budget: int | None) -> bool:
@@ -77,7 +80,7 @@ def _short_tail(ctx: PagedAttentionContext, x: mx.array, budget: int | None) -> 
         and ctx.segment_positions is None
         and not ctx.all_rows_consumed
         and x.dtype == mx.bfloat16
-        and sparse_partial_tile(x.shape[1] - n, min(ctx.offsets[n:]), budget)
+        and needs_sparse_tail_padding(x.shape[1] - n, min(ctx.offsets[n:]), budget)
     )
 
 

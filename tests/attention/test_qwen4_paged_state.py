@@ -53,6 +53,7 @@ from vllm_metal.attention.impls.qwen4_prefill import (
     _PrefillLinear,
     _project_narrow_prefill,
     install_qwen4_prefill,
+    needs_sparse_tail_padding,
     project_prefill_tile,
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
@@ -259,6 +260,16 @@ def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:
     actual = _project_narrow_prefill(project, rows)
     assert [c.args[0].shape[1] for c in project.call_args_list] == [2048, 1025]
     np.testing.assert_array_equal(actual, rows + 1)
+
+
+def test_sparse_tail_keeps_reference_rounding_at_the_padding_boundary() -> None:
+    for budget in (900, 2048):
+        assert not needs_sparse_tail_padding(1, budget - 1, budget)
+        assert not needs_sparse_tail_padding(0, budget, budget)
+        for rows in (1, 31, 32):
+            assert needs_sparse_tail_padding(rows, budget, budget)
+        for rows in (33, 48, 63, 64, 65):
+            assert not needs_sparse_tail_padding(rows, budget + 1, budget)
 
 
 def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> None:
