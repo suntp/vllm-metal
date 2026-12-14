@@ -234,7 +234,9 @@ addition to the replay checkpoint and detected shared-prefix junctions.
 This can reduce recomputation on the first branch but uses more evictable
 state pages. A positive `--prefix-cache-retention-interval` overrides this
 interval. It must be a multiple of the final scheduler block size.
-Dense retention (`None`) is unchanged.
+An explicit zero has the same effect as the default. Dense retention
+(`None`) is unchanged. KV transfer and offload configurations keep their
+own policy because their storage chunks can require different alignment.
 Use a new media UUID when the content changes.
 [Native Qwen4 MTP](speculative_decoding.md#qwen4-moe) can reuse these target
 checkpoints for text requests. Each request builds its own draft cache.

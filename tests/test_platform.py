@@ -3278,11 +3278,14 @@ def test_qwen4_prefix_retention_uses_aligned_scheduler_chunks(
         ),
         cache_config=SimpleNamespace(
             block_size=block,
+            mamba_block_size=block,
+            kv_offloading_size=None,
             mamba_cache_mode="align",
             enable_prefix_caching=True,
             prefix_cache_retention_interval=original,
         ),
-        scheduler_config=SimpleNamespace(
+        kv_transfer_config=None,
+        scheduler_config=SchedulerConfig.default_factory(
             max_num_scheduled_tokens=scheduled,
             max_num_batched_tokens=4096,
             long_prefill_token_threshold=threshold,
@@ -3314,3 +3317,29 @@ def test_prefix_retention_leaves_other_cache_policies_intact(model_type, apc, mo
     )
     MetalPlatform._retain_qwen4_prefill_checkpoints(config)
     assert config.cache_config.prefix_cache_retention_interval == 0
+
+
+@pytest.mark.parametrize(
+    ("connector", "size", "expected"),
+    [(None, None, 2112), (object(), None, 0), (None, 1, 0)],
+)
+def test_qwen4_prefix_retention_respects_group_and_connector_alignment(
+    connector, size, expected
+):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_hybrid=True, hf_config=SimpleNamespace(model_type="qwen4_moe")
+        ),
+        kv_transfer_config=connector,
+        cache_config=SimpleNamespace(
+            block_size=1056,
+            mamba_block_size=2112,
+            kv_offloading_size=size,
+            mamba_cache_mode="align",
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=0,
+        ),
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=4096),
+    )
+    MetalPlatform._retain_qwen4_prefill_checkpoints(config)
+    assert config.cache_config.prefix_cache_retention_interval == expected
