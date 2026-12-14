@@ -443,6 +443,29 @@ def readers(table_manifest):
         state.close()
 
 
+@pytest.mark.parametrize(
+    "table_manifest",
+    [("build_quantized_ple_manifest", mode) for mode in ("affine", "nvfp4")],
+    indirect=True,
+)
+def test_mapped_shard_gather_marks_only_requested_pages(readers):
+    base, reader = readers()
+    state = reader._io_state
+    for file in state.files.values():
+        file.seen[:] = bytes(len(file.seen))
+    ids = np.array([194, 96, 97, 0, 97, 290], dtype=np.int64)
+    assert_same_rows(base, reader, ids)
+    expected = {file: set() for file in state.files.values()}
+    for start, end, regions in state.region_groups:
+        local = ids[(ids >= start) & (ids < end)] - start
+        for region in regions:
+            expected[region.file].update(region.pages(local).ravel())
+    for file, pages in expected.items():
+        assert set(np.flatnonzero(np.frombuffer(file.seen, dtype=np.uint8))) == pages
+    with pytest.raises(IndexError):
+        reader._read_rows(np.array([291]))
+
+
 @pytest.mark.parametrize("row_cache_mb", [None, 0])
 def test_l1_default_budget_and_opt_out(readers, monkeypatch, row_cache_mb):
     options = PleOffloadOptions()
@@ -699,14 +722,14 @@ def test_pending_prefetch_is_nonblocking_bounded_and_drained(
     base, reader = readers()
     state = reader._io_state
     entered, release = Event(), Event()
-    prepare = state.prepare
+    read = type(reader)._read_rows_sync
 
-    def blocked(ids):
+    def blocked(owner, ids):
         entered.set()
         assert release.wait(5)
-        prepare(ids)
+        return read(owner, ids)
 
-    monkeypatch.setattr(state, "prepare", blocked)
+    monkeypatch.setattr(type(reader), "_read_rows_sync", blocked)
     reader.prefetch(np.array([0, 98]))
     assert entered.wait(5)
     first = state.stages[0].future

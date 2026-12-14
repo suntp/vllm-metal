@@ -387,17 +387,57 @@ class _ReaderState:
                     )
         for file, spans in needed.items():
             pages = spans[0] if len(spans) == 1 else np.concatenate(spans)
-            seen = np.frombuffer(file.seen, dtype=np.uint8)
-            file.rearm_if_evicted(pages)
-            unseen = pages[seen[pages] == 0]
-            for page in np.unique(unseen).tolist():
-                offset = page * mmap.PAGESIZE
-                with suppress(AttributeError, OSError):
-                    file.mapping.madvise(
-                        mmap.MADV_WILLNEED,
-                        offset,
-                        min(mmap.PAGESIZE, len(file.mapping) - offset),
-                    )
+            self._advise(file, pages)
+
+    @staticmethod
+    def _advise(file: _MappedFile, pages: np.ndarray) -> None:
+        seen = np.frombuffer(file.seen, dtype=np.uint8)
+        file.rearm_if_evicted(pages)
+        unseen = pages[seen[pages] == 0]
+        for page in np.unique(unseen).tolist():
+            offset = page * mmap.PAGESIZE
+            with suppress(AttributeError, OSError):
+                file.mapping.madvise(
+                    mmap.MADV_WILLNEED,
+                    offset,
+                    min(mmap.PAGESIZE, len(file.mapping) - offset),
+                )
+
+    def read_mapped_rows(self, ids: np.ndarray) -> tuple[np.ndarray, ...]:
+        """Resolve each packed miss once, including pages crossing a boundary."""
+        indices = np.searchsorted(self.region_starts, ids, side="right") - 1
+        sources = []
+        needed: dict[_MappedFile, list[int]] = {}
+        for index, row in zip(indices.tolist(), ids.tolist(), strict=True):
+            start, end, regions = self.region_groups[index]
+            if not start <= row < end:
+                raise IndexError("n-gram row outside mmap table")
+            local = row - start
+            sources.append((regions, local))
+            for region in regions:
+                offset = region.offset + local * region.row_bytes
+                first = offset // mmap.PAGESIZE
+                last = (offset + region.row_bytes - 1) // mmap.PAGESIZE
+                pages = needed.setdefault(region.file, [])
+                pages.append(first)
+                if last != first:
+                    pages.append(last)
+        touched = {
+            file: np.asarray(spans, dtype=np.int64) for file, spans in needed.items()
+        }
+        for file, indices in touched.items():
+            self._advise(file, indices)
+        output = tuple(
+            np.empty((ids.size, region.shape[1]), dtype=region.dtype)
+            for region in sources[0][0]
+        )
+        for i, (regions, local) in enumerate(sources):
+            for column, region in zip(output, regions, strict=True):
+                assert region.view is not None
+                column[i] = region.view[local]
+        for file, indices in touched.items():
+            np.frombuffer(file.seen, dtype=np.uint8)[indices] = 1
+        return output
 
     def close_prefetch(self) -> None:
         # Workers only acquire lock, never prefetch_lock.
@@ -490,8 +530,8 @@ def __getattr__(name: str) -> Any:
                     reader._shards = []
                     for start, end, arrays in embedding._shards:
                         wrapped = {
-                            name: state.wrap(array, start, end)
-                            for name, array in arrays.items()
+                            name: state.wrap(arrays[name], start, end)
+                            for name in reader._tensor_names
                         }
                         reader._shards.append((start, end, wrapped))
             except BaseException:
@@ -601,6 +641,18 @@ def __getattr__(name: str) -> Any:
             with state.lock:
                 ids = np.asarray(row_ids, dtype=np.int64)
                 if self._io_state is not None and ids.ndim == 1:
+                    # The row cache and prefetch paths already removed hits.
+                    # Keep mlx-vlm's ordered LRU and interleaved layout intact.
+                    if (
+                        ids.size
+                        and not self.cache_rows
+                        and self._interleaved is None
+                        and state.fits_mmap_read(ids.size)
+                    ):
+                        columns = state.read_mapped_rows(ids)
+                        self._misses += ids.size
+                        self._bytes += sum(c.nbytes for c in columns)
+                        return columns
                     missing = ids if state.fits_mmap_read(ids.size) else np.unique(ids)
                     if self._cache:
                         missing = np.asarray(
