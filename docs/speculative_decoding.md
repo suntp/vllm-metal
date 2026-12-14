@@ -62,6 +62,9 @@ On a hit, the draft head starts a fresh request-local cache at the first
 uncached position. It has no draft history for the reused prefix, so acceptance
 can change. Verification still uses the target's full context. Drafts stop at
 recurrent state checkpoints so the next request can reuse committed state.
+During prefill, the head updates its cache without requesting lookahead.
+It starts proposing on the first decode-only step. This keeps a new prompt
+admitted on the next scheduler tick on the same prefill path at either depth.
 
 For local Qwen4 MTP, Metal sets vLLM's `disable_eagle_block_drop` because
 only the target uses the shared pages. Prompts that first differ immediately

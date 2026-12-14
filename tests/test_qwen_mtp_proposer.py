@@ -755,6 +755,9 @@ def test_qwen4_drafts_match_committed_history(
         )
         out = proposer.propose(replace(ctx, num_speculative_tokens=depth))
         assert proposer._states["r"].draft_feedback_hc is None
+        if ctx.prefill_reqs:
+            assert out is None
+            return None
         assert isinstance(out, PendingDraftIds) == (depth == 2 or async_single)
         runner = make_stub_runner()
         runner._draft_token_ids = out
@@ -764,8 +767,22 @@ def test_qwen4_drafts_match_committed_history(
         return drafts
 
     hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
+
+    def replay(proposer, tokens, sampled):
+        # Replay all committed rows with a target-only handoff to decode.
+        n = len(tokens) - 1
+        propose(
+            proposer, _prefill_ctx("r", tokens[:-1], prefix_len, hidden[:n], tokens[-1])
+        )
+        return propose(
+            proposer,
+            _verify_ctx(
+                "r", tokens[-1], [], [sampled], prefix_len + n, hidden[n : n + 1]
+            ),
+        )
+
     prompt = [1, 2, 3, 4, 5, 6, 7]
-    drafts = propose(incremental, _prefill_ctx("r", prompt, prefix_len, hidden[:7], 8))
+    drafts = replay(incremental, prompt, 8)
     last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < depth else 9
     result = propose(
         incremental,
@@ -779,10 +796,7 @@ def test_qwen4_drafts_match_committed_history(
         ),
     )
     committed = [*prompt, 8, *drafts[:accepted]]
-    assert result == propose(
-        reference,
-        _prefill_ctx("r", committed, prefix_len, hidden[: len(committed)], last),
-    )
+    assert result == replay(reference, committed, last)
     for proposer in (incremental, reference):
         state = proposer._states["r"]
         (cache,) = state.cache
