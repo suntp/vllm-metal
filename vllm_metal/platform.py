@@ -1677,6 +1677,40 @@ class MetalPlatform(Platform):
             hash_block_size=hash_block_size,
         )
 
+        cls._retain_qwen4_prefill_checkpoints(vllm_config)
+
+    @staticmethod
+    def _retain_qwen4_prefill_checkpoints(vllm_config: "VllmConfig") -> None:
+        """Ask vLLM to keep aligned chunk boundaries for new prefix branches."""
+        from math import lcm
+
+        from vllm_metal.v1.model_provider import is_qwen4_moe
+
+        cache = vllm_config.cache_config
+        model = vllm_config.model_config
+        if (
+            not model.is_hybrid
+            or not is_qwen4_moe(getattr(model, "hf_config", None))
+            or not cache.enable_prefix_caching
+            or cache.mamba_cache_mode != "align"
+            or cache.prefix_cache_retention_interval != 0
+            # Connectors can require a different chunk alignment.
+            or vllm_config.kv_transfer_config is not None
+            or cache.kv_offloading_size
+        ):
+            return
+
+        # Match the scheduler's chunk budget after hybrid page alignment.
+        # Only vLLM decides which materialized states to keep and evict.
+        scheduler = vllm_config.scheduler_config
+        budget = scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
+        if scheduler.long_prefill_token_threshold > 0:
+            budget = min(budget, scheduler.long_prefill_token_threshold)
+        block = lcm(cache.block_size, cache.mamba_block_size or cache.block_size)
+        interval = max(1, budget // block) * block
+        cache.prefix_cache_retention_interval = interval
+        logger.info("Qwen4 prefix cache retains checkpoints every %d tokens", interval)
+
     @classmethod
     def _realign_hybrid_block_size_for_turboquant(
         cls,
