@@ -756,6 +756,8 @@ def test_qwen4_fused_gdn_preserves_packed_rows_and_conv_tails(
             output_gate_type="sigmoid",
         )
     )
+    # The mixed path checks the inference layout at every span length.
+    inner.eval()
     inner.set_dtype(dtype)
     inner.norm.weight = mx.random.normal(inner.norm.weight.shape).astype(dtype)
     caches = [_qwen4_gdn_cache(inner, dtype) for _ in range(2)]
@@ -2130,7 +2132,9 @@ def test_qwen4_compact_decode_chains_and_drains_the_right_slot(monkeypatch):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels required")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("slots", [[4], [4, 1, 3]], ids=["c1", "c3"])
+@pytest.mark.parametrize(
+    "slots", [[4], [4, 1, 3], list(reversed(range(65)))], ids=["c1", "c3", "c65"]
+)
 @pytest.mark.parametrize("pending", [False, True], ids=["pool", "pending"])
 def test_qwen4_fused_gdn_decode_matches_unfused_decode(
     dtype: mx.Dtype, slots: list[int], pending: bool, monkeypatch
@@ -2151,7 +2155,7 @@ def test_qwen4_fused_gdn_decode_matches_unfused_decode(
     caches = [
         make_state_cache(
             num_layers=1,
-            max_seqs=5,
+            max_seqs=max(slots) + 1,
             conv_kernel_dim=4,
             conv_dim=inner.conv_dim,
             num_v_heads=inner.num_v_heads,
