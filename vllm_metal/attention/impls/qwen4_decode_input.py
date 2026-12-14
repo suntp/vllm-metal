@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-row affine Q8 input projections for Qwen4-35B attention."""
+"""Affine Q8 input projections for Qwen4-35B attention."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import mlx.nn as nn
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpGatedDeltaNet
 
 from vllm_metal import envs
+from vllm_metal.attention.impls.affine_q8_verify import project_verify_bank
 from vllm_metal.attention.impls.qwen4_hc_projection import (
     _PARAMETERS,
     _unchanged,
@@ -63,7 +64,7 @@ def supports_decode_input(inner: nn.Module, x: mx.array) -> bool:
 
 
 def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None:
-    """Project an eligible decode row. Keep parameter names and wrappers."""
+    """Project eligible decode or verify rows while preserving all wrappers."""
     if type(inner) is Qwen4ExpAttention:
         if not envs.VLLM_METAL_QWEN4_QSA_DECODE_INPUT_BANK:
             return None
@@ -91,16 +92,30 @@ def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None
     else:
         return None
 
-    if check.ready.get(1) is False:
+    rows = x.shape[1]
+    if rows != 1 and (
+        rows not in (2, 3)
+        or x.shape != (1, rows, 2048)
+        or x.dtype != mx.bfloat16
+        or inner.training
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+    ):
+        return None
+    if check.ready.get(rows) is False:
         return None
     linears = tuple(_unwrap_projection(p) for p in projections)
     bank = inner.__dict__.get("_decode_input_bank")
     if bank is not None:
         if all(_unchanged(p, bank.views, i * 3) for i, p in enumerate(linears)):
-            return bank.project(x)
-        # A weight reload, adapter or format change invalidates the binding.
-        object.__delattr__(inner, "_decode_input_bank")
-        return None
+            if check.ready.get(rows):
+                if rows == 1:
+                    return bank.project(x)
+                return project_verify_bank(x, bank.arrays, widths)
+        else:
+            # A weight reload, adapter or format change invalidates the binding.
+            object.__delattr__(inner, "_decode_input_bank")
+            return None
     if not all(
         has_hc_weights(p, n, 2048) and not p.training
         for p, n in zip(linears, widths, strict=True)
@@ -109,18 +124,28 @@ def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None
 
     def project():
         nonlocal bank
-        bank = _pack(linears, widths)
-        return bank.project(x)
+        if bank is None:
+            bank = _pack(linears, widths)
+        if rows == 1:
+            return bank.project(x)
+        return project_verify_bank(x, bank.arrays, widths)
 
     def stock():
+        if rows != 1:
+            parts = mx.split(x, rows, axis=1)
+            return tuple(
+                mx.concatenate([linear(row) for row in parts], axis=1)
+                for linear in linears
+            )
         if type(inner) is Qwen4ExpGatedDeltaNet:
             b, a = inner._project_gates(x)
             return inner.in_proj_qkv(x), inner.in_proj_z(x), a, b
         return tuple(p(x) for p in projections)
 
-    outputs = check.run(1, project, stock)
-    if check.ready[1]:
+    outputs = check.run(rows, project, stock)
+    if check.ready[rows] and inner.__dict__.get("_decode_input_bank") is None:
         for i, linear in enumerate(linears):
+            linear.__dict__.pop("_qwen4_verify_binding", None)
             for j, name in enumerate(_PARAMETERS):
                 linear[name] = bank.views[3 * i + j]
         # Do not register the full arrays a second time in Module.parameters().

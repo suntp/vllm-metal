@@ -445,7 +445,7 @@ class GDNPagedAttentionWrapper(nn.Module):
         total_tokens = state.total_tokens
         x = state.x
 
-        if state.single_decode:
+        if state.single_decode or state.slim_qwen4:
             projected = try_input_bank(inner, x)
             if projected is not None:
                 return projected

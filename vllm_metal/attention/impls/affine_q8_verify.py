@@ -74,12 +74,15 @@ _SOURCE = r"""
             }
         }
     }
+"""
+
+_STORE = r"""
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
         #pragma unroll
         for (int o = 0; o < 4; ++o) {
             const float val = simd_sum(acc[r][o]);
-            if (lane == 0) out[r * N + col + o] = T(val);
+            if (lane == 0) out[r * N + local_col + o] = T(val);
         }
     }
 """
@@ -92,8 +95,45 @@ def _kernel():
         name="qwen4_gdn_verify_affine8_qmv",
         input_names=["x", "weight", "scales", "biases"],
         output_names=["out"],
-        source=_SOURCE,
+        source=_SOURCE + "const int local_col = col;\n" + _STORE,
     )
+
+
+@cache
+def _bank_launch(rows: int, widths: tuple[int, ...], k: int):
+    # Each eight-column threadgroup belongs to one projection. Write the
+    # result directly to its compact output without a strided split or copy.
+    stores = []
+    offset = 0
+    for i, width in enumerate(widths):
+        stores.append(
+            f"if (col >= {offset} && col < {offset + width}) {{"
+            f"device T *out = out{i};"
+            f"constexpr int N = {width};"
+            f"const int local_col = col - {offset};" + _STORE + "}"
+        )
+        offset += width
+    kernel = mx.fast.metal_kernel(
+        name="qwen4_verify_bank_" + "_".join(map(str, widths)),
+        input_names=["x", "weight", "scales", "biases"],
+        output_names=[f"out{i}" for i in range(len(widths))],
+        source=_SOURCE + "".join(stores),
+    )
+    return partial(
+        kernel,
+        output_shapes=[(1, rows, width) for width in widths],
+        output_dtypes=[mx.bfloat16] * len(widths),
+        template=[("T", mx.bfloat16), ("ROWS", rows), ("K", k)],
+        grid=(32, offset // 4, 1),
+        threadgroup=(32, 2, 1),
+    )
+
+
+def project_verify_bank(
+    x: mx.array, arrays: tuple[mx.array, ...], widths: tuple[int, ...]
+) -> tuple[mx.array, ...]:
+    """Project a checked BF16 input bank, preserving each decode reduction."""
+    return tuple(_bank_launch(x.shape[1], widths, x.shape[-1])(inputs=[x, *arrays]))
 
 
 class _Binding(NamedTuple):

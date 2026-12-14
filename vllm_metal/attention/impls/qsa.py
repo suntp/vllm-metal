@@ -919,11 +919,11 @@ class QSAPagedAttentionWrapper(nn.Module):
         decode_input = single_decode and supports_decode_input(inner, x)
         if projected is not None:
             *projected_qkv, index_projection = projected
-        elif decode_input:
+        elif decode_input or fused_verify:
             bank_outputs = try_input_bank(inner, x)
             if bank_outputs is not None:
                 *projected_qkv, index_projection = bank_outputs
-        elif fused_verify:
+        if fused_verify and projected_qkv is None:
             linears = (
                 inner.q_proj,
                 inner.k_proj,
@@ -937,7 +937,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     _verify_singleton_projection(proj, x) for proj in linears
                 ),
             )
-        elif short_prefill:
+        elif projected_qkv is None and short_prefill:
             *projected_qkv, index_projection = project_prefill_tile(
                 x, inner.q_proj, inner.k_proj, inner.v_proj, inner.indexer.index_qk_proj
             )

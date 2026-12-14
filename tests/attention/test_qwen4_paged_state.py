@@ -165,6 +165,20 @@ def test_decode_input_bank_preserves_linears_and_shares_each_row(monkeypatch, ki
         )
     assert bank.try_input_bank(inner, x) is not None
     assert inner._decode_input_bank is packed
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        for width in (2, 3):
+            window = mx.random.normal((1, width, 2048), dtype=mx.bfloat16)
+            for _ in range(2):
+                got_rows = bank.try_input_bank(inner, window)
+                assert got_rows is not None and check.ready[width]
+                for layer, actual in zip(linears, got_rows, strict=True):
+                    reference = mx.concatenate(
+                        [layer(row) for row in mx.split(window, width, axis=1)], axis=1
+                    )
+                    np.testing.assert_array_equal(
+                        actual.view(mx.uint16), reference.view(mx.uint16)
+                    )
+        assert inner._decode_input_bank is packed
     linears[-1].scales = mx.zeros_like(linears[-1].scales)
     assert bank.try_input_bank(inner, x) is None
 
