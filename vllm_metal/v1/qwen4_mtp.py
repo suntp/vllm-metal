@@ -20,6 +20,8 @@ def load_qwen4_mtp_head(
     """Load only native draft tensors, not a second copy of the target."""
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp.split import Qwen4ExpMTPSplitter
 
+    from vllm_metal.v1.qwen4_draft_attention import install_draft_attention
+
     with (checkpoint / "config.json").open() as f:
         config = json.load(f)
     text = config.get("text_config", {})
@@ -29,7 +31,9 @@ def load_qwen4_mtp_head(
     ):
         raise ValueError("Expected an embedded single-layer Qwen4 MoE MTP head")
     # MLX-VLM 0.8.3's automatic splitter registry only recognizes qwen4_exp.
-    return Qwen4ExpMTPSplitter().load(checkpoint, lazy=lazy, source_config=config)
+    head = Qwen4ExpMTPSplitter().load(checkpoint, lazy=lazy, source_config=config)
+    install_draft_attention(head)
+    return head
 
 
 def forward_qwen4_mtp_head(
