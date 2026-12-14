@@ -299,16 +299,17 @@ class _VerifyMoe(_PrefillMoE):
             )
         ):
             return call(x)
-        if ctx.num_decode_requests != 1 or x.shape[1] not in (2, 3):
-            return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
+        single = ctx.num_decode_requests == 1 and x.shape[1] in (2, 3)
 
         def reference():
-            routed = self._route_verify_window(x)
-            return (
-                routed
-                if routed is not None
-                else project_verify_decode_rows(call, x, cu, 1)
-            )
+            if single:
+                routed = self._route_verify_window(x)
+                if routed is not None:
+                    return routed
+            return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
+
+        if not single and not ctx.is_qwen4_verify_pairs:
+            return reference()
 
         fused = try_fused_moe_decode(
             self, x, ctx, _unwrap_projection, verify_reference=reference

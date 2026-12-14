@@ -335,3 +335,85 @@ def test_verify_failure_keeps_old_router_and_does_not_disable_decode(
         launch.assert_called_once()
     assert decode._verify.ready == {2: False}
     assert decode._ready is None
+
+
+@pytest.fixture
+def paired_window(ctx):
+    return replace(
+        ctx,
+        offsets=[13, 31, 57, 92],
+        slot_mapping=list(range(8)),
+        num_decode_requests=4,
+        num_decode_tokens=8,
+        verify_window_q=2,
+        cu_seqlens=[0, 2, 4, 6, 8],
+        qwen4_mtp_max_seqs=4,
+    )
+
+
+def test_verify_pairs_preserve_depth_projections_and_request_order(
+    verify_moe, paired_window, monkeypatch
+):
+    set_context(paired_window)
+    key = "VLLM_METAL_QWEN4_VERIFY_MOE_FUSED"
+    for seed in (53, 86, 227):
+        mx.random.seed(seed)
+        x = mx.random.normal((1, 8, 2048), dtype=mx.bfloat16)
+        with patch.object(decode, "_gate_up", wraps=decode._gate_up) as gate:
+            monkeypatch.setenv(key, "0")
+            expected = verify_moe(x)
+            gate.assert_not_called()
+            monkeypatch.setenv(key, "1")
+            actual = verify_moe(x)
+            gate.assert_called_once()
+        assert decode._verify.ready[8]
+        np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+        plan, inputs, logits, slots = gate.call_args.args
+        assert slots == decode._TOP_K and inputs is x
+        _, ids, scores = decode._gate_up(plan, x, logits, slots)
+        for depth in (0, 1):
+            rows = mx.take(x, mx.arange(depth, 8, 2), axis=1)
+            ref = verify_moe.gate(rows)
+            ref_ids, ref_scores = _router_reference(ref)
+            np.testing.assert_array_equal(
+                logits[:, depth::2].view(mx.uint16), ref.view(mx.uint16)
+            )
+            np.testing.assert_array_equal(ids[:, depth::2], ref_ids)
+            np.testing.assert_array_equal(
+                scores[:, depth::2].view(mx.uint16), ref_scores.view(mx.uint16)
+            )
+
+
+def test_verify_pairs_require_a_complete_text_window(verify_moe, paired_window):
+    x = mx.random.normal((1, 8, 2048), dtype=mx.bfloat16)
+    with patch.object(
+        decode, "_paired_verify", side_effect=AssertionError("unexpected fusion")
+    ):
+        for ctx in (
+            replace(paired_window, cu_seqlens=[0, 1, 4, 6, 8]),
+            replace(paired_window, offsets=[13, 31, 57, 92, 0]),
+            replace(paired_window, segment_positions=[]),
+            replace(paired_window, qwen4_mtp_max_seqs=0),
+            replace(paired_window, all_rows_consumed=True),
+            replace(paired_window, qwen4_final_tail_rows=1),
+        ):
+            set_context(ctx)
+            verify_moe(x)
+    assert not decode._verify.ready
+
+
+def test_verify_pair_mismatch_disables_only_that_width(
+    verify_moe, paired_window, monkeypatch
+):
+    x = mx.random.normal((1, 8, 2048), dtype=mx.bfloat16)
+    set_context(paired_window)
+    with monkeypatch.context() as env:
+        env.setenv("VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", "0")
+        expected = verify_moe(x)
+    with patch.object(decode, "_paired_verify", return_value=expected + 1) as launch:
+        for _ in range(2):
+            np.testing.assert_array_equal(
+                verify_moe(x).view(mx.uint16), expected.view(mx.uint16)
+            )
+        launch.assert_called_once()
+    assert decode._verify.ready == {8: False}

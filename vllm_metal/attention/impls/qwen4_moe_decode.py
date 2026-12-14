@@ -216,6 +216,22 @@ def _batch_decode(block: Qwen4ExpSparseMoeBlock, plan: _Plan, x: mx.array) -> mx
     return routed + block._shared_expert_scale(x) * block.shared_expert(x)
 
 
+def _paired_verify(block: Qwen4ExpSparseMoeBlock, plan: _Plan, x: mx.array) -> mx.array:
+    # Preserve the original four-row reductions at each depth. Only routed
+    # experts are row independent. Restore request order before combining.
+    depths = (mx.contiguous(x[:, ::2]), mx.contiguous(x[:, 1::2]))
+    logits = mx.stack([block.gate(rows) for rows in depths], axis=2)
+    routed = _experts(plan, x, logits.reshape(1, 8, _EXPERTS), _TOP_K)
+    shared = mx.stack(
+        [
+            block._shared_expert_scale(rows) * block.shared_expert(rows)
+            for rows in depths
+        ],
+        axis=2,
+    )
+    return routed + shared.reshape(x.shape)
+
+
 def try_fused_moe_decode(
     block: Qwen4ExpSparseMoeBlock,
     x: mx.array,
@@ -229,11 +245,18 @@ def try_fused_moe_decode(
     step = ctx.qwen4_decode
     if verify_reference is not None:
         policy = ctx.qwen4_verify_policy
-        enabled = (
-            policy.fuse_moe
-            if policy is not None
-            else is_verify_window(ctx, x) and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
-        )
+        if ctx.num_decode_tokens == 8:
+            enabled = (
+                ctx.is_qwen4_verify_pairs
+                and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
+                and mx.default_device() == mx.gpu
+            )
+        else:
+            enabled = (
+                policy.fuse_moe
+                if policy is not None
+                else is_verify_window(ctx, x) and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
+            )
         if not enabled or _verify.ready.get(ctx.num_decode_tokens) is False:
             return None
     elif ctx.num_decode_tokens in (4, 8):
@@ -265,6 +288,13 @@ def try_fused_moe_decode(
     if plan is None:
         return None
     if verify_reference is not None:
+        if ctx.num_decode_tokens == 8:
+            return _verify.run(
+                8,
+                lambda: _paired_verify(block, plan, x),
+                verify_reference,
+                phase="verify",
+            )
         return _verify.run(x.shape[1], lambda: _decode(plan, x), verify_reference)
     if ctx.num_decode_tokens > 1:
         return _batch.run(
