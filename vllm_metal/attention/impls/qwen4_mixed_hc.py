@@ -32,7 +32,6 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
     try_hc_projection,
 )
 from vllm_metal.attention.impls.qwen4_hc_up_mix import (
-    BATCH_HC_ROWS,
     FusedHCUpMix,
     hc_rows_eligible,
     mix_normalized,
@@ -108,12 +107,12 @@ def _norm_inputs(hc, fast_host):
     return inputs
 
 
-def _try_hc_norm_inject(hc, residual, branch, gate, *, fast_host=False):
+def _try_hc_norm_inject(hc, residual, branch, gate, *, fast_host=False, decode=True):
     if residual.ndim != 3:
         return None
     rows = residual.shape[1]
-    # Validate each small decode width independently of prefill and other widths.
-    key = rows if rows in (1, 2, 3) or rows in BATCH_HC_ROWS else 0
+    # Keep prefill in one bucket and validate each decode width independently.
+    key = rows if decode else 0
     ready = _ready.get(key)
     if (
         ready is False
@@ -178,7 +177,12 @@ def _prepare_transition(ctx, hc, residual, branch, gate):
         if prepared is not None:
             return prepared
     base = _try_hc_norm_inject(
-        hc, residual, branch, gate, fast_host=ctx.qwen4_decode is not None
+        hc,
+        residual,
+        branch,
+        gate,
+        fast_host=ctx.qwen4_decode is not None,
+        decode=ctx.num_decode_requests == len(ctx.offsets),
     )
     return (*base, None) if base is not None else None
 

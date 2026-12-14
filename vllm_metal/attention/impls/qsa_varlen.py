@@ -54,7 +54,7 @@ def supports_packed_qsa(
         and ctx.segment_bidi_ranges is None
         and not ctx.qwen4_final_tail_rows
         and not ctx.all_rows_consumed
-        and 2 <= len(ctx.offsets) <= 64
+        and len(ctx.offsets) > 1
         and min(ctx.offsets) >= 0
         and cu is not None
         and len(cu) == len(ctx.offsets) + 1

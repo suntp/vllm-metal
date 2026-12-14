@@ -303,17 +303,22 @@ def test_affine8_up_mix_preserves_stock_packed_bf16_bits(scale):
     up = _affine8(nn.Linear(256, 8192, bias=False))
     _, mix, _ = _qwen4_hyper_pointwise(4, 2048)
     assert up_mix.supports_hc_up_mix(up)
-    for _ in range(4):
-        low = mx.random.normal((1, 4, 256), dtype=mx.bfloat16) * scale
-        normed = mx.random.normal((1, 4, 8192), dtype=mx.bfloat16)
+    for rows in (2, 3, 4, 5, 7, 8, 13):
+        low = mx.random.normal((1, rows, 256), dtype=mx.bfloat16) * scale
+        normed = mx.random.normal((1, rows, 8192), dtype=mx.bfloat16)
         actual = up_mix.try_hc_up_mix(up, low, normed)
-        assert actual is not None
+        if actual is None:
+            assert up_mix._packed_mix.ready[rows] is False
+            continue
         expected = mix(up(low), normed)
         assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
-    assert up_mix.try_hc_up_mix(up, low[:, :3], normed[:, :3]) is None
+    assert up_mix._packed_mix.ready[4]
+    assert up_mix.try_hc_up_mix(up, low[:, :3], normed[:, :2]) is None
 
 
-def test_same_packed_width_changes_only_pure_c4_and_preserves_mixed_path(monkeypatch):
+def test_same_packed_width_changes_only_pure_decode_and_preserves_mixed_path(
+    monkeypatch,
+):
     cfg = SimpleNamespace(
         hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=1e-6
     )

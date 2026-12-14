@@ -39,8 +39,8 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
-_ROWS = 4
-BATCH_HC_ROWS = (4, 8)
+_TILE_ROWS = 4
+_packed_mix = VerifyFusion("HC up projection and mix")
 _prefill_mix = VerifyFusion("HC up projection and gated stream mix")
 _decode_mix_ready: bool | None = None
 _decode_norm_ready: bool | None = None
@@ -153,11 +153,6 @@ def _verify_hc(ctx, x):
     )
 
 
-@cache
-def _log_path() -> None:
-    logger.info("Qwen4 affine8 HC up projection and mix active")
-
-
 def supports_hc_up_mix(linear: nn.Module) -> bool:
     return has_hc_weights(linear, _WIDTH, _RANK)
 
@@ -165,26 +160,39 @@ def supports_hc_up_mix(linear: nn.Module) -> bool:
 def try_hc_up_mix(
     linear: nn.Module, low: mx.array, normed: mx.array
 ) -> mx.array | None:
-    # Other projection shapes can choose a different MLX reduction order.
+    # MLX can change reduction order with batch shape. Check each width
+    # against the actual projection before reusing the tiled implementation.
     if (
         mx.default_device() != mx.gpu
         or linear.training
-        or low.shape != (1, _ROWS, _RANK)
-        or normed.shape != (1, _ROWS, _WIDTH)
+        or low.ndim != 3
+        or low.shape[0] != 1
+        or low.shape[1] < 1
+        or low.shape[2] != _RANK
+        or normed.shape != (1, low.shape[1], _WIDTH)
         or low.dtype != mx.bfloat16
         or normed.dtype != low.dtype
     ):
         return None
+    rows = low.shape[1]
+    if _packed_mix.ready.get(rows) is False:
+        return None
 
-    _log_path()
-    return _kernel()(
-        inputs=[low, normed, linear.weight, linear.scales, linear.biases],
-        template=[("T", low.dtype)],
-        grid=(32 * _HIDDEN, 1, 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(1, _ROWS, _HIDDEN)],
-        output_dtypes=[low.dtype],
-    )[0]
+    def launch():
+        return _kernel()(
+            inputs=[low, normed, linear.weight, linear.scales, linear.biases],
+            template=[("T", low.dtype), ("Rows", _TILE_ROWS)],
+            grid=(32 * _HIDDEN, (rows + _TILE_ROWS - 1) // _TILE_ROWS, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(1, rows, _HIDDEN)],
+            output_dtypes=[low.dtype],
+        )[0]
+
+    def reference():
+        _, mix, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
+        return mix(linear(low), normed)
+
+    return _packed_mix.run(rows, launch, reference, phase="decode")
 
 
 def _pure_decode(ctx: PagedAttentionContext, hidden: mx.array, rows: int) -> bool:
@@ -220,15 +228,10 @@ def hc_rows_eligible(
         if decode_rows
         else envs.VLLM_METAL_QWEN4_PREFILL_HC
     )
-    if (
-        allow_decode
-        and decode_rows in BATCH_HC_ROWS
-        and _pure_decode(ctx, hidden, decode_rows)
-    ):
+    if allow_decode and decode_rows > 1 and _pure_decode(ctx, hidden, decode_rows):
         return (
             enabled
             and not envs.VLLM_METAL_DISABLE_NAX
-            and ctx.qwen4_mtp_max_seqs == 0
             and not ctx.qwen4_final_tail_rows
         )
     single = (
@@ -238,9 +241,8 @@ def hc_rows_eligible(
         and (ctx.qwen4_mtp_max_seqs > 0 or decode_rows == 1)
         and single_hc_step(ctx)
     )
-    # Only the residual path may process four pairs as eight independent
-    # rows. Keep both projections grouped by verification depth.
-    verify_pairs = allow_decode and ctx.is_qwen4_verify_pairs
+    # Share residual work but keep projections grouped by verification depth.
+    verify_pairs = allow_decode and ctx.is_qwen4_verify_batch
     return (
         enabled
         and (single or verify_pairs or ctx.has_text_prefill_suffix)
@@ -383,7 +385,14 @@ def mix_normalized(
     ):
         up = hc._up_mix_linear
         if decode_rows == normed.shape[1]:
-            mixed = try_hc_up_mix(up, low, normed)
+            active = get_context()
+            mixed = (
+                try_hc_up_mix(up, low, normed)
+                if active is not None
+                and active.is_text_decode_batch(decode_rows)
+                and decode_rows > 1
+                else None
+            )
         else:
             mixed = _try_prefill_up_mix(
                 up,
@@ -460,7 +469,8 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
                 hc_rows_eligible(ctx, hyper_input)
                 or (
                     "block_inject_weight" in self
-                    and _pure_decode(ctx, hyper_input, _ROWS)
+                    and ctx.num_decode_tokens > 1
+                    and _pure_decode(ctx, hyper_input, ctx.num_decode_tokens)
                 )
             )
         ):

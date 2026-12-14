@@ -15,7 +15,8 @@ from vllm_metal.attention.impls.qwen4_verify import (
 )
 
 
-def test_verify_metadata_expires_with_each_forward(monkeypatch):
+@pytest.mark.parametrize("capacity", [1, 7])
+def test_verify_metadata_expires_with_each_forward(monkeypatch, capacity):
     ctx = PagedAttentionContext(
         slot_mapping=[],
         offsets=[8192],
@@ -23,7 +24,7 @@ def test_verify_metadata_expires_with_each_forward(monkeypatch):
         num_decode_tokens=3,
         cu_seqlens=[0, 3],
         verify_window_q=3,
-        qwen4_mtp_max_seqs=1,
+        qwen4_mtp_max_seqs=capacity,
     )
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_SLIM_GRAPH", "1")

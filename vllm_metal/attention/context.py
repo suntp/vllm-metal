@@ -258,14 +258,16 @@ class PagedAttentionContext:
         )
 
     @property
-    def is_qwen4_verify_pairs(self) -> bool:
-        """Four complete text requests with one draft token each."""
+    def is_qwen4_verify_batch(self) -> bool:
+        """Multiple complete text verification windows in request-major order."""
+        width = self.verify_window_q
+        n = self.num_decode_requests
         return (
-            self.verify_window_q == 2
-            and self.num_decode_requests == len(self.offsets) == 4
-            and self.num_decode_tokens == 8
-            and self.cu_seqlens == [0, 2, 4, 6, 8]
-            and self.qwen4_mtp_max_seqs == 4
+            self.qwen4_mtp_max_seqs >= n
+            and width > 1
+            and n == len(self.offsets) > 1
+            and self.num_decode_tokens == n * width
+            and self.cu_seqlens == list(range(0, n * width + 1, width))
             and not self.qwen4_final_tail_rows
             and not self.all_rows_consumed
             and self.segment_positions is None

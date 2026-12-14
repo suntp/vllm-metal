@@ -755,6 +755,9 @@ def test_qwen4_drafts_match_committed_history(
         )
         out = proposer.propose(replace(ctx, num_speculative_tokens=depth))
         assert proposer._states["r"].draft_feedback_hc is None
+        if ctx.prefill_reqs:
+            assert out is None
+            return None
         assert isinstance(out, PendingDraftIds) == (depth == 2 or async_single)
         runner = make_stub_runner()
         runner._draft_token_ids = out
@@ -764,8 +767,22 @@ def test_qwen4_drafts_match_committed_history(
         return drafts
 
     hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
+
+    def replay(proposer, tokens, sampled):
+        # Replay all committed rows with a target-only handoff to decode.
+        n = len(tokens) - 1
+        propose(
+            proposer, _prefill_ctx("r", tokens[:-1], prefix_len, hidden[:n], tokens[-1])
+        )
+        return propose(
+            proposer,
+            _verify_ctx(
+                "r", tokens[-1], [], [sampled], prefix_len + n, hidden[n : n + 1]
+            ),
+        )
+
     prompt = [1, 2, 3, 4, 5, 6, 7]
-    drafts = propose(incremental, _prefill_ctx("r", prompt, prefix_len, hidden[:7], 8))
+    drafts = replay(incremental, prompt, 8)
     last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < depth else 9
     result = propose(
         incremental,
@@ -779,10 +796,7 @@ def test_qwen4_drafts_match_committed_history(
         ),
     )
     committed = [*prompt, 8, *drafts[:accepted]]
-    assert result == propose(
-        reference,
-        _prefill_ctx("r", committed, prefix_len, hidden[: len(committed)], last),
-    )
+    assert result == replay(reference, committed, last)
     for proposer in (incremental, reference):
         state = proposer._states["r"]
         (cache,) = state.cache
@@ -825,7 +839,7 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         num_speculative_tokens=1,
         draft_caps={"plain": 0},
     )
-    # Both sides ingest prompts under the same batched prefill policy.
+    # Ingest without reserving drafts before comparing the decode step.
     serial = make_qwen4_proposer(max_num_seqs=3)
     expected = {}
     for row in rows:
@@ -835,7 +849,7 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         prefix = mx.random.normal((n, hidden.shape[-1]))
         prompt = _prefill_ctx(rid, range(n), 0, prefix, segment.input_token_ids[0])
         for worker in (proposer, serial):
-            assert worker.propose(replace(prompt, num_speculative_tokens=1)) is None
+            assert worker.propose(replace(prompt, num_speculative_tokens=0)) is None
         single = replace(row, num_speculative_tokens=1, draft_caps=ctx.draft_caps)
         expected.update(_drafts(serial.propose(single)))
 

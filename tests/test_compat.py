@@ -1776,13 +1776,10 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
         with pytest.raises(NotImplementedError, match="target revision"):
             Qwen4MoeModelConfig.verify_and_update_config(config)
         config.speculative_config.revision = None
-        for seqs in (2, 3, 4, 5):
+        for seqs in (2, 3, 5, 8, 65):
             config.scheduler_config.max_num_seqs = seqs
-            if width == 1 and seqs <= 4:
-                Qwen4MoeModelConfig.verify_and_update_config(config)
-            else:
-                with pytest.raises(NotImplementedError, match="max-num-seqs"):
-                    Qwen4MoeModelConfig.verify_and_update_config(config)
+            Qwen4MoeModelConfig.verify_and_update_config(config)
+            assert config.scheduler_config.max_num_seqs == seqs
         config.speculative_config.method = "ngram"
         with pytest.raises(NotImplementedError, match="only native MTP"):
             Qwen4MoeModelConfig.verify_and_update_config(config)

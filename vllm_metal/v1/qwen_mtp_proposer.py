@@ -13,8 +13,8 @@ Each request keeps its own MTP attention cache within the shared service KV
 budget. An entry pairs token
 ``t[i + 1]`` with the target's hidden state at ``i``:
 
-- prefill: every prompt chunk feeds the cache, the final chunk adds the sampled
-  token and seeds the first draft;
+- prefill: every prompt chunk feeds the cache. Qwen4 adds the sampled token
+  on the final chunk and starts drafting on the first decode-only step.
 - verify: entries appended while drafting are trimmed; the accepted drafts and
   the bonus token are appended from the target's verify rows, which seeds the
   next draft. The cache therefore always equals one pass over the committed
@@ -367,7 +367,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             if tokens.size == 2 or (
                 tokens.size == 1
                 and len(ctx.decode_reqs) + len(ctx.prefill_reqs) == 1
-                and self._controller.qwen4_mtp_max_seqs == 1
+                and self._controller.qwen4_mtp_max_seqs > 0
                 and envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
             ):
                 mx.async_eval(*roots, tokens)
@@ -712,11 +712,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         ctx: ProposeContext,
         seeds: Sequence[_DraftSeed],
     ) -> bool:
-        if (
-            envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
-            or self._controller.qwen4_mtp_max_seqs <= 1
-            or len(ctx.decode_reqs) < 2
-        ):
+        if envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row" or len(ctx.decode_reqs) < 2:
             return True
         # Don't force all peers through a verification and rollback when
         # a surviving request cannot advance by more than one token.
@@ -731,13 +727,10 @@ class Qwen4MTPProposer(QwenMTPProposer):
         )
 
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
-        # A verification row would otherwise shrink the next prefill slice
-        # and change the target-only mix of prefill and decode work.
-        if (
-            self._controller.qwen4_mtp_max_seqs > 1
-            and ctx.prefill_reqs
-            and ctx.num_speculative_tokens == 1
-        ):
+        # A peer can join on the very next scheduler tick, even after an
+        # isolated prefill. Ingest the prompt but leave the first decode
+        # row unexpanded so it cannot change a peer's packed prefill.
+        if ctx.prefill_reqs:
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
             result = super()._propose(ctx)

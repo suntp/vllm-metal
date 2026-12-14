@@ -1913,10 +1913,8 @@ def test_qsa_verify_raw_tail_matches_serial_decode(
     for alternate in (False, True):
         with patch.object(qsa.logger, "info_once", wraps=qsa.logger.info_once) as route:
             first, raw, pooled, next_row = run(True, alternate)
-            if len(lengths) == 4:
-                route.assert_any_call("Qwen4 C4 MTP native paired QSA active")
-            elif paged:
-                route.assert_any_call("Qwen4 multi-request verify paged index active")
+            if paged:
+                route.assert_any_call("Qwen4 batched MTP native paired QSA active")
         check_rows(first, reference[0])
         for observed, expected in zip(
             raw + pooled, reference[1] + reference[2], strict=True

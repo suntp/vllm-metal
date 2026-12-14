@@ -388,15 +388,14 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _pairs_enabled(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
         width = ctx.verify_window_q
         if not (
-            ctx.num_decode_requests == len(ctx.offsets) == 4
+            ctx.num_decode_requests == len(ctx.offsets) > 1
             and envs.VLLM_METAL_QSA_PAIRED_ATTN
             and mx.default_device() == mx.gpu
             and x.dtype == mx.bfloat16
             and ctx.segment_positions is None
-            and width in (1, 2)
-            and ctx.num_decode_tokens == x.shape[1] == 4 * width
-            and ctx.cu_seqlens == list(range(0, 4 * width + 1, width))
-            and min(ctx.offsets) + 1 >= 2052
+            and width in (1, 2, 3)
+            and ctx.num_decode_tokens == x.shape[1] == len(ctx.offsets) * width
+            and ctx.cu_seqlens == list(range(0, x.shape[1] + 1, width))
         ):
             return False
         inner = self._inner
@@ -406,6 +405,8 @@ class QSAPagedAttentionWrapper(nn.Module):
             == (16, 2, 256)
             and inner.indexer.compress_ratio == 4
             and inner.indexer.block_topk == 512
+            and (min(ctx.offsets) + 1) // inner.indexer.compress_ratio
+            > inner.indexer.block_topk
             and shape[2:] == (2, 512)
             and strides[-1] == 1
             and dtype == x.dtype
@@ -414,7 +415,7 @@ class QSAPagedAttentionWrapper(nn.Module):
     def _prepare_batched_index(
         self, ctx: PagedAttentionContext, x: mx.array, complete: int
     ) -> tuple[list[mx.array], mx.array | None] | None:
-        """Under the pure four-row text route, finish all index writes before reading."""
+        """For a packed text step, finish all index writes before reading."""
         if not (envs.VLLM_METAL_QSA_BATCH_INDEX and envs.VLLM_METAL_QSA_PAGED_INDEX):
             return None
         indexer = self._inner.indexer
@@ -437,14 +438,15 @@ class QSAPagedAttentionWrapper(nn.Module):
         ]
         if any(q.dtype != mx.bfloat16 or q.shape != (1, 4, 128) for q in queries):
             return queries, None
+        lengths = [complete] * len(queries)
         bank = pool.compressed_keys.index_batch_prefix_view(
-            pool.compressed_keys.batch_pages(group.block_tables, [complete] * 4)
+            pool.compressed_keys.batch_pages(group.block_tables, lengths)
         )
         if bank is None:
             return queries, None
         rotated = _rotate_index_rows(indexer, queries, ctx.offsets)
         scores = score_paged_index_batch(
-            mx.concatenate(rotated, axis=0), *bank, [complete] * 4
+            mx.concatenate(rotated, axis=0), *bank, lengths
         )
         return queries, _index_topk(scores, indexer.block_topk)
 
@@ -484,7 +486,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         compressed = ctx.kv_groups[pool.compressed_keys.group_index].block_tables
         raw = ctx.kv_groups[pool.raw_keys.group_index].block_tables
         packed = (
-            ctx.is_qwen4_verify_pairs
+            ctx.is_qwen4_verify_batch
             and envs.VLLM_METAL_QSA_VARLEN_DECODE
             and envs.VLLM_METAL_QSA_PAGED_INDEX
             and envs.VLLM_METAL_QSA_BATCH_INDEX
@@ -493,7 +495,9 @@ class QSAPagedAttentionWrapper(nn.Module):
         index = (
             project_singletons(self._inner.indexer.index_qk_proj, x) if packed else None
         )
-        parts = [x[:, row * 2 : row * 2 + 2] for row in range(4)]
+        width = ctx.verify_window_q
+        starts = range(0, x.shape[1], width)
+        parts = [x[:, i : i + width] for i in starts]
         queries = [
             self._update_indexer(
                 part,
@@ -502,30 +506,30 @@ class QSAPagedAttentionWrapper(nn.Module):
                 compressed[row],
                 None,
                 verify_row=row,
-                projected=index[:, 2 * row : 2 * row + 2]
+                projected=index[:, row * width : (row + 1) * width]
                 if index is not None
                 else None,
             )
             for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True))
         ]
-        deferred: list[list[_DecodeRow]] = [[], []]
+        deferred: list[list[_DecodeRow]] = [[] for _ in range(width)]
         if packed:
-            # Keep index writes and rollback tails per request. Both depths can
+            # Keep index writes and rollback tails per request. All depths can
             # now read the updated bank, with a separate causal length per row.
-            pasts = [p + d for p in ctx.offsets for d in (0, 1)]
+            pasts = [p + d for p in ctx.offsets for d in range(width)]
             blocks = self._verify_index_picks(
                 ctx,
-                [q[d : d + 1] for q in queries for d in (0, 1)],
+                [q[d : d + 1] for q in queries for d in range(width)],
                 pasts,
-                [table for table in compressed for _ in range(2)],
+                [table for table in compressed for _ in range(width)],
                 packed=True,
             )
             q, kv_rows, gate = _packed_qkv(self._inner, x, _text_positions(pasts))
             tables = ctx.kv_groups[pool.kv.group_index].block_tables
             for row, past in enumerate(ctx.offsets):
-                start = 2 * row
-                pool.kv.write(tables[row], past, kv_rows[start : start + 2])
-                for depth in (0, 1):
+                start = width * row
+                pool.kv.write(tables[row], past, kv_rows[start : start + width])
+                for depth in range(width):
                     i = start + depth
                     deferred[depth].append(
                         _DecodeRow(
@@ -544,7 +548,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     [p + d for p in ctx.offsets],
                     compressed,
                 )
-                for d in range(2)
+                for d in range(width)
             ]
             for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True)):
                 self._forward_row(
@@ -622,7 +626,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         *,
         verify: bool = False,
     ) -> mx.array:
-        assert len(deferred) == 4
+        assert len(deferred) == len(pasts) > 0
         kv = self._layer_cache.kv
         shape, _, _ = kv.layout
         used = [(p // shape[1]) + 1 for p in pasts]
@@ -655,7 +659,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
                 if output is not None:
                     if verify:
-                        logger.info_once("Qwen4 C4 MTP native paired QSA active")
+                        logger.info_once("Qwen4 batched MTP native paired QSA active")
                     return mx.concatenate(
                         [
                             self._inner.o_proj(
