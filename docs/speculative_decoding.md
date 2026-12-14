@@ -96,6 +96,12 @@ depths. When prefill shares the step with other requests, the runner updates
 the draft cache without reserving new verification rows. Omit the speculative
 configuration to turn MTP off.
 
+The worker submits draft IDs with the accepted state and reads them when
+the synchronous vLLM scheduler collects drafts. Each row keeps its own
+request ID and draft length, including checkpoint caps. Set
+`VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE=0` to wait in the worker for any
+batch containing a one-token draft.
+
 With the default `VLLM_METAL_QWEN4_MTP_COMMIT=per_row`, each eligible
 request drafts independently. A request that accepts its draft can emit
 multiple tokens while another rejects its draft or decodes one token without

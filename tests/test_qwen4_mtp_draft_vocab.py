@@ -139,7 +139,7 @@ def test_two_shortlisted_drafts_count_once_and_allow_full_vocab_correction(
         pair = proposer.propose(replace(ctx, num_speculative_tokens=2))
     assert [call.args[1].shape[0] for call in project.call_args_list] == [8, 8]
     assert isinstance(pair, PendingDraftIds)
-    drafts = pair.tokens.tolist()
+    drafts = pair.resolve().draft_token_ids[0]
     assert drafts == [7, 7]
     assert proposer.stats_snapshot()["num_draft_vocab_shortlist_request_steps"] == 1
 

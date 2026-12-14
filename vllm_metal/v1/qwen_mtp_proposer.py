@@ -373,29 +373,26 @@ class QwenMTPProposer(NoOwnKVProposer):
         roots.extend(ctx.verify_state_roots)
         self._stats.num_drafted_request_steps += len(drafts)
         self._stats.num_drafted_tokens += sum(row.size for row in drafts.values())
-        if self._defer_drafts and len(drafts) == 1:
-            ((req_id, tokens),) = drafts.items()
-            if tokens.size == 2 or (
-                tokens.size == 1
-                and len(ctx.decode_reqs) + len(ctx.prefill_reqs) == 1
-                and self._controller.qwen4_mtp_max_seqs > 0
-                and envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
-            ):
-                mx.async_eval(*roots, tokens)
-                logger.info_once(
-                    "Qwen4 asynchronous draft handoff active (width=%d)", tokens.size
-                )
-                return PendingDraftIds(req_id, tokens)
-        if ctx.verify_state_roots and not drafts:
-            # A stop, pause or budget miss still owns the accepted state.
-            mx.async_eval(*roots)
-        elif roots or drafts:
-            mx.eval(*roots, *drafts.values())
         if not drafts:
+            if ctx.verify_state_roots:
+                # A stop, pause or budget miss still owns the accepted state.
+                mx.async_eval(*roots)
+            elif roots:
+                mx.eval(*roots)
             return None
-        return DraftTokenIds(
-            req_ids=list(drafts), draft_token_ids=[t.tolist() for t in drafts.values()]
-        )
+
+        pending = PendingDraftIds(drafts)
+        # Keep each row's own width, including rows clipped by a checkpoint.
+        # The synchronous scheduler collects the IDs after processing outputs.
+        if self._defer_drafts and (
+            envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
+            or all(tokens.size > 1 for tokens in drafts.values())
+        ):
+            mx.async_eval(*roots, *drafts.values())
+            logger.info_once("Qwen4 asynchronous draft handoff active")
+            return pending
+        mx.eval(*roots, *drafts.values())
+        return pending.resolve()
 
     def _can_issue_batch(
         self,
@@ -767,7 +764,12 @@ class Qwen4MTPProposer(QwenMTPProposer):
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
             result = super()._propose(ctx)
-            if isinstance(result, DraftTokenIds) and len(result.req_ids) > 1:
+            if result is None:
+                return None
+            issued = (
+                result.rows if isinstance(result, PendingDraftIds) else result.req_ids
+            )
+            if len(issued) > 1:
                 logger.info_once(
                     "Qwen4 multi-request drafts issued (commit=%s)",
                     envs.VLLM_METAL_QWEN4_MTP_COMMIT,

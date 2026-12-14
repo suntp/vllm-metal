@@ -109,12 +109,12 @@ class ProposeContext:
 class PendingDraftIds:
     """Device-resident draft IDs, resolved at the synchronous scheduler handoff."""
 
-    req_id: str
-    tokens: mx.array
+    rows: Mapping[str, mx.array]
 
     def resolve(self) -> DraftTokenIds:
         return DraftTokenIds(
-            req_ids=[self.req_id], draft_token_ids=[self.tokens.tolist()]
+            req_ids=list(self.rows),
+            draft_token_ids=[tokens.tolist() for tokens in self.rows.values()],
         )
 
 
