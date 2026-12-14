@@ -49,8 +49,6 @@ from vllm_metal.metal import get_ops
 
 _DEFAULT_RECURRENT_DECODE_THREADGROUP_DV = 4
 _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8
-_QWEN4_MIN_FUSED_PREFILL_TOKENS = 64
-_QWEN4_MAX_FUSED_DECODE_ROWS = 64
 
 
 logger = init_logger(__name__)
@@ -259,22 +257,16 @@ class GDNPagedAttentionWrapper(nn.Module):
                 )
             )
         )
-        prefill = not state.is_spec_verify and (
-            state.total_tokens - state.cu_seqlens[state.num_decode_requests]
-            >= _QWEN4_MIN_FUSED_PREFILL_TOKENS
-            or (
-                state.varlen_prework
-                and 0 < state.num_decode_requests < state.num_requests
-            )
+        prefill = (
+            not state.is_spec_verify
+            and state.num_decode_requests < state.num_requests
+            and (not state.num_decode_requests or state.varlen_prework)
         )
         # Pure one-token decode: the same launch replaces the conv kernel, the
         # Q/K split and both L2 norms, and its tail feeds the next decode.
         decode = (
             not state.is_spec_verify
-            and state.num_decode_requests
-            == state.num_requests
-            == state.total_tokens
-            <= _QWEN4_MAX_FUSED_DECODE_ROWS
+            and state.num_decode_requests == state.num_requests == state.total_tokens
         )
         if decode:
             eligible = self._lazy_kernels_enabled() and (

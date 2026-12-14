@@ -18,7 +18,7 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QSA_VARLEN_PROJECTIONS` | `1` | Batch compatible QSA projections for mixed text batches and multi-request verification. Keep the original reductions for short prefill tiles. |
 | `VLLM_METAL_QWEN4_QK_FUSION` | `1` | Fuse Qwen4 BF16 text prefill Q/K normalization and RoPE on supported GPUs. Set to `0` to use the stock path. |
 | `VLLM_METAL_QWEN4_GDN_DECODE_COMPACT` | `1` | Pass one GDN state row directly between single-token text decode steps. Flush pending state when the slot changes. |
-| `VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK` | `1` | Fuse Qwen4 GDN prework for multi-request verification and short mixed batches. Pack eligible fallback convolutions across requests. |
+| `VLLM_METAL_QWEN4_GDN_VARLEN_PREWORK` | `1` | Fuse Qwen4 GDN prework for multi-request verification and mixed batches. Pack eligible fallback convolutions across requests. |
 | `VLLM_METAL_QWEN4_PLE_VARLEN` | `1` | Gather Qwen4 PLE n-gram and convolution histories in packed request order. Set to `0` for per-request slicing. |
 | `VLLM_METAL_QWEN4_GDN_DECODE_INPUT_BANK` | `1` | Run the GDN QKV, Z, A and B projections in one affine Q8 matmul for single-request BF16 text decode. The original linears share row views of the packed weights. Set to `0` for separate projections. |
 | `VLLM_METAL_QWEN4_GDN_DECODE_GATES` | `1` | Compute FP32 decay and BF16 beta together for one Qwen4-35B text decode row. Check both outputs bitwise on first use. Set to `0` for separate gates. |

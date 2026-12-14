@@ -696,8 +696,6 @@ class GDNLazyKernels:
     @classmethod
     @cache
     def _qwen4_pipelined_kernel(cls) -> Any | None:
-        if not get_ops().nax_supported():
-            return None
         return cls._make_kernel(
             "qwen4_gdn_pipelined_prefill",
             _RECURRENT_PREFILL_INPUTS,
@@ -785,15 +783,14 @@ class GDNLazyKernels:
         pipeline = None
         if (
             request.qwen4_prefill
-            and 2048 <= total_tokens - request.num_decode_requests <= 8192
+            and request.num_decode_requests < num_requests
             and bf16_scan
             and not envs.VLLM_METAL_DISABLE_NAX
         ):
-            if num_requests == 1:
-                pipeline = self._qwen4_pipelined_kernel()
-            # Both shaders widen BF16 loads to float and keep the recurrence
-            # in FP32. Mixed steps still need the packed grid for slot routing.
-            if pipeline is not None or 0 < request.num_decode_requests < num_requests:
+            # Each grid plane reads its own span and mapped source slot.
+            # Writes stay in batch order for the existing state scatter.
+            pipeline = self._qwen4_pipelined_kernel()
+            if pipeline is not None:
                 kernel_dtype = request.output_dtype
 
         if compact:
@@ -822,7 +819,7 @@ class GDNLazyKernels:
         kernel = self._recurrent_prefill_kernel
         if pipeline is not None:
             kernel = pipeline
-            grid = (128 * (d_v // 16), n_hv, 1)
+            grid = (128 * (d_v // 16), n_hv, num_requests)
             threadgroup = (128, 1, 1)
         elif use_packed_prefill:
             grid = (

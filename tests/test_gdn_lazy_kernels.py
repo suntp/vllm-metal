@@ -1085,9 +1085,10 @@ class TestLazyRecurrentDecode:
 
 
 class TestLazyRecurrentPrefill:
-    def test_qwen4_pipeline_only_uses_a_single_prefill_slot(
+    def test_qwen4_pipeline_dispatches_one_plane_per_slot(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
         # Broadcast views exercise the production shapes without allocating a prompt.
         with mx.stream(mx.cpu):
             q = mx.broadcast_to(mx.array(0, mx.bfloat16), (1, 2048, 16, 128))
@@ -1134,12 +1135,12 @@ class TestLazyRecurrentPrefill:
             ragged = replace(
                 request, slot_ids=[2, 1], cu_seqlens=[0, 1, 2048], num_decode_requests=1
             )
+            pipeline.outputs = (v[0], state[:2])
             assert kernels.try_recurrent_prefill(ragged) is not None
-            assert packed.grid == (32, 16, 64)
-            assert dict(packed.template or [])["T"] == mx.float32
+            assert pipeline.grid == (1024, 32, 2)
+            assert pipeline.slot_mapping.tolist() == [2, 1]
+            assert dict(pipeline.template or [])["T"] == mx.bfloat16
 
-            # The threshold counts only prefill rows. One decode row followed
-            # by a full 8K chunk still fits, even with 8193 rows in the graph.
             def extend(x: mx.array) -> mx.array:
                 return mx.broadcast_to(x[:, :1], (1, 8193, *x.shape[2:]))
 
@@ -1152,12 +1153,81 @@ class TestLazyRecurrentPrefill:
                 g=extend(g),
                 beta=extend(request.beta),
             )
-            packed.outputs = (mixed.v[0], state[:2])
+            pipeline.outputs = (mixed.v[0], state[:2])
             cache.clear_pending_recurrent_state(0)
             assert kernels.try_recurrent_prefill(mixed) is not None
-            assert dict(packed.template or [])["T"] == mx.bfloat16
-            assert dict(packed.template or [])["StT"] == mx.float32
-            assert cache.pending_recurrent_state(0, [2, 1]) is packed.outputs[1]
+            assert dict(pipeline.template or [])["StT"] == mx.float32
+            assert cache.pending_recurrent_state(0, [2, 1]) is pipeline.outputs[1]
+
+            monkeypatch.setattr(kernels, "_qwen4_pipelined_kernel", lambda: None)
+            cache.clear_pending_recurrent_state(0)
+            assert kernels.try_recurrent_prefill(ragged) is not None
+            assert packed.grid == (32, 16, 64)
+            assert dict(packed.template or [])["T"] == mx.float32
+
+    @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+    @pytest.mark.parametrize("defer", [False, True])
+    def test_qwen4_pipeline_preserves_rows_and_permuted_state_slots(
+        self, monkeypatch, defer
+    ):
+        monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+        kernels = GDNLazyKernels(enabled=True)
+        original = kernels._qwen4_pipelined_kernel()
+        assert original is not None
+        slots = [4, 0, 3, 1]
+        cu = [0, 1, 12, 24, 37]
+        n = cu[-1]
+
+        def inputs(heads, seed):
+            x = mx.random.normal((1, n, heads, 128), key=mx.random.key(seed))
+            return (x / 16).astype(mx.bfloat16)
+
+        q, k, v = inputs(16, 1), inputs(16, 2), inputs(32, 3)
+        g = mx.full((1, n, 32), 0.95, dtype=mx.float32)
+        beta = mx.full(g.shape, 0.5, dtype=mx.bfloat16)
+        state = mx.random.normal((5, 32, 128, 128), key=mx.random.key(4))
+        grids = []
+
+        def launch(**kwargs):
+            grids.append(kwargs["grid"])
+            return original(**kwargs)
+
+        def run(pipeline):
+            cache = _make_state_cache(
+                max_seqs=5, num_v_heads=32, value_head_dim=128, key_head_dim=128
+            )
+            cache.recurrent_states[0] = mx.array(state)
+            monkeypatch.setattr(kernels, "_qwen4_pipelined_kernel", lambda: pipeline)
+            out = kernels.try_recurrent_prefill(
+                GDNRecurrentPrefillRequest(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    state_cache=cache,
+                    cache_idx=0,
+                    slot_ids=slots,
+                    cu_seqlens=cu,
+                    output_dtype=mx.bfloat16,
+                    compute_dtype=mx.float32,
+                    defer_state_scatter=defer,
+                    qwen4_prefill=True,
+                    num_decode_requests=1,
+                )
+            )
+            assert out is not None
+            if defer:
+                cache.apply_pending_recurrent_state(0)
+            return np.array(out.view(mx.uint16)), np.array(
+                cache.recurrent_states[0].view(mx.uint32)
+            )
+
+        expected, candidate = run(None), run(launch)
+        assert grids == [(1024, 32, len(slots))]
+        for actual, reference in zip(candidate, expected, strict=True):
+            np.testing.assert_array_equal(actual, reference)
+        np.testing.assert_array_equal(candidate[1][2], state[2].view(mx.uint32))
 
     def test_updates_only_active_prefill_slots(self) -> None:
         # Arrange
