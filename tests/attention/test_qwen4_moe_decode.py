@@ -202,7 +202,8 @@ def test_packed_prefill_moe_matches_reference(moe, ctx, monkeypatch, prompt):
         pytest.skip("Requires tensor units")
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "1")
-    monkeypatch.setattr(qwen4_prefill._prefill_experts, "ready", {})
+    monkeypatch.setattr(qwen4_prefill._matrix_experts, "ready", {})
+    monkeypatch.setattr(qwen4_prefill._vector_experts, "ready", {})
     step = replace(ctx, offsets=[17, 0], cu_seqlens=[0, 1, prompt + 1])
     set_context(step)
     x = mx.random.normal(
@@ -214,7 +215,12 @@ def test_packed_prefill_moe_matches_reference(moe, ctx, monkeypatch, prompt):
     ) as launch:
         result = moe(x)
     launch.assert_called_once()
-    assert prompt in qwen4_prefill._prefill_experts.ready
+    if prompt > 1:
+        assert qwen4_prefill._matrix_experts.ready == {8: True}
+        assert not qwen4_prefill._vector_experts.ready
+    else:
+        assert 8 in qwen4_prefill._vector_experts.ready
+        assert not qwen4_prefill._matrix_experts.ready
     for out in (result, moe(x)):
         np.testing.assert_array_equal(out.view(mx.uint16), expected.view(mx.uint16))
 

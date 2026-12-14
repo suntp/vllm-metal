@@ -287,11 +287,16 @@ def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> N
             ctx.offsets = [8192, 8191]
             project = Mock(side_effect=lambda rows: rows)
             packed = _PackedProjection(project)
-            object.__setattr__(packed, "_pad_tail", True)
+            object.__setattr__(packed, "_sparse_budget", 8191)
             pair = mx.concatenate([x, x + 1], axis=1).astype(mx.bfloat16)
             y = packed(pair)
             sizes = [call.args[0].shape[1] for call in project.call_args_list]
             assert sorted(sizes) == [1, 64]
+            # Earlier hits remain dense even if their offset is positive.
+            ctx.offsets[-1] -= 1
+            project.reset_mock()
+            packed(pair)
+            assert [call.args[0].shape[1] for call in project.call_args_list] == [1, 1]
             np.testing.assert_array_equal(y.view(mx.uint16), pair.view(mx.uint16))
         finally:
             clear_context()

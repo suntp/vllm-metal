@@ -2,7 +2,6 @@
 """Qwen4 hyper-connection normalization, projection and stream mixing."""
 
 import logging
-from collections.abc import Callable
 from functools import cache
 
 import mlx.core as mx
@@ -42,6 +41,8 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 _TILE_ROWS = 4
 _packed_mix = VerifyFusion("HC up projection and mix")
 _prefill_mix = VerifyFusion("HC up projection and gated stream mix")
+_tiled_prefill_mix = VerifyFusion("HC padded matrix and gated stream mix")
+PREFILL_TILE_ROWS = 64
 _decode_mix_ready: bool | None = None
 _decode_norm_ready: bool | None = None
 _verify_norm = VerifyFusion("HC grouped RMSNorm")
@@ -271,11 +272,17 @@ def _try_prefill_up_mix(
     linear: nn.QuantizedLinear,
     low: mx.array,
     normed: mx.array,
-    reference: Callable[[], mx.array],
+    *,
+    padded: bool,
 ) -> mx.array | None:
     """Run only the prefill suffix. Match MLX's unsplit 64x64 affine8 QMM."""
     rows = normed.shape[1]
-    ready = _prefill_mix.ready.get(rows)
+    # Wrapped partial tiles use a padded, gathered matrix. Other
+    # tails may use a native vector reduction. A full 64x64 QMM tile has
+    # the same K order at every larger M; cap the check cache accordingly.
+    check = _tiled_prefill_mix if padded else _prefill_mix
+    key = PREFILL_TILE_ROWS if padded else min(rows, PREFILL_TILE_ROWS + 1)
+    ready = check.ready.get(key)
     if (
         ready is False
         or mx.default_device() != mx.gpu
@@ -288,7 +295,7 @@ def _try_prefill_up_mix(
     ):
         return None
     if ready is None and not get_ops().nax_supported():
-        _prefill_mix.ready[rows] = False
+        check.ready[key] = False
         return None
 
     def launch():
@@ -312,7 +319,15 @@ def _try_prefill_up_mix(
     # Only replace this suffix when the first result has identical BF16 bits.
     if ready:
         return launch()
-    return _prefill_mix.run(rows, launch, reference, phase="prefill")
+
+    def reference():
+        from vllm_metal.attention.impls.qwen4_prefill import project_prefill_tile
+
+        _, mix, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
+        projected = project_prefill_tile(low, linear)[0] if padded else linear(low)
+        return mix(projected, normed)
+
+    return check.run(key, launch, reference, phase="prefill")
 
 
 def mix_normalized(
@@ -394,13 +409,15 @@ def mix_normalized(
                 else None
             )
         else:
+            from vllm_metal.attention.impls.qwen4_prefill import _short_tail
+
+            active = get_context()
+            wrapped = hc.input_mix_weight_up
+            padded = active is not None and _short_tail(
+                active, low, getattr(wrapped, "_sparse_budget", None)
+            )
             mixed = _try_prefill_up_mix(
-                up,
-                low[:, decode_rows:],
-                normed[:, decode_rows:],
-                lambda: mix_streams(hc.input_mix_weight_up(low), normed)[
-                    :, decode_rows:
-                ],
+                up, low[:, decode_rows:], normed[:, decode_rows:], padded=padded
             )
             if mixed is not None and decode_rows:
                 # Keep the small decode projection independent of prefill length.

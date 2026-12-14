@@ -21,7 +21,11 @@ from vllm_metal.attention.impls.affine_q4_moe import affine_q4_switch_glu
 from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 from vllm_metal.attention.impls.qwen4_hc_decode import DecodeUp
 from vllm_metal.attention.impls.qwen4_hc_projection import prepare_hc_projection
-from vllm_metal.attention.impls.qwen4_hc_up_mix import FusedHCUpMix, supports_hc_up_mix
+from vllm_metal.attention.impls.qwen4_hc_up_mix import (
+    PREFILL_TILE_ROWS,
+    FusedHCUpMix,
+    supports_hc_up_mix,
+)
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
 from vllm_metal.attention.impls.qwen4_moe import can_fuse_experts, try_fused_experts
 from vllm_metal.attention.impls.qwen4_moe_decode import try_fused_moe_decode
@@ -31,7 +35,8 @@ from vllm_metal.attention.impls.qwen4_verify_projection import (
 )
 
 logger = init_logger(__name__)
-_prefill_experts = VerifyFusion("segmented experts")
+_matrix_experts = VerifyFusion("segmented expert matrix")
+_vector_experts = VerifyFusion("segmented expert vector")
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -40,9 +45,8 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
     # below 17 or above 32 tiles of 64 rows. Match mlx-vlm's 2048-row
     # prefill while padding only the last local projection, never the cache.
     rows = x.shape[1]
-    tile_rows = 64
-    lower = 16 * tile_rows + 1
-    upper = 32 * tile_rows
+    lower = 16 * PREFILL_TILE_ROWS + 1
+    upper = 32 * PREFILL_TILE_ROWS
     if lower <= rows <= upper:
         return linear(x)
     if rows > upper:
@@ -56,11 +60,16 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
     return linear(mx.pad(x, [(0, 0), (0, lower - rows), (0, 0)]))[:, :rows]
 
 
-def _short_tail(ctx: PagedAttentionContext, x: mx.array) -> bool:
+def sparse_partial_tile(rows: int, past: int, budget: int) -> bool:
+    """Only sparse continuations need the long prompt's matrix reduction."""
+    return 0 < rows < PREFILL_TILE_ROWS and past >= budget
+
+
+def _short_tail(ctx: PagedAttentionContext, x: mx.array, budget: int | None) -> bool:
     """Only a whole packed input may be separated into decode and prefill."""
     n = ctx.num_decode_requests
     return (
-        0 < x.shape[1] - n <= 32
+        budget is not None
         and n < len(ctx.offsets)
         and n == ctx.num_decode_tokens
         and ctx.cu_seqlens is not None
@@ -68,14 +77,14 @@ def _short_tail(ctx: PagedAttentionContext, x: mx.array) -> bool:
         and ctx.segment_positions is None
         and not ctx.all_rows_consumed
         and x.dtype == mx.bfloat16
-        and min(ctx.offsets[n:]) > 0
+        and sparse_partial_tile(x.shape[1] - n, min(ctx.offsets[n:]), budget)
     )
 
 
 class _PackedProjection(nn.Module):
     """Keep decode rows on their own projection path in mixed steps."""
 
-    _pad_tail = False
+    _sparse_budget: int | None = None
     _keep_packed = False
 
     def __init__(self, inner: nn.Module, *, verify_by_depth: bool = False) -> None:
@@ -91,7 +100,7 @@ class _PackedProjection(nn.Module):
         # short prefill tail, even for a projection isolated from a mixed batch.
         if ctx is None or (x.shape[1] == 1 and ctx.num_decode_requests):
             return self.inner(x, *args)
-        short_tail = self._pad_tail and _short_tail(ctx, x)
+        short_tail = _short_tail(ctx, x, self._sparse_budget)
         if (x.shape[1] <= 1 or self._keep_packed) and not short_tail:
             return self.inner(x, *args)
         cu = ctx.cu_seqlens
@@ -203,7 +212,7 @@ def supports_qsa_tail(attn: Qwen4ExpAttention) -> bool:
 def project_prefill_tile(x: mx.array, *linears: nn.Module) -> tuple[mx.array, ...]:
     """Use one matrix tile for a short, already isolated prefill segment."""
     rows = x.shape[1]
-    tile = mx.pad(x, [(0, 0), (0, 64 - rows), (0, 0)])
+    tile = mx.pad(x, [(0, 0), (0, PREFILL_TILE_ROWS - rows), (0, 0)])
     # The tile may be as long as the whole packed step. Never split its
     # leading rows off as decode tokens, even on a one-row continuation.
     outputs = []
@@ -263,7 +272,11 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
 
         n = ctx.num_decode_tokens
         rows = x.shape[1] - n
-        ready = _prefill_experts.ready.get(rows)
+        # Match _PackedProjection's two possible suffix reductions. A
+        # one-row continuation can still be a padded expert matrix.
+        vector = rows == 1 and not _short_tail(ctx, x, self.switch_mlp._sparse_budget)
+        check = _vector_experts if vector else _matrix_experts
+        ready = check.ready.get(self.top_k)
         if ready is False:
             return super().__call__(x)
 
@@ -283,20 +296,24 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         routed = try_fused_experts(experts, x[:, n:], indices[:, n:], scores[:, n:])
         if routed is None:
             return super().__call__(x)
+        if ready is None:
+            # Compare only the prefill suffix. Neither the decode prefix nor
+            # its length participates in the checked projection.
+            def reference():
+                project = experts if vector else self.switch_mlp._project_prefill
+                values = project(x[:, n:], indices[:, n:])
+                return (values * scores[:, n:, :, None]).sum(axis=-2)
+
+            candidate = routed
+            routed = check.run(
+                self.top_k, lambda: candidate, reference, phase="prefill"
+            )
         if n:
             decode = experts(x[:, :n], indices[:, :n])
             decode = (decode * scores[:, :n, :, None]).sum(axis=-2)
             routed = mx.concatenate([decode, routed], axis=1)
         shared = self.shared_expert(x)
-        output = routed + self._shared_expert_scale(x) * shared
-        if ready:
-            return output
-        # A short tail may use a different reduction in the wrapped expert
-        # projection. Check the complete result before reusing this shape.
-        stock = super().__call__
-        return _prefill_experts.run(
-            rows, lambda: output, lambda: stock(x), phase="prefill"
-        )
+        return routed + self._shared_expert_scale(x) * shared
 
 
 class _VerifyMoe(_PrefillMoE):
@@ -476,9 +493,11 @@ def install_qwen4_prefill(model: nn.Module, *, mtp: bool = False) -> None:
                     )
                 )
     if replacements:
-        if pad_tail:
+        if pad_tail and last is not None:
+            indexer = last.self_attn.indexer
+            budget = indexer.block_topk * indexer.compress_ratio
             for _, wrapper in replacements:
-                object.__setattr__(wrapper, "_pad_tail", True)
+                object.__setattr__(wrapper, "_sparse_budget", budget)
         body.update_modules(tree_unflatten(replacements))
     if (
         last is not None

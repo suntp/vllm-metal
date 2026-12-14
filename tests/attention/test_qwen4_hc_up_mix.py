@@ -382,14 +382,18 @@ def test_same_packed_width_changes_only_pure_decode_and_preserves_mixed_path(
         clear_context()
 
 
-@pytest.mark.parametrize("rows", [1, 31, 65])
-def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows):
+@pytest.mark.parametrize(
+    "rows,offset",
+    [(1, 0), (1, 901), (31, 901), (63, 901), (64, 901), (65, 0), (513, 0), (8193, 0)],
+)
+def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows, offset):
     from vllm_metal.attention.impls.qwen4_prefill import _PackedProjection
 
     if not up_mix.get_ops().nax_supported():
         pytest.skip("Requires Metal tensor units")
     monkeypatch.setenv("VLLM_METAL_QWEN4_HC_UP_MIX", "1")
     monkeypatch.setattr(up_mix._prefill_mix, "ready", {})
+    monkeypatch.setattr(up_mix._tiled_prefill_mix, "ready", {})
     mx.random.seed(93)
     cfg = SimpleNamespace(
         hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=1e-6
@@ -404,11 +408,11 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows):
     activate, mix, _ = _qwen4_hyper_pointwise(4, 2048)
     low = activate(hc.input_mix_weight_down(normed))
     hc.input_mix_weight_up = _PackedProjection(up, verify_by_depth=True)
-    object.__setattr__(hc.input_mix_weight_up, "_pad_tail", True)
+    object.__setattr__(hc.input_mix_weight_up, "_sparse_budget", 900)
     set_context(
         PagedAttentionContext(
             slot_mapping=[],
-            offsets=[7, 13, 29, 900],
+            offsets=[7, 13, 29, offset],
             cu_seqlens=[0, 1, 2, 3, 3 + rows],
             num_decode_requests=3,
             num_decode_tokens=3,
@@ -417,9 +421,14 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows):
     try:
         expected = mix(hc.input_mix_weight_up(low), normed)
         actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
-        assert rows in up_mix._prefill_mix.ready
-        if rows == 65:
-            assert up_mix._prefill_mix.ready[rows] is True
+        if offset and rows < 64:
+            assert not up_mix._prefill_mix.ready
+            assert 64 in up_mix._tiled_prefill_mix.ready
+        else:
+            assert not up_mix._tiled_prefill_mix.ready
+            assert min(65, rows) in up_mix._prefill_mix.ready
+            if rows >= 65:
+                assert up_mix._prefill_mix.ready == {65: True}
     finally:
         clear_context()
     np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
