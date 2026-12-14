@@ -722,14 +722,14 @@ def test_pending_prefetch_is_nonblocking_bounded_and_drained(
     base, reader = readers()
     state = reader._io_state
     entered, release = Event(), Event()
-    prepare = state.prepare
+    read = reader._read_rows_sync
 
     def blocked(ids):
         entered.set()
         assert release.wait(5)
-        prepare(ids)
+        return read(ids)
 
-    monkeypatch.setattr(state, "prepare", blocked)
+    monkeypatch.setattr(reader, "_read_rows_sync", blocked)
     reader.prefetch(np.array([0, 98]))
     assert entered.wait(5)
     first = state.stages[0].future
