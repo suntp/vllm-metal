@@ -720,12 +720,12 @@ def make_qwen4_proposer():
     head._input_embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
     head._lm_head_fn = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
-    def make(max_num_seqs=1):
+    def make(max_num_seqs=1, *, method="greedy"):
+        spec = qwen_mtp_spec_config(qwen4=True)
+        spec.draft_sample_method = method
         proposer = Qwen4MTPProposer(
             drafter=head,
-            controller=SpeculativeDecodeController(
-                qwen_mtp_spec_config(qwen4=True), max_num_seqs=max_num_seqs
-            ),
+            controller=SpeculativeDecodeController(spec, max_num_seqs=max_num_seqs),
         )
         proposer._kv_bytes_per_token()
         proposer.cache_budget.limit_bytes = 1 << 20
@@ -911,3 +911,36 @@ def test_qwen4_submits_accepted_state_once_even_when_capped(
     else:
         assert isinstance(out, PendingDraftIds)
         assert len(_drafts(out.resolve())["r"]) == remaining - 1
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_qwen4_probabilistic_proposal_lifetime(make_qwen4_proposer, depth):
+    proposer = make_qwen4_proposer(method="probabilistic")
+    sampler = proposer._controller.draft_sampler
+    cfg = proposer._drafter.args
+    hidden = mx.random.normal((1, cfg.hidden_size * cfg.hc_count))
+    request = _request_state(generated_tokens=2)
+    request.sampling_params = SamplingParams(temperature=0.8, seed=27)
+    ctx = replace(
+        _verify_ctx("r", 2, [], [3], 6336, hidden, request_state=request),
+        num_speculative_tokens=depth,
+    )
+
+    def round_trip():
+        out = proposer.propose(ctx)
+        if isinstance(out, PendingDraftIds):
+            out = out.resolve()
+        distributions = sampler.roots("r")
+        assert len(distributions) == depth
+        assert all(
+            q.shape == (cfg.vocab_size,) and q.sum().item() == pytest.approx(1)
+            for q in distributions
+        )
+        return _drafts(out)["r"]
+
+    first = round_trip()
+    proposer.release_requests({"r"})
+    assert not sampler.roots("r")
+    assert round_trip() == first
+    proposer.clear_cache()
+    assert not sampler.roots("r")

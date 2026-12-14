@@ -43,7 +43,7 @@ MTP is off by default, including for checkpoints with an embedded MTP head.
 Enable it through vLLM's `--speculative-config` or the corresponding Python
 `speculative_config` argument. The native head shares the target embedding
 and output head. Greedy and plain random text requests can draft, including
-after a prefix hit. The head proposes deterministic tokens. The target draws
+after a prefix hit. By default, the head proposes deterministic tokens. The target draws
 from the requested distribution at each valid position. A mismatch emits
 the target draw and ends the window. See
 [sampling and request admission](#sampling-and-request-admission) for the
@@ -169,11 +169,26 @@ snapshot path in `qwen_mtp_drafter` and omit the speculative revision.
 | Fewer generated tokens than `min_tokens` | Ordinary decoding until the minimum is met. The request can then draft. |
 | Random sampling with `min_p > 1e-5`, or any nonempty `logit_bias` | vLLM 0.34.0 rejects the request with HTTP 400 when speculative decoding is configured. |
 
-Qwen proposes greedy tokens. For a random request, the target samples each
+Qwen proposes greedy tokens by default. For a random request, the target samples each
 verification position and accepts matching drafts until it emits a correction
 or a bonus token. The HTTP validation for `min_p` and `logit_bias` applies
 before Metal selects a route for the request. vLLM resets `min_p` to zero
 for greedy requests before this validation.
+
+For native Qwen4, set
+`--speculative-config '{"method":"mtp","num_speculative_tokens":1,"draft_sample_method":"probabilistic"}'`
+to sample each random request's proposals from the full draft vocabulary.
+The proposal distribution `q` uses the request temperature. The target
+distribution `p` also applies request filters. The verifier accepts token
+`d` with probability `min(1, p[d] / q[d])`. On rejection it samples from
+the positive part of `p - q`, normalized over the vocabulary. After all
+drafts match, it samples a bonus from the target. Greedy requests remain
+deterministic. Both methods require standard rejection sampling.
+
+One FP32 distribution per proposed random token stays on device until
+verification. Seeded requests use separate proposal and verification keys
+per output position. The same seed can produce different text across
+draft methods. Unseeded requests depend on scheduling order.
 
 Greedy structured output without sample scores can still draft. The synchronous
 scheduler trims grammar-invalid draft suffixes before verification.

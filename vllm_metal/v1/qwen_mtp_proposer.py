@@ -44,6 +44,7 @@ from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.utils import get_model_download_path
 from vllm_metal.v1.proposer import DraftEligibility, NoOwnKVProposer, PendingDraftIds
+from vllm_metal.v1.sampling_policy import is_greedy_temperature
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -249,6 +250,8 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     def release_requests(self, req_ids: set[str]) -> None:
         for req_id in req_ids:
+            if self._controller.draft_sampler is not None:
+                self._controller.draft_sampler.discard(req_id)
             state = self._states.pop(req_id, None)
             if state is not None:
                 self.cache_budget.used_bytes -= sum(
@@ -269,6 +272,10 @@ class QwenMTPProposer(NoOwnKVProposer):
 
     def propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         self.release_requests(ctx.finished_req_ids)
+        if self._controller.draft_sampler is not None:
+            # A scheduler can skip or clip the previous proposal.
+            for req_id, _ in ctx.decode_reqs:
+                self._controller.draft_sampler.discard(req_id)
         try:
             return self._propose(ctx)
         finally:
@@ -352,7 +359,7 @@ class QwenMTPProposer(NoOwnKVProposer):
                 seeds.append((state, out, width))
 
         drafts = (
-            self._draft(seeds, self._draft_selector(ctx, seeds))
+            self._draft(seeds, ctx)
             if seeds and self._can_issue_batch(ctx, seeds)
             else {}
         )
@@ -360,6 +367,9 @@ class QwenMTPProposer(NoOwnKVProposer):
             draft_requests & self._over_budget
         )
         roots = [layer.state for state in touched for layer in state.cache]
+        if self._controller.draft_sampler is not None:
+            for req_id in drafts:
+                roots.extend(self._controller.draft_sampler.roots(req_id))
         roots.extend(ctx.verify_state_roots)
         self._stats.num_drafted_request_steps += len(drafts)
         self._stats.num_drafted_tokens += sum(row.size for row in drafts.values())
@@ -539,7 +549,7 @@ class QwenMTPProposer(NoOwnKVProposer):
         return self._greedy
 
     def _draft(
-        self, seeds: Sequence[_DraftSeed], select: _DraftSelector
+        self, seeds: Sequence[_DraftSeed], ctx: ProposeContext
     ) -> dict[str, mx.array]:
         # The MTP layer runs per request (each has its own KV cache); the LM
         # head, the costliest part of a draft step, runs once per step over
@@ -547,8 +557,27 @@ class QwenMTPProposer(NoOwnKVProposer):
         hidden = [seed_hidden for _, seed_hidden, _ in seeds]
         tokens: dict[str, list[mx.array]] = {state.req_id: [] for state, _, _ in seeds}
         active = list(range(len(seeds)))
-        step_tokens = select(mx.concatenate(hidden, axis=0))
+        sampler = self._controller.draft_sampler
+        if sampler is not None and all(
+            is_greedy_temperature(ctx.request_states[s.req_id].sampling_params)
+            for s, _, _ in seeds
+        ):
+            sampler = None
+        select = self._draft_selector(ctx, seeds) if sampler is None else None
         for step in range(max(k for _, _, k in seeds)):
+            inputs = mx.concatenate([hidden[i] for i in active], axis=0)
+            if sampler is not None:
+                requests = [
+                    (seeds[i][0].req_id, ctx.request_states[seeds[i][0].req_id])
+                    for i in active
+                ]
+                logits = self._drafter._lm_head_fn(inputs)
+                step_tokens = sampler.propose(
+                    logits[:, : self._drafter.args.vocab_size], requests, step
+                )
+            else:
+                assert select is not None
+                step_tokens = select(inputs)
             next_active = []
             for j, i in enumerate(active):
                 state, _, k = seeds[i]
@@ -565,7 +594,6 @@ class QwenMTPProposer(NoOwnKVProposer):
             if not next_active:
                 break
             active = next_active
-            step_tokens = select(mx.concatenate([hidden[i] for i in active], axis=0))
         return {
             req_id: mx.concatenate(parts)
             for req_id, parts in tokens.items()

@@ -1705,22 +1705,8 @@ class TestD3WeightLayoutTransform:
         assert compat._d3_weight_layout(None, weights) == weights
 
 
-@pytest.mark.parametrize(
-    "width,apc,image,model,error",
-    [
-        (1, False, 0, "target", None),
-        (2, False, 0, "target", None),
-        (3, False, 0, "target", "one or two draft tokens"),
-        (1, True, 0, "target", None),
-        (2, True, 0, "target", None),
-        (1, False, 1, "target", "text only"),
-        (1, False, 0, "other", "embedded target"),
-    ],
-)
-def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
-    from vllm_metal.patches.qwen4_registry import Qwen4MoeModelConfig
-
-    config = SimpleNamespace(
+def _qwen4_mtp_config(width, apc, image, model):
+    return SimpleNamespace(
         model_config=SimpleNamespace(
             model="target",
             hf_text_config=SimpleNamespace(indexer_compress_ratio=4),
@@ -1732,6 +1718,8 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
         ),
         speculative_config=SimpleNamespace(
             method="mtp",
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
             disable_eagle_block_drop=False,
             disable_lookahead_block_hashes=False,
             model=model,
@@ -1747,6 +1735,45 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
             enable_prefix_caching=apc, prefix_match_unit=None, kv_offloading_size=None
         ),
     )
+
+
+@pytest.mark.parametrize("apc", [False, True])
+@pytest.mark.parametrize(
+    "option, method",
+    [
+        ("rejection_sample_method", "block"),
+        ("rejection_sample_method", "synthetic"),
+        ("rejection_sample_method", "fly"),
+    ],
+)
+def test_qwen4_mtp_rejects_unimplemented_sampling_methods(apc, option, method):
+    from vllm_metal.patches.qwen4_registry import Qwen4MoeModelConfig
+
+    config = _qwen4_mtp_config(1, apc, 0, "target")
+    original = config.speculative_config
+    setattr(original, option, method)
+    with pytest.raises(NotImplementedError, match=f"{option}='{method}'"):
+        Qwen4MoeModelConfig.verify_and_update_config(config)
+    assert config.speculative_config is original
+    assert getattr(original, option) == method
+
+
+@pytest.mark.parametrize(
+    "width,apc,image,model,error",
+    [
+        (1, False, 0, "target", None),
+        (2, False, 0, "target", None),
+        (3, False, 0, "target", "one or two draft tokens"),
+        (1, True, 0, "target", None),
+        (2, True, 0, "target", None),
+        (1, False, 1, "target", "text only"),
+        (1, False, 0, "other", "embedded target"),
+    ],
+)
+def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
+    from vllm_metal.patches.qwen4_registry import Qwen4MoeModelConfig
+
+    config = _qwen4_mtp_config(width, apc, image, model)
     if error is None:
         original = config.speculative_config
         Qwen4MoeModelConfig.verify_and_update_config(config)
