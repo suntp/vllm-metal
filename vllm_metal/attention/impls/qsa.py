@@ -837,7 +837,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                     score_paged_index(row, *bank, complete)
                     for row in mx.split(rotated, width, axis=2)
                 ],
-                axis=2,
+                axis=1,
             )
         keys, pages, page_stride, row_stride = bank
         scores = score_paged_index_batch(
@@ -1113,11 +1113,13 @@ class QSAPagedAttentionWrapper(nn.Module):
                             self._paged_decode_scores(
                                 ctx, compressed_table, queries, pos, groups_j
                             )
-                            if not fused_verify
+                            if not is_verify_window(ctx, x)
                             else None
                         )
                         if paged is not None:
-                            logger.info_once("Qwen4 verify paged index active")
+                            logger.info_once(
+                                "Qwen4 multi-request verify paged index active"
+                            )
                             group_picks = _pick_blocks(
                                 indexer, paged, ends, key_len=visible
                             ).selected_blocks
@@ -1176,7 +1178,11 @@ class QSAPagedAttentionWrapper(nn.Module):
                     precomputed[row : row + 1], query_ends, query_ends // ratio, end
                 )
             else:
-                if decode and ctx.num_decode_tokens == ctx.num_decode_requests:
+                if (
+                    decode
+                    and ctx.num_decode_tokens == ctx.num_decode_requests
+                    and not ctx.is_single_text_decode
+                ):
                     scores = self._paged_decode_scores(
                         ctx, compressed_table, index_query, positions, complete
                     )
