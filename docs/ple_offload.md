@@ -63,8 +63,9 @@ This option alone retains automatic storage selection.
 
 Following [oMLX's Qwen4 PLE reader](https://github.com/jundot/omlx/blob/main/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py),
 each file uses a read-only mmap with `MADV_RANDOM` and a seen-page bitmap.
-Gathers of up to 128 missing rows use mmap and advise only unseen pages with
-`MADV_WILLNEED`. This covers eight simultaneous Qwen4 tokens at 16 IDs per token.
+Gathers use mmap and advise unseen pages with `MADV_WILLNEED` when the packed
+output for missing IDs fits in one OS page. This estimate includes all quantization
+columns of the widest shard. The source rows can span many file pages.
 Larger gathers coalesce cold rows into `os.pread` runs in a lazy thread pool.
 Warm pages use mmap. Cache reporting keeps the 64-ID cutoff described below.
 Fully seen gathers use `mincore` on up to eight evenly spaced pages including endpoints,
