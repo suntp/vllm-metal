@@ -174,6 +174,23 @@ def _verify_score_end(
     return min(length, (complete + 1) * ratio - past - 1)
 
 
+def _text_positions(offsets: list[int]) -> mx.array:
+    return mx.broadcast_to(
+        mx.array(offsets, dtype=mx.int32)[None, None], (3, 1, len(offsets))
+    )
+
+
+def _packed_qkv(inner, x: mx.array, positions: mx.array):
+    query, key, value = (
+        project_singletons(proj, x)
+        for proj in (inner.q_proj, inner.k_proj, inner.v_proj)
+    )
+    q, k, v, gate, _ = inner._prepare_projected_qkv(
+        query, key, value, None, positions, None, None
+    )
+    return q, mx.concatenate((k, v), axis=-1)[0].transpose(1, 0, 2), gate
+
+
 def _rotate_index_query(indexer, query, positions):
     normalized = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
     return indexer._apply_rope(normalized, positions)
@@ -324,19 +341,9 @@ class QSAPagedAttentionWrapper(nn.Module):
         batch = plan_decode(inner, pool, ctx)
         if batch is None:
             return None
-        positions = mx.broadcast_to(
-            mx.array(ctx.offsets, dtype=mx.int32)[None, None], (3, 1, len(ctx.offsets))
-        )
-        query, key, value = (
-            project_singletons(proj, x)
-            for proj in (inner.q_proj, inner.k_proj, inner.v_proj)
-        )
-        q, k, v, gate, _ = inner._prepare_projected_qkv(
-            query, key, value, None, positions, None, None
-        )
-        pool.kv.write_batch(
-            batch.kv, mx.concatenate((k, v), axis=-1)[0].transpose(1, 0, 2)
-        )
+        positions = _text_positions(ctx.offsets)
+        q, kv_rows, gate = _packed_qkv(inner, x, positions)
+        pool.kv.write_batch(batch.kv, kv_rows)
         indexer = inner.indexer
         index_query = update_index(
             indexer,
@@ -476,33 +483,79 @@ class QSAPagedAttentionWrapper(nn.Module):
         assert ctx.kv_groups is not None
         compressed = ctx.kv_groups[pool.compressed_keys.group_index].block_tables
         raw = ctx.kv_groups[pool.raw_keys.group_index].block_tables
+        packed = (
+            ctx.is_qwen4_verify_pairs
+            and envs.VLLM_METAL_QSA_VARLEN_DECODE
+            and envs.VLLM_METAL_QSA_PAGED_INDEX
+            and envs.VLLM_METAL_QSA_BATCH_INDEX
+            and supports_packed_qsa(self._inner, ctx, x)
+        )
+        index = (
+            project_singletons(self._inner.indexer.index_qk_proj, x) if packed else None
+        )
         parts = [x[:, row * 2 : row * 2 + 2] for row in range(4)]
         queries = [
             self._update_indexer(
-                part, past, raw[row], compressed[row], None, verify_row=row
+                part,
+                past,
+                raw[row],
+                compressed[row],
+                None,
+                verify_row=row,
+                projected=index[:, 2 * row : 2 * row + 2]
+                if index is not None
+                else None,
             )
             for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True))
         ]
-        picks_by_depth = [
-            self._verify_index_picks(
-                ctx,
-                [q[d : d + 1] for q in queries],
-                [p + d for p in ctx.offsets],
-                compressed,
-            )
-            for d in range(2)
-        ]
         deferred: list[list[_DecodeRow]] = [[], []]
-        for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True)):
-            self._forward_row(
-                part,
+        if packed:
+            # Keep index writes and rollback tails per request. Both depths can
+            # now read the updated bank, with a separate causal length per row.
+            pasts = [p + d for p in ctx.offsets for d in (0, 1)]
+            blocks = self._verify_index_picks(
                 ctx,
-                row,
-                past,
-                verify_index_query=queries[row],
-                verify_blocks=[picks[row] for picks in picks_by_depth],
-                verify_deferred=deferred,
+                [q[d : d + 1] for q in queries for d in (0, 1)],
+                pasts,
+                [table for table in compressed for _ in range(2)],
+                packed=True,
             )
+            q, kv_rows, gate = _packed_qkv(self._inner, x, _text_positions(pasts))
+            tables = ctx.kv_groups[pool.kv.group_index].block_tables
+            for row, past in enumerate(ctx.offsets):
+                start = 2 * row
+                pool.kv.write(tables[row], past, kv_rows[start : start + 2])
+                for depth in (0, 1):
+                    i = start + depth
+                    deferred[depth].append(
+                        _DecodeRow(
+                            q[:, :, i : i + 1],
+                            gate[:, i : i + 1],
+                            tables[row],
+                            pasts[i] + 1,
+                            blocks[i],
+                        )
+                    )
+        else:
+            picks_by_depth = [
+                self._verify_index_picks(
+                    ctx,
+                    [q[d : d + 1] for q in queries],
+                    [p + d for p in ctx.offsets],
+                    compressed,
+                )
+                for d in range(2)
+            ]
+            for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True)):
+                self._forward_row(
+                    part,
+                    ctx,
+                    row,
+                    past,
+                    verify_index_query=queries[row],
+                    verify_blocks=[picks[row] for picks in picks_by_depth],
+                    verify_deferred=deferred,
+                )
         outputs = [
             self._finish_paired_rows(rows, [p + d for p in ctx.offsets], verify=True)
             for d, rows in enumerate(deferred)
@@ -516,6 +569,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         queries: list[mx.array],
         pasts: list[int],
         compressed: list[list[int]],
+        *,
+        packed: bool = False,
     ) -> list[mx.array]:
         pool = self._layer_cache
         indexer = self._inner.indexer
@@ -523,17 +578,29 @@ class QSAPagedAttentionWrapper(nn.Module):
         eligible = envs.VLLM_METAL_QSA_PAGED_INDEX and all(
             q.dtype == mx.bfloat16 and q.shape == (1, 4, 128) for q in queries
         )
-        if eligible and envs.VLLM_METAL_QSA_BATCH_INDEX and len(set(completes)) == 1:
+        uniform = len(set(completes)) == 1
+        if eligible and envs.VLLM_METAL_QSA_BATCH_INDEX and (uniform or packed):
             bank = pool.compressed_keys.index_batch_prefix_view(
                 pool.compressed_keys.batch_pages(compressed, completes)
             )
             if bank is not None:
-                rotated = _rotate_index_rows(indexer, queries, pasts)
-                scores = score_paged_index_batch(
-                    mx.concatenate(rotated, axis=0), *bank, completes
-                )
+                if packed:
+                    rotated = _rotate_index_query(
+                        indexer, mx.concatenate(queries), _text_positions(pasts)
+                    ).swapaxes(0, 2)
+                else:
+                    rotated = mx.concatenate(
+                        _rotate_index_rows(indexer, queries, pasts)
+                    )
+                scores = score_paged_index_batch(rotated, *bank, completes)
+                if not uniform:
+                    # Padding can change argpartition's tie order.
+                    return [
+                        _index_topk(scores[i : i + 1, :, :length], indexer.block_topk)
+                        for i, length in enumerate(completes)
+                    ]
                 result = _index_topk(scores, indexer.block_topk)
-                return [result[i : i + 1] for i in range(4)]
+                return [result[i : i + 1] for i in range(len(queries))]
 
         picks = []
         for q, p, c, table in zip(queries, pasts, completes, compressed, strict=True):

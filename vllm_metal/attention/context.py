@@ -242,6 +242,20 @@ class PagedAttentionContext:
         )
 
     @property
+    def is_qwen4_verify_pairs(self) -> bool:
+        """Four complete text requests with one draft token each."""
+        return (
+            self.verify_window_q == 2
+            and self.num_decode_requests == len(self.offsets) == 4
+            and self.num_decode_tokens == 8
+            and self.cu_seqlens == [0, 2, 4, 6, 8]
+            and self.qwen4_mtp_max_seqs == 4
+            and not self.qwen4_final_tail_rows
+            and not self.all_rows_consumed
+            and self.segment_positions is None
+        )
+
+    @property
     def is_single_text_decode(self) -> bool:
         """One ordinary text decode row, excluding prefill and verify windows."""
         return self.qwen4_decode is not None or self.is_text_decode_batch(1)

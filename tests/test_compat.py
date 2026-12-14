@@ -359,8 +359,65 @@ class TestModelMetadataCompat:
         }
         assert registered == _VLLM_LFM3
 
+    @pytest.fixture
+    def qwen4_repo(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen4_moe",
+                    "architectures": ["Qwen4MoeForConditionalGeneration"],
+                    "text_config": {
+                        "model_type": "qwen4_moe_text",
+                        "mtp_num_hidden_layers": 1,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return tmp_path
+
+    @pytest.mark.parametrize("offload_size", [None, 0.0])
+    def test_qwen4_mtp_hashes_the_complete_target_prefix(
+        self, registry, qwen4_repo, offload_size
+    ):
+        from vllm import SamplingParams
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.utils.hashing import sha256
+        from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+        from vllm.v1.request import Request
+
+        compat.register_model_compat()
+        config = EngineArgs(
+            model=str(qwen4_repo),
+            skip_tokenizer_init=True,
+            kv_offloading_size=offload_size,
+            max_model_len=2048,
+            max_num_seqs=2,
+            enable_prefix_caching=True,
+            mamba_ssm_cache_dtype="float32",
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+        ).create_engine_config()
+        assert config.kv_transfer_config is None
+        assert not config.speculative_config.use_eagle_block_drop()
+        init_none_hash(sha256)
+        hasher = get_request_block_hasher(16, sha256, config.num_hash_lookahead_tokens)
+
+        def hashes(last, tail):
+            request = Request(
+                "r",
+                [1] * 15 + [last, tail],
+                SamplingParams(max_tokens=4),
+                None,
+                block_hasher=hasher,
+            )
+            return request.block_hashes
+
+        assert hashes(2, 3) == hashes(2, 4)
+        assert hashes(2, 3) != hashes(3, 3)
+
     async def test_qwen4_uses_native_chat_and_per_request_state(
-        self, registry, monkeypatch, tmp_path
+        self, registry, monkeypatch, qwen4_repo
     ) -> None:
         from PIL import Image
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING
@@ -382,19 +439,9 @@ class TestModelMetadataCompat:
             entries = dict(getattr(owner, attribute))
             entries.pop(key, None)
             monkeypatch.setattr(owner, attribute, entries)
-        (tmp_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "model_type": "qwen4_moe",
-                    "architectures": [architecture],
-                    "text_config": {"model_type": "qwen4_moe_text"},
-                }
-            ),
-            encoding="utf-8",
-        )
         compat.register_model_compat()
         config = ModelConfig(
-            model=str(tmp_path),
+            model=str(qwen4_repo),
             max_model_len=32,
             skip_tokenizer_init=True,
             mm_processor_cache_gb=0,
@@ -1685,6 +1732,8 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
         ),
         speculative_config=SimpleNamespace(
             method="mtp",
+            disable_eagle_block_drop=False,
+            disable_lookahead_block_hashes=False,
             model=model,
             num_speculative_tokens=width,
             draft_model_config=SimpleNamespace(
@@ -1692,11 +1741,33 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
             ),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=1),
-        cache_config=SimpleNamespace(enable_prefix_caching=apc, prefix_match_unit=None),
+        kv_transfer_config=None,
+        kv_events_config=None,
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=apc, prefix_match_unit=None, kv_offloading_size=None
+        ),
     )
     if error is None:
+        original = config.speculative_config
         Qwen4MoeModelConfig.verify_and_update_config(config)
+        assert config.speculative_config.disable_eagle_block_drop is apc
+        assert not original.disable_eagle_block_drop
         if apc:
+            # External consumers and explicitly requested trailing-block
+            # fallback must keep vLLM's original cache key policy.
+            for owner, field, value in (
+                (config, "kv_transfer_config", object()),
+                (config, "kv_events_config", object()),
+                (config.cache_config, "kv_offloading_size", 1),
+                (original, "disable_lookahead_block_hashes", True),
+            ):
+                config.speculative_config = original
+                previous = getattr(owner, field)
+                setattr(owner, field, value)
+                Qwen4MoeModelConfig.verify_and_update_config(config)
+                assert not config.speculative_config.disable_eagle_block_drop
+                setattr(owner, field, previous)
+
             config.cache_config.prefix_match_unit = 5
             with pytest.raises(ValueError, match="compression ratio"):
                 Qwen4MoeModelConfig.verify_and_update_config(config)
