@@ -38,17 +38,20 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
     # below 17 or above 32 tiles of 64 rows. Match mlx-vlm's 2048-row
     # prefill while padding only the last local projection, never the cache.
     rows = x.shape[1]
-    if 1024 < rows <= 2048:
+    tile_rows = 64
+    lower = 16 * tile_rows + 1
+    upper = 32 * tile_rows
+    if lower <= rows <= upper:
         return linear(x)
-    if rows > 2048:
+    if rows > upper:
         return mx.concatenate(
             [
-                _project_narrow_prefill(linear, x[:, i : i + 2048])
-                for i in range(0, rows, 2048)
+                _project_narrow_prefill(linear, x[:, i : i + upper])
+                for i in range(0, rows, upper)
             ],
             axis=1,
         )
-    return linear(mx.pad(x, [(0, 0), (0, 1025 - rows), (0, 0)]))[:, :rows]
+    return linear(mx.pad(x, [(0, 0), (0, lower - rows), (0, 0)]))[:, :rows]
 
 
 def _short_tail(ctx: PagedAttentionContext, x: mx.array) -> bool:
@@ -63,7 +66,7 @@ def _short_tail(ctx: PagedAttentionContext, x: mx.array) -> bool:
         and ctx.segment_positions is None
         and not ctx.all_rows_consumed
         and x.dtype == mx.bfloat16
-        and min(ctx.offsets[n:]) >= 2048
+        and min(ctx.offsets[n:]) > 0
     )
 
 

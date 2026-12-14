@@ -377,11 +377,14 @@ def test_same_packed_width_changes_only_pure_c4_and_preserves_mixed_path(monkeyp
         clear_context()
 
 
-def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch):
+@pytest.mark.parametrize("rows", [1, 31, 65])
+def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows):
+    from vllm_metal.attention.impls.qwen4_prefill import _PackedProjection
+
     if not up_mix.get_ops().nax_supported():
         pytest.skip("Requires Metal tensor units")
     monkeypatch.setenv("VLLM_METAL_QWEN4_HC_UP_MIX", "1")
-    monkeypatch.setattr(up_mix, "_prefill_ready", None)
+    monkeypatch.setattr(up_mix._prefill_mix, "ready", {})
     mx.random.seed(93)
     cfg = SimpleNamespace(
         hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=1e-6
@@ -391,14 +394,29 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch):
     hc.set_dtype(mx.bfloat16)
     up = hc.input_mix_weight_up
     object.__setattr__(hc, "_up_mix_linear", up)
-    # Three decode rows and 65 prefill rows exercise both sides of the split.
-    normed = mx.random.normal((1, 68, 8192), dtype=mx.bfloat16)
+    # Keep the decode prefix separate even when QMM changes reduction.
+    normed = mx.random.normal((1, 3 + rows, 8192), dtype=mx.bfloat16)
     activate, mix, _ = _qwen4_hyper_pointwise(4, 2048)
     low = activate(hc.input_mix_weight_down(normed))
-    projected = mx.concatenate([up(low[:, :3]), up(low[:, 3:])], axis=1)
-    expected = mix(projected, normed)
-    actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
-    assert up_mix._prefill_ready is True
+    hc.input_mix_weight_up = _PackedProjection(up, verify_by_depth=True)
+    object.__setattr__(hc.input_mix_weight_up, "_pad_tail", True)
+    set_context(
+        PagedAttentionContext(
+            slot_mapping=[],
+            offsets=[7, 13, 29, 900],
+            cu_seqlens=[0, 1, 2, 3, 3 + rows],
+            num_decode_requests=3,
+            num_decode_tokens=3,
+        )
+    )
+    try:
+        expected = mix(hc.input_mix_weight_up(low), normed)
+        actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
+        assert rows in up_mix._prefill_mix.ready
+        if rows == 65:
+            assert up_mix._prefill_mix.ready[rows] is True
+    finally:
+        clear_context()
     np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
 
 
