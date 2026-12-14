@@ -20,8 +20,6 @@ from typing import Any
 
 import numpy as np
 
-# Keep an eight-request Qwen4 decode (16 IDs per token) on the mmap path.
-SMALL_GATHER_ROWS = 128
 # Preserve the existing cache counter buckets independently of I/O policy.
 DECODE_COUNTER_ROWS = 64
 # Bound warm-gather overhead to eight syscalls per mapping per minute.
@@ -297,7 +295,7 @@ class _MappedRows:
         state = self.state
         seen = np.frombuffer(self.file.seen, dtype=np.uint8)
         assert self.view is not None
-        if state.small:
+        if state.use_mmap:
             copied = self.view[rows]
             seen[self.pages(rows)] = 1
             return copied
@@ -348,7 +346,8 @@ class _ReaderState:
         self.files: dict[str, _MappedFile] = {}
         self.region_groups: list[tuple[int, int, list[_MappedRows]]] = []
         self.region_starts = np.empty(0, dtype=np.int64)
-        self.small = True
+        self.max_row_bytes = 0
+        self.use_mmap = True
 
     def wrap(self, source: np.memmap, start: int, end: int) -> _MappedRows:
         path = os.path.realpath(source.filename)
@@ -361,11 +360,18 @@ class _ReaderState:
         else:
             self.region_groups.insert(index, (start, end, [region]))
             self.region_starts = np.insert(self.region_starts, index, start)
+        # Separate weight, scale and bias mappings contribute to one row.
+        width = sum(r.row_bytes for r in self.region_groups[index][2])
+        self.max_row_bytes = max(self.max_row_bytes, width)
         return region
 
+    def fits_mmap_read(self, count: int) -> bool:
+        """Avoid dispatching worker jobs for a page or less of packed output."""
+        return count * self.max_row_bytes <= mmap.PAGESIZE
+
     def prepare(self, missing: np.ndarray) -> None:
-        self.small = missing.size <= SMALL_GATHER_ROWS
-        if not self.small or not missing.size:
+        self.use_mmap = self.fits_mmap_read(missing.size)
+        if not self.use_mmap or not missing.size:
             return
         needed: dict[_MappedFile, list[np.ndarray]] = {}
         indices = np.searchsorted(self.region_starts, missing, side="right") - 1
@@ -595,7 +601,7 @@ def __getattr__(name: str) -> Any:
             with state.lock:
                 ids = np.asarray(row_ids, dtype=np.int64)
                 if self._io_state is not None and ids.ndim == 1:
-                    missing = ids if ids.size <= SMALL_GATHER_ROWS else np.unique(ids)
+                    missing = ids if state.fits_mmap_read(ids.size) else np.unique(ids)
                     if self._cache:
                         missing = np.asarray(
                             [row for row in missing if row not in self._cache],

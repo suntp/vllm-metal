@@ -144,7 +144,9 @@ def test_unseen_pages_and_warm_gathers(
 ):
     state, create = mapped_rows
     advice = mmap_advice
-    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
+    monkeypatch.setattr(
+        ple_reader._ReaderState, "fits_mmap_read", lambda self, n: n <= threshold
+    )
     read = Mock(wraps=os.pread)
     monkeypatch.setattr(ple_reader.os, "pread", read)
     values = np.arange(count * width, dtype=np.uint16).reshape(count, width)
@@ -184,7 +186,9 @@ def test_evicted_pages_rearm_prefetch_with_bounded_probes(
     monkeypatch.setattr(ple_reader, "_pages_resident", probe)
     monkeypatch.setattr(ple_reader.time, "monotonic", clock)
     monkeypatch.setattr(ple_reader.os, "pread", read)
-    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
+    monkeypatch.setattr(
+        ple_reader._ReaderState, "fits_mmap_read", lambda self, n: n <= threshold
+    )
     values = np.arange(32 * mmap.PAGESIZE, dtype=np.uint8).reshape(32, -1)
     region, rows = create(values), np.arange(32)
     state.prepare(rows)
@@ -490,13 +494,30 @@ def test_l1_does_not_allocate_for_resident_or_float_tables(
     allocate.assert_not_called()
 
 
-@pytest.mark.parametrize("count", [128, 129])
-def test_eight_token_gather_skips_threaded_reads(readers, monkeypatch, count):
+@pytest.mark.parametrize("width", [16, 80, 256])
+@pytest.mark.parametrize("extra", [0, 1])
+def test_gather_uses_packed_payload_across_columns(
+    mapped_rows, monkeypatch, width, extra
+):
+    state, create = mapped_rows
+    count = mmap.PAGESIZE // (2 * width) + extra
+    values = np.arange(count * width, dtype=np.uint8).reshape(count, width)
+    region = create(values)
+    state.wrap(region.source, 0, count)
+    read = Mock(wraps=os.pread)
+    monkeypatch.setattr(ple_reader.os, "pread", read)
+    rows = np.arange(count)[::-1]
+    state.prepare(rows)
+    assert_array_equal(region[rows], values[rows])
+    assert read.called is bool(extra)
+
+
+def test_duplicates_keep_a_page_of_distinct_rows_on_mmap(readers, monkeypatch):
     base, reader = readers()
     read = Mock(wraps=ple_reader.os.pread)
     monkeypatch.setattr(ple_reader.os, "pread", read)
-    assert_same_rows(base, reader, np.arange(count, dtype=np.int64))
-    assert read.called == (count > 128)
+    assert_same_rows(base, reader, np.tile([17, 3, 5], mmap.PAGESIZE // 3))
+    read.assert_not_called()
 
 
 @pytest.mark.parametrize("count", [4, 130])
@@ -602,7 +623,9 @@ def test_bit_exact_gathers_cache_and_dequantization(
     import mlx.core as mx
 
     base, reader = readers(cache_rows)
-    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", threshold)
+    monkeypatch.setattr(
+        ple_reader._ReaderState, "fits_mmap_read", lambda self, n: n <= threshold
+    )
     large = np.random.default_rng(3).permutation(base.row_count)[:130]
     small = np.array([200, 3, 98, 3, 0, 200])
     for ids in (small, large, large, large[::-1], large[:0]):
@@ -758,7 +781,9 @@ def test_prefetch_disabled_and_resource_fallback(readers, monkeypatch, action):
 def test_resource_release_and_base_fallback(readers, monkeypatch, release):
     base, reader = readers(row_cache_bytes=1)
     assert reader._row_cache is None
-    monkeypatch.setattr(ple_reader, "SMALL_GATHER_ROWS", 0)
+    monkeypatch.setattr(
+        ple_reader._ReaderState, "fits_mmap_read", lambda self, n: False
+    )
     ids = np.arange(base.row_count)
     assert_same_rows(base, reader, ids)
     state = reader._io_state
