@@ -367,7 +367,7 @@ class QwenMTPProposer(NoOwnKVProposer):
             if tokens.size == 2 or (
                 tokens.size == 1
                 and len(ctx.decode_reqs) + len(ctx.prefill_reqs) == 1
-                and self._controller.qwen4_mtp_max_seqs == 1
+                and self._controller.qwen4_mtp_max_seqs > 0
                 and envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
             ):
                 mx.async_eval(*roots, tokens)
@@ -712,11 +712,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         ctx: ProposeContext,
         seeds: Sequence[_DraftSeed],
     ) -> bool:
-        if (
-            envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
-            or self._controller.qwen4_mtp_max_seqs <= 1
-            or len(ctx.decode_reqs) < 2
-        ):
+        if envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row" or len(ctx.decode_reqs) < 2:
             return True
         # Don't force all peers through a verification and rollback when
         # a surviving request cannot advance by more than one token.
@@ -733,11 +729,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         # A verification row would otherwise shrink the next prefill slice
         # and change the target-only mix of prefill and decode work.
-        if (
-            self._controller.qwen4_mtp_max_seqs > 1
-            and ctx.prefill_reqs
-            and ctx.num_speculative_tokens == 1
-        ):
+        if ctx.prefill_reqs and (ctx.num_decode_segments or len(ctx.prefill_reqs) > 1):
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
             result = super()._propose(ctx)

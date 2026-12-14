@@ -406,7 +406,7 @@ class SpeculativeDecodeController:
     ) -> mx.array | None:
         """Build the accepted count and next token for an unscored singleton."""
         if (
-            self.qwen4_mtp_max_seqs != 1
+            not self.qwen4_mtp_max_seqs
             or len(decode_reqs) != 1
             or len(decode_segments) != 1
             or not envs.VLLM_METAL_QWEN4_MTP_GRAPH_ACCEPT

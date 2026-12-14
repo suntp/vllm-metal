@@ -266,16 +266,20 @@ def _compare_qsa(
 
 @requires_metal
 @pytest.mark.parametrize("last", [2054, 2055])
-@pytest.mark.parametrize("width", [1, 2])
-def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last, width):
+@pytest.mark.parametrize(
+    ("count", "width"), [(2, 1), (3, 1), (4, 1), (2, 2), (3, 2), (4, 2), (3, 3)]
+)
+def test_qsa_paired_decode_preserves_outputs_and_all_pages(
+    monkeypatch, last, count, width
+):
     from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
     from vllm_metal.attention.context import clear_context, get_context, prepare_grouped
     from vllm_metal.attention.impls import qsa
 
     mx.random.seed(32)
     inner = _qsa_layer(quantized=True, paired=True)
-    x = mx.random.normal((1, 4 * width, 512), dtype=mx.bfloat16)
-    offsets = [2051, 2052, 2053, last]
+    x = mx.random.normal((1, count * width, 512), dtype=mx.bfloat16)
+    offsets = [2051, 2052, 2053][: count - 1] + [last]
     for flag in ("PAIRED_ATTN", "BATCH_INDEX", "PAGED_INDEX"):
         monkeypatch.setenv(f"VLLM_METAL_QSA_{flag}", "1")
 
@@ -298,8 +302,8 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last, wi
             slotless_groups=frozenset({1}),
         )
         try:
-            if width == 2:
-                get_context().qwen4_mtp_max_seqs = 4
+            if width > 1:
+                get_context().qwen4_mtp_max_seqs = count + 1
             with (
                 patch.object(
                     qsa, "score_paged_index_batch", wraps=qsa.score_paged_index_batch
@@ -318,16 +322,22 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(monkeypatch, last, wi
             assert pairs.call_count == width
             assert scatter.call_count == int(width == 1 and enabled and last == 2054)
             result = [out]
-            if width == 2:
+            if width > 1:
                 # The second depth may close a group that the first cannot read.
-                packed = [c for c in scores.call_args_list if c.args[0].shape[0] == 8]
+                packed = [
+                    c
+                    for c in scores.call_args_list
+                    if c.args[0].shape[0] == count * width
+                ]
                 assert len(packed) == int(enabled)
                 for call in finish.call_args_list:
                     result.extend(row.blocks for row in call.args[0])
-                assert [tail.row for tail in pool.verify_tails] == list(range(4))
-                for tail, count in zip(pool.verify_tails, (1, 2, 1, 2), strict=True):
+                assert [tail.row for tail in pool.verify_tails] == list(range(count))
+                for tail, accepted in zip(
+                    pool.verify_tails, (1, width, 1, 2)[:count], strict=True
+                ):
                     result.append(tail.raw_keys)
-                    tail.commit(count)
+                    tail.commit(accepted)
             result.extend(
                 [
                     v.read_bank(0, v.layout[0][0])

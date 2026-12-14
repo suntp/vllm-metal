@@ -168,19 +168,20 @@ def _paired_pipeline_ready() -> bool:
 
 
 def run_paged_head_pairs(q, bank, positions, lengths, tables, scale):
-    """Only the validated four-row BF16 QSA geometry uses this specialization."""
+    """Launch one group for each pair of adjacent query heads in each request."""
     if (
-        q.shape != (4, 16, 1, 256)
+        not lengths
+        or q.shape != (len(lengths), 16, 1, 256)
         or q.dtype != mx.bfloat16
         or bank.dtype != q.dtype
         or bank.ndim != 4
         or bank.shape[2:] != (2, 512)
-        or len(lengths) != 4
-        or tables.shape[0] != 4
+        or tables.ndim != 2
+        or tables.shape[0] != len(lengths)
         or tables.dtype != mx.int32
         or not all(2048 <= n <= 2051 for n in lengths)
         or positions.dtype != mx.int32
-        or positions.shape != (4, max(lengths))
+        or positions.shape != (len(lengths), max(lengths))
     ):
         return None
     # Do not cache a capability result obtained using a non-stock split policy.
@@ -202,7 +203,7 @@ def _launch(q, bank, positions, lengths, tables, scale):
             mx.array([scale], dtype=mx.float32),
         ],
         template=[("T", q.dtype)],
-        grid=(32, 32, 32),
+        grid=(32, 32, q.shape[0] * (q.shape[1] // 2)),
         threadgroup=(32, 32, 1),
         output_shapes=[q.shape],
         output_dtypes=[q.dtype],

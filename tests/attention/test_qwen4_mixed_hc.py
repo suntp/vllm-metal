@@ -57,7 +57,7 @@ def test_mixed_hc_preserves_raw_rounding_grouped_norm_and_affine8_gate(
 
 
 @requires_metal
-@pytest.mark.parametrize("rows", [4, 8])
+@pytest.mark.parametrize("rows", [2, 3, 4, 5, 8, 11])
 def test_packed_decode_requires_one_token_per_request(monkeypatch, rows):
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
@@ -78,7 +78,9 @@ def test_packed_decode_requires_one_token_per_request(monkeypatch, rows):
         replace(ctx, qwen4_final_tail_rows=1),
     ):
         assert not hc._packed_hc_eligible(other, hidden, ids)
-    assert not hc._packed_hc_eligible(replace(ctx, qwen4_mtp_max_seqs=4), hidden, ids)
+    assert hc._packed_hc_eligible(
+        replace(ctx, qwen4_mtp_max_seqs=rows + 2), hidden, ids
+    )
 
 
 @requires_metal
@@ -208,10 +210,12 @@ def test_singleton_decode_and_verify_require_one_packed_request(width, monkeypat
             replace(ctx, verify_window_q=1), hidden, tokens
         )
     if width == 2:
-        assert not hc._packed_hc_eligible(
+        # Both rows can be ordinary requests in a multi-slot server.
+        assert hc._packed_hc_eligible(
             replace(
                 ctx,
                 offsets=[17, 19],
+                qwen4_mtp_max_seqs=3,
                 cu_seqlens=[0, 1, 2],
                 num_decode_requests=2,
                 verify_window_q=1,

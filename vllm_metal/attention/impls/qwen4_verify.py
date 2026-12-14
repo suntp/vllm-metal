@@ -77,7 +77,7 @@ def prepare_verify_window(ctx: PagedAttentionContext | None) -> None:
     ctx.qwen4_verify_graph = None
     ctx.qwen4_verify_policy = None
     ctx.qwen4_verify_index_ple = False
-    if not _single_text_window(ctx) or ctx.qwen4_mtp_max_seqs != 1:
+    if not _single_text_window(ctx):
         return
     if envs.VLLM_METAL_QWEN4_MTP_SLIM_GRAPH:
         ctx.qwen4_verify_graph = VerifyGraph()

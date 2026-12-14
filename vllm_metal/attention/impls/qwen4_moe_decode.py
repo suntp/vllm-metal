@@ -36,6 +36,8 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 logger = logging.getLogger(__name__)
 _ready: bool | None = None
 _verify = VerifyFusion("MoE")
+
+
 _batch = VerifyFusion("routed MoE")
 _Unwrap = Callable[[nn.Module], nn.Module]
 # Two output rows per SIMD group, two groups per gate/up threadgroup.
@@ -46,6 +48,11 @@ _TEMPLATES = {
     n: [("H", _HIDDEN), ("I", _WIDTH), ("TOPK", _TOP_K), ("ROWS", _ROWS), ("SLOTS", n)]
     for n in (_TOP_K, _SLOTS)
 }
+
+
+@cache
+def _batch_verify(width: int) -> VerifyFusion:
+    return VerifyFusion(f"MoE (window={width})")
 
 
 class _Plan(NamedTuple):
@@ -216,12 +223,14 @@ def _batch_decode(block: Qwen4ExpSparseMoeBlock, plan: _Plan, x: mx.array) -> mx
     return routed + block._shared_expert_scale(x) * block.shared_expert(x)
 
 
-def _paired_verify(block: Qwen4ExpSparseMoeBlock, plan: _Plan, x: mx.array) -> mx.array:
-    # Preserve the original four-row reductions at each depth. Only routed
+def _verify_by_depth(
+    block: Qwen4ExpSparseMoeBlock, plan: _Plan, x: mx.array, width: int
+) -> mx.array:
+    # Preserve the original batch reductions at each depth. Only routed
     # experts are row independent. Restore request order before combining.
-    depths = (mx.contiguous(x[:, ::2]), mx.contiguous(x[:, 1::2]))
+    depths = [mx.contiguous(x[:, d::width]) for d in range(width)]
     logits = mx.stack([block.gate(rows) for rows in depths], axis=2)
-    routed = _experts(plan, x, logits.reshape(1, 8, _EXPERTS), _TOP_K)
+    routed = _experts(plan, x, logits.reshape(1, x.shape[1], _EXPERTS), _TOP_K)
     shared = mx.stack(
         [
             block._shared_expert_scale(rows) * block.shared_expert(rows)
@@ -245,9 +254,11 @@ def try_fused_moe_decode(
     step = ctx.qwen4_decode
     if verify_reference is not None:
         policy = ctx.qwen4_verify_policy
-        if ctx.num_decode_tokens == 8:
+        check = _verify
+        if ctx.num_decode_requests > 1:
+            check = _batch_verify(ctx.verify_window_q)
             enabled = (
-                ctx.is_qwen4_verify_pairs
+                ctx.is_qwen4_verify_batch
                 and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
                 and mx.default_device() == mx.gpu
             )
@@ -257,12 +268,11 @@ def try_fused_moe_decode(
                 if policy is not None
                 else is_verify_window(ctx, x) and envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
             )
-        if not enabled or _verify.ready.get(ctx.num_decode_tokens) is False:
+        if not enabled or check.ready.get(ctx.num_decode_tokens) is False:
             return None
-    elif ctx.num_decode_tokens in (4, 8):
+    elif ctx.num_decode_tokens > 1:
         if (
             not envs.VLLM_METAL_QWEN4_MOE_DECODE_FUSED
-            or ctx.qwen4_mtp_max_seqs > 0
             or not ctx.is_text_decode_batch(ctx.num_decode_tokens)
             or _batch.ready.get(ctx.num_decode_tokens) is False
         ):
@@ -288,10 +298,10 @@ def try_fused_moe_decode(
     if plan is None:
         return None
     if verify_reference is not None:
-        if ctx.num_decode_tokens == 8:
-            return _verify.run(
-                8,
-                lambda: _paired_verify(block, plan, x),
+        if ctx.num_decode_requests > 1:
+            return check.run(
+                ctx.num_decode_tokens,
+                lambda: _verify_by_depth(block, plan, x, ctx.verify_window_q),
                 verify_reference,
                 phase="verify",
             )
@@ -301,6 +311,7 @@ def try_fused_moe_decode(
             ctx.num_decode_tokens,
             lambda: _batch_decode(block, plan, x),
             lambda: Qwen4ExpSparseMoeBlock.__call__(block, x),
+            phase="decode",
         )
     try:
         y = _decode(plan, x)

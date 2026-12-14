@@ -825,7 +825,7 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         num_speculative_tokens=1,
         draft_caps={"plain": 0},
     )
-    # Both sides ingest prompts under the same batched prefill policy.
+    # Ingest without reserving drafts before comparing the decode step.
     serial = make_qwen4_proposer(max_num_seqs=3)
     expected = {}
     for row in rows:
@@ -835,7 +835,7 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         prefix = mx.random.normal((n, hidden.shape[-1]))
         prompt = _prefill_ctx(rid, range(n), 0, prefix, segment.input_token_ids[0])
         for worker in (proposer, serial):
-            assert worker.propose(replace(prompt, num_speculative_tokens=1)) is None
+            assert worker.propose(replace(prompt, num_speculative_tokens=0)) is None
         single = replace(row, num_speculative_tokens=1, draft_caps=ctx.draft_caps)
         expected.update(_drafts(serial.propose(single)))
 

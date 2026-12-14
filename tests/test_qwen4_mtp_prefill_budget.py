@@ -33,7 +33,11 @@ def test_qwen4_mtp_preserves_ingestion_and_only_pauses_for_prefill(monkeypatch):
     assert observed[0].prefill_reqs is mixed.prefill_reqs
     assert observed[0].num_speculative_tokens == 0
     assert observed[1] is pure_decode
-    assert observed[2] is two_drafts
+    assert observed[2].num_speculative_tokens == 0
+    # An isolated prefill does not compete with a peer for the next step.
+    alone = Context((object(),), num_decode_segments=0)
+    proposer._propose(alone)
+    assert observed[3] is alone
 
 
 def test_qwen4_common_prefix_pauses_for_unable_peer_but_not_finished_peer(monkeypatch):
