@@ -580,7 +580,7 @@ class TestGemma4MTPDraftSeeds:
         (2, 1, "eos", [[0, 2], [1]], [[0], [1]]),
         (2, 1, "stop", [[0, 2], [1]], [[0], [1]]),
         (2, 1, "ignore", [[0, 2], [1, 2]], [[0, 2], [1, 2]]),
-        (2, 1, "budget", [[0, 2], [1]], [[0, 2], [1, 2]]),
+        (2, 1, "budget", [[0, 2], [1]], [[0], [1]]),
     ],
 )
 def test_qwen4_commit_keeps_verified_logprobs_in_step(
@@ -628,8 +628,100 @@ def test_qwen4_commit_keeps_verified_logprobs_in_step(
 
 
 class TestVerifySampledQwen:
-    def test_sampled_qwen_acceptance_correction_and_bonus_follow_target_mass(self):
-        spec = qwen_mtp_spec_config()
+    @pytest.mark.parametrize("mode", ["per_row", "common_prefix"])
+    @pytest.mark.parametrize(
+        "event",
+        [
+            "all",
+            "sampled",
+            "greedy",
+            "plain",
+            "no_draft",
+            "stop",
+            "eos",
+            "budget",
+            "greedy_budget",
+        ],
+    )
+    def test_qwen4_sampled_commits_and_draws(self, monkeypatch, mode, event):
+        monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
+        controller = SpeculativeDecodeController(
+            qwen_mtp_spec_config(qwen4=True), max_num_seqs=4
+        )
+        # Two sampled rows around a greedy peer. An optional fourth peer
+        # has no draft. Make all target draws deterministic with top-k=1.
+        requests = []
+        segments = []
+        for i, temperature in enumerate((0.7, 0.0, 0.8)):
+            rid = str(i)
+            params = SamplingParams(
+                temperature=temperature,
+                top_k=1,
+                logprobs=0,
+                stop_token_ids=[2] if i == 2 and event == "stop" else None,
+                max_tokens=2
+                if (i == 2 and event == "budget")
+                or (i == 1 and event == "greedy_budget")
+                else 16,
+            )
+            if event == "eos" and i == 2:
+                params.update_from_generation_config({}, eos_token_id=2)
+            state = SimpleNamespace(
+                sampling_params=params,
+                generated_tokens=1,
+                token_ids=[1, 0],
+                prompt_len=1,
+                generator=None,
+            )
+            requests.append((rid, state))
+            drafts = () if i == 2 and event == "no_draft" else (i,)
+            segments.append(
+                PagedDecodeSegment(
+                    rid, (0, *drafts), 2 * i, 1 + len(drafts), drafts, 1, ((0,),)
+                )
+            )
+        targets = [
+            0,
+            3,
+            0 if event == "greedy" else 1,
+            3,
+            0 if event == "sampled" else 2,
+            3,
+        ]
+        draws = []
+
+        def key():
+            draws.append(len(draws))
+            return mx.random.key(len(draws))
+
+        tokens, scores = controller.verify(
+            _logits(targets, 4),
+            requests,
+            segments,
+            sampler=Sampler(),
+            vocab_size=4,
+            next_native_rng_key=key,
+            batch_decode_count=4 if event == "plain" else 3,
+        )
+        expected = [[0, 3], [0] if event == "greedy" else [1, 3], [2, 3]]
+        if event == "greedy_budget":
+            expected[1] = [1]
+        elif event in ("stop", "eos", "budget", "no_draft"):
+            expected[2] = [2]
+        elif event == "sampled":
+            expected[2] = [0]
+        if mode == "common_prefix" and event != "all":
+            expected = [ids[:1] for ids in expected]
+        assert tokens == expected
+        assert len(draws) == len(expected[0])
+        for i, ids in enumerate(expected):
+            assert scores[i].logprob_token_ids[:, 0].tolist() == ids
+
+    @pytest.mark.parametrize("qwen4", [False, True])
+    def test_sampled_qwen_acceptance_correction_and_bonus_follow_target_mass(
+        self, qwen4
+    ):
+        spec = qwen_mtp_spec_config(qwen4=qwen4)
         controller = SpeculativeDecodeController(spec)
         count = 512
         params = SamplingParams(temperature=1.0)
@@ -703,8 +795,9 @@ class TestVerifySampledQwen:
             ),
         ],
     )
-    def test_only_plain_sampled_qwen_can_draft(self, overrides, eligible):
-        spec = qwen_mtp_spec_config()
+    @pytest.mark.parametrize("qwen4", [False, True])
+    def test_only_plain_sampled_qwen_can_draft(self, qwen4, overrides, eligible):
+        spec = qwen_mtp_spec_config(qwen4=qwen4)
         state = _request_state()
         state.sampling_params = SamplingParams(**({"temperature": 0.7} | overrides))
         assert SpeculativeDecodeController(spec).can_draft(state, [1]) is eligible

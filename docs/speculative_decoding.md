@@ -42,7 +42,12 @@ These methods currently have these Metal-specific constraints:
 MTP is off by default, including for checkpoints with an embedded MTP head.
 Enable it through vLLM's `--speculative-config` or the corresponding Python
 `speculative_config` argument. The native head shares the target embedding
-and output head. Only greedy text requests draft. Random requests use ordinary sampling.
+and output head. Greedy and plain random text requests can draft, including
+after a prefix hit. The head proposes deterministic tokens. The target draws
+from the requested distribution at each valid position. A mismatch emits
+the target draw and ends the window. See
+[sampling and request admission](#sampling-and-request-admission) for the
+supported options and fallback behavior.
 The draft cache, including QSA index keys, consumes part of the KV budget.
 
 ```bash
@@ -91,9 +96,10 @@ drafting. A token stop or output limit truncates only that request.
 Set `VLLM_METAL_QWEN4_MTP_COMMIT=common_prefix` to reproduce the original
 exit order for a fixed group. Drafting waits until every live peer can
 draft, and all requests advance by the shortest verified length. A peer
-without a draft or stopping on its first token limits the group to one
-token. Dynamic arrivals and client-side string stops can still change the
-batch schedule.
+without a draft, stopping on its first token, or reaching its output limit
+on that token limits the group to one token. The target samples the next
+position only if every peer can commit it. Dynamic arrivals and client-side
+string stops can still change the batch schedule.
 
 ## Hybrid GDN targets
 

@@ -66,8 +66,8 @@ def _reached_stop(
 def committed_greedy_ids(
     state: RequestState, ids: list[int], commit_mode: str | None
 ) -> list[int]:
-    """Clip a verified per-row result before updating request and cache state."""
-    if commit_mode != "per_row":
+    """Clip each Qwen4 result before applying any common commit limit."""
+    if commit_mode is None:
         return ids
     # Verification precedes the runner's output-count update. Keep the stop
     # token itself, but never commit a following draft or bonus row.
@@ -469,48 +469,29 @@ class SpeculativeDecodeController:
         self._validate_sampling([decode_reqs[i] for i in active])
         scores: dict[int, LogprobsLists] = {}
         emitted: list[list[int]] = [[] for _ in decode_reqs]
+        commit_mode = (
+            envs.VLLM_METAL_QWEN4_MTP_COMMIT if self.qwen4_mtp_max_seqs else None
+        )
         if greedy:
             greedy_ids = self.verify_greedy(
                 logits,
                 [decode_reqs[i] for i in greedy],
                 [decode_segments[i] for i in greedy],
             )
-            commit_mode = (
-                envs.VLLM_METAL_QWEN4_MTP_COMMIT if self.qwen4_mtp_max_seqs else None
-            )
-            if (
-                commit_mode == "common_prefix"
-                and (batch_decode_count or len(greedy_ids)) > 1
-            ):
-                # Equal progress keeps exits in the same order as plain greedy
-                # decoding. A non-speculating peer advances by exactly one.
-                # Clip before collecting scores or committing hybrid state.
-                committed = min(map(len, greedy_ids))
-                if batch_decode_count is not None and batch_decode_count > len(
-                    greedy_ids
-                ):
-                    committed = 1
-                # The next depth must not use a peer that would already have
-                # stopped after the first token in ordinary greedy decoding.
-                if committed > 1 and any(
-                    self.draft_eligibility(decode_reqs[i][1], ids[:1])
-                    is DraftEligibility.FINISHED
-                    for i, ids in zip(greedy, greedy_ids, strict=True)
-                ):
-                    committed = 1
-                greedy_ids = [ids[:committed] for ids in greedy_ids]
-            greedy_spans = {}
             for i, ids in zip(greedy, greedy_ids, strict=True):
-                state = decode_reqs[i][1]
-                ids = committed_greedy_ids(state, ids, commit_mode)
-                emitted[i] = ids
-                k = state.sampling_params.logprobs
-                if k is not None:
-                    greedy_spans[i] = (decode_segments[i].start_row, ids, k)
-            if greedy_spans:
-                scores = gather_verified_logprobs(
-                    logits, greedy_spans, sampler.logprobs_mode
-                )
+                emitted[i] = committed_greedy_ids(decode_reqs[i][1], ids, commit_mode)
+
+        # With common-prefix commits, avoid drawing a token that another
+        # request will force us to discard. A plain peer advances one row.
+        common_limit = None
+        peers = batch_decode_count or len(decode_reqs)
+        if commit_mode == "common_prefix" and peers > 1 and emitted:
+            common_limit = min(
+                len(ids) or segment.num_query_tokens
+                for ids, segment in zip(emitted, decode_segments, strict=True)
+            )
+            if peers > len(decode_reqs):
+                common_limit = 1
 
         # Only a matching draft makes the next row a valid target conditional.
         # Draw each depth together so a rejection never spends the request's
@@ -539,10 +520,37 @@ class SpeculativeDecodeController:
                     assert draw.logprobs is not None
                     score_rows.setdefault(i, []).append((draw.logprobs, row))
                 drafts = decode_segments[i].draft_token_ids
-                if depth < len(drafts) and token == drafts[depth]:
-                    matched.append(i)
-            active = matched
+                if depth >= len(drafts) or token != drafts[depth]:
+                    continue
+                state = decode_reqs[i][1]
+                if self.qwen4_mtp_max_seqs and _reached_stop(
+                    state.sampling_params,
+                    state.generated_tokens + depth + 1,
+                    emitted[i],
+                ):
+                    continue
+                matched.append(i)
             depth += 1
+            if common_limit is not None and (
+                depth == common_limit or len(matched) < len(active)
+            ):
+                common_limit = depth
+                break
+            active = matched
+
+        # A sampled peer may have shortened the greedy span. Gather scores
+        # only after the final committed lengths are known.
+        greedy_spans = {}
+        for i in greedy:
+            if common_limit is not None:
+                emitted[i] = emitted[i][:common_limit]
+            k = decode_reqs[i][1].sampling_params.logprobs
+            if k is not None:
+                greedy_spans[i] = (decode_segments[i].start_row, emitted[i], k)
+        if greedy_spans:
+            scores = gather_verified_logprobs(
+                logits, greedy_spans, sampler.logprobs_mode
+            )
         for i, positions in score_rows.items():
             k = decode_reqs[i][1].sampling_params.logprobs
             assert k is not None
@@ -753,7 +761,6 @@ class SpeculativeDecodeController:
         if not is_greedy_temperature(params):
             return (
                 self._qwen_mtp
-                and not self.qwen4_mtp_max_seqs
                 and not greedy_only
                 and params_allow_native_random(
                     [params], lengths, allow_seed=True, allow_logprobs=allow_logprobs

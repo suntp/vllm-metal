@@ -1493,30 +1493,33 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
     @pytest.mark.parametrize(
         "mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"]
     )
+    @pytest.mark.parametrize("qwen4", [False, True])
     def test_sampled_qwen_scores_match_seeded_target_through_rejection_and_bonus(
-        self, native, mode
+        self, native, mode, qwen4
     ) -> None:
         runner = self._make_runner()
         runner._native_sampling_enabled = native
         runner.model_config.seed = 91
         runner._sampler = Sampler(logprobs_mode=mode)
-        spec = qwen_mtp_spec_config()
-        runner._spec_decode_controller = mr.SpeculativeDecodeController(spec)
+        spec = qwen_mtp_spec_config(qwen4=qwen4)
+        runner._spec_decode_controller = mr.SpeculativeDecodeController(
+            spec, max_num_seqs=4 if qwen4 else 6
+        )
         requests, segments, rows, expected, rng_states = [], [], [], [], []
         expected_scores = []
         # Interleave sampled, plain, and scored greedy rows. Each sampled
         # window stops at a different depth. Reference draws are single-token
         # decode calls on the exact same target logits, history and seed.
-        for i, (kind, depth, k) in enumerate(
-            [
-                ("sampled", 0, 5),
-                ("greedy", 2, 0),
-                ("plain", 0, 2),
-                ("sampled", 1, 5),
-                ("sampled", 2, 0),
-                ("sampled", 2, None),
-            ]
-        ):
+        draft_width = 1 if qwen4 else 2
+        cases = [
+            ("sampled", 0, 5),
+            ("greedy", draft_width, 0),
+            ("plain", 0, 2),
+            ("sampled", 1, 5),
+        ]
+        if not qwen4:
+            cases.extend([("sampled", 2, 0), ("sampled", 2, None)])
+        for i, (kind, depth, k) in enumerate(cases):
             rid = f"r{i}"
             greedy = kind == "greedy"
             # For the first row both draw backends select outside the top five.
@@ -1532,7 +1535,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             state.sampling_params = params
             state.generator = mr.create_request_generator(params)
             reference_rng = mr.create_request_generator(params)
-            width = 0 if kind == "plain" else 2
+            width = 0 if kind == "plain" else draft_width
             span = [
                 np.roll(np.linspace(-0.25, 0.25, 16, dtype=np.float32), i + j)
                 for j in range(width + 1)
