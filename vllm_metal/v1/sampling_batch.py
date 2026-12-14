@@ -945,7 +945,10 @@ def create_request_generator(
 
 
 def native_sampling_key(
-    seed: int, step: int, *, domain: Literal["seed", "engine"] = "seed"
+    seed: int,
+    step: int,
+    *,
+    domain: Literal["seed", "engine", "mtp_engine", "mtp_draft", "mtp_verify"] = "seed",
 ) -> mx.array:
     """Stateless MLX key from a seed and zero-based sampling position.
 

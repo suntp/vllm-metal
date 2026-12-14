@@ -628,6 +628,154 @@ def test_qwen4_commit_keeps_verified_logprobs_in_step(
 
 
 class TestVerifySampledQwen:
+    def test_probabilistic_qwen_keeps_target_mass_and_scores(self):
+        spec = qwen_mtp_spec_config(qwen4=True)
+        spec.draft_sample_method = "probabilistic"
+        controller = SpeculativeDecodeController(spec, engine_seed=73)
+        sampler = controller.draft_sampler
+        assert sampler is not None
+        n = 512
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=1.0, logprobs=0),
+            generated_tokens=1,
+            token_ids=[1, 0],
+            prompt_len=1,
+            generator=None,
+        )
+        requests = [(str(i), state) for i in range(n)]
+        p = [0.25, 0.55, 0.2]
+        q = [0.65, 0.25, 0.1]
+        proposed = sampler.propose(
+            mx.tile(mx.log(mx.array(q)), (n, 1)), requests, 0
+        ).tolist()
+        segments = [
+            PagedDecodeSegment(str(i), (0, token), 2 * i, 2, (token,), 1, ((0,),))
+            for i, token in enumerate(proposed)
+        ]
+        # The last column is padding. After acceptance the bonus is always 2.
+        logits = mx.tile(mx.log(mx.array([[*p, 99.0], [0.0, 0.0, 1.0, 99.0]])), (n, 1))
+        rows, scores = controller.verify(
+            logits[None],
+            requests,
+            segments,
+            sampler=Sampler(),
+            vocab_size=3,
+            next_native_rng_key=None,
+        )
+        for i, row in enumerate(rows):
+            assert not sampler.roots(str(i))
+            if len(row) == 2:
+                assert row == [proposed[i], 2]
+            else:
+                assert proposed[i] == 0 and row[0] in (1, 2)
+            assert scores[i].logprobs[0, 0] == pytest.approx(log(p[row[0]]))
+        for token in range(3):
+            assert proposed.count(token) / n == pytest.approx(q[token], abs=0.07)
+            assert sum(row[0] == token for row in rows) / n == pytest.approx(
+                p[token], abs=0.07
+            )
+        assert sum(len(row) == 2 for row in rows) / n == pytest.approx(0.60, abs=0.07)
+
+    @pytest.mark.parametrize("mode", ["raw_logprobs", "processed_logprobs"])
+    def test_probabilistic_mixed_rows_and_clipped_depth(self, mode):
+        spec = qwen_mtp_spec_config(qwen4=True)
+        spec.draft_sample_method = "probabilistic"
+        controller = SpeculativeDecodeController(spec, max_num_seqs=4)
+        sampler = controller.draft_sampler
+        assert sampler is not None
+
+        def state(temperature, **kw):
+            return SimpleNamespace(
+                sampling_params=SamplingParams(
+                    temperature=temperature, logprobs=0, **kw
+                ),
+                generated_tokens=1,
+                token_ids=[0, 2],
+                prompt_len=1,
+                generator=None,
+            )
+
+        requests = [
+            ("a", state(0.7, seed=123, top_k=1)),
+            ("b", state(0.0)),
+            ("c", state(0.9, top_p=0.5, seed=5)),
+            ("d", state(0.6, seed=9, stop_token_ids=[0])),
+        ]
+        draft_logits = mx.log(mx.array([[1.0, 0.0, 0.0]] * 4))
+        assert sampler.propose(draft_logits, requests, 0).tolist() == [0] * 4
+        assert sampler.propose(draft_logits, requests, 1).tolist() == [0] * 4
+        assert not sampler.roots("b")
+        segments = []
+        cursor = 0
+        for rid, _ in requests:
+            ids = (0,) if rid == "c" else (0, 0)
+            segments.append(
+                PagedDecodeSegment(
+                    rid, (2, *ids), cursor, len(ids) + 1, ids, 1, ((0,),)
+                )
+            )
+            cursor += len(ids) + 1
+        logits = mx.log(
+            mx.array(
+                [
+                    [0.8, 0.1, 0.1],
+                    [0.1, 0.8, 0.1],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.8, 0.1, 0.1],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                ]
+            )
+        )
+        rows, scores = controller.verify(
+            logits[None],
+            requests,
+            segments,
+            sampler=Sampler(logprobs_mode=mode),
+            vocab_size=3,
+            next_native_rng_key=None,
+        )
+        assert rows == [[0, 1], [0, 0, 1], [0, 2], [0]]
+        expected = 0 if mode == "processed_logprobs" else log(0.8)
+        assert scores[0].logprobs[:, 0].tolist() == pytest.approx([expected, expected])
+        assert scores[2].logprobs[:, 0].tolist() == pytest.approx([expected, 0])
+        assert all(not sampler.roots(rid) for rid, _ in requests)
+
+    @pytest.mark.parametrize("error", ["position", "token", "missing"])
+    def test_probabilistic_rejects_unmatched_draft_state(self, error):
+        spec = qwen_mtp_spec_config(qwen4=True)
+        spec.draft_sample_method = "probabilistic"
+        controller = SpeculativeDecodeController(spec)
+        sampler = controller.draft_sampler
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.5, seed=7),
+            generated_tokens=1,
+            token_ids=[0, 1],
+            prompt_len=1,
+            generator=None,
+        )
+        requests = [("r", state)]
+        if error != "missing":
+            sampler.propose(mx.log(mx.array([[1.0, 0.0]])), requests, 0)
+        if error == "position":
+            state.generated_tokens += 1
+        d = int(error == "token")
+        segment = PagedDecodeSegment("r", (1, d), 0, 2, (d,), 1, ((0,),))
+        with pytest.raises(RuntimeError, match="stale|differs"):
+            controller.verify(
+                mx.ones((1, 2, 2)),
+                requests,
+                [segment],
+                sampler=Sampler(),
+                vocab_size=2,
+                next_native_rng_key=None,
+            )
+
     @pytest.mark.parametrize("mode", ["per_row", "common_prefix"])
     @pytest.mark.parametrize(
         "event",

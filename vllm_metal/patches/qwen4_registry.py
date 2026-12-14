@@ -59,6 +59,11 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 raise NotImplementedError(
                     "Qwen4 MoE on Metal supports only native MTP speculation."
                 )
+            if getattr(spec, "rejection_sample_method", "standard") != "standard":
+                raise NotImplementedError(
+                    f"Qwen4 MTP on Metal does not support rejection_sample_method={spec.rejection_sample_method!r}. "
+                    "Use 'standard' for verification."
+                )
             if (
                 spec.num_speculative_tokens not in (1, 2)
                 or spec.model != model_config.model

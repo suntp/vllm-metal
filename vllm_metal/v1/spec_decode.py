@@ -18,6 +18,7 @@ from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.proposer import DraftEligibility
 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
+from vllm_metal.v1.qwen_mtp_sampling import QwenDraftSampler
 from vllm_metal.v1.sampling_batch import SamplingBatch, sample_from_logits
 from vllm_metal.v1.sampling_policy import (
     has_structured_outputs,
@@ -206,12 +207,20 @@ class SpeculativeDecodeController:
         *,
         use_async_scheduling: bool = False,
         max_num_seqs: int = 1,
+        engine_seed: int = 0,
     ) -> None:
         self._qwen_mtp = is_qwen_mtp(speculative_config)
         # Bind both proposal and target kernels to the same engine policy.
         # Zero selects ordinary decode, one selects singleton verification.
         self.qwen4_mtp_max_seqs = (
             max_num_seqs if is_qwen4_mtp(speculative_config) else 0
+        )
+        self.draft_sampler = (
+            QwenDraftSampler(engine_seed)
+            if self.qwen4_mtp_max_seqs
+            and getattr(speculative_config, "draft_sample_method", None)
+            == "probabilistic"
+            else None
         )
         self.async_ngram = (
             use_async_scheduling
@@ -507,12 +516,23 @@ class SpeculativeDecodeController:
                 vocab_size=vocab_size,
                 accepted_prefixes=[emitted[i] for i in active],
             )
-            draw = sample_from_logits(
-                logits[0, mx.array(rows)],
-                batch,
-                sampler,
-                next_native_rng_key=next_native_rng_key,
-            )
+            depth_logits = logits[0, mx.array(rows)]
+            if self.draft_sampler is not None:
+                draw = self.draft_sampler.verify(
+                    depth_logits,
+                    [decode_reqs[i] for i in active],
+                    [decode_segments[i].draft_token_ids for i in active],
+                    depth,
+                    batch,
+                    sampler.logprobs_mode if batch.needs_logprobs else None,
+                )
+            else:
+                draw = sample_from_logits(
+                    depth_logits,
+                    batch,
+                    sampler,
+                    next_native_rng_key=next_native_rng_key,
+                )
             matched = []
             for row, (i, token) in enumerate(zip(active, draw.token_ids, strict=True)):
                 emitted[i].append(token)
@@ -537,6 +557,10 @@ class SpeculativeDecodeController:
                 common_limit = depth
                 break
             active = matched
+
+        if self.draft_sampler is not None:
+            for req_id, _ in decode_reqs:
+                self.draft_sampler.discard(req_id)
 
         # A sampled peer may have shortened the greedy span. Gather scores
         # only after the final committed lengths are known.
