@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from functools import cache, lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import mlx.core as mx
 
@@ -122,9 +122,50 @@ def _kernels():
     return split, merge
 
 
-@cache
-def _gpu_class() -> str:
-    return str(mx.device_info().get("architecture", ""))[-1:]
+def _reduction_size(count: int) -> int:
+    # MLX 0.32.5 changes reduction topology at powers of two, using both
+    # strict and inclusive comparisons. Keep exact powers separate from
+    # the intervening spans. Count is the visible selection after top-k.
+    power = 1 << (count.bit_length() - 1)
+    return power if power == count else power + 1
+
+
+@lru_cache(maxsize=128)
+def _sdpa_reduction(
+    group: int, dim: int, dtype: mx.Dtype, keys: int
+) -> tuple[int, mx.Dtype] | None:
+    """Identify the installed SDPA reduction without a device-name table.
+
+    Zero queries give every key the same weight. At stride P, a small
+    increment shares a split with +256 when the number of splits divides P.
+    Rounding that partial to BF16 or FP16 erases the increment before -256
+    cancels it. The unsplit FP32 path retains every increment. One extra
+    channel is a positive control. No model data or RNG state is involved.
+    """
+    strides = range(5, (keys - 1).bit_length())
+    if not strides:
+        return 32, mx.float32
+    q = mx.zeros((1, group, 1, dim), dtype)
+    k = mx.zeros((1, 1, keys, dim), dtype)
+    v = mx.zeros((keys, dim), dtype)
+    v[0, : len(strides)] = 256
+    v[1, : len(strides)] = -256
+    for channel, exponent in enumerate(strides):
+        v[1 << exponent, channel] = 0.0625
+    v[2, len(strides)] = 0.0625
+    result = mx.fast.scaled_dot_product_attention(q, k, v[None, None], scale=1.0)
+    # A one-dimensional slice of the real-valued attention output.
+    *values, control = cast(list[float], result[0, 0, 0, : len(strides) + 1].tolist())
+    if not control > 0:
+        return None
+    for i, value in enumerate(values):
+        if value == 0:
+            if any(values[i:]):
+                return None
+            return 1 << strides[i], dtype
+        if value != control:
+            return None
+    return 32, mx.float32
 
 
 @lru_cache(maxsize=16)
@@ -178,15 +219,10 @@ def try_paged_decode(
     if remainder or not 1 <= group <= 16:
         return None
 
-    # Match MLX's 32-way FP32 short reduction and its rounded split partials
-    # on Max/Pro GPUs for the QSA budget of 2048 keys plus a partial group.
-    parts = 32
-    if count >= 1024:
-        if _gpu_class() == "d":
-            parts = 128
-        elif _gpu_class() == "s":
-            parts = 128 if count > 1024 and group > 4 else 64
-    partial_dtype = mx.float32 if parts == 32 else query.dtype
+    reduction = _sdpa_reduction(group, dim, query.dtype, _reduction_size(count))
+    if reduction is None:
+        return None
+    parts, partial_dtype = reduction
     split, merge = _kernels()
     bounds, factor = _parameters(end, count, scale)
     template = [("T", query.dtype), ("P", partial_dtype), ("D", dim), ("PARTS", parts)]

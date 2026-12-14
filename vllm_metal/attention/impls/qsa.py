@@ -149,17 +149,14 @@ def _prefill_qk_candidate(
     )
 
 
-def _share_verify_scores(
-    ctx: PagedAttentionContext, indexer: Qwen4ExpQSAIndexer, query: mx.array, past: int
-) -> bool:
-    # The cold 2K crossover is too small to justify sharing. At 8K the
-    # index holds 2048 complete keys for the tested four-token compression.
+def _share_verify_scores(indexer: Qwen4ExpQSAIndexer, query: mx.array) -> bool:
+    # The caller already isolated this request. _verify_score_end splits
+    # the window whenever an additional group becomes visible.
     return (
-        past >= 8192
-        and ctx.num_decode_requests == len(ctx.offsets) == 1
-        and ctx.cu_seqlens == [0, 3]
-        and (indexer.compress_ratio, indexer.block_topk) == (4, 512)
-        and query.shape == (3, 4, 128)
+        (indexer.compress_ratio, indexer.block_topk) == (4, 512)
+        and query.ndim == 3
+        and query.shape[0] > 1
+        and query.shape[1:] == (4, 128)
         and query.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
     )
@@ -767,7 +764,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             keys = pool.compressed_keys.read_prefix(
                 compressed_table, (past + rows) // ratio, single_decode=True
             )
-            share = _share_verify_scores(ctx, indexer, index_query, past)
+            share = _share_verify_scores(indexer, index_query)
             start = dense
             while start < rows:
                 stop = _verify_score_end(past, start, rows, ratio, share=share)
@@ -1053,7 +1050,7 @@ class QSAPagedAttentionWrapper(nn.Module):
             group_picks = None
             group_start = dense
             group_end = dense
-            share = _share_verify_scores(ctx, indexer, index_query, past)
+            share = _share_verify_scores(indexer, index_query)
             pieces = []
             for j in range(length):
                 qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
