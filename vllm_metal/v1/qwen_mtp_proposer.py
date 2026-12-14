@@ -659,36 +659,40 @@ class Qwen4MTPProposer(QwenMTPProposer):
 
         return select
 
+    def _within_draft_vocabulary(self, request: RequestState) -> bool:
+        history = request.token_ids
+        size = min(len(history), _QWEN4_DRAFT_HISTORY)
+        if request.generated_tokens < 2 or not size:
+            return False
+        # Use the same maximum out-of-prefix fraction for shorter histories.
+        limit = 3 * size // _QWEN4_DRAFT_HISTORY
+        outside = 0
+        for token in islice(reversed(history), size):
+            if self._draft_vocab_size <= token < _QWEN4_TEXT_VOCAB_SIZE:
+                outside += 1
+                if outside > limit:
+                    return False
+        return True
+
     def _draft_selector(
         self, ctx: ProposeContext, seeds: Sequence[_DraftSeed]
     ) -> _DraftSelector:
-        if (
-            self._shortlist is None
-            or len(seeds) != 1
-            or len(ctx.decode_reqs) != 1
-            or ctx.prefill_reqs
-        ):
-            return self._greedy
-        req_id, request = ctx.decode_reqs[0]
-        if seeds[0][0].req_id != req_id or request.generated_tokens < 2:
-            return self._greedy
-        history = request.token_ids
-        if len(history) < _QWEN4_DRAFT_HISTORY:
+        if self._shortlist is None or not seeds or ctx.prefill_reqs:
             return self._greedy
 
-        prefix = self._draft_vocab_size
-        outside = 0
-        for token in islice(reversed(history), _QWEN4_DRAFT_HISTORY):
-            if prefix <= token < _QWEN4_TEXT_VOCAB_SIZE:
-                outside += 1
-                if outside > 3:
-                    return self._greedy
-
+        # The output head projects active seeds together. A paused peer
+        # contributes no row and cannot veto the other requests' shortlist.
+        requests = dict(ctx.decode_reqs)
+        for state, _, _ in seeds:
+            request = requests.get(state.req_id)
+            if request is None or not self._within_draft_vocabulary(request):
+                return self._greedy
         if self._stats.num_draft_vocab_shortlist_request_steps == 0:
             logger.info_once(
-                "Qwen4 MTP draft vocabulary shortlist active (%d rows)", prefix
+                "Qwen4 MTP draft vocabulary shortlist active (%d rows)",
+                self._draft_vocab_size,
             )
-        self._stats.num_draft_vocab_shortlist_request_steps += 1
+        self._stats.num_draft_vocab_shortlist_request_steps += len(seeds)
         return self._shortlist
 
     def _trim_draft_cache(self, cache: Any, count: int) -> None:

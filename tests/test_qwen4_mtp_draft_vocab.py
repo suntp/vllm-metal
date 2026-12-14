@@ -32,12 +32,12 @@ def _proposer(head):
     )
 
 
-def _selector(proposer, *, generated=2, history=None, batch=1, prefill=False):
+def _selector(proposer, *, generated=2, history=None, prefill=False):
     request = SimpleNamespace(
         generated_tokens=generated, token_ids=[7] * 256 if history is None else history
     )
     ctx = SimpleNamespace(
-        decode_reqs=[("r", request)] * batch, prefill_reqs=[object()] if prefill else []
+        decode_reqs=[("r", request)], prefill_reqs=[object()] if prefill else []
     )
     return proposer._draft_selector(ctx, [(SimpleNamespace(req_id="r"), None, 1)])
 
@@ -71,9 +71,10 @@ def test_missing_or_ineligible_head_uses_greedy(head):
     "step",
     [
         {"generated": 1},
-        {"history": [7] * 255},
+        {"history": []},
+        {"history": [7] * 254 + [8, 8, 8, 8]},
+        {"history": [7] * 84 + [8]},
         {"history": [7] * 252 + [8, 8, 8, 248_043]},
-        {"batch": 2},
         {"prefill": True},
     ],
 )
@@ -81,6 +82,28 @@ def test_ineligible_step_uses_full_head(head, step):
     proposer = _proposer(head)
     assert _selector(proposer, **step) == proposer._greedy
     assert proposer.stats_snapshot()["num_draft_vocab_shortlist_request_steps"] == 0
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 7])
+def test_shortlist_checks_only_active_requests_and_preserves_row_order(head, count):
+    proposer = _proposer(head)
+    requests = [
+        (str(i), SimpleNamespace(generated_tokens=2, token_ids=[7] * (i + 1)))
+        for i in range(count)
+    ]
+    other = SimpleNamespace(generated_tokens=2, token_ids=[8])
+    ctx = SimpleNamespace(decode_reqs=[("paused", other), *requests], prefill_reqs=[])
+    seeds = [(SimpleNamespace(req_id=r), None, 2) for r, _ in reversed(requests)]
+    selector = proposer._draft_selector(ctx, seeds)
+    assert selector is proposer._shortlist
+    hidden = mx.eye(count, 64)[::-1]
+    assert selector(hidden).tolist() == list(reversed(range(count)))
+    assert proposer.stats_snapshot()["num_draft_vocab_shortlist_request_steps"] == count
+    # Active rows share the full head if even one history needs it.
+    for rid in ("paused", "missing"):
+        active = [*seeds, (SimpleNamespace(req_id=rid), None, 1)]
+        assert proposer._draft_selector(ctx, active) == proposer._greedy
+    assert proposer.stats_snapshot()["num_draft_vocab_shortlist_request_steps"] == count
 
 
 def test_shortlist_returns_full_vocab_ids_for_configured_prefix(monkeypatch, head):
