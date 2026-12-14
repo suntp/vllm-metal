@@ -264,7 +264,7 @@ def test_staged_submit_keeps_layer_output_exact(monkeypatch):
     object.__setattr__(layer, "_training", False)
     object.__setattr__(layer, "_submit_after", True)
     out = mx.ones((1, 1, 8))
-    ctx = SimpleNamespace(qwen4_mixed_hc_transition=None)
+    ctx = SimpleNamespace(qwen4_mixed_hc_transition=None, num_decode_tokens=1)
     monkeypatch.setattr(hc, "get_context", lambda: ctx)
     monkeypatch.setattr(hc, "_packed_hc_eligible", lambda *a: False)
     monkeypatch.setattr(
@@ -277,4 +277,37 @@ def test_staged_submit_keeps_layer_output_exact(monkeypatch):
     assert calls == [1, 4]
     calls.clear()
     assert layer(mx.zeros((1, 65, 8)), None, None, None, None) is out
-    assert calls == []
+    assert calls == [4]
+    ctx.num_decode_tokens = 0
+    assert layer(mx.zeros((1, 1, 8)), None, None, None, None) is out
+    assert calls == [4]
+
+
+@requires_metal
+@pytest.mark.parametrize("suffix", [1, 31, 2051, 8193])
+def test_hc_and_expert_prefill_use_the_same_packed_spans(suffix, monkeypatch):
+    from vllm_metal.attention.impls import qwen4_moe
+
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "1")
+    monkeypatch.setattr(qwen4_moe, "_ready", True)
+    monkeypatch.setattr(qwen4_moe, "has_affine4_experts", lambda experts: True)
+    rows = suffix + 1
+    hidden = mx.zeros((1, rows, 8192), mx.bfloat16)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[9, 11],
+        num_decode_requests=1,
+        num_decode_tokens=1,
+        cu_seqlens=[0, 1, rows],
+    )
+    for current, expected in (
+        (ctx, True),
+        (replace(ctx, cu_seqlens=[0, 0, rows]), False),
+        (replace(ctx, offsets=[9, 11, 13], cu_seqlens=[0, 1, rows, rows]), False),
+        (replace(ctx, verify_window_q=2), False),
+        (replace(ctx, segment_positions=[]), False),
+    ):
+        assert hc.hc_rows_eligible(current, hidden) is expected
+        assert qwen4_moe.can_fuse_experts(None, hidden[..., :2048], current) is expected

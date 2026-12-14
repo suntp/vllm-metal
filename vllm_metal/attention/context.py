@@ -227,6 +227,22 @@ class PagedAttentionContext:
         ):
             self.qwen4_decode = Qwen4Decode.snapshot()
 
+    @property
+    def has_text_prefill_suffix(self) -> bool:
+        """Ordinary one-token decodes followed by nonempty text prompt spans."""
+        n = self.num_decode_requests
+        cu = self.cu_seqlens
+        return (
+            self.verify_window_q == 1
+            and self.segment_positions is None
+            and not self.all_rows_consumed
+            and 0 <= n == self.num_decode_tokens < len(self.offsets)
+            and cu is not None
+            and len(cu) == len(self.offsets) + 1
+            and cu[: n + 1] == list(range(n + 1))
+            and all(cu[i] < cu[i + 1] for i in range(n, len(self.offsets)))
+        )
+
     def is_text_decode_batch(self, rows: int) -> bool:
         """One text token per request, without a prefill tail or verification."""
         return (

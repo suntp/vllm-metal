@@ -382,11 +382,30 @@ def test_same_packed_width_changes_only_pure_decode_and_preserves_mixed_path(
         clear_context()
 
 
-def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch):
+@pytest.mark.parametrize(
+    "rows,offset",
+    [
+        (1, 0),
+        (1, 901),
+        (31, 901),
+        (32, 901),
+        (33, 901),
+        (48, 901),
+        (63, 901),
+        (64, 901),
+        (65, 0),
+        (513, 0),
+        (8193, 0),
+    ],
+)
+def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows, offset):
+    from vllm_metal.attention.impls.qwen4_prefill import _PackedProjection
+
     if not up_mix.get_ops().nax_supported():
         pytest.skip("Requires Metal tensor units")
     monkeypatch.setenv("VLLM_METAL_QWEN4_HC_UP_MIX", "1")
-    monkeypatch.setattr(up_mix, "_prefill_ready", None)
+    monkeypatch.setattr(up_mix._prefill_mix, "ready", {})
+    monkeypatch.setattr(up_mix._tiled_prefill_mix, "ready", {})
     mx.random.seed(93)
     cfg = SimpleNamespace(
         hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=1e-6
@@ -396,14 +415,34 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch):
     hc.set_dtype(mx.bfloat16)
     up = hc.input_mix_weight_up
     object.__setattr__(hc, "_up_mix_linear", up)
-    # Three decode rows and 65 prefill rows exercise both sides of the split.
-    normed = mx.random.normal((1, 68, 8192), dtype=mx.bfloat16)
+    # Keep the decode prefix separate even when QMM changes reduction.
+    normed = mx.random.normal((1, 3 + rows, 8192), dtype=mx.bfloat16)
     activate, mix, _ = _qwen4_hyper_pointwise(4, 2048)
     low = activate(hc.input_mix_weight_down(normed))
-    projected = mx.concatenate([up(low[:, :3]), up(low[:, 3:])], axis=1)
-    expected = mix(projected, normed)
-    actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
-    assert up_mix._prefill_ready is True
+    hc.input_mix_weight_up = _PackedProjection(up, verify_by_depth=True)
+    object.__setattr__(hc.input_mix_weight_up, "_sparse_budget", 900)
+    set_context(
+        PagedAttentionContext(
+            slot_mapping=[],
+            offsets=[7, 13, 29, offset],
+            cu_seqlens=[0, 1, 2, 3, 3 + rows],
+            num_decode_requests=3,
+            num_decode_tokens=3,
+        )
+    )
+    try:
+        expected = mix(hc.input_mix_weight_up(low), normed)
+        actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
+        if offset and rows <= 32:
+            assert not up_mix._prefill_mix.ready
+            assert 64 in up_mix._tiled_prefill_mix.ready
+        else:
+            assert not up_mix._tiled_prefill_mix.ready
+            assert min(65, rows) in up_mix._prefill_mix.ready
+            if rows >= 65:
+                assert up_mix._prefill_mix.ready == {65: True}
+    finally:
+        clear_context()
     np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
 
 

@@ -41,11 +41,6 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 logger = init_logger(__name__)
 _ready: dict[int, bool] = {}
 
-# Submit early decoder layers while the host still builds later ones, as oMLX
-# does: one layer at a time for the first few, then every third layer. Small
-# steps only; prefill chunks are long enough to keep the GPU busy anyway.
-_SUBMIT_MAX_ROWS = 64
-
 
 def _submits_after(index: int, count: int) -> bool:
     return index + 1 < count and (
@@ -225,7 +220,7 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
             self._submit_after
             and ctx is not None
             and not training
-            and hidden_states.shape[0] * hidden_states.shape[1] <= _SUBMIT_MAX_ROWS
+            and ctx.num_decode_tokens
         ):
             # Same stream and dependencies; only the command-buffer boundary
             # moves, so the GPU starts while later layers are still built.

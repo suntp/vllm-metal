@@ -193,7 +193,41 @@ def test_batch_decode_matches_packed_router_experts_and_scores(
         assert launch.call_count == 4
 
 
+@pytest.mark.parametrize("prompt", [1, 3, 129])
+def test_packed_prefill_moe_matches_reference(moe, ctx, monkeypatch, prompt):
+    from vllm_metal.attention.impls import qwen4_prefill
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("Requires tensor units")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "1")
+    monkeypatch.setattr(qwen4_prefill._matrix_experts, "ready", {})
+    monkeypatch.setattr(qwen4_prefill._vector_experts, "ready", {})
+    step = replace(ctx, offsets=[17, 0], cu_seqlens=[0, 1, prompt + 1])
+    set_context(step)
+    x = mx.random.normal(
+        (1, prompt + 1, 2048), dtype=mx.bfloat16, key=mx.random.key(929)
+    )
+    expected = Qwen4ExpSparseMoeBlock.__call__(moe, x)
+    with patch.object(
+        qwen4_prefill, "try_fused_experts", wraps=qwen4_prefill.try_fused_experts
+    ) as launch:
+        result = moe(x)
+    launch.assert_called_once()
+    if prompt > 1:
+        assert qwen4_prefill._matrix_experts.ready == {8: True}
+        assert not qwen4_prefill._vector_experts.ready
+    else:
+        assert 8 in qwen4_prefill._vector_experts.ready
+        assert not qwen4_prefill._matrix_experts.ready
+    for out in (result, moe(x)):
+        np.testing.assert_array_equal(out.view(mx.uint16), expected.view(mx.uint16))
+
+
 def test_mixed_and_verify_steps_keep_the_stock_call(moe, ctx, monkeypatch):
+    # Isolate decode eligibility. A prompt slice can use prefill fusion.
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "0")
     x = mx.ones((1, 1, 2048), dtype=mx.bfloat16)
     mixed = replace(ctx, offsets=[17, 0], cu_seqlens=[0, 1, 2])
     with (

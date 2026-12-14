@@ -40,7 +40,9 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _TILE_ROWS = 4
 _packed_mix = VerifyFusion("HC up projection and mix")
-_prefill_ready: bool | None = None
+_prefill_mix = VerifyFusion("HC up projection and gated stream mix")
+_tiled_prefill_mix = VerifyFusion("HC padded matrix and gated stream mix")
+PREFILL_TILE_ROWS = 64
 _decode_mix_ready: bool | None = None
 _decode_norm_ready: bool | None = None
 _verify_norm = VerifyFusion("HC grouped RMSNorm")
@@ -242,14 +244,9 @@ def hc_rows_eligible(
     )
     # Share residual work but keep projections grouped by verification depth.
     verify_pairs = allow_decode and ctx.is_qwen4_verify_batch
-    prefill = (
-        ctx.verify_window_q == 1
-        and decode_rows == ctx.num_decode_requests < len(ctx.offsets)
-        and 2048 <= ctx.cu_seqlens[-1] - decode_rows <= 8192
-    )
     return (
         enabled
-        and (single or verify_pairs or prefill)
+        and (single or verify_pairs or ctx.has_text_prefill_suffix)
         and not envs.VLLM_METAL_DISABLE_NAX
         and not ctx.all_rows_consumed
         and ctx.segment_positions is None
@@ -272,26 +269,36 @@ def _prefill_kernel():
 
 
 def _try_prefill_up_mix(
-    linear: nn.QuantizedLinear, low: mx.array, normed: mx.array
+    linear: nn.QuantizedLinear,
+    low: mx.array,
+    normed: mx.array,
+    *,
+    padded: bool,
 ) -> mx.array | None:
     """Run only the prefill suffix. Match MLX's unsplit 64x64 affine8 QMM."""
-    global _prefill_ready  # noqa: PLW0603
     rows = normed.shape[1]
+    # Wrapped partial tiles use a padded, gathered matrix. Other
+    # tails may use a native vector reduction. A full 64x64 QMM tile has
+    # the same K order at every larger M; cap the check cache accordingly.
+    check = _tiled_prefill_mix if padded else _prefill_mix
+    key = PREFILL_TILE_ROWS if padded else min(rows, PREFILL_TILE_ROWS + 1)
+    ready = check.ready.get(key)
     if (
-        _prefill_ready is False
+        ready is False
         or mx.default_device() != mx.gpu
         or linear.training
-        or rows <= 64
+        or not rows
         or low.shape != (1, rows, _RANK)
         or normed.shape != (1, rows, _WIDTH)
         or low.dtype != mx.bfloat16
         or normed.dtype != low.dtype
     ):
         return None
-    if _prefill_ready is None and not get_ops().nax_supported():
-        _prefill_ready = False
+    if ready is None and not get_ops().nax_supported():
+        check.ready[key] = False
         return None
-    try:
+
+    def launch():
         (mixed,) = _prefill_kernel()(
             inputs=[
                 low.reshape(rows, _RANK),
@@ -306,17 +313,21 @@ def _try_prefill_up_mix(
             output_shapes=[(1, rows, _HIDDEN)],
             output_dtypes=[normed.dtype],
         )
-        if _prefill_ready is None:
-            mx.eval(mixed)
-            logger.info("Qwen4 HC prefill up projection and gated mix active")
-    except RuntimeError as exc:
-        if _prefill_ready:
-            raise
-        _prefill_ready = False
-        logger.warning("Qwen4 HC prefill up projection uses the stock path: %s", exc)
-        return None
-    _prefill_ready = True
-    return mixed
+        return mixed
+
+    # Smaller matrix products can select a different K reduction in MLX.
+    # Only replace this suffix when the first result has identical BF16 bits.
+    if ready:
+        return launch()
+
+    def reference():
+        from vllm_metal.attention.impls.qwen4_prefill import project_prefill_tile
+
+        _, mix, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
+        projected = project_prefill_tile(low, linear)[0] if padded else linear(low)
+        return mix(projected, normed)
+
+    return check.run(key, launch, reference, phase="prefill")
 
 
 def mix_normalized(
@@ -398,8 +409,15 @@ def mix_normalized(
                 else None
             )
         else:
+            from vllm_metal.attention.impls.qwen4_prefill import _short_tail
+
+            active = get_context()
+            wrapped = hc.input_mix_weight_up
+            padded = active is not None and _short_tail(
+                active, low, getattr(wrapped, "_sparse_budget", None)
+            )
             mixed = _try_prefill_up_mix(
-                up, low[:, decode_rows:], normed[:, decode_rows:]
+                up, low[:, decode_rows:], normed[:, decode_rows:], padded=padded
             )
             if mixed is not None and decode_rows:
                 # Keep the small decode projection independent of prefill length.

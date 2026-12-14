@@ -53,6 +53,7 @@ from vllm_metal.attention.impls.qwen4_prefill import (
     _PrefillLinear,
     _project_narrow_prefill,
     install_qwen4_prefill,
+    needs_sparse_tail_padding,
     project_prefill_tile,
 )
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
@@ -261,6 +262,16 @@ def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:
     np.testing.assert_array_equal(actual, rows + 1)
 
 
+def test_sparse_tail_keeps_reference_rounding_at_the_padding_boundary() -> None:
+    for budget in (900, 2048):
+        assert not needs_sparse_tail_padding(1, budget - 1, budget)
+        assert not needs_sparse_tail_padding(0, budget, budget)
+        for rows in (1, 31, 32):
+            assert needs_sparse_tail_padding(rows, budget, budget)
+        for rows in (33, 48, 63, 64, 65):
+            assert not needs_sparse_tail_padding(rows, budget + 1, budget)
+
+
 def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> None:
     # A leading decode and two prefill segments pack to exactly one tile.
     ctx = PagedAttentionContext(
@@ -287,11 +298,16 @@ def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> N
             ctx.offsets = [8192, 8191]
             project = Mock(side_effect=lambda rows: rows)
             packed = _PackedProjection(project)
-            object.__setattr__(packed, "_pad_tail", True)
+            object.__setattr__(packed, "_sparse_budget", 8191)
             pair = mx.concatenate([x, x + 1], axis=1).astype(mx.bfloat16)
             y = packed(pair)
             sizes = [call.args[0].shape[1] for call in project.call_args_list]
             assert sorted(sizes) == [1, 64]
+            # Earlier hits remain dense even if their offset is positive.
+            ctx.offsets[-1] -= 1
+            project.reset_mock()
+            packed(pair)
+            assert [call.args[0].shape[1] for call in project.call_args_list] == [1, 1]
             np.testing.assert_array_equal(y.view(mx.uint16), pair.view(mx.uint16))
         finally:
             clear_context()

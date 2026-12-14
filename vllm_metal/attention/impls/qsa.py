@@ -59,6 +59,7 @@ from vllm_metal.attention.impls.qwen4_decode_input import (
 )
 from vllm_metal.attention.impls.qwen4_prefill import (
     _unwrap_projection,
+    needs_sparse_tail_padding,
     project_prefill_tile,
     supports_qsa_tail,
 )
@@ -833,8 +834,6 @@ class QSAPagedAttentionWrapper(nn.Module):
     ) -> bool:
         return (
             row >= ctx.num_decode_requests
-            and 0 < length <= 32
-            and past >= 2048
             and ctx.num_decode_tokens == ctx.num_decode_requests
             and ctx.segment_positions is None
             and not ctx.all_rows_consumed
@@ -842,6 +841,11 @@ class QSAPagedAttentionWrapper(nn.Module):
             and x.shape[-1] == 2048
             and not self._inner.training
             and supports_qsa_tail(self._inner)
+            and needs_sparse_tail_padding(
+                length,
+                past,
+                self._inner.indexer.block_topk * self._inner.indexer.compress_ratio,
+            )
         )
 
     def _forward_row(
