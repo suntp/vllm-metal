@@ -320,6 +320,9 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
             ):
                 out = wrapper(x)
             assert pairs.call_count == width
+            for depth, pair in enumerate(pairs.call_args_list):
+                assert pair.args[2].shape == (count, 512)
+                assert pair.args[3] == [p + depth + 1 for p in offsets]
             assert scatter.call_count == int(width == 1 and enabled and last == 2054)
             result = [out]
             if width > 1:

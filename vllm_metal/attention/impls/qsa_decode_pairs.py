@@ -21,10 +21,12 @@ const uint head1 = head0 + 1;
 const uint request = head0 / 16;
 const uint kv_head = (head0 % 16) / 8;
 const uint channel = lane * PER_LANE;
-const uint index_width = indices_shape[1];
+constexpr uint RATIO = 4;
+const uint width = blocks_shape[1];
+const uint end = ends[request];
 const uint table_width = pages_shape[1];
 const uint page_size = bank_shape[1];
-const uint count = uint(metal::clamp(lengths[request], 0, int(index_width)));
+const uint count = width * RATIO + end % RATIO;
 constexpr uint partitions = MAX_PARTS;
 const uint per_group = partitions / GROUPS;
 
@@ -43,12 +45,20 @@ for (uint part = 0; part < per_group; ++part) {
     float total0 = 0.0f, total1 = 0.0f;
     float acc0[PER_LANE] = {0}, acc1[PER_LANE] = {0};
     for (uint i = first; i < count; i += partitions) {
-        const int token = indices[request * index_width + i];
-        if (token < 0 || uint(token) / page_size >= table_width) continue;
-        const int page = pages[request * table_width + uint(token) / page_size];
+        // Preserve argpartition order, then visit only this row's causal tail.
+        const uint slot = i / RATIO;
+        uint block = end / RATIO;
+        if (slot < width) {
+            const uint pick = uint(blocks[request * width + slot]);
+            if (pick >= block) continue;
+            block = pick;
+        }
+        const uint token = block * RATIO + i % RATIO;
+        if (token / page_size >= table_width) continue;
+        const int page = pages[request * table_width + token / page_size];
         if (page < 0 || page >= bank_shape[0]) continue;
         const int64_t offset = int64_t(page) * bank_strides[0] +
-            int64_t(uint(token) % page_size) * bank_strides[1] +
+            int64_t(token % page_size) * bank_strides[1] +
             int64_t(kv_head) * bank_strides[2] + channel;
         const device T* key = bank + offset;
         const device T* value = key + D;
@@ -123,7 +133,7 @@ for (uint h = 0; h < 2; ++h) {
 def _paired_kernel():
     return mx.fast.metal_kernel(
         name="qsa_decode_rounded_head_pairs",
-        input_names=["queries", "bank", "pages", "indices", "lengths", "scale"],
+        input_names=["queries", "bank", "pages", "blocks", "ends", "scale"],
         output_names=["output"],
         source=_SOURCE,
         ensure_row_contiguous=False,
@@ -140,16 +150,14 @@ def _paired_pipeline_ready() -> bool:
     )
     ids = mx.arange(pages, dtype=mx.int32)
     tables = mx.stack([(ids * 7 + 11 * row) % pages for row in range(4)])
-    positions = mx.broadcast_to(
-        (mx.arange(2051, dtype=mx.int32) * 29) % (pages * page_size),
-        (4, 2051),
-    )
-    lengths = [2048, 2049, 2050, 2051]
+    blocks = (mx.arange(512, dtype=mx.int32)[None] * 29 + mx.arange(4)[:, None]) % 560
+    ends = [2240 + i for i in range(4)]
     try:
-        out = _launch(q, bank, positions, lengths, tables, 0.0625)
+        out = _launch(q, bank, blocks, ends, tables, 0.0625)
         refs = []
-        for i, n in enumerate(lengths):
-            idx = positions[i, :n]
+        for i, end in enumerate(ends):
+            picks = (4 * blocks[i, :, None] + mx.arange(4)).flatten()
+            idx = mx.concatenate([picks, mx.arange(end - end % 4, end, dtype=mx.int32)])
             packed = bank[tables[i, idx // page_size], idx % page_size]
             packed = packed.transpose(1, 0, 2)[None]
             k, v = mx.split(packed, 2, axis=-1)
@@ -167,21 +175,24 @@ def _paired_pipeline_ready() -> bool:
     return bool(valid)
 
 
-def run_paged_head_pairs(q, bank, positions, lengths, tables, scale):
-    """Launch one group for each pair of adjacent query heads in each request."""
+def run_paged_head_pairs(q, bank, blocks, ends, tables, scale):
+    """Read 512 ordered four-token blocks plus the partial group before each end."""
     if (
-        not lengths
-        or q.shape != (len(lengths), 16, 1, 256)
+        not ends
+        or q.shape != (len(ends), 16, 1, 256)
         or q.dtype != mx.bfloat16
         or bank.dtype != q.dtype
         or bank.ndim != 4
         or bank.shape[2:] != (2, 512)
         or tables.ndim != 2
-        or tables.shape[0] != len(lengths)
+        or tables.shape[0] != len(ends)
         or tables.dtype != mx.int32
-        or not all(2048 <= n <= 2051 for n in lengths)
-        or positions.dtype != mx.int32
-        or positions.shape != (len(lengths), max(lengths))
+        or not all(
+            2048 <= end <= min(2**31 - 1, tables.shape[1] * bank.shape[1])
+            for end in ends
+        )
+        or blocks.dtype != mx.int32
+        or blocks.shape != (len(ends), 512)
     ):
         return None
     # Do not cache a capability result obtained using a non-stock split policy.
@@ -189,17 +200,17 @@ def run_paged_head_pairs(q, bank, positions, lengths, tables, scale):
         return None
     if not _paired_pipeline_ready():
         return None
-    return _launch(q, bank, positions, lengths, tables, scale)
+    return _launch(q, bank, blocks, ends, tables, scale)
 
 
-def _launch(q, bank, positions, lengths, tables, scale):
+def _launch(q, bank, blocks, ends, tables, scale):
     return _paired_kernel()(
         inputs=[
             mx.contiguous(q),
             bank,
             mx.contiguous(tables),
-            mx.contiguous(positions),
-            mx.array(lengths, dtype=mx.int32),
+            mx.contiguous(blocks),
+            mx.array(ends, dtype=mx.int32),
             mx.array([scale], dtype=mx.float32),
         ],
         template=[("T", q.dtype)],

@@ -24,7 +24,7 @@ def test_decode_head_pairs_preserve_two_pass_rounding_with_ragged_sparse_pages(c
         mx.concatenate([picks, mx.arange(4092, 4092 + i % 4, dtype=mx.int32)])
         for i in range(count)
     ]
-    lengths = [2048 + i % 4 for i in range(count)]
+    ends = [4092 + i % 4 for i in range(count)]
     references = []
     for i, tokens in enumerate(rows):
         physical = table[i, tokens // block_rows]
@@ -34,10 +34,10 @@ def test_decode_head_pairs_preserve_two_pass_rounding_with_ragged_sparse_pages(c
             mx.fast.scaled_dot_product_attention(q[i : i + 1], k, v, scale=0.0625)
         )
     reference = mx.concatenate(references, axis=0)
-    positions = mx.stack([mx.pad(row, [(0, max(lengths) - row.size)]) for row in rows])
+    blocks = mx.broadcast_to(2 * mx.arange(512), (count, 512))
     with mx.config.scoped_update(MLX_SDPA_BLOCKS=64):
-        assert run_paged_head_pairs(q, bank, positions, lengths, table, 0.0625) is None
-    candidate = run_paged_head_pairs(q, bank, positions, lengths, table, 0.0625)
+        assert run_paged_head_pairs(q, bank, blocks, ends, table, 0.0625) is None
+    candidate = run_paged_head_pairs(q, bank, blocks, ends, table, 0.0625)
     if candidate is None:
         pytest.skip("The installed Metal pipeline or stock SDPA is incompatible")
     assert mx.array_equal(reference.view(mx.uint16), candidate.view(mx.uint16)).item()
