@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    CircularBufferSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
@@ -801,17 +802,22 @@ class ModelCachePolicy:
         return tuple(f"layers.{layer_idx}.self_attn" for layer_idx in range(num_layers))
 
     def get_cache_block_size_bytes(self) -> int:
-        """Return target and ordinary draft attention bytes per logical block."""
+        """Return the attention storage that grows with each logical block."""
         specs = self.get_kv_cache_spec()
         drafter = self._runner._drafter
         if drafter is not None:
             # Preserve the estimate's exclusion of block-drafter storage.
             for name in drafter.kv_specs(self._runner.cache_config.block_size):
                 del specs[name]
+        # vLLM allocates one circular buffer per request for the raw QSA
+        # group. Charging its padded page again on every block starves the
+        # draft cache. Keep the ring in the scheduler's specs and actual
+        # target backing, just like the other fixed per-request states.
         return sum(
             spec.page_size_bytes
             for spec in specs.values()
             if isinstance(spec, AttentionSpec)
+            and not isinstance(spec, CircularBufferSpec)
         )
 
     def install_gemma4_mtp_kv_sharing(

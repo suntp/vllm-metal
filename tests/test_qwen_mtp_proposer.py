@@ -492,6 +492,17 @@ def test_budget_charges_allocated_buffers_across_growth_and_trim():
     assert budget.denied_growths == 1
 
 
+def test_prompt_growth_denial_is_visible_even_without_a_proposal(drafter):
+    proposer = _proposer(drafter, budget=1)
+    prompt = _prefill_ctx("r", [1, 2], 0, mx.ones((2, HIDDEN)), 0, final=False)
+    assert proposer.propose(prompt) is None
+    stats = proposer.stats_snapshot()
+    assert stats["draft_kv_denied_growths"] == 1
+    assert stats["num_draft_kv_fallback_request_steps"] == 0
+    assert stats["draft_kv_used_bytes"] == 0
+    assert not proposer._states
+
+
 def test_budget_pressure_skips_only_the_affected_request(drafter):
     chunk_bytes = 256 * 2 * 16 * 4  # Tiny drafter uses one FP32 KV head.
     proposer = _proposer(drafter, budget=2 * chunk_bytes)

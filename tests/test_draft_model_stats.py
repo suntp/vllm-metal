@@ -97,6 +97,7 @@ def test_qwen_mtp_stats_rpc_is_scoped_and_returns_a_detached_snapshot():
         "num_draft_kv_fallback_request_steps": 0,
         "draft_kv_limit_bytes": 4096,
         "draft_kv_used_bytes": 0,
+        "draft_kv_denied_growths": 0,
     }
     snapshot["num_drafted_tokens"] = -1
     assert worker.get_qwen_mtp_stats()["num_drafted_tokens"] == 0
