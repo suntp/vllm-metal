@@ -502,7 +502,6 @@ class QSAPagedAttentionWrapper(nn.Module):
             )
             for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True))
         ]
-        deferred: list[list[_DecodeRow]] = [[] for _ in range(width)]
         if packed:
             # Keep index writes and rollback tails per request. All depths can
             # now read the updated bank, with a separate causal length per row.
@@ -519,37 +518,53 @@ class QSAPagedAttentionWrapper(nn.Module):
             for row, past in enumerate(ctx.offsets):
                 start = width * row
                 pool.kv.write(tables[row], past, kv_rows[start : start + width])
-                for depth in range(width):
-                    i = start + depth
-                    deferred[depth].append(
-                        _DecodeRow(
-                            q[:, :, i : i + 1],
-                            gate[:, i : i + 1],
-                            tables[row],
-                            pasts[i] + 1,
-                            blocks[i],
-                        )
-                    )
-        else:
-            picks_by_depth = [
-                self._verify_index_picks(
-                    ctx,
-                    [q[d : d + 1] for q in queries],
-                    [p + d for p in ctx.offsets],
-                    compressed,
+            # QKV is already in request-major order. The per-row endpoints
+            # still hide every future token, including across page boundaries.
+            result = self._try_paired_attention(
+                q.swapaxes(0, 2),
+                [table for table in tables for _ in range(width)],
+                blocks,
+                [p + 1 for p in pasts],
+            )
+            if result is not None:
+                logger.info_once("Qwen4 packed MTP QSA attention active")
+                return project_singletons(
+                    self._inner.o_proj, _gate_attention(result, gate)
                 )
-                for d in range(width)
+            # An unavailable paired pipeline has already been checked. Do
+            # the normal gather directly without retrying it at every depth.
+            fallback = [
+                _DecodeRow(
+                    q[:, :, i : i + 1],
+                    gate[:, i : i + 1],
+                    tables[i // width],
+                    past + 1,
+                    blocks[i],
+                )
+                for i, past in enumerate(pasts)
             ]
-            for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True)):
-                self._forward_row(
-                    part,
-                    ctx,
-                    row,
-                    past,
-                    verify_index_query=queries[row],
-                    verify_blocks=[picks[row] for picks in picks_by_depth],
-                    verify_deferred=deferred,
-                )
+            return self._gather_rows(fallback, verify=True)
+
+        deferred: list[list[_DecodeRow]] = [[] for _ in range(width)]
+        picks_by_depth = [
+            self._verify_index_picks(
+                ctx,
+                [q[d : d + 1] for q in queries],
+                [p + d for p in ctx.offsets],
+                compressed,
+            )
+            for d in range(width)
+        ]
+        for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True)):
+            self._forward_row(
+                part,
+                ctx,
+                row,
+                past,
+                verify_index_query=queries[row],
+                verify_blocks=[picks[row] for picks in picks_by_depth],
+                verify_deferred=deferred,
+            )
         outputs = [
             self._finish_paired_rows(rows, [p + d for p in ctx.offsets], verify=True)
             for d, rows in enumerate(deferred)
@@ -609,6 +624,39 @@ class QSAPagedAttentionWrapper(nn.Module):
             picks.append(selection.selected_blocks)
         return picks
 
+    def _try_paired_attention(
+        self,
+        queries: mx.array,
+        tables: list[list[int]],
+        blocks: list[mx.array],
+        ends: list[int],
+    ) -> mx.array | None:
+        kv = self._layer_cache.kv
+        shape, _, _ = kv.layout
+        used = [(end - 1) // shape[1] + 1 for end in ends]
+        pages = [table[:n] for table, n in zip(tables, used, strict=True)]
+        if any(len(row) != n for row, n in zip(pages, used, strict=True)):
+            return None
+        first, last = min(map(min, pages)), max(map(max, pages))
+        if not 0 <= first <= last < shape[0]:
+            return None
+        width = max(used)
+        page_ids = mx.array(
+            [
+                [page - first for page in row] + [-1] * (width - len(row))
+                for row in pages
+            ],
+            dtype=mx.int32,
+        )
+        return run_paged_head_pairs(
+            queries,
+            kv.read_bank(first, last + 1),
+            mx.stack([b.reshape(-1) for b in blocks]),
+            ends,
+            page_ids,
+            self._inner.scale,
+        )
+
     def _finish_paired_rows(
         self,
         deferred: list[_DecodeRow],
@@ -617,48 +665,30 @@ class QSAPagedAttentionWrapper(nn.Module):
         verify: bool = False,
     ) -> mx.array:
         assert len(deferred) == len(pasts) > 0
-        kv = self._layer_cache.kv
-        shape, _, _ = kv.layout
-        used = [(p // shape[1]) + 1 for p in pasts]
-        tables = [r.table[:n] for r, n in zip(deferred, used, strict=True)]
-        if all(len(table) == n for table, n in zip(tables, used, strict=True)):
-            first, last = min(map(min, tables)), max(map(max, tables))
-            if 0 <= first <= last < shape[0]:
-                table_width = max(used)
-                page_ids = mx.array(
-                    [
-                        [page - first for page in table]
-                        + [-1] * (table_width - len(table))
-                        for table in tables
-                    ],
-                    dtype=mx.int32,
-                )
-                # The kernel expands each pick in-place at its original
-                # reduction position, including each request's private tail.
-                blocks = []
-                for row in deferred:
-                    assert row.blocks is not None
-                    blocks.append(row.blocks.reshape(-1))
-                output = run_paged_head_pairs(
-                    mx.concatenate([r.query for r in deferred], axis=0),
-                    kv.read_bank(first, last + 1),
-                    mx.stack(blocks),
-                    [row.end for row in deferred],
-                    page_ids,
-                    self._inner.scale,
-                )
-                if output is not None:
-                    if verify:
-                        logger.info_once("Qwen4 batched MTP native paired QSA active")
-                    return mx.concatenate(
-                        [
-                            self._inner.o_proj(
-                                _gate_attention(output[i : i + 1], r.gate)
-                            )
-                            for i, r in enumerate(deferred)
-                        ],
-                        axis=1,
-                    )
+        assert all(row.end == p + 1 for row, p in zip(deferred, pasts, strict=True))
+        blocks = []
+        for row in deferred:
+            assert row.blocks is not None
+            blocks.append(row.blocks)
+        output = self._try_paired_attention(
+            mx.concatenate([r.query for r in deferred], axis=0),
+            [r.table for r in deferred],
+            blocks,
+            [r.end for r in deferred],
+        )
+        if output is not None:
+            if verify:
+                logger.info_once("Qwen4 batched MTP native paired QSA active")
+            return mx.concatenate(
+                [
+                    self._inner.o_proj(_gate_attention(output[i : i + 1], r.gate))
+                    for i, r in enumerate(deferred)
+                ],
+                axis=1,
+            )
+        return self._gather_rows(deferred, verify=verify)
+
+    def _gather_rows(self, deferred: list[_DecodeRow], *, verify: bool) -> mx.array:
         return mx.concatenate(
             [
                 self._inner.o_proj(self._gather_decode(r, verify=verify))
@@ -757,6 +787,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                 compressed_table, (past + rows) // ratio, single_decode=True
             )
             share = _share_verify_scores(indexer, index_query)
+            selected_blocks = []
             start = dense
             while start < rows:
                 stop = _verify_score_end(past, start, rows, ratio, share=share)
@@ -781,11 +812,30 @@ class QSAPagedAttentionWrapper(nn.Module):
                         if graph is not None and stop == start + 1
                         else blocks[j - start]
                     )
-                    packed = pool.kv.read_decode_blocks(
-                        kv_table, selected, ratio, past + j + 1
-                    )
-                    outputs.append(self._decode_attention(queries[j], packed))
+                    selected_blocks.append(selected)
                 start = stop
+            if (
+                not dense
+                and share
+                and envs.VLLM_METAL_QSA_PAIRED_ATTN
+                and pool.kv.layout[1][-1] == 1
+            ):
+                output = self._try_paired_attention(
+                    q.swapaxes(0, 2),
+                    [kv_table] * rows,
+                    selected_blocks,
+                    [past + j + 1 for j in range(rows)],
+                )
+                if output is not None:
+                    return _verify_projection(
+                        self._inner.o_proj,
+                        _gate_attention(output, gate, compile_gate=True),
+                    )
+            for j, selected in enumerate(selected_blocks, start=dense):
+                packed = pool.kv.read_decode_blocks(
+                    kv_table, selected, ratio, past + j + 1
+                )
+                outputs.append(self._decode_attention(queries[j], packed))
 
         # Each SDPA output has one query [1, heads, 1, dim]. Concatenating
         # along the head axis already gives token-major storage for the gate.

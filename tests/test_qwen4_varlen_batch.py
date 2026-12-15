@@ -283,7 +283,7 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
     for flag in ("PAIRED_ATTN", "BATCH_INDEX", "PAGED_INDEX"):
         monkeypatch.setenv(f"VLLM_METAL_QSA_{flag}", "1")
 
-    def run(enabled):
+    def run(enabled, *, unavailable=False):
         monkeypatch.setenv("VLLM_METAL_QSA_VARLEN_DECODE", str(int(enabled)))
         pool = QSAPagedLayerCache(
             _qsa_view(0, (8, 1056, 2, 512)),
@@ -318,11 +318,20 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                     qsa, "run_paged_head_pairs", wraps=qsa.run_paged_head_pairs
                 ) as pairs,
             ):
+                if unavailable:
+                    pairs.return_value = None
                 out = wrapper(x)
-            assert pairs.call_count == width
-            for depth, pair in enumerate(pairs.call_args_list):
-                assert pair.args[2].shape == (count, 512)
-                assert pair.args[3] == [p + depth + 1 for p in offsets]
+            packed_verify = enabled and width > 1
+            if packed_verify:
+                assert pairs.call_count == 1
+                picks, ends = pairs.call_args.args[2:4]
+                assert picks.shape == (count * width, 512)
+                assert ends == [p + d + 1 for p in offsets for d in range(width)]
+            else:
+                assert pairs.call_count == width
+                for depth, pair in enumerate(pairs.call_args_list):
+                    assert pair.args[2].shape == (count, 512)
+                    assert pair.args[3] == [p + depth + 1 for p in offsets]
             assert scatter.call_count == int(width == 1 and enabled and last == 2054)
             result = [out]
             if width > 1:
@@ -333,8 +342,14 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                     if c.args[0].shape[0] == count * width
                 ]
                 assert len(packed) == int(enabled)
-                for call in finish.call_args_list:
-                    result.extend(row.blocks for row in call.args[0])
+                # Compare the selected blocks in the original depth-major order.
+                if packed_verify:
+                    result.extend(
+                        picks[r * width + d] for d in range(width) for r in range(count)
+                    )
+                else:
+                    for call in finish.call_args_list:
+                        result.extend(row.blocks.reshape(-1) for row in call.args[0])
                 assert [tail.row for tail in pool.verify_tails] == list(range(count))
                 for tail, accepted in zip(
                     pool.verify_tails, (1, width, 1, 2)[:count], strict=True
@@ -352,8 +367,12 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
         finally:
             clear_context()
 
-    for a, b in zip(run(False), run(True), strict=True):
-        assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+    expected = run(False)
+    # Forced gather must preserve both request order and rollback state.
+    for unavailable in (False, True) if width > 1 else (False,):
+        actual = run(True, unavailable=unavailable)
+        for a, b in zip(expected, actual, strict=True):
+            assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
 
 
 @requires_metal

@@ -2532,8 +2532,19 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(
     # Dense, dense-to-sparse, sparse page crossing and a shared score span.
     for past, committed in ((2047, width), (2050, 1), (2063, width), (8192, width)):
         expected = run(past, committed)
-        with patch.object(qsa, "affine_q8_verify", wraps=qsa.affine_q8_verify) as qmv:
+        monkeypatch.setenv("VLLM_METAL_QSA_PAIRED_ATTN", "1")
+        with (
+            patch.object(qsa, "affine_q8_verify", wraps=qsa.affine_q8_verify) as qmv,
+            patch.object(
+                qsa, "run_paged_head_pairs", wraps=qsa.run_paged_head_pairs
+            ) as pairs,
+        ):
             actual = run(past, committed, enabled=True)
+        if (past + 1) // 4 > 512:
+            assert pairs.call_count == 1
+            assert pairs.call_args.args[3] == list(range(past + 1, past + width + 1))
+        else:
+            assert not pairs.called
         assert qmv.call_count == (1 if use_bank else 5)
         check = qsa._verify_dense if past + width < 2052 else qsa._verify_sparse
         inputs = bank if use_bank else qsa._verify_inputs
