@@ -149,9 +149,12 @@ def _verify_hc(ctx, x):
     if ctx is not None and (policy := ctx.qwen4_verify_policy) is not None:
         return policy.fuse_hc and policy.matches(x, _WIDTH)
     return (
-        is_verify_window(ctx, x)
-        and x.shape[-1] == _WIDTH
+        ctx is not None
+        and x.shape == (1, ctx.num_decode_tokens, _WIDTH)
+        and x.dtype == mx.bfloat16
+        and (is_verify_window(ctx, x) or ctx.is_qwen4_verify_batch)
         and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
+        and mx.default_device() == mx.gpu
     )
 
 
@@ -364,17 +367,8 @@ def mix_normalized(
         and type(hc) is FusedHCUpMix
         and not hc.training
         and (ctx := get_context()) is not None
-        and (
-            _verify_hc(ctx, normed)
-            or (
-                ctx.is_qwen4_verify_batch
-                and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
-                and decode_rows == ctx.num_decode_tokens
-                and normed.shape == (1, decode_rows, _WIDTH)
-                and normed.dtype == mx.bfloat16
-                and mx.default_device() == mx.gpu
-            )
-        )
+        and decode_rows == ctx.num_decode_tokens
+        and _verify_hc(ctx, normed)
         and low.shape == (1, decode_rows, _RANK)
         and low.dtype == normed.dtype
     ):

@@ -36,7 +36,7 @@ for (uint stream = 0; stream < 4; ++stream) {
     }
     #pragma clang loop unroll(full)
     for (uint t = 0; t < Rows; ++t) {
-        const bfloat16_t g = simd_sum(scale * dot[t] + sums[t] * bias);
+        const bfloat16_t g = bfloat16_t(simd_sum(scale * dot[t] + sums[t] * bias));
         if (lane == 0) {
             const auto tail = 1 / (1 + metal::precise::exp(metal::abs(g)));
             const bfloat16_t gate = g < 0 ? tail : 1 - tail;
