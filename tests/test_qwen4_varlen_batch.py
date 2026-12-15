@@ -319,10 +319,17 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                 ) as pairs,
             ):
                 out = wrapper(x)
-            assert pairs.call_count == width
-            for depth, pair in enumerate(pairs.call_args_list):
-                assert pair.args[2].shape == (count, 512)
-                assert pair.args[3] == [p + depth + 1 for p in offsets]
+            packed_verify = enabled and width > 1
+            if packed_verify:
+                assert pairs.call_count == 1
+                picks, ends = pairs.call_args.args[2:4]
+                assert picks.shape == (count * width, 512)
+                assert ends == [p + d + 1 for p in offsets for d in range(width)]
+            else:
+                assert pairs.call_count == width
+                for depth, pair in enumerate(pairs.call_args_list):
+                    assert pair.args[2].shape == (count, 512)
+                    assert pair.args[3] == [p + depth + 1 for p in offsets]
             assert scatter.call_count == int(width == 1 and enabled and last == 2054)
             result = [out]
             if width > 1:
@@ -333,8 +340,14 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                     if c.args[0].shape[0] == count * width
                 ]
                 assert len(packed) == int(enabled)
-                for call in finish.call_args_list:
-                    result.extend(row.blocks for row in call.args[0])
+                # Compare the selected blocks in the original depth-major order.
+                if packed_verify:
+                    result.extend(
+                        picks[r * width + d] for d in range(width) for r in range(count)
+                    )
+                else:
+                    for call in finish.call_args_list:
+                        result.extend(row.blocks.reshape(-1) for row in call.args[0])
                 assert [tail.row for tail in pool.verify_tails] == list(range(count))
                 for tail, accepted in zip(
                     pool.verify_tails, (1, width, 1, 2)[:count], strict=True
