@@ -283,7 +283,7 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
     for flag in ("PAIRED_ATTN", "BATCH_INDEX", "PAGED_INDEX"):
         monkeypatch.setenv(f"VLLM_METAL_QSA_{flag}", "1")
 
-    def run(enabled):
+    def run(enabled, *, unavailable=False):
         monkeypatch.setenv("VLLM_METAL_QSA_VARLEN_DECODE", str(int(enabled)))
         pool = QSAPagedLayerCache(
             _qsa_view(0, (8, 1056, 2, 512)),
@@ -318,6 +318,8 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                     qsa, "run_paged_head_pairs", wraps=qsa.run_paged_head_pairs
                 ) as pairs,
             ):
+                if unavailable:
+                    pairs.return_value = None
                 out = wrapper(x)
             packed_verify = enabled and width > 1
             if packed_verify:
@@ -365,8 +367,12 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
         finally:
             clear_context()
 
-    for a, b in zip(run(False), run(True), strict=True):
-        assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+    expected = run(False)
+    # Forced gather must preserve both request order and rollback state.
+    for unavailable in (False, True) if width > 1 else (False,):
+        actual = run(True, unavailable=unavailable)
+        for a, b in zip(expected, actual, strict=True):
+            assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
 
 
 @requires_metal
