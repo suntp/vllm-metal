@@ -57,6 +57,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 
 from vllm_metal.attention.block_tables import build_block_tables
+from vllm_metal.attention.nax_split import nax_tile_work_views
 from vllm_metal.metal import get_ops
 
 # (query tokens, context tokens) per sequence. One-token rows exercise decode
@@ -435,6 +436,16 @@ def _run(
     ops.set_nax_enabled(enabled)
     lengths = seq_lens.tolist()
     decodes = case.num_decode_requests
+    q_kwargs: dict[str, tuple[int, int]] = {}
+    if case.prefill_kv_hint:
+        whole, suffix = nax_tile_work_views(
+            cu_seqlens.tolist(), lengths, prefill_start=decodes or None
+        )
+        work = suffix if suffix is not None else whole
+        q_kwargs["nax_prefill_q_blocks"] = (
+            work.query_blocks,
+            work.grouped_query_blocks,
+        )
     out = ops.paged_attention_primitive(
         query,
         key_cache,
@@ -453,6 +464,7 @@ def _run(
         num_decode_tokens=decodes,  # All decode requests in this matrix have one row.
         max_decode_context_len=max(lengths[:decodes], default=0),
         nax_max_prefill_kv=case.prefill_kv_hint,
+        **q_kwargs,
         **({} if split_hint is None else {"nax_split_hint": split_hint}),
     )
     mx.eval(out)
