@@ -494,6 +494,40 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
         clear_context()
 
 
+@pytest.mark.parametrize(("requests", "width"), [(2, 2), (2, 3), (3, 2), (5, 3)])
+def test_packed_hc_verify_preserves_per_depth_projection_and_request_order(
+    monkeypatch, requests, width
+):
+    mx.random.seed(853)
+    body, hc = _affine8_hc(inject=True)
+    install_qwen4_prefill(body, mtp=True)
+    rows = requests * width
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[17 + 127 * i for i in range(requests)],
+        cu_seqlens=list(range(0, rows + 1, width)),
+        num_decode_tokens=rows,
+        num_decode_requests=requests,
+        verify_window_q=width,
+        qwen4_mtp_max_seqs=requests,
+    )
+    check = up_mix._batch_mix(width)
+    monkeypatch.setattr(check, "ready", {})
+    flag = "VLLM_METAL_QWEN4_VERIFY_HC_FUSED"
+    try:
+        set_context(ctx)
+        for _ in range(2):
+            x = mx.random.normal((1, rows, 8192), dtype=mx.bfloat16)
+            monkeypatch.setenv(flag, "0")
+            expected = hc(x)
+            monkeypatch.setenv(flag, "1")
+            _assert_hc_bits(hc(x), expected)
+            # Warm and cold calls must exercise the kernel, not just the fallback.
+            assert check.ready[rows]
+    finally:
+        clear_context()
+
+
 @pytest.fixture
 def hybrid_hc(monkeypatch):
     _set_decode_fusions(monkeypatch, "0")

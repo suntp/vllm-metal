@@ -126,9 +126,9 @@ def _kernel():
 def _verify_kernel():
     return mx.fast.metal_kernel(
         name="qwen4_hc_verify_up_mix",
+        header=_read_v2_metal_source("qwen4_moe_decode_qmv.metal"),
         input_names=["low", "normed", "weights", "scales", "biases"],
         output_names=["mixed"],
-        header=_read_v2_metal_source("qwen4_moe_decode_qmv.metal"),
         source=_read_v2_metal_source("qwen4_hc_verify_up_mix.metal"),
     )
 
@@ -137,7 +137,8 @@ def _verify_up_mix(linear, low, normed):
     rows = low.shape[1]
     return _verify_kernel()(
         inputs=[low, normed, linear["weight"], linear["scales"], linear["biases"]],
-        grid=(32 * (_HIDDEN // 2), rows, 1),
+        template=[("Rows", rows)],
+        grid=(32 * _HIDDEN, 1, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(1, rows, _HIDDEN)],
         output_dtypes=[low.dtype],
@@ -156,6 +157,25 @@ def _verify_hc(ctx, x):
 
 def supports_hc_up_mix(linear: nn.Module) -> bool:
     return has_hc_weights(linear, _WIDTH, _RANK)
+
+
+def _wide_up_mix(linear, low, normed):
+    rows = low.shape[1]
+    return _kernel()(
+        inputs=[low, normed, linear.weight, linear.scales, linear.biases],
+        template=[("T", low.dtype), ("Rows", _TILE_ROWS)],
+        grid=(32 * _HIDDEN, (rows + _TILE_ROWS - 1) // _TILE_ROWS, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, rows, _HIDDEN)],
+        output_dtypes=[low.dtype],
+    )[0]
+
+
+@cache
+def _batch_mix(width: int) -> VerifyFusion:
+    # The reference projects one depth at a time. Equal packed row counts
+    # can have different reductions when the window widths differ.
+    return VerifyFusion(f"HC packed up projection and mix (depths={width})")
 
 
 def try_hc_up_mix(
@@ -179,21 +199,13 @@ def try_hc_up_mix(
     if _packed_mix.ready.get(rows) is False:
         return None
 
-    def launch():
-        return _kernel()(
-            inputs=[low, normed, linear.weight, linear.scales, linear.biases],
-            template=[("T", low.dtype), ("Rows", _TILE_ROWS)],
-            grid=(32 * _HIDDEN, (rows + _TILE_ROWS - 1) // _TILE_ROWS, 1),
-            threadgroup=(64, 1, 1),
-            output_shapes=[(1, rows, _HIDDEN)],
-            output_dtypes=[low.dtype],
-        )[0]
-
     def reference():
         _, mix, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
         return mix(linear(low), normed)
 
-    return _packed_mix.run(rows, launch, reference, phase="decode")
+    return _packed_mix.run(
+        rows, lambda: _wide_up_mix(linear, low, normed), reference, phase="decode"
+    )
 
 
 def _pure_decode(ctx: PagedAttentionContext, hidden: mx.array, rows: int) -> bool:
@@ -348,11 +360,21 @@ def mix_normalized(
         if mixed is not None:
             return mixed
     if (
-        decode_rows in (2, 3)
+        decode_rows > 1
         and type(hc) is FusedHCUpMix
         and not hc.training
         and (ctx := get_context()) is not None
-        and _verify_hc(ctx, normed)
+        and (
+            _verify_hc(ctx, normed)
+            or (
+                ctx.is_qwen4_verify_batch
+                and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
+                and decode_rows == ctx.num_decode_tokens
+                and normed.shape == (1, decode_rows, _WIDTH)
+                and normed.dtype == mx.bfloat16
+                and mx.default_device() == mx.gpu
+            )
+        )
         and low.shape == (1, decode_rows, _RANK)
         and low.dtype == normed.dtype
     ):
@@ -369,10 +391,14 @@ def mix_normalized(
                 and _unchanged(up, hc._up_mix_operands, 0)
             )
             if bound or (supports_hc_up_mix(up) and not up.training):
-                return _verify_mix.run(
+                check, project = _verify_mix, _verify_up_mix
+                if ctx.is_qwen4_verify_batch:
+                    check, project = _batch_mix(ctx.verify_window_q), _wide_up_mix
+                return check.run(
                     decode_rows,
-                    lambda: _verify_up_mix(up, low, normed),
+                    lambda: project(up, low, normed),
                     lambda: mix_streams(wrapped(low), normed),
+                    phase="verify",
                 )
     if (
         decode_rows == 1
