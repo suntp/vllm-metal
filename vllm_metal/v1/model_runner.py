@@ -19,7 +19,6 @@ from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
 import mlx.core as mx
-import numpy as np
 import torch
 from vllm.config import LoRAConfig, VllmConfig
 from vllm.distributed.kv_transfer import (
@@ -78,7 +77,6 @@ from vllm_metal.distributed import (
 )
 from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
-from vllm_metal.multimodal import merge_multimodal_embeddings
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.v1.cache_policy import ModelCachePolicy
@@ -107,6 +105,7 @@ from vllm_metal.v1.gemma4_mtp import (
 )
 from vllm_metal.v1.lora import EncoderLoRATarget, MetalLoRARuntime
 from vllm_metal.v1.mm import EncoderCache
+from vllm_metal.v1.mm.paged_forward import MMBidiState, run_paged_forward
 from vllm_metal.v1.model_adapter import (
     DefaultModelAdapter,
     ModelAdapter,
@@ -220,16 +219,6 @@ class RequestState:
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
     qsa_mrope: QSAMRoPE | None = None
-
-
-@dataclass
-class _MMBidiState:
-    """Image-block ranges of one multimodal request (bidirectional image attention)."""
-
-    ranges: list[tuple[int, int]]  # half-open absolute soft-token ranges
-    first_prefill_start: int  # start_pos of the request's first chunk on this engine
-    # A block did not fit one step: the whole request stays causal.
-    causal_only: bool = False
 
 
 class PrefillRequest(NamedTuple):
@@ -480,7 +469,7 @@ class MetalModelRunner:
 
         # Image-block state; lives outside RequestState because a
         # one-step prefill has no RequestState during its forward.
-        self._mm_bidi_states: dict[str, _MMBidiState] = {}
+        self._mm_bidi_states: dict[str, MMBidiState] = {}
 
         # vLLM Sampler for token sampling with temperature, top_k, top_p support.
         # It takes the configured logprobs mode, as vLLM's GPU runner does.
@@ -1604,6 +1593,60 @@ class MetalModelRunner:
             batch, prefill_reqs, decode_reqs, scheduler_output
         )
 
+    def _populate_paged_step(
+        self,
+        ctx: PagedAttentionContext,
+        runtime: PagedAttentionRuntime,
+        decode_reqs: list[tuple[str, RequestState]],
+        decode_segments: tuple[PagedDecodeSegment, ...],
+        prefill_reqs: list[PrefillRequest],
+        aligned_replay: AlignedReplayState | None,
+    ) -> None:
+        step_req_ids = [req_id for req_id, _ in decode_reqs]
+        step_req_ids.extend(pr.req_id for pr in prefill_reqs)
+        step_state_ids: list[list[list[int]]] | None = None
+        step_positions: list[tuple[int, int]] | None = None
+        if self._paged_state_group_indices:
+            try:
+                step_state_ids = [
+                    self._state_block_ids_by_req[req_id] for req_id in step_req_ids
+                ]
+            except KeyError as exc:
+                raise RuntimeError(
+                    f"no mamba block ids tracked for request {exc}; "
+                    "scheduler admission and state tracking are out "
+                    "of sync"
+                ) from exc
+            # (num_computed, num_scheduled) per request, decode rows
+            # first — same order as step_req_ids (decode_segments is
+            # built by iterating decode_reqs).
+            step_positions = [
+                (segment.cache_start_pos, segment.num_query_tokens)
+                for segment in decode_segments
+            ]
+            step_positions.extend(
+                (pr.start_pos, len(pr.token_ids)) for pr in prefill_reqs
+            )
+            if isinstance(runtime, HybridPagedAttentionRuntime):
+                context_len = runtime.ngram_context_len
+                if context_len:
+                    ctx.ngram_context = self._prepare_ngram_context(
+                        step_req_ids, step_positions, context_len
+                    )
+        if aligned_replay is None:
+            runtime.populate_step_context(
+                req_ids=step_req_ids,
+                ctx=ctx,
+                state_block_ids=step_state_ids,
+                step_positions=step_positions,
+            )
+        else:
+            assert isinstance(runtime, HybridPagedAttentionRuntime)
+            assert step_state_ids is not None and step_positions is not None
+            aligned_replay.populate(
+                runtime, ctx, step_req_ids, step_state_ids, step_positions
+            )
+
     def _forward_paged(
         self,
         batch: _ExecutionBatch,
@@ -1672,20 +1715,13 @@ class MetalModelRunner:
         # forward, which always passes position_ids.
         use_mm_forward = has_mm or self._mm_forward_forced(adapter)
 
-        # ---- build unified token sequence: decode first, then prefill ----
         all_token_ids: list[int] = []
-
-        # Decode: last token plus any scheduled draft tokens per request.
+        decode_info = []
+        prefill_info = []
+        cu_seqlens = [0]
         for segment in decode_segments:
             all_token_ids.extend(segment.input_token_ids)
-
-        # Prefill: tokens per request
-        for pr in prefill_reqs:
-            all_token_ids.extend(pr.token_ids)
-
-        # ---- build metadata for every scheduler cache group ----
-        decode_info: list[tuple[list[list[int]], int, int]] = []
-        for segment in decode_segments:
+            cu_seqlens.append(len(all_token_ids))
             decode_info.append(
                 (
                     [list(group) for group in segment.block_ids],
@@ -1693,18 +1729,10 @@ class MetalModelRunner:
                     segment.num_query_tokens,
                 )
             )
-
-        prefill_info: list[tuple[list[list[int]], int, int]] = []
         for pr in prefill_reqs:
+            all_token_ids.extend(pr.token_ids)
+            cu_seqlens.append(len(all_token_ids))
             prefill_info.append((pr.block_ids, len(pr.token_ids), pr.start_pos))
-
-        # ---- build cu_seqlens for logit extraction ----
-        # Before the forward: the sampled-row selection derives from these.
-        cu_seqlens: list[int] = [0]
-        for segment in decode_segments:
-            cu_seqlens.append(cu_seqlens[-1] + segment.num_query_tokens)
-        for pr in prefill_reqs:
-            cu_seqlens.append(cu_seqlens[-1] + len(pr.token_ids))
 
         logits: mx.array | None = None
         # Overwritten by the branch that runs the target forward; the other
@@ -1747,51 +1775,14 @@ class MetalModelRunner:
             ):
                 self._apply_kv_block_updates(scheduler_output)
             if ctx is not None and runtime is not None and runtime.needs_step_context():
-                step_req_ids = [req_id for req_id, _ in decode_reqs]
-                step_req_ids.extend(pr.req_id for pr in prefill_reqs)
-                step_state_ids: list[list[list[int]]] | None = None
-                step_positions: list[tuple[int, int]] | None = None
-                if self._paged_state_group_indices:
-                    try:
-                        step_state_ids = [
-                            self._state_block_ids_by_req[req_id]
-                            for req_id in step_req_ids
-                        ]
-                    except KeyError as exc:
-                        raise RuntimeError(
-                            f"no mamba block ids tracked for request {exc}; "
-                            "scheduler admission and state tracking are out "
-                            "of sync"
-                        ) from exc
-                    # (num_computed, num_scheduled) per request, decode rows
-                    # first — same order as step_req_ids (decode_segments is
-                    # built by iterating decode_reqs).
-                    step_positions = [
-                        (segment.cache_start_pos, segment.num_query_tokens)
-                        for segment in decode_segments
-                    ]
-                    step_positions.extend(
-                        (pr.start_pos, len(pr.token_ids)) for pr in prefill_reqs
-                    )
-                    if isinstance(runtime, HybridPagedAttentionRuntime):
-                        context_len = runtime.ngram_context_len
-                        if context_len:
-                            ctx.ngram_context = self._prepare_ngram_context(
-                                step_req_ids, step_positions, context_len
-                            )
-                if aligned_replay is None:
-                    runtime.populate_step_context(
-                        req_ids=step_req_ids,
-                        ctx=ctx,
-                        state_block_ids=step_state_ids,
-                        step_positions=step_positions,
-                    )
-                else:
-                    assert isinstance(runtime, HybridPagedAttentionRuntime)
-                    assert step_state_ids is not None and step_positions is not None
-                    aligned_replay.populate(
-                        runtime, ctx, step_req_ids, step_state_ids, step_positions
-                    )
+                self._populate_paged_step(
+                    ctx,
+                    runtime,
+                    decode_reqs,
+                    decode_segments,
+                    prefill_reqs,
+                    aligned_replay,
+                )
 
             # ---- forward (lazy graph + async submit) ----
             offset_caches = [OffsetCache(0, index=i) for i in range(self.num_layers)]
@@ -1854,7 +1845,8 @@ class MetalModelRunner:
                     or collect_mm_hidden
                     or logits_layout.indices is not None
                 )
-                model_output, mm_prefill_deltas = self._run_mm_paged_forward(
+                model_output, mm_prefill_deltas = run_paged_forward(
+                    self,
                     input_ids,
                     offset_caches,
                     prefill_reqs,
@@ -2874,312 +2866,6 @@ class MetalModelRunner:
             )
         for feature, output in zip(features, outputs, strict=True):
             cache.encoder_outputs[feature.identifier] = output
-
-    def _run_mm_paged_forward(
-        self,
-        input_ids: mx.array,
-        offset_caches: list[OffsetCache],
-        prefill_reqs: list[PrefillRequest],
-        decode_segments: tuple[PagedDecodeSegment, ...],
-        *,
-        hidden_states_only: bool = False,
-    ) -> tuple[Any, dict[str, int]]:
-        """Run paged forward through ``adapter.call_lm`` with packed splice.
-
-        ``hidden_states_only`` calls ``adapter.call_lm_hidden_states`` instead
-        and returns the final hidden states, for the caller's selective head.
-
-        Builds per-segment M-RoPE positions (sliced out of the full-prompt
-        positions for mm prefill chunks, computed as ``cache_start_pos +
-        delta + arange(num_query_tokens)`` for mm decode), splices vision
-        embeds into the packed text embeds at placeholder positions
-        flagged by ``mm_position.is_embed`` (all positions when the mask
-        is absent), chunk-aware: each feature only contributes the
-        encoder rows whose placeholders land in *this* chunk, and
-        concatenates per-layer deepstack residual arrays across all mm
-        prefill segments in packed order.
-
-        Sets ``ctx.segment_positions`` so ``apply_packed_rope`` reads
-        caller-supplied positions on mm segments and falls back to the
-        int-offset arange path on text segments.
-
-        Qwen MTP verifies one merged window per request. Each window takes
-        one position array spanning its anchor and all scheduled draft rows.
-        """
-        adapter = self._multimodal_adapter
-        assert adapter is not None and adapter.forward_ready
-        encoder_cache = self.encoder_cache
-        assert encoder_cache is not None
-
-        if any(segment.num_query_tokens > 1 for segment in decode_segments) and not (
-            isinstance(self._drafter, QwenMTPProposer) and self.merge_verify_windows
-        ):
-            raise NotImplementedError(
-                "Speculative decode on the multimodal paged path requires "
-                "Qwen MTP with merged verification windows."
-            )
-
-        plan = self.hybrid_runtime_plan
-        qsa = plan.qsa_indexer if plan is not None else None
-        qsa_groups: list[mx.array | None] = []
-        mm_prefill_deltas: dict[str, int] = {}
-        total_len = int(input_ids.shape[1])
-        visual_pos_masks_np = np.zeros(total_len, dtype=bool)
-        mm_embeds_parts: list[mx.array] = []
-        deepstack_per_layer: list[list[mx.array]] = []
-        deepstack_present: bool | None = None
-        ctx_segment_positions: list[Any] = []
-        ctx_segment_bidi: list[list[tuple[int, int]] | None] = []
-        kinds = frozenset(getattr(adapter, "bidirectional_layer_kinds", frozenset()))
-        position_ids_parts: list[mx.array] = []
-        cursor = 0
-
-        for segment in decode_segments:
-            n = segment.num_query_tokens
-            state = self._request_states.get(segment.req_id)
-            is_mm_decode = state is not None and state.mrope_position_delta is not None
-            start = segment.cache_start_pos
-            offset_arr = np.arange(start, start + n, dtype=np.int32)
-            if is_mm_decode:
-                assert state is not None and state.mrope_position_delta is not None
-                offset_arr += state.mrope_position_delta
-            seg_positions = mx.broadcast_to(
-                mx.array(offset_arr)[None, None, :], (3, 1, n)
-            )
-            ctx_segment_positions.append(seg_positions if is_mm_decode else None)
-            if qsa is not None:
-                groups = None
-                if is_mm_decode:
-                    assert state is not None and state.qsa_mrope is not None
-                    groups = state.qsa_mrope.decode_groups(start, start + n)
-                qsa_groups.append(groups)
-            ctx_segment_bidi.append(None)
-            position_ids_parts.append(seg_positions)
-            cursor += n
-
-        for pr in prefill_reqs:
-            n = len(pr.token_ids)
-            if self._is_mm_request(pr.req_id):
-                full_prompt = pr.full_prompt_token_ids
-                if full_prompt is None:
-                    raise RuntimeError(
-                        f"mm prefill request {pr.req_id!r} reached paged forward "
-                        f"without full_prompt_token_ids; _build_prefill_pack bug."
-                    )
-                sorted_features = sorted(
-                    encoder_cache.mm_features[pr.req_id],
-                    key=lambda f: f.mm_position.offset,
-                )
-                end = pr.start_pos + n
-                if qsa is None:
-                    positions, delta = adapter.get_mrope_input_positions(
-                        full_prompt, sorted_features
-                    )
-                    seg_positions = positions[..., pr.start_pos : end]
-                else:
-                    state = self._request_states[pr.req_id]
-                    if state.qsa_mrope is None:
-                        positions, delta = adapter.get_mrope_input_positions(
-                            full_prompt, sorted_features
-                        )
-                        state.qsa_mrope = QSAMRoPE(positions, delta, qsa.compress_ratio)
-                    seg_positions, groups = state.qsa_mrope.prefill_chunk(
-                        pr.start_pos, end
-                    )
-                    qsa_groups.append(groups)
-                    delta = state.qsa_mrope.delta
-                mm_prefill_deltas[pr.req_id] = int(delta)
-                ctx_segment_positions.append(seg_positions)
-                ctx_segment_bidi.append(
-                    self._bidi_ranges_for_chunk(pr, sorted_features) if kinds else None
-                )
-                position_ids_parts.append(seg_positions)
-
-                for feature in sorted_features:
-                    position = feature.mm_position
-                    f_start = position.offset
-                    f_end = f_start + position.length
-                    chunk_start = pr.start_pos
-                    chunk_end = pr.start_pos + n
-                    inter_start = max(f_start, chunk_start)
-                    inter_end = min(f_end, chunk_end)
-                    if inter_start >= inter_end:
-                        continue  # feature doesn't overlap this chunk
-                    length = inter_end - inter_start
-                    chunk_local = inter_start - chunk_start
-                    feature_local = inter_start - f_start
-
-                    # ``is_embed`` marks which placeholder positions take an
-                    # encoder row: Gemma 4 wraps its image tokens in boi/eoi
-                    # text tokens, so the encoder emits fewer rows than the
-                    # placeholder is long.  ``None`` means every position.
-                    embed_start, embed_end = position.get_embeds_indices_in_range(
-                        feature_local, feature_local + length
-                    )
-                    if embed_start == embed_end:
-                        continue  # only marker tokens landed in this chunk
-
-                    result = encoder_cache.encoder_outputs.get(feature.identifier)
-                    if result is None:
-                        raise RuntimeError(
-                            f"Encoder output for feature {feature.identifier!r} "
-                            f"of request {pr.req_id!r} is missing; the encoder "
-                            f"gate should have populated it before prefill."
-                        )
-
-                    packed_start = cursor + chunk_local
-                    is_embed = position.is_embed
-                    if is_embed is None:
-                        visual_pos_masks_np[packed_start : packed_start + length] = True
-                    else:
-                        visual_pos_masks_np[packed_start : packed_start + length] = (
-                            is_embed[feature_local : feature_local + length]
-                            .cpu()
-                            .numpy()
-                        )
-
-                    mm_embeds_parts.append(result.hidden_states[embed_start:embed_end])
-
-                    # Deepstack: same embed-aware slice per layer.
-                    layers = result.deepstack_visual_embeds
-                    this_has = layers is not None
-                    if deepstack_present is None:
-                        deepstack_present = this_has
-                    elif deepstack_present != this_has:
-                        raise RuntimeError(
-                            f"Mixed deepstack presence across features for "
-                            f"request {pr.req_id!r}: either all features must "
-                            f"carry ``deepstack_visual_embeds`` or none.  "
-                            f"Partial deepstack would leave the LM with mask "
-                            f"positions that out-number the concatenated "
-                            f"residual rows."
-                        )
-                    if not this_has:
-                        continue
-                    assert layers is not None
-                    if not deepstack_per_layer:
-                        deepstack_per_layer = [
-                            [layer[embed_start:embed_end]] for layer in layers
-                        ]
-                    elif len(deepstack_per_layer) != len(layers):
-                        raise RuntimeError(
-                            f"Inconsistent deepstack layer count across "
-                            f"features for request {pr.req_id!r}: expected "
-                            f"{len(deepstack_per_layer)}, got {len(layers)}."
-                        )
-                    else:
-                        for layer_idx, layer in enumerate(layers):
-                            deepstack_per_layer[layer_idx].append(
-                                layer[embed_start:embed_end]
-                            )
-            else:
-                # text prefill: mark segment as None so attention uses the
-                # int-offset arange path.
-                offset_arr = np.arange(pr.start_pos, pr.start_pos + n, dtype=np.int32)
-                seg_positions = mx.broadcast_to(
-                    mx.array(offset_arr)[None, None, :], (3, 1, n)
-                )
-                if qsa is not None:
-                    qsa_groups.append(None)
-                ctx_segment_positions.append(None)
-                ctx_segment_bidi.append(None)
-                position_ids_parts.append(seg_positions)
-            cursor += n
-
-        inputs_embeds_text = adapter.embed_tokens(input_ids)
-        visual_pos_masks = mx.array(visual_pos_masks_np)[None, :]
-        if mm_embeds_parts:
-            inputs_embeds = merge_multimodal_embeddings(
-                inputs_embeds_text, mm_embeds_parts, visual_pos_masks
-            )
-        else:
-            inputs_embeds = inputs_embeds_text
-
-        deepstack_visual_embeds: Any | None = None
-        if deepstack_per_layer:
-            deepstack_visual_embeds = [
-                mx.concatenate(layer_parts, axis=0)
-                for layer_parts in deepstack_per_layer
-            ]
-
-        position_ids = mx.concatenate(position_ids_parts, axis=2)
-
-        # Hand per-segment positions to ``apply_packed_rope`` via the paged
-        # context, unless the adapter's LM derives positions from
-        # ``ctx.offsets`` (mlx_lm ``rope(x, offset=)`` rejects explicit
-        # positions, and a list of ``None`` would also defeat the batched
-        # decode RoPE path).
-        ctx = get_context()
-        if ctx is not None:
-            ctx.segment_positions = (
-                ctx_segment_positions
-                if getattr(adapter, "supplies_segment_positions", True)
-                else None
-            )
-            ctx.qsa_group_positions = qsa_groups if qsa is not None else None
-            ctx.bidi_layer_kinds = kinds
-            ctx.segment_bidi_ranges = (
-                ctx_segment_bidi if kinds and any(ctx_segment_bidi) else None
-            )
-
-        call_lm = (
-            cast(Any, adapter).call_lm_hidden_states
-            if hidden_states_only
-            else adapter.call_lm
-        )
-        model_output = call_lm(
-            input_ids,
-            inputs_embeds,
-            offset_caches,
-            position_ids,
-            visual_pos_masks=visual_pos_masks,
-            deepstack_visual_embeds=deepstack_visual_embeds,
-        )
-        return model_output, mm_prefill_deltas
-
-    def _bidi_ranges_for_chunk(
-        self, pr: PrefillRequest, features: list[MultiModalFeatureSpec]
-    ) -> list[tuple[int, int]] | None:
-        """Image-block ranges this chunk may attend bidirectionally.
-
-        A block is kept only when it is fully available to this step: it ends
-        inside the chunk, still has rows to compute, and either starts inside
-        the chunk or started before this request's first chunk (a cross-request
-        prefix hit whose head is already in the cache).  A block that reaches
-        this chunk but does not fit switches the whole request to causal
-        attention (the pre-sidecar semantics) with one warning — decided before any
-        K/V of the block is written.
-        """
-        state = self._mm_bidi_states.get(pr.req_id)
-        if state is None:
-            ranges: list[tuple[int, int]] = []
-            for feature in features:
-                for start, end in feature.mm_position.extract_embeds_range():
-                    ranges.append((int(start), int(end) + 1))
-            state = _MMBidiState(ranges=ranges, first_prefill_start=pr.start_pos)
-            self._mm_bidi_states[pr.req_id] = state
-        if state.causal_only:
-            return None
-        chunk_end = pr.start_pos + len(pr.token_ids)
-        kept: list[tuple[int, int]] = []
-        for r0, r1 in state.ranges:
-            if r1 <= pr.start_pos or r0 >= chunk_end:
-                continue  # already computed, or not reached yet
-            fits = r1 <= chunk_end and (
-                r0 >= pr.start_pos or r0 < state.first_prefill_start
-            )
-            if not fits:
-                state.causal_only = True
-                logger.warning(
-                    "Metal: image block %s of request %s does not fit one prefill "
-                    "step; falling back to causal attention for the rest of the "
-                    "request (raise --max-num-batched-tokens or lower --max-num-seqs)",
-                    (r0, r1),
-                    pr.req_id,
-                )
-                return None
-            kept.append((r0, r1))
-        return kept or None
 
     def _admit_request(self, new_req: NewRequestData) -> RequestState:
         """Install scheduler history for a fresh or preempted request."""

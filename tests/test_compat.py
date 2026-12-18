@@ -287,16 +287,18 @@ _VLLM_LFM3 = {
 }
 
 
+@pytest.fixture
+def metal_mlx(monkeypatch):
+    import vllm.platforms as platforms
+
+    from vllm_metal.platform import MetalPlatform
+
+    monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
+    monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
+
+
+@pytest.mark.usefixtures("metal_mlx")
 class TestModelMetadataCompat:
-    @pytest.fixture(autouse=True)
-    def metal_mlx(self, monkeypatch):
-        import vllm.platforms as platforms
-
-        from vllm_metal.platform import MetalPlatform
-
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
-
     @pytest.fixture
     def registry(self, monkeypatch):
         """vLLM's model registry with its own LFM3 entries, restored after the test.
@@ -699,16 +701,8 @@ def _write_nanbeige_config(path) -> None:
     )
 
 
+@pytest.mark.usefixtures("metal_mlx")
 class TestNanbeigeCompat:
-    @pytest.fixture(autouse=True)
-    def metal_mlx(self, monkeypatch):
-        import vllm.platforms as platforms
-
-        from vllm_metal.platform import MetalPlatform
-
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
-
     @pytest.fixture(autouse=True)
     def without_nanbeige(self, monkeypatch):
         """Hide any Nanbeige config registration in Transformers."""
@@ -767,16 +761,8 @@ def _write_prism_hadamard_config(
     (path / "config.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
+@pytest.mark.usefixtures("metal_mlx")
 class TestPrismHadamardQwen35Compat:
-    @pytest.fixture(autouse=True)
-    def metal_mlx(self, monkeypatch):
-        import vllm.platforms as platforms
-
-        from vllm_metal.platform import MetalPlatform
-
-        monkeypatch.delenv("VLLM_METAL_BACKEND", raising=False)
-        monkeypatch.setattr(platforms, "current_platform", MetalPlatform())
-
     @pytest.fixture(autouse=True)
     def without_prism_hadamard(self, monkeypatch):
         """Hide any prism_hadamard_qwen35 config registration in Transformers."""

@@ -682,3 +682,54 @@ def adopt_draft_group(proposer, group_index, target_max_model_len):
     """
     proposer._scheduler_group_index = group_index
     proposer._max_model_len = min(proposer._max_model_len, target_max_model_len)
+
+
+class HybridRuntimeStub:
+    """Runner-boundary double; block IDs stand in for the scheduler's allocations."""
+
+    def __init__(self, state_cache):
+        self.cache = state_cache
+        self.request_slots = {}
+        self._free = []
+        self.needs_materialize = False
+        self.state_manager = self
+
+    @property
+    def free_slots(self):
+        return tuple(self._free)
+
+    def assign_step_slots(self, req_ids):
+        new = list(
+            dict.fromkeys(req for req in req_ids if req not in self.request_slots)
+        )
+        if len(self.request_slots) + len(new) > self.cache.max_seqs:
+            raise RuntimeError("more slots than max_num_seqs")
+        for req in new:
+            slot = self._free.pop() if self._free else len(self.request_slots)
+            self.cache.apply_pending_states()
+            self.cache.zero_slots([slot], list(range(self.cache.num_layers)))
+            self.request_slots[req] = slot
+        self.needs_materialize |= bool(new)
+        return [self.request_slots[req] for req in req_ids]
+
+    def needs_step_context(self):
+        return True
+
+    def populate_step_context(self, *, req_ids, ctx, **kwargs):
+        ctx.state_slot_mapping = self.assign_step_slots(req_ids)
+
+    def extend_forward_eval_outputs(self, outputs):
+        outputs.extend(self.cache.updated_state_arrays())
+
+    def release_requests(self, req_ids):
+        for req in req_ids:
+            if req in self.request_slots:
+                self._free.append(self.request_slots.pop(req))
+                self.cache.apply_pending_states()
+                self.needs_materialize = True
+
+    def materialize_pending_state(self):
+        if self.needs_materialize:
+            self.cache.apply_pending_states()
+            mx.eval(*self.cache.updated_state_arrays())
+            self.needs_materialize = False
