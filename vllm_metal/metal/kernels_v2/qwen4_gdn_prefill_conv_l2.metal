@@ -41,75 +41,11 @@ uint channel = head * HEAD_DIM + lane * 4;
 int64_t state_base = int64_t(slot_mapping[req]) * conv_state_in_strides[0];
 
 T activation[4];
-T square_partial = T(0);
+gdn_conv_l2<T, HK, HV>(input, conv_state_in, weights, conv_state_out, activation,
+                       req, start, length, row, head, lane, state_base, true);
+uint index = token * HK * HEAD_DIM + (head % HK) * HEAD_DIM + lane * 4;
 for (uint i = 0; i < 4; ++i) {
-    uint c = channel + i;
-    float acc = 0.0f;
-    for (uint tap = 0; tap < KEEP + 1; ++tap) {
-        uint pos = row + tap;
-        T value = pos < KEEP
-            ? conv_state_in[state_base + pos * CONV_DIM + c]
-            : input[(start + pos - KEEP) * CONV_DIM + c];
-        acc += float(value) * float(weights[c * (KEEP + 1) + tap]);
-    }
-    // Preserve the convolution and sigmoid rounding in nn.silu.
-    T conv = T(acc);
-    auto tail = 1 / (1 + metal::precise::exp(metal::abs(conv)));
-    activation[i] = conv * T(conv < T(0) ? tail : 1 - tail);
-    if (head < 2 * HK) {
-        T sq = T(float(activation[i]) * float(activation[i]));
-        square_partial = T(float(square_partial) + float(sq));
-    }
-}
-
-if (head < 2 * HK) {
-    // Match MLX's per-lane accumulation and Qwen4's activation-dtype
-    // square, sum, epsilon add, rsqrt, and separate query scaling.
-    float sum;
-    if constexpr (metal::is_same_v<T, half>) {
-        sum = float(simd_sum(square_partial));
-    } else {
-        sum = float(square_partial);
-        for (short offset = 16; offset > 0; offset >>= 1) {
-            sum += simd_shuffle_xor(sum, offset);
-        }
-    }
-    T eps_sum = T(float(T(sum)) + float(T(1e-6f)));
-    T inv = T(metal::precise::rsqrt(float(eps_sum)));
-    if (head < HK) {
-        uint out_base = (token * HK + head) * HEAD_DIM + lane * 4;
-        T scale = T(metal::precise::rsqrt(float(HEAD_DIM)));
-        for (uint i = 0; i < 4; ++i) {
-            T normed = T(float(activation[i]) * float(inv));
-            q_out[out_base + i] = T(float(normed) * float(scale));
-        }
-    } else {
-        uint out_base = (token * HK + head - HK) * HEAD_DIM + lane * 4;
-        for (uint i = 0; i < 4; ++i) {
-            k_out[out_base + i] = T(float(activation[i]) * float(inv));
-        }
-    }
-} else {
-    uint out_base = (token * HV + head - 2 * HK) * HEAD_DIM + lane * 4;
-    for (uint i = 0; i < 4; ++i) {
-        v_out[out_base + i] = activation[i];
-    }
-}
-
-// The last three raw input rows become the next causal window. Decode
-// rows and one/two-token prefill tails keep the rest of the old window.
-uint out_state_base = req * KEEP * CONV_DIM + channel;
-if (row == 0 && length < KEEP) {
-    for (uint t = 0; t < KEEP - length; ++t) {
-        for (uint i = 0; i < 4; ++i) {
-            conv_state_out[out_state_base + t * CONV_DIM + i] =
-                conv_state_in[state_base + (t + length) * CONV_DIM + channel + i];
-        }
-    }
-}
-if (row + KEEP >= length) {
-    uint next_offset = out_state_base + (row + KEEP - length) * CONV_DIM;
-    for (uint i = 0; i < 4; ++i) {
-        conv_state_out[next_offset + i] = input[token * CONV_DIM + channel + i];
-    }
+    if (head < HK) q_out[index + i] = activation[i];
+    else if (head < 2 * HK) k_out[index + i] = activation[i];
+    else v_out[(token * HV + head - 2 * HK) * HEAD_DIM + lane * 4 + i] = activation[i];
 }

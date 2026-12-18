@@ -18,9 +18,11 @@ verify-only projections stashed during the forward.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cache
 
 import mlx.core as mx
+from vllm.logger import init_logger
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.impls.gdn_lazy import (
@@ -28,6 +30,9 @@ from vllm_metal.attention.impls.gdn_lazy import (
     GDNRecurrentDecodeRequest,
     GDNRecurrentPrefillRequest,
 )
+from vllm_metal.attention.impls.qwen4_gdn_step import _select_pair
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -134,6 +139,182 @@ def is_spec_verify_batch(num_decode_requests: int, cu_seqlens: list[int]) -> boo
     )
 
 
+@cache
+def _pair_kernel():
+    from vllm_metal.metal import _read_v2_metal_source
+
+    return GDNLazyKernels._make_kernel(
+        "gdn_commit_pair",
+        [
+            "k",
+            "v",
+            "g",
+            "beta",
+            "state_in",
+            "conv_state_in",
+            "slot_mapping",
+            "num_requests",
+            "keep",
+            "full_state",
+            "full_conv",
+            "mixed",
+        ],
+        ["state_out", "conv_out"],
+        "#define VERIFY_PAIR 1\n" + _read_v2_metal_source("gdn_recurrent_decode.metal"),
+    )
+
+
+@cache
+def _accepted_pair_tail():
+    """Keep the old middle row on rejection, without materializing a prefix."""
+    return mx.fast.metal_kernel(
+        name="qwen4_gdn_pair_tail",
+        input_names=["prior", "full", "keep"],
+        output_names=["tail"],
+        ensure_row_contiguous=False,
+        source="""
+        const uint col = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint b = thread_position_in_grid.z;
+        const bool drop = keep[b] != 2;
+        const uint from = drop && !row ? 1 : row - uint(drop);
+        const bool old = drop && !row;
+        tail[(b * 3 + row) * 8192 + col] = old
+            ? prior[b*prior_strides[0]+from*prior_strides[1]+col*prior_strides[2]]
+            : full[b*full_strides[0]+from*full_strides[1]+col*full_strides[2]];
+        """,
+    )
+
+
+def commit_gdn_pairs(
+    pool: PagedStateCache,
+    layers: list[GDNSpecVerifyStash],
+    counts: list[int] | mx.array,
+    roots: list[mx.array],
+) -> bool:
+    """Fold a one-token rejection into the pending rows in one dispatch per layer."""
+    n = len(counts)
+    if (
+        n < 2
+        or layers[0].span_lengths != (2,) * n
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+    ):
+        return False
+    args = []
+    for layer in layers:
+        i = layer.cache_idx
+        recurrent_pool, conv_pool = pool.recurrent_states[i], pool.conv_states[i]
+        state = pool.pending_recurrent_states[i]
+        conv = pool.pending_conv_states[i]
+        if (
+            state is None
+            or conv is None
+            or not (
+                pool.pending_recurrent_slot_ids[i]
+                == pool.pending_conv_slot_ids[i]
+                == layer.slot_ids
+            )
+            or len(layer.slot_ids) != n
+            or layer.span_lengths != (2,) * n
+            or layer.request_indices != list(range(n))
+            or recurrent_pool.shape[1:] != (32, 128, 128)
+            or recurrent_pool.dtype != mx.float32
+            or conv_pool.shape[1:] != (3, 8192)
+            or conv_pool.dtype != mx.bfloat16
+            or state.shape != (n, 32, 128, 128)
+            or state.dtype != mx.float32
+            or conv.shape != (n, 3, 8192)
+            or conv.dtype != mx.bfloat16
+            or layer.k.shape != (1, 2 * n, 16, 128)
+            or layer.v.shape != (1, 2 * n, 32, 128)
+            or layer.g.size != layer.beta.size
+            or layer.g.size != 2 * n * 32
+            or layer.mixed_qkv.shape != (1, 2 * n, 8192)
+            or layer.mixed_qkv.dtype != conv.dtype
+        ):
+            return False
+        args.append((i, state, conv, layer, recurrent_pool, conv_pool))
+    keep = counts if isinstance(counts, mx.array) else mx.array(counts, dtype=mx.int32)
+    group_ids: dict[tuple[int, ...], mx.array] = {}
+    kernel = _pair_kernel()
+    if kernel is None:
+        return False
+
+    def commit_layer(i, state, conv, layer, recurrent_pool, conv_pool):
+        # Align mode allocates the same requests in different physical
+        # slots in each state group. Only the acceptance counts are shared.
+        slots = layer.slot_ids
+        record = pool.pending_replay.get(i) if pool.input_replay is not None else None
+
+        def scan():
+            key = tuple(slots)
+            if key not in group_ids:
+                group_ids[key] = mx.array(slots, dtype=mx.int32)
+            return tuple(
+                kernel(
+                    inputs=[
+                        layer.k,
+                        layer.v,
+                        layer.g,
+                        layer.beta,
+                        recurrent_pool,
+                        conv_pool,
+                        group_ids[key],
+                        n,
+                        keep,
+                        state,
+                        conv,
+                        layer.mixed_qkv,
+                    ],
+                    template=[
+                        ("Dk", 128),
+                        ("Dv", 128),
+                        ("Hk", 16),
+                        ("Hv", 32),
+                        ("StT", mx.float32),
+                        ("C", 8192),
+                    ],
+                    grid=(32, 128, n * 32),
+                    threadgroup=(32, 4, 1),
+                    output_shapes=[state.shape, conv.shape],
+                    output_dtypes=[state.dtype, conv.dtype],
+                )
+            )
+
+        if record is None:
+            out, tail = scan()
+        else:
+            # Only a compact input has conv_pool in request order. The old
+            # tail is [a,b,c] and the full tail [c,x0,x1], so keep [b,c,x0]
+            # on rejection. The ordinary path still owns all physical writes.
+            record = replace(record, keep=keep)
+
+            def select():
+                (tail,) = _accepted_pair_tail()(
+                    inputs=[conv_pool, conv, mx.contiguous(keep)],
+                    grid=(8192, 3, n),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[conv.shape],
+                    output_dtypes=[conv.dtype],
+                )
+                return record.resolve(), tail
+
+            out, tail = _select_pair.run(2 * n, select, scan, phase="verify")
+            if not _select_pair.ready[2 * n]:
+                record = None
+        pool.clear_pending_recurrent_state(i)
+        pool.clear_pending_conv_state(i)
+        pool.set_pending_recurrent_state(i, slots, out, replay=record)
+        pool.set_pending_conv_state(i, slots, tail)
+        roots.extend((out if record is None else keep, tail))
+
+    for layer_args in args:
+        commit_layer(*layer_args)
+    logger.info_once("Qwen4 paired GDN commit active")
+    return True
+
+
 def apply_spec_decode_acceptance(
     state_cache: PagedStateCache,
     lazy: GDNLazyKernels,
@@ -164,12 +345,17 @@ def apply_spec_decode_acceptance(
             for i, length in zip(first.request_indices, first.span_lengths, strict=True)
         ):
             return False
+        if rescan_roots is not None and commit_gdn_pairs(
+            state_cache, stash.layers, committed_rows, rescan_roots
+        ):
+            return True
+        plan = _rescan_plan(first, committed_rows)
         for layer_stash in stash.layers:
             _rescan_layer_to_accepted(
                 state_cache,
                 lazy,
                 layer_stash,
-                committed_rows,
+                plan,
                 rescan_roots,
                 slim_qwen4=stash.slim_qwen4,
             )
@@ -191,24 +377,52 @@ def _merge_state_rows(
     return merged
 
 
+@dataclass(slots=True)
+class _RescanPlan:
+    partial: list[int]
+    lengths: list[int]
+    starts: list[int]
+    cu: list[int]
+    indices: mx.array | None
+
+
+def _rescan_plan(first: GDNSpecVerifyStash, counts: list[int]) -> _RescanPlan:
+    """All layers stash the same packed spans, even for a mixed batch."""
+    partial, lengths, starts, cu = [], [], [], [0]
+    for i, req in enumerate(first.request_indices):
+        keep = counts[req]
+        if keep < first.span_lengths[i]:
+            partial.append(i)
+            lengths.append(keep)
+            starts.append(first.cu_seqlens[i])
+            cu.append(cu[-1] + keep)
+    indices = None
+    if len(partial) > 1:
+        indices = mx.array(
+            [
+                row
+                for start, n in zip(starts, lengths, strict=True)
+                for row in range(start, start + n)
+            ],
+            dtype=mx.int32,
+        )
+    return _RescanPlan(partial, lengths, starts, cu, indices)
+
+
 def _rescan_layer_to_accepted(
     state_cache: PagedStateCache,
     lazy: GDNLazyKernels,
     layer_stash: GDNSpecVerifyStash,
-    committed_rows: list[int],
+    plan: _RescanPlan,
     rescan_roots: list[mx.array] | None,
     *,
     slim_qwen4: bool,
 ) -> None:
-    partial = [
-        i
-        for i, (req_idx, length) in enumerate(
-            zip(layer_stash.request_indices, layer_stash.span_lengths, strict=True)
-        )
-        if committed_rows[req_idx] < length
-    ]
-    committed_rows = [committed_rows[layer_stash.request_indices[i]] for i in partial]
-    slot_ids = [layer_stash.slot_ids[i] for i in partial]
+    slot_ids = [layer_stash.slot_ids[i] for i in plan.partial]
+    committed_rows = plan.lengths
+    original_starts = plan.starts
+    cu = plan.cu
+    total = cu[-1]
     # Preserve forward results for all other requests, but do not scatter:
     # the re-scan must still read the partial requests' depth-0 pool state.
     recurrent = state_cache.pending_recurrent_states[layer_stash.cache_idx]
@@ -222,25 +436,10 @@ def _rescan_layer_to_accepted(
         # instead of retaining one copy per layer for a redundant row merge.
         recurrent = conv = None
 
-    cu = [0]
-    for length in committed_rows:
-        cu.append(cu[-1] + length)
-    total = cu[-1]
-
-    # Truncated rows are sliced out of the ORIGINAL packed layout: request
-    # i's kept prefix starts at its original span start, not at the
-    # truncated batch's running offset.
-    original_starts = [layer_stash.cu_seqlens[i] for i in partial]
-
     def slice_span(arr: mx.array) -> mx.array:
-        if slim_qwen4:
-            # A single request already has the required leading batch axis.
-            return arr[:, :total]
-        rows = [
-            arr[0, start : start + length]
-            for start, length in zip(original_starts, committed_rows, strict=True)
-        ]
-        return mx.concatenate(rows, axis=0)[None]
+        if plan.indices is None:
+            return arr[:, original_starts[0] : original_starts[0] + total]
+        return mx.take(arr, plan.indices, axis=1)
 
     num_requests = len(committed_rows)
     if total > num_requests:
@@ -309,7 +508,9 @@ def _rescan_layer_to_accepted(
         prefix = layer_stash.mixed_qkv[0, start : start + committed_rows[req_idx]]
         window = mx.concatenate([conv_state[slot], prefix], axis=0)
         tails.append(window[-state_len:])
-    updated_conv = mx.stack(tails, axis=0).astype(conv_state.dtype)
+    updated_conv = (
+        tails[0][None] if len(tails) == 1 else mx.stack(tails, axis=0)
+    ).astype(conv_state.dtype)
     if conv is not None:
         assert conv_slots is not None
         updated_conv = _merge_state_rows(conv, conv_slots, updated_conv, slot_ids)

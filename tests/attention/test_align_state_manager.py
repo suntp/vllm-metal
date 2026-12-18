@@ -259,3 +259,55 @@ def test_sleep_release_discards_pending_state_and_restore_zeroes_it():
     cache.apply_pending_states()
     mx.eval(*runtime.storage.buffers)
     np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 0)
+
+
+def test_compact_step_restores_per_layer_slots_only_for_the_same_mapping():
+    rows = mx.array([[[1.0]], [[2.0]]])
+    pools = [mx.zeros((4, 1, 1)) for _ in range(2)]
+    cache = PagedStateCache((pools, pools), group_ordinals=[0, 1])
+    slots = [[3, 1], [2, 0]]
+    for layer, ids in enumerate(slots):
+        cache.set_pending_conv_state(layer, ids, rows)
+        cache.set_pending_recurrent_state(layer, ids, rows + layer)
+
+    # A change in a later group must leave all earlier groups untouched.
+    assert not cache.begin_compact_step([[3, 1], [0, 2]])
+    assert cache.begin_compact_step(slots)
+    compact = cache.compact_input
+    assert compact is not None
+    for layer in range(2):
+        compact.set_pending_conv_state(layer, [0, 1], rows)
+        compact.set_pending_recurrent_state(
+            layer, [0, 1], compact.recurrent_states[layer] + 1
+        )
+    cache.finish_compact_step()
+    assert cache.compact_input is None
+    assert cache.pending_recurrent_slot_ids == cache.pending_conv_slot_ids == slots
+    assert cache.pending_recurrent_states[1].tolist() == [[[3.0]], [[4.0]]]
+
+
+def test_compact_decode_state_does_not_cross_a_checkpoint_or_change_width():
+    from vllm_metal.v1.spec_decode import PagedDecodeSegment
+
+    runtime = TestHybridAlignRuntime()._make_runtime()
+    initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+    stride = runtime.state_checkpoint_stride
+    assert stride is not None
+    cache = runtime.state_cache
+    for i in range(cache.num_layers):
+        cache.set_pending_conv_state(i, [3], mx.ones((1, 1, 4)))
+        cache.set_pending_recurrent_state(i, [3], mx.ones((1, 1, 4, 32)))
+
+    def retain(pos):
+        step = PagedDecodeSegment("r", (7,), 0, 1, (), pos, ((3,),))
+        return runtime.retain_decode_state([step], {"r": pos + 1})
+
+    assert not retain(stride - 1)
+    assert retain(0)
+    ctx = PagedAttentionContext(slot_mapping=[], num_decode_requests=1)
+    runtime.populate_step_context(
+        req_ids=["r"], ctx=ctx, state_block_ids=[[[3]]], step_positions=[(1, 2)]
+    )
+    assert cache.compact_input is None
+    assert cache.pending_recurrent_states[0] is None
+    assert mx.all(cache.recurrent_states[0][3] == 1).item()

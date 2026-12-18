@@ -75,6 +75,8 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `gdn_conv1d_silu_decode.metal` | Lazy GDN decode: causal conv1d + SiLU. |
 | `gdn_conv1d_silu_prefill.metal` | Lazy GDN prefill: causal conv1d + SiLU. |
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |
+| `qwen4_gdn_verify_pair.metal` | Two-row Qwen4 GDN verification, with staged activations for partial acceptance. |
+| `qwen4_gdn_common.metal`, `qwen4_gdn_gates.metal` | Shared convolution, normalization and gating helpers. |
 | `gdn_recurrent_prefill.metal` | Lazy GDN prefill: recurrent state updates over packed sequences. |
 
 ### D512 NAX prefill

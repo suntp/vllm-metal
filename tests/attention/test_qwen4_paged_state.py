@@ -2290,6 +2290,12 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
     from vllm_metal.attention.impls import linear, qwen4_decode_input
     from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
 
+    # Keep a direct exercise of the separate scan fallback. The input
+    # bank case also checks the joint verification and its rollback inputs.
+    monkeypatch.setattr(linear._verify_pair, "ready", {} if use_bank else {2: False})
+    # The serial oracle must expose q/k/v to try_recurrent_decode even
+    # when an earlier case has warmed the one-token fused kernel.
+    monkeypatch.setattr(linear._single_step, "ready", {1: False})
     bank = qwen4_decode_input._gdn
     monkeypatch.setattr(bank, "ready", {})
     monkeypatch.setenv("VLLM_METAL_QWEN4_GDN_DECODE_INPUT_BANK", str(int(use_bank)))
@@ -2382,11 +2388,10 @@ def test_qwen4_verify_gdn_stages_exact_rows_and_commits_only_the_prefix(
             assert scan.call_args.kwargs["compact_decode"]
             assert gate.call_args.kwargs["compact_decode"]
             if committed < width:
-                assert (qmv.call_count, gate.call_count, scan.call_count) == (
-                    1 if use_bank else 5,
-                    1,
-                    1,
-                )
+                # The pair's first shadow comparison runs both projections.
+                assert gate.call_count == scan.call_count == 1
+                expected_calls = 2 if use_bank and width == 2 else 1
+                assert qmv.call_count == (expected_calls if use_bank else 5)
                 if use_bank:
                     assert bank.ready[width]
             roots = [actual]

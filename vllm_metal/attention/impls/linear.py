@@ -41,7 +41,12 @@ from vllm_metal.attention.impls.qwen4_decode_input import (
     supports_decode_input,
     try_input_bank,
 )
-from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
+from vllm_metal.attention.impls.qwen4_gdn_step import qwen4_gdn_step
+from vllm_metal.attention.impls.qwen4_verify import (
+    MIN_MATRIX_ROWS,
+    VerifyFusion,
+    is_verify_window,
+)
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -53,6 +58,8 @@ _EXPANDED_RECURRENT_DECODE_THREADGROUP_DV = 8
 
 logger = init_logger(__name__)
 _verify_gdn = VerifyFusion("GDN")
+_verify_pair = VerifyFusion("GDN pair step")
+_single_step = VerifyFusion("GDN single step")
 
 
 def is_linear_attention(module: nn.Module) -> bool:
@@ -78,6 +85,7 @@ class _GDNForwardState:
     exact_verify_projection: bool = False
     compact_decode: bool = False
     fused_verify: bool = False
+    fused_step: bool = False
     varlen_prework: bool = False
     slim_qwen4: bool = False
     single_decode: bool = False
@@ -156,16 +164,20 @@ class GDNPagedAttentionWrapper(nn.Module):
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_gdn_layer_idx", layer_idx)
         object.__setattr__(self, "_gdn_cache_idx", cache_idx)
-        object.__setattr__(self, "_gdn_state_cache", state_cache)
+        object.__setattr__(self, "_gdn_storage", state_cache)
         object.__setattr__(self, "_gdn_lazy", GDNLazyKernels.shared())
         object.__setattr__(self, "_gdn_lazy_policy", _GDNLazyPolicy.from_module(inner))
+
+    @property
+    def _gdn_state_cache(self) -> PagedStateCache:
+        return self._gdn_storage.compact_input or self._gdn_storage
 
     def rebind_state_cache(
         self, state_cache: PagedStateCache, *, cache_idx: int
     ) -> None:
         """Refresh pooled state refs in place (cached model reuse)."""
         object.__setattr__(self, "_gdn_cache_idx", cache_idx)
-        object.__setattr__(self, "_gdn_state_cache", state_cache)
+        object.__setattr__(self, "_gdn_storage", state_cache)
 
     def __call__(
         self,
@@ -189,10 +201,58 @@ class GDNPagedAttentionWrapper(nn.Module):
                 "verify spans for rollback."
             )
         if state.fused_verify and state.total_tokens not in _verify_gdn.ready:
-            return self._check_verify(state)
+            return self._check_verify(
+                state, _verify_gdn, replace(state, fused_verify=False, slim_qwen4=False)
+            )
+        if self._can_fuse_step(state):
+            check = _verify_pair if state.is_spec_verify else _single_step
+            fused = replace(state, fused_step=True)
+            if state.total_tokens not in check.ready:
+                return self._check_verify(fused, check, state)
+            state = fused
         return self._forward_gdn(state)
 
-    def _check_verify(self, state: _GDNForwardState) -> mx.array:
+    def _can_fuse_step(self, state: _GDNForwardState) -> bool:
+        if state.is_spec_verify:
+            if not (
+                (state.fused_verify or state.varlen_prework)
+                and state.num_decode_requests == state.num_requests
+                and state.total_tokens == 2 * state.num_requests
+                and state.x.dtype == mx.bfloat16
+                and _verify_pair.ready.get(state.total_tokens) is not False
+                and envs.VLLM_METAL_QWEN4_VERIFY_GDN_FUSED
+                and all(i * 2 == offset for i, offset in enumerate(state.cu_seqlens))
+            ):
+                return False
+        elif not (
+            state.single_decode
+            and state.compact_decode
+            and _single_step.ready.get(1) is not False
+            and self._use_decode_prework(state)
+            and envs.VLLM_METAL_QWEN4_GDN_DECODE_GATES
+        ):
+            return False
+        inner = self._inner
+        return (
+            inner.num_k_heads == 16
+            and inner.num_v_heads == 32
+            and inner.head_k_dim == inner.head_v_dim == 128
+            and inner.conv_kernel_size == 4
+            and type(inner.norm) is Qwen4ExpRMSNormGated
+            and getattr(inner, "sharding_group", None) is None
+        )
+
+    def _use_decode_prework(self, state: _GDNForwardState) -> bool:
+        # MTP also issues ordinary single rows without a decode snapshot.
+        return self._lazy_kernels_enabled() and (
+            state.decode_step.gdn_prework
+            if state.decode_step
+            else envs.VLLM_METAL_QWEN4_GDN_DECODE_PREWORK
+        )
+
+    def _check_verify(
+        self, state: _GDNForwardState, check: VerifyFusion, reference: _GDNForwardState
+    ) -> mx.array:
         # Both scans must start at depth zero. The reference owns the real
         # pending updates and stash, even if the candidate fails mid-launch.
         cache = self._gdn_state_cache
@@ -208,11 +268,16 @@ class GDNPagedAttentionWrapper(nn.Module):
             y = wrapper._forward_gdn(inputs)
             pool = wrapper._gdn_state_cache
             layer = wrapper._gdn_cache_idx
-            stash = pool.spec_verify_stash.layers[-1]
-            return (
+            result = (
                 y,
                 pool.pending_conv_states[layer],
                 pool.pending_recurrent_states[layer],
+            )
+            if not inputs.is_spec_verify:
+                return result
+            stash = pool.spec_verify_stash.layers[-1]
+            return (
+                *result,
                 stash.mixed_qkv,
                 stash.q,
                 stash.k,
@@ -221,14 +286,39 @@ class GDNPagedAttentionWrapper(nn.Module):
                 stash.beta,
             )
 
-        return _verify_gdn.run(
+        return check.run(
             state.total_tokens,
             lambda: traced(probe, state),
-            lambda: traced(self, replace(state, fused_verify=False, slim_qwen4=False)),
+            lambda: traced(self, reference),
         )[0]
 
     def _forward_gdn(self, state: _GDNForwardState) -> mx.array:
         mixed_qkv, z, a, b = self._project_inputs(state)
+        if state.fused_step:
+            step = qwen4_gdn_step(
+                self._inner,
+                self._gdn_state_cache,
+                self._gdn_cache_idx,
+                state.slot_ids,
+                mixed_qkv,
+                z,
+                a,
+                b,
+                single=not state.is_spec_verify,
+                hidden=state.x
+                if (ctx := get_context()) is not None
+                and ctx.is_qwen4_verify_batch
+                and ctx.qwen4_matrix_rows
+                else None,
+            )
+            if step is not None:
+                if state.is_spec_verify:
+                    self._stash_spec_verify(state, mixed_qkv, *step[1:])
+                return self._project(self._inner.out_proj, step[0], state)
+            # A shadow run must not validate two copies of the fallback.
+            check = _verify_pair if state.is_spec_verify else _single_step
+            if state.total_tokens not in check.ready:
+                raise RuntimeError("GDN step requires BF16 activations and FP32 state")
         fused_qkv = self._try_qwen4_packed_prework(mixed_qkv, state)
         if fused_qkv is None:
             conv_packed = self._run_conv(mixed_qkv, state)
@@ -269,11 +359,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             and state.num_decode_requests == state.num_requests == state.total_tokens
         )
         if decode:
-            eligible = self._lazy_kernels_enabled() and (
-                state.decode_step.gdn_prework
-                if state.decode_step
-                else envs.VLLM_METAL_QWEN4_GDN_DECODE_PREWORK
-            )
+            eligible = self._use_decode_prework(state)
         else:
             eligible = (verify or prefill) and (
                 self._should_try_conv_prefill_containing_lazy(state)
@@ -475,6 +561,17 @@ class GDNPagedAttentionWrapper(nn.Module):
                 inner.in_proj_qkv, x, state
             )  # [1, total_tokens, conv_dim]
             z = self._project(inner.in_proj_z, x, state)  # [1, total_tokens, Hv * Dv]
+            # Submit both independent GDN projections before constructing
+            # gates, recurrent state updates and the rest of the backbone.
+            if (
+                not state.num_decode_requests
+                and not state.is_spec_verify
+                and type(inner) is Qwen4ExpGatedDeltaNet
+                and not inner.training
+                and envs.VLLM_METAL_QWEN4_STAGED_SUBMIT
+            ):
+                mx.async_eval(mixed_qkv, z)
+                logger.info_once("Qwen4 GDN prefill projection staging active")
             if not state.slim_qwen4:
                 z = z.reshape(1, total_tokens, -1, inner.head_v_dim)
             if state.fused_verify:
@@ -506,6 +603,15 @@ class GDNPagedAttentionWrapper(nn.Module):
             projected = affine_q8_verify(_unwrap_projection(linear), x)
             if projected is not None:
                 return projected
+        if state.num_decode_requests > 1 and state.total_tokens >= MIN_MATRIX_ROWS:
+            from vllm_metal.attention.impls.qwen4_prefill import _unwrap_projection
+            from vllm_metal.attention.impls.qwen4_verify_projection import (
+                packed_projection,
+            )
+
+            candidate = packed_projection(_unwrap_projection(linear), x)
+            if candidate is not None:
+                return candidate
         # Run one time position per request, preserving native decode's
         # projection layout. A flat [1, requests * depth, hidden] is not the
         # same kernel shape, even when both kernels perform the same matmul.
@@ -700,6 +806,9 @@ class GDNPagedAttentionWrapper(nn.Module):
                 compute_dtype=self._recurrent_prefill_compute_dtype(),
                 defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
                 compact_verify=state.fused_verify,
+                verify_bf16=state.varlen_prework
+                and state.is_spec_verify
+                and state.num_decode_requests == state.num_requests,
                 slim_verify=state.slim_qwen4,
                 qwen4_prefill=(
                     type(self._inner) is Qwen4ExpGatedDeltaNet

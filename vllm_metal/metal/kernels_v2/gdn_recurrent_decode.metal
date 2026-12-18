@@ -17,6 +17,32 @@ int64_t state_base = int64_t(slot_idx) * state_in_strides[0]
     + (hv_idx * Dv + dv_idx) * Dk;
 int state_out_base = ((req_idx * Hv + hv_idx) * Dv + dv_idx) * Dk;
 
+#ifdef VERIFY_PAIR
+// Restore the one-row tail on rejection and keep both staged tails on accept.
+// The same linear state element owns at most one convolution element.
+const bool rejected = keep[req_idx] == 1;
+uint elem = (hv_idx * Dv + dv_idx) * Dk + dk_idx * n_per_t;
+for (int i = 0; i < n_per_t; ++i) {
+    uint j = elem + i;
+    if (j < 3 * C) {
+        uint dst = req_idx * 3 * C + j;
+        conv_out[dst] = !rejected ? full_conv[dst] :
+            (j < 2 * C ? conv_state_in[int64_t(slot_idx) * conv_state_in_strides[0] + C + j]
+                       : mixed[req_idx * 2 * C + j - 2 * C]);
+    }
+}
+if (!rejected) {
+    for (int i = 0; i < n_per_t; ++i) {
+        int idx = state_out_base + dk_idx * n_per_t + i;
+        state_out[idx] = full_state[idx];
+    }
+    return;
+}
+const auto input_row = req_idx * 2;
+#else
+const auto input_row = req_idx;
+#endif
+
 // Load state into registers
 float state[n_per_t];
 for (int i = 0; i < n_per_t; ++i) {
@@ -24,11 +50,13 @@ for (int i = 0; i < n_per_t; ++i) {
     state[i] = static_cast<float>(state_in[state_base + s_idx]);
 }
 
+#ifndef VERIFY_PAIR
 auto q_ = q + req_idx * Hk * Dk + hk_idx * Dk;
-auto k_ = k + req_idx * Hk * Dk + hk_idx * Dk;
-auto v_ = v + req_idx * Hv * Dv + hv_idx * Dv;
-auto g_ = g + req_idx * Hv;
-auto beta_ = beta + req_idx * Hv;
+#endif
+auto k_ = k + input_row * Hk * Dk + hk_idx * Dk;
+auto v_ = v + input_row * Hv * Dv + hv_idx * Dv;
+auto g_ = g + input_row * Hv;
+auto beta_ = beta + input_row * Hv;
 
 float g_val = static_cast<float>(g_[hv_idx]);
 
@@ -50,14 +78,18 @@ float out = 0.0f;
 for (int i = 0; i < n_per_t; ++i) {
     int s_idx = n_per_t * dk_idx + i;
     state[i] += static_cast<float>(k_[s_idx]) * delta;
+#ifndef VERIFY_PAIR
     out += state[i] * static_cast<float>(q_[s_idx]);
+#endif
 }
+#ifndef VERIFY_PAIR
 out = simd_sum(out);
 
 if (thread_index_in_simdgroup == 0) {
     y[req_idx * Hv * Dv + hv_idx * Dv + dv_idx] = static_cast<T>(out);
 }
 
+#endif
 // Write compact state updates for active requests only.
 for (int i = 0; i < n_per_t; ++i) {
     int s_idx = n_per_t * dk_idx + i;

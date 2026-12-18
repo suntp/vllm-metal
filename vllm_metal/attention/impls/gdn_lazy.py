@@ -61,6 +61,7 @@ def _decode_gate_kernel():
         input_names=["a_log", "a", "dt_bias", "b"],
         output_names=["g", "beta"],
         source=_read_v2_metal_source("qwen4_gdn_decode_gates.metal"),
+        header=_read_v2_metal_source("qwen4_gdn_gates.metal"),
         compile_options={"math_mode": "safe"},
     )
 
@@ -201,6 +202,7 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     num_decode_requests: int = 0
     compact_verify: bool = False
     slim_verify: bool = False
+    verify_bf16: bool = False
 
 
 class GDNLazyKernels:
@@ -330,6 +332,8 @@ class GDNLazyKernels:
         input_names: list[str],
         output_names: list[str],
         source: str,
+        *,
+        header: str = "",
     ) -> Any | None:
         if not mx.metal.is_available():
             return None
@@ -341,6 +345,7 @@ class GDNLazyKernels:
                 input_names=input_names,
                 output_names=output_names,
                 source=source,
+                header=header,
                 ensure_row_contiguous=compact,
             )
 
@@ -498,12 +503,14 @@ class GDNLazyKernels:
             ],
             ["q_out", "k_out", "v_out", "conv_state_out"],
             _read_v2_metal_source("qwen4_gdn_prefill_conv_l2.metal"),
+            header=_read_v2_metal_source("qwen4_gdn_common.metal"),
         )
         norm_gate = cls._make_kernel(
             "qwen4_gdn_prefill_norm_gate",
             ["y", "z", "weight", "eps"],
             ["out"],
             _read_v2_metal_source("qwen4_gdn_prefill_norm_gate.metal"),
+            header=_read_v2_metal_source("qwen4_gdn_common.metal"),
         )
         return prework, norm_gate
 
@@ -747,7 +754,7 @@ class GDNLazyKernels:
             state_in = pool[request.cache_idx]
             state_dtype = state_in.dtype
         bf16_scan = (
-            (request.compact_verify or request.qwen4_prefill)
+            (request.compact_verify or request.qwen4_prefill or request.verify_bf16)
             and (n_hk, n_hv, d_k, d_v) == (16, 32, 128, 128)
             and state_dtype == kernel_dtype == request.g.dtype == mx.float32
             and request.q.dtype == request.k.dtype == request.v.dtype
@@ -793,7 +800,9 @@ class GDNLazyKernels:
             if pipeline is not None:
                 kernel_dtype = request.output_dtype
 
-        if compact:
+        if request.verify_bf16 and bf16_scan:
+            kernel_dtype = request.output_dtype
+        if compact or (request.verify_bf16 and bf16_scan):
             activations = [request.q, request.k, request.v, request.g, request.beta]
         else:
             activations = [
