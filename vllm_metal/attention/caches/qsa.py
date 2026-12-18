@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from itertools import groupby
 
 import mlx.core as mx
 from vllm.v1.kv_cache_interface import (
@@ -182,16 +184,23 @@ class QSAPageView:
         _, shape, strides, _, dtype = self._views.descriptors[0]
         return shape, strides, dtype
 
+    def supports_vector_loads(self, width: int) -> bool:
+        """Check alignment of the view and every physical K/V row."""
+        _, _, strides, offset, _ = self._views.descriptors[0]
+        return (
+            strides[-1] == 1
+            and (offset | strides[0] | strides[1] | strides[2]) % width == 0
+        )
+
     def decode_view(
         self, table: list[int], end: int
     ) -> tuple[mx.array, mx.array] | None:
         """Alias the live packed K/V span with aligned four-element loads."""
-        _, shape, strides, offset, dtype = self._views.descriptors[0]
+        _, shape, strides, _, dtype = self._views.descriptors[0]
         if (
             len(shape) != 4
             or dtype not in (mx.bfloat16, mx.float16)
-            or strides[-1] != 1
-            or (offset | strides[0] | strides[1] | strides[2]) % 4
+            or not self.supports_vector_loads(4)
             or strides[2] < shape[3]
             or strides[1] < shape[2] * strides[2]
             or strides[0] < shape[1] * strides[1]
@@ -273,18 +282,20 @@ class QSAPageView:
         return pages[positions // page_size] * page_size + positions % page_size
 
     def _decode_slots(self, table: list[int], start: int, count: int) -> mx.array:
+        return _decode_ids(self.decode_slot_ids(table, start, count))
+
+    def decode_slot_ids(
+        self, table: list[int], start: int, count: int
+    ) -> tuple[int, ...]:
         size = self._rows_per_page
         page, offset = divmod(start, size)
         if offset + count > size:
             # A verify window can cross into a nonadjacent physical page.
-            return _decode_ids(
-                tuple(
-                    table[i // size] * size + i % size
-                    for i in range(start, start + count)
-                )
+            return tuple(
+                table[i // size] * size + i % size for i in range(start, start + count)
             )
         first = table[page] * size + offset
-        return _decode_ids(tuple(range(first, first + count)))
+        return tuple(range(first, first + count))
 
     def write(
         self,
@@ -305,7 +316,13 @@ class QSAPageView:
 
     def write_batch(self, batch: QSAPageBatch, rows: mx.array) -> None:
         """Scatter one new row per writing request, in batch order."""
-        self._scatter(_decode_ids(batch.write_slots), rows)
+        self.write_slots(batch.write_slots, rows)
+
+    def write_slots(self, slots: tuple[int, ...], rows: mx.array) -> None:
+        """Scatter request-major rows into distinct scheduler-owned slots."""
+        if len(slots) != rows.shape[0] or len(set(slots)) != len(slots):
+            raise ValueError("QSA writes need one unique destination per row")
+        self._scatter(_decode_ids(slots), rows)
 
     def _scatter(self, slots: mx.array, rows: mx.array) -> None:
         pool = self._views[0]
@@ -364,14 +381,82 @@ class QSARawVerifyTail:
     ratio: int
     compact_tail: bool = False
 
-    def commit(self, count: int) -> None:
+    def accepted_rows(self, count: int) -> mx.array:
         end = self.previous_tail_length + count
         if not self.previous_tail_length < end <= self.raw_keys.shape[0]:
             raise ValueError("Committed QSA rows must be within the verify span")
         start = end - end % self.ratio
+        return self.raw_keys[start:end]
+
+    def commit(self, count: int) -> None:
         self.view.write(
-            self.table, 0, self.raw_keys[start:end], single_decode=self.compact_tail
+            self.table, 0, self.accepted_rows(count), single_decode=self.compact_tail
         )
+
+
+@lru_cache(maxsize=128)
+def _pair_indices(lengths: tuple[int, ...], counts: tuple[int, ...]):
+    """Rows of the accepted depth and their offsets within raw-key pages."""
+    src, dst = [], []
+    for i, (length, count) in enumerate(zip(lengths, counts, strict=True)):
+        if count not in (1, 2):
+            raise ValueError("Committed QSA rows must be within the verify pair")
+        end = (length + count) % 4
+        start = (2 * i + count - 1) * 3
+        src.extend(range(start, start + end))
+        dst.extend((i, j) for j in range(end))
+    return tuple(src), tuple(dst)
+
+
+@dataclass(frozen=True, slots=True)
+class QSAPairTails:
+    """Three raw slots per query, already in post-compression order."""
+
+    view: QSAPageView
+    pages: tuple[int, ...]
+    lengths: tuple[int, ...]
+    raw_keys: mx.array
+
+    def commit(self, counts: list[int]) -> None:
+        src, dst = _pair_indices(self.lengths, tuple(counts))
+        if not src:
+            return
+        slots = tuple(self.pages[i] * 4 + j for i, j in dst)
+        picked = mx.take(self.raw_keys.reshape(-1, 128), _decode_ids(src), axis=0)
+        self.view.write_slots(slots, picked)
+
+
+def commit_verify_tails(
+    tails: Sequence[QSARawVerifyTail | QSAPairTails], counts: list[int]
+) -> None:
+    """Use one scatter per layer over distinct, accepted raw ring rows."""
+    if any(isinstance(t, QSAPairTails) for t in tails):
+        rest = []
+        for t in tails:
+            if isinstance(t, QSAPairTails):
+                t.commit(counts)
+            else:
+                rest.append(t)
+        if not rest:
+            return
+        tails = rest
+    if len(counts) == 1 or len(tails) < 2:
+        for tail in tails:
+            tail.commit(counts[tail.row])
+        return
+    for view, group in groupby(tails, key=lambda t: t.view):
+        pieces = []
+        slots = []
+        for tail in group:
+            rows = tail.accepted_rows(counts[tail.row])
+            if rows.shape[0]:
+                slots.extend(view.decode_slot_ids(tail.table, 0, rows.shape[0]))
+                pieces.append(rows)
+        if pieces:
+            view.write_slots(
+                tuple(slots),
+                mx.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0],
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,7 +464,7 @@ class QSAPagedLayerCache:
     kv: QSAPageView
     raw_keys: QSAPageView
     compressed_keys: QSAPageView
-    verify_tails: list[QSARawVerifyTail] = field(default_factory=list)
+    verify_tails: list[QSARawVerifyTail | QSAPairTails] = field(default_factory=list)
 
 
 class QSAPagedCache:
@@ -400,7 +485,7 @@ class QSAPagedCache:
         self.slotless_groups = frozenset(
             ordinals[raw_name] for _, raw_name, _ in layer_names
         )
-        self.verify_tails: list[QSARawVerifyTail] = []
+        self.verify_tails: list[QSARawVerifyTail | QSAPairTails] = []
         self.layers = tuple(
             QSAPagedLayerCache(
                 kv=QSAPageView(storage, kv, ordinals[kv]),

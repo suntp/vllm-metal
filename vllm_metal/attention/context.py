@@ -210,6 +210,7 @@ class PagedAttentionContext:
     qwen4_verify_policy: VerifyPolicy | None = field(default=None, init=False)
     qwen4_verify_graph: VerifyGraph | None = field(default=None, init=False)
     qwen4_verify_index_ple: bool = field(default=False, init=False)
+    qwen4_matrix_rows: int = field(default=0, init=False)
     qwen4_decode: Qwen4Decode | None = field(default=None, init=False)
     qwen4_input: PreparedDecodeInput | None = field(default=None, init=False)
 

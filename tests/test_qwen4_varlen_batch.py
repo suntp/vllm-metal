@@ -126,7 +126,7 @@ def _graph_nodes(path, *roots):
 def _run_qsa(inner, x, offsets, widths, decode, *, enabled, graph=None):
     from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
     from vllm_metal.attention.context import clear_context, prepare_grouped
-    from vllm_metal.attention.impls import qsa
+    from vllm_metal.attention.impls import qsa, qsa_selection
 
     count = len(offsets)
     pages = 2 * count
@@ -147,7 +147,7 @@ def _run_qsa(inner, x, offsets, widths, decode, *, enabled, graph=None):
         slotless_groups=frozenset({1}),
     )
     picks = []
-    topk = qsa._index_topk
+    topk = qsa_selection.index_topk
 
     def record(*args, **kwargs):
         selected = topk(*args, **kwargs)
@@ -156,7 +156,7 @@ def _run_qsa(inner, x, offsets, widths, decode, *, enabled, graph=None):
 
     try:
         with (
-            patch.object(qsa, "_index_topk", record),
+            patch.object(qsa_selection, "index_topk", record),
             patch.object(
                 qsa, "project_segments", wraps=qsa.project_segments
             ) as segments,
@@ -332,8 +332,10 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                 for depth, pair in enumerate(pairs.call_args_list):
                     assert pair.args[2].shape == (count, 512)
                     assert pair.args[3] == [p + depth + 1 for p in offsets]
-            assert scatter.call_count == int(width == 1 and enabled and last == 2054)
+            assert scatter.call_count == int(width == 1 and enabled)
             result = [out]
+            if width == 1:
+                result.append(pairs.call_args.args[2])
             if width > 1:
                 # The second depth may close a group that the first cannot read.
                 packed = [
@@ -350,12 +352,31 @@ def test_qsa_paired_decode_preserves_outputs_and_all_pages(
                 else:
                     for call in finish.call_args_list:
                         result.extend(row.blocks.reshape(-1) for row in call.args[0])
-                assert [tail.row for tail in pool.verify_tails] == list(range(count))
-                for tail, accepted in zip(
-                    pool.verify_tails, (1, width, 1, 2)[:count], strict=True
+                accepted = [1, width, 1, 2][:count]
+                if len(pool.verify_tails) == 1 and isinstance(
+                    pool.verify_tails[0], qsa.QSAPairTails
                 ):
-                    result.append(tail.raw_keys)
-                    tail.commit(accepted)
+                    assert width == 2 and enabled
+                    tails = pool.verify_tails[0]
+                    for i, offset in enumerate(offsets):
+                        for depth in range(2):
+                            size = (offset + depth + 1) % 4
+                            result.append(tails.raw_keys[2 * i + depth, :size])
+                else:
+                    assert [tail.row for tail in pool.verify_tails] == list(
+                        range(count)
+                    )
+                    for tail, keep in zip(pool.verify_tails, accepted, strict=True):
+                        if width == 2:
+                            result.extend(tail.accepted_rows(k) for k in (1, 2))
+                        else:
+                            result.append(tail.raw_keys)
+                        if not enabled:
+                            tail.commit(keep)
+                if enabled:
+                    from vllm_metal.attention.caches.qsa import commit_verify_tails
+
+                    commit_verify_tails(pool.verify_tails, accepted)
             result.extend(
                 [
                     v.read_bank(0, v.layout[0][0])

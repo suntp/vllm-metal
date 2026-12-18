@@ -132,3 +132,42 @@ def test_first_use_surfaces_invalid_arguments_without_disabling_fusion():
     with pytest.raises(ValueError, match="incorrect shape"):
         check.run(1, candidate, lambda: mx.zeros((1,), dtype=mx.bfloat16))
     assert check.ready == {}
+
+
+def test_matrix_verification_obeys_layout_and_invariance(monkeypatch):
+    from vllm_metal.attention.impls import qwen4_verify as verify
+
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(verify, "get_ops", lambda: Mock(nax_supported=lambda: True))
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setattr(verify.vllm_envs, "VLLM_BATCH_INVARIANT", False)
+    ctx = PagedAttentionContext(
+        slot_mapping=[],
+        offsets=[1, 2, 3],
+        num_decode_requests=3,
+        num_decode_tokens=6,
+        cu_seqlens=[0, 2, 4, 6],
+        verify_window_q=2,
+        qwen4_mtp_max_seqs=3,
+    )
+    prepare_verify_window(ctx)
+    assert ctx.qwen4_matrix_rows == 6
+    mixed = replace(ctx, cu_seqlens=[0, 1, 4, 6])
+    prepare_verify_window(mixed)
+    assert not mixed.qwen4_matrix_rows
+    # One long copy, one ordinary verification pair, one clipped request.
+    copies = replace(
+        ctx, cu_seqlens=[0, 16, 18, 19], num_decode_tokens=19, verify_window_q=16
+    )
+    prepare_verify_window(copies)
+    assert copies.qwen4_matrix_rows == 19
+    wide = replace(
+        ctx, offsets=[2], cu_seqlens=[0, 6], num_decode_requests=1, verify_window_q=6
+    )
+    prepare_verify_window(wide)
+    assert wide.qwen4_matrix_rows == 6
+    monkeypatch.setattr(verify.vllm_envs, "VLLM_BATCH_INVARIANT", True)
+    for window in ctx, wide, copies:
+        prepare_verify_window(window)
+        assert not window.qwen4_matrix_rows

@@ -16,13 +16,26 @@ def test_qsa_pairs_verify_at_distinct_offsets_in_request_order():
     keys = SimpleNamespace(group_index=0)
     ctx = SimpleNamespace(
         is_qwen4_verify_batch=False,
+        cu_seqlens=[0, 2, 4, 6, 8],
         verify_window_q=2,
         offsets=offsets,
         kv_groups=[SimpleNamespace(block_tables=tables)],
     )
     visits = []
 
-    def update(part, past, raw, compressed, positions, *, verify_row, projected=None):
+    def update(
+        part,
+        past,
+        raw,
+        compressed,
+        positions,
+        *,
+        verify_row,
+        projected=None,
+        single_decode=False,
+        compact_tail=False,
+    ):
+        assert not single_decode and not compact_tail
         assert projected is None
         assert raw == compressed == tables[verify_row]
         assert past == offsets[verify_row] and positions is None
@@ -51,6 +64,7 @@ def test_qsa_pairs_verify_at_distinct_offsets_in_request_order():
 
     wrapper = SimpleNamespace(
         _layer_cache=SimpleNamespace(raw_keys=keys, compressed_keys=keys),
+        _can_pack_verify=lambda ctx, x: False,
         _update_indexer=update,
         _verify_index_picks=pick,
         _forward_row=forward,
@@ -80,7 +94,11 @@ def test_qsa_pair_route_rejects_mixed_and_dense_windows(monkeypatch):
         indexer=SimpleNamespace(compress_ratio=4, block_topk=512),
     )
     kv = SimpleNamespace(layout=((20, 16, 2, 512), (16384, 1024, 512, 1), mx.bfloat16))
-    wrapper = SimpleNamespace(_inner=inner, _layer_cache=SimpleNamespace(kv=kv))
+    wrapper = SimpleNamespace(
+        _can_pack_verify=lambda ctx, x: False,
+        _inner=inner,
+        _layer_cache=SimpleNamespace(kv=kv),
+    )
     route = QSAPagedAttentionWrapper._pairs_enabled
     assert route(wrapper, ctx, x)
     ctx.offsets[0] -= 1

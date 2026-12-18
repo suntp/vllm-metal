@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from itertools import pairwise
 
 import mlx.core as mx
@@ -15,7 +16,19 @@ from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAPagedLayerCache
 from vllm_metal.attention.caches.qsa_batch import QSAPageBatch
 from vllm_metal.attention.context import PagedAttentionContext
-from vllm_metal.attention.impls.qwen4_prefill import _PrefillLinear, _project_matrix
+from vllm_metal.attention.impls.qwen4_prefill import (
+    PREFILL_TILE_ROWS,
+    _PrefillLinear,
+    _project_matrix,
+    _unwrap_projection,
+    project_prefill_tile,
+)
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
+
+
+@cache
+def _tail_check(inputs: int, outputs: int) -> VerifyFusion:
+    return VerifyFusion(f"batched QSA tail projection ({inputs} to {outputs})")
 
 
 def _supports_projection(proj: nn.Module, inputs: int, outputs: int) -> bool:
@@ -60,7 +73,7 @@ def supports_packed_qsa(
         and len(cu) == len(ctx.offsets) + 1
         and cu[0] == 0
         and all(start < end for start, end in pairwise(cu))
-        and 0 < ctx.num_decode_requests <= len(ctx.offsets)
+        and 0 <= ctx.num_decode_requests <= len(ctx.offsets)
         and ctx.num_decode_tokens == cu[ctx.num_decode_requests]
         and x.ndim == 3
         and x.shape[:2] == (1, cu[-1])
@@ -91,7 +104,6 @@ def supports_packed_qsa(
 
 
 def project_singletons(proj: nn.Module, x: mx.array) -> mx.array:
-    """Keep M=1 per matrix even when the packed row count would select QMM."""
     layer = proj.inner if type(proj) is _PrefillLinear else proj
     if type(layer) is nn.QuantizedLinear:
         result = singleton_quantized_linear(layer, x)
@@ -101,6 +113,37 @@ def project_singletons(proj: nn.Module, x: mx.array) -> mx.array:
     return mx.gather_mm(
         mx.contiguous(x)[:, :, None, :], layer.weight.T[None], rhs_indices=rhs
     ).squeeze(2)
+
+
+def project_cached_tails(
+    proj: nn.Module, x: mx.array, ctx: PagedAttentionContext
+) -> mx.array:
+    """Join only padded prompt projections. Preserve each decode reduction."""
+    cu = ctx.cu_seqlens
+    assert cu is not None
+    n = ctx.num_decode_requests
+    inner = _unwrap_projection(proj)
+    tail = x[:, cu[n] :]
+    rows = tail.shape[1]
+
+    def joined():
+        if rows <= PREFILL_TILE_ROWS:
+            return project_prefill_tile(tail, proj)[0]
+        return _project_matrix(inner, tail)
+
+    def separate():
+        return mx.concatenate(
+            [project_prefill_tile(x[:, lo:hi], proj)[0] for lo, hi in pairwise(cu[n:])],
+            axis=1,
+        )
+
+    suffix = _tail_check(x.shape[-1], inner.weight.shape[0]).run(
+        rows, joined, separate, phase="prefill"
+    )
+    if not n:
+        return suffix
+    prefix = [proj(x[:, i : i + 1]) for i in range(n)]
+    return mx.concatenate([*prefix, suffix], axis=1)
 
 
 def project_segments(

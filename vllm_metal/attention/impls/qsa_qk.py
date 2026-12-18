@@ -66,9 +66,8 @@ def _normalize_and_rotate(
     inputs = [query, key, q_weight, k_weight, _epsilon(eps), positions, inv_freq]
     shapes: list[tuple[int, ...]] = [(1, 16, rows, 256), (1, 2, rows, 256)]
     if pack_value is not None:
-        assert rows == 1
         inputs.append(pack_value)
-        shapes[1:] = [(1, 2, 512), (1, 1, 4096)]
+        shapes = [(rows, 16, 1, 256), (rows, 2, 512), (1, rows, 4096)]
     result = _qk_kernel(pack_value is not None)(
         inputs=inputs,
         template=[("T", query.dtype)],
@@ -78,7 +77,7 @@ def _normalize_and_rotate(
         output_dtypes=[query.dtype] * len(shapes),
     )
     if pack_value is not None:
-        return PackedDecodeQK(*result)
+        return PackedDecodeQK(result[0].swapaxes(0, 2), result[1], result[2])
     return result[0], result[1]
 
 
@@ -159,7 +158,9 @@ def _pack_decode(inner, query, key, value, positions) -> PackedDecodeQK:
         )
 
     return _packed_qk.run(
-        1, lambda: _text_qk(inner, query, key, positions, pack_value=value), stock
+        query.shape[1],
+        lambda: _text_qk(inner, query, key, positions, pack_value=value),
+        stock,
     )
 
 

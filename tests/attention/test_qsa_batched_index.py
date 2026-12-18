@@ -167,3 +167,72 @@ def test_verify_span_keeps_paged_score_reduction(monkeypatch, batch_index, width
         mx.argpartition(result, kth=-512, axis=-1),
         mx.argpartition(reference, kth=-512, axis=-1),
     ).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_verify_index_packs_depths_without_exposing_a_later_group():
+    from vllm_metal.attention.impls.qsa_paged_scores import (
+        score_decode_index,
+        score_verify_index,
+    )
+    from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported() or envs.VLLM_METAL_DISABLE_NAX:
+        pytest.skip("Requires Metal tensor units")
+    lengths = [1024, 1025, 1025, 1025, 1025, 1028, 1028, 1028, 1028, 1029]
+    keys = mx.random.normal((66, 16, 136), key=mx.random.key(35)).astype(mx.bfloat16)[
+        ..., :128
+    ]
+    pages = mx.stack([(mx.arange(66) * 5 + r) % 66 for r in [0] * 5 + [3] * 5])
+    query = mx.random.normal((10, 4, 1, 128), key=mx.random.key(36)).astype(mx.bfloat16)
+    query[2] = 0
+    scores = score_verify_index(query, keys, pages, lengths, 5)
+    selected = try_qsa_radix_topk(
+        scores.reshape(1, 10, -1),
+        mx.array([lengths], dtype=mx.int32),
+        topk=512,
+    )
+    assert selected is not None
+    for i, n in enumerate(lengths):
+        ref = score_decode_index(query[i : i + 1], keys, pages[i], n, True)
+        assert mx.array_equal(scores[i : i + 1, :, :n], ref).item()
+        assert mx.all(scores[i, 0, n:] == -mx.inf).item()
+        expected = mx.sort(mx.argpartition(ref, kth=-512)[..., -512:].astype(mx.int32))
+        assert mx.array_equal(selected[0, i], expected.reshape(-1)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_verify_index_shares_only_whole_common_tiles():
+    from vllm_metal.attention.impls.qsa_paged_scores import (
+        score_decode_index,
+        score_verify_index,
+    )
+    from vllm_metal.metal import get_ops
+
+    if not get_ops().nax_supported() or envs.VLLM_METAL_DISABLE_NAX:
+        pytest.skip("Requires Metal tensor units")
+    # The first tile is shared, the second straddles the private page,
+    # the third is private. The unpaired request has a shorter prefix.
+    keys = mx.random.normal((5, 48, 128), key=mx.random.key(41)).astype(mx.bfloat16)
+    query = mx.random.normal((6, 4, 1, 128), key=mx.random.key(42)).astype(mx.bfloat16)
+    pages = mx.array([[3, 0]] * 2 + [[3, 4]] * 2 + [[1, 2]] * 2, dtype=mx.int32)
+    lengths = [95, 96, 96, 96, 63, 64]
+    packed = score_verify_index(query, keys, pages, lengths, 2)
+    for i, n in enumerate(lengths):
+        ref = score_decode_index(query[i : i + 1], keys, pages[i], n, True)
+        assert mx.array_equal(packed[i : i + 1, :, :n], ref).item()
+        assert mx.all(packed[i, 0, n:] == -mx.inf).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_verify_radix_crosses_256k_without_seeing_next_key(monkeypatch):
+    from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
+
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    # A tied threshold keeps the latest visible positions in each row.
+    lengths = mx.array([[65536, 65537]], dtype=mx.int32)
+    scores = mx.zeros((1, 2, 65537), dtype=mx.float32)
+    selected = try_qsa_radix_topk(scores, lengths, topk=512)
+    assert selected is not None
+    assert mx.array_equal(selected, lengths[..., None] - 512 + mx.arange(512)).item()

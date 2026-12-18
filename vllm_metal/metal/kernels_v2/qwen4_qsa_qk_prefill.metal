@@ -41,12 +41,13 @@
     // mlx-vlm's MRoPE kernel over [1, heads, q_len, D].
     const int half_dim = ROT / 2;
 #ifdef PACK_DECODE
-    // One row. Each group also copies its adjacent query gate or value
-    // head, so the cache write and output gate consume dense buffers.
-    device T* x_out = is_q ? queries + h * D : keys + (h - QH) * 2 * D;
+    // Each verification row writes its own query, gate and K/V pair.
+    // The next kernel reads this request-major layout directly.
+    device T* x_out = is_q ? queries + (t * QH + h) * D
+                           : keys + (t * 2 + h - QH) * 2 * D;
     for (int i = int(lid); i < D; i += 32) {
-        if (is_q) gate[h * D + i] = x[D + i];
-        else x_out[D + i] = v_proj[(h - QH) * D + i];
+        if (is_q) gate[(t * QH + h) * D + i] = x[D + i];
+        else x_out[D + i] = v_proj[(t * 2 + h - QH) * D + i];
     }
 #else
     device T* x_out = is_q

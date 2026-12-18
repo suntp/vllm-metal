@@ -9,9 +9,9 @@ import pytest
 
 from vllm_metal.attention.impls.qsa import (
     _dense_prefix_length,
-    _select_blocks,
     _verify_score_end,
 )
+from vllm_metal.attention.impls.qsa_selection import select_blocks
 
 
 @pytest.mark.skipif(
@@ -34,7 +34,7 @@ def test_grouped_single_query_indexes_match_singletons(
     keys = mx.random.normal((complete, 128)).astype(mx.bfloat16)
     positions = mx.arange(complete * 4, complete * 4 + width)[None]
     ends = positions + 1
-    result = _select_blocks(
+    result = select_blocks(
         indexer,
         query,
         keys,
@@ -45,7 +45,7 @@ def test_grouped_single_query_indexes_match_singletons(
     ).selected_blocks
     expected = mx.concatenate(
         [
-            _select_blocks(
+            select_blocks(
                 indexer,
                 query[j : j + 1],
                 keys,

@@ -15,16 +15,25 @@ def _decode_tile(nax: bool) -> int:
 
 
 @cache
-def _decode_kernel(nax: bool):
+def _decode_kernel(nax: bool, verify: bool = False):
     header = f"#define QSA_NAX {int(nax)}\n#define QSA_TILE {_decode_tile(nax)}\n"
+    header += f"#define QSA_VERIFY {int(verify)}\n"
     if nax:
         header += (
             "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
             "using namespace mpp::tensor_ops;\n"
         )
     return mx.fast.metal_kernel(
-        name="qwen4_qsa_decode_index_nax" if nax else "qwen4_qsa_decode_index",
-        input_names=["query", "keys", "pages", "padding", "divisor"],
+        name="qwen4_qsa_mtp_index_nax"
+        if verify
+        else ("qwen4_qsa_decode_index_nax" if nax else "qwen4_qsa_decode_index"),
+        input_names=[
+            "query",
+            "keys",
+            "pages",
+            "lengths" if verify else "padding",
+            "divisor",
+        ],
         output_names=["scores"],
         ensure_row_contiguous=False,
         header=header,
@@ -195,5 +204,32 @@ def score_paged_index_batch(query, keys, pages, page_stride, row_stride, lengths
         grid=(32, width, len(lengths)),
         threadgroup=(32, 4, 1),
         output_shapes=[(len(lengths), 1, width)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def score_verify_index(query, keys, pages, lengths, width):
+    """Pack verification heads and depths, sharing full tiles of common pages."""
+    columns = max(lengths)
+    layout = mx.array([columns, *lengths], dtype=mx.uint32)
+    return score_verify_layout(query, keys, pages, layout, width, columns)
+
+
+def score_verify_layout(query, keys, pages, layout, width, columns):
+    """Use a device-resident score pitch and one visible length per row."""
+    rows = layout.size - 1
+    _, divisor = _score_parameters(32)
+    return _decode_kernel(True, verify=True)(
+        inputs=[
+            mx.contiguous(query),
+            keys,
+            mx.contiguous(pages),
+            layout,
+            divisor,
+        ],
+        template=[("WINDOW", width)],
+        grid=(32, (columns + 31) // 32, (rows // width) * ((width + 3) // 4)),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(rows, 1, columns)],
         output_dtypes=[mx.float32],
     )[0]
