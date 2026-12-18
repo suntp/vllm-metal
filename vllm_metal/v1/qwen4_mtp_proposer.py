@@ -15,6 +15,10 @@ from vllm.v1.outputs import DraftTokenIds
 from vllm_metal import envs
 from vllm_metal.attention.impls.affine_q6 import is_affine_q6_head
 from vllm_metal.v1.proposer import DraftEligibility, PendingDraftIds
+from vllm_metal.v1.qwen4_draft_vocab import (
+    coarse_candidates,
+    make_coarse,
+)
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
     _DraftInput,
@@ -44,6 +48,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
     _defer_drafts = True
+    _coarse: tuple[mx.array, ...] | None = None
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
     def __init__(
@@ -71,7 +76,33 @@ class Qwen4MTPProposer(QwenMTPProposer):
         ):
             raise ValueError("Qwen4 target and draft HC geometry do not match")
         drafter.bind(runner.model)
-        return cls(drafter=drafter, controller=runner._spec_decode_controller)
+        worker = cls(drafter=drafter, controller=runner._spec_decode_controller)
+        if (
+            worker._shortlist is not None
+            and worker._controller.draft_sampler is None
+            and drafter.args.hidden_size % 128 == 0
+            and mx.default_device() == mx.gpu
+        ):
+            worker._coarse = make_coarse(drafter._lm_head_fn)
+        return worker
+
+    def _greedy(
+        self, hidden: mx.array, *, skip: tuple[int, int] | None = None
+    ) -> mx.array:
+        if self._coarse is None or hidden.shape[0] == 0:
+            return super()._greedy(hidden)
+        ids, scores = coarse_candidates(
+            self._drafter._lm_head_fn,
+            hidden,
+            self._coarse,
+            skip=skip,
+            candidates=32 if skip is not None else 64,
+        )
+        best = mx.argmax(scores, axis=-1, keepdims=True)
+        logger.info_once(
+            "Qwen4 draft coarse candidate rescore active for %d rows", hidden.shape[0]
+        )
+        return mx.take_along_axis(ids, best, axis=1)[:, 0]
 
     def _build_draft_shortlist(self) -> _DraftSelector | None:
         prefix = self._draft_vocab_size
