@@ -327,6 +327,38 @@ def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> N
             clear_context()
 
 
+def test_qwen4_prefill_q8_preserves_gathered_reduction_at_split_boundary():
+    from vllm_metal.attention.impls.qwen4_prefill import _project_matrix
+
+    if not mx.metal.is_available() or not mx.metal.is_nax_available():
+        pytest.skip("Requires Metal tensor units")
+    linear = nn.Linear(128, 512, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    bank = linear.to_quantized(group_size=64, bits=8)
+    bank.eval()
+    x = mx.random.normal((1, 1025, 128), dtype=mx.bfloat16, key=mx.random.key(7))
+    expected = mx.gather_qmm(
+        x,
+        bank.weight[None],
+        bank.scales[None],
+        bank.biases[None],
+        rhs_indices=mx.zeros((1,), mx.uint32),
+        transpose=True,
+        group_size=64,
+        bits=8,
+    )
+    with patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as gather:
+        short = _project_matrix(bank, x[:, :1024])
+        gather.assert_called_once()
+        gather.reset_mock()
+        full = _project_matrix(bank, x)
+        gather.assert_not_called()
+    np.testing.assert_array_equal(
+        short.view(mx.uint16), expected[:, :1024].view(mx.uint16)
+    )
+    np.testing.assert_array_equal(full.view(mx.uint16), expected.view(mx.uint16))
+
+
 def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
     model = Qwen4ExpModel(replace(_tiny_qwen4_config(), num_experts=16))
     layer = model.layers[0]

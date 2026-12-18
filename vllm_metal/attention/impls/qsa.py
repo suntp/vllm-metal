@@ -121,6 +121,10 @@ class _DecodeRow:
 
 
 def _verify_singleton_projection(linear, x: mx.array) -> mx.array:
+    from vllm_metal.attention.impls.qwen4_verify_projection import wide_singleton
+
+    if wide_singleton(x):
+        return linear(x)
     return mx.concatenate(
         [linear(mx.contiguous(x[:, j : j + 1])) for j in range(x.shape[1])],
         axis=1,

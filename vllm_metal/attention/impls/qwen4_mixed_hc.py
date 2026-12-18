@@ -10,6 +10,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpGatedResidual,
     Qwen4ExpModel,
+    _qwen4_hyper_pointwise,
 )
 from vllm.logger import init_logger
 
@@ -26,6 +27,8 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
     _HIDDEN,
     _STREAMS,
     _WIDTH,
+    _project,
+    can_project_hc,
     has_hc_weights,
     same_bf16_bits,
     stock_injection_gate,
@@ -35,6 +38,11 @@ from vllm_metal.attention.impls.qwen4_hc_up_mix import (
     FusedHCUpMix,
     hc_rows_eligible,
     mix_normalized,
+)
+from vllm_metal.attention.impls.qwen4_verify import (
+    MIN_MATRIX_ROWS,
+    Q8_TILE_ROWS,
+    VerifyFusion,
 )
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
@@ -171,7 +179,144 @@ def _packed_hc_eligible(ctx: PagedAttentionContext | None, hidden, input_ids) ->
     )
 
 
+_stream_check = VerifyFusion("HC stream transition")
+
+
+@cache
+def _stream_norm_kernel(experts=False):
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_expert_norm" if experts else "qwen4_hc_stream_norm",
+        input_names=["residual", "branch", "gate", "eps", "weight"]
+        + (["alpha", "shared"] if experts else []),
+        output_names=["raw", "normed"],
+        source=("#define WITH_EXPERTS\n" if experts else "")
+        + _read_v2_metal_source("qwen4_hc_stream_norm.metal"),
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@cache
+def _batch_gate_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_batch_gate",
+        input_names=["normed", "weights", "scales", "biases"],
+        output_names=["injection"],
+        header=_read_v2_metal_source("qwen4_hc_qmv.metal"),
+        source="""
+        const uint token = threadgroup_position_in_grid.z;
+        const uint stream = threadgroup_position_in_grid.y;
+        const uint lane = thread_index_in_simdgroup;
+        bfloat16_t value[1];
+        hc_qmv<8192, true>(normed + token * 8192, weights, scales, biases, stream, lane, value);
+        if (lane == 0) {
+            const bfloat16_t arg = value[0] / bfloat16_t(4);
+            injection[token * 4 + stream] = bfloat16_t(2) * hc_sigmoid(arg);
+        }
+        """,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@cache
+def _batch_low():
+    return mx.fast.metal_kernel(
+        name="qwen4_packed_low",
+        input_names=["x", "w", "sc", "bias", "iw", "isc", "ib"],
+        output_names=["low", "injection"],
+        header=_read_v2_metal_source("qwen4_hc_qmv.metal"),
+        source=_read_v2_metal_source("qwen4_hc_stream_low.metal"),
+        compile_options={"math_mode": "safe"},
+    )
+
+
+def _paired_low(rows: int) -> bool:
+    # From six rows the packed projection can use a whole matrix. Match
+    # the reduction of one full MLX affine vector tile, avoiding QMM.
+    return MIN_MATRIX_ROWS <= rows <= Q8_TILE_ROWS and rows % 2 == 0
+
+
+def _stream_transition(hc, plan, residual, branch, gate, *, batch, experts=None):
+    rows = residual.shape[1]
+    dtype = residual.dtype
+    norm = hc["hc_norm"]
+    extra = []
+    if experts is not None:
+        branch, scale, shared = experts
+        extra = [scale, shared]
+    raw, normed = _stream_norm_kernel(experts is not None)(
+        inputs=[residual, branch, gate, epsilon(norm.eps), norm["weight"], *extra],
+        template=[("T", dtype)],
+        grid=(512, _STREAMS, rows),
+        threadgroup=(512, 1, 1),
+        output_shapes=[residual.shape] * 2,
+        output_dtypes=[dtype] * 2,
+    )
+    if batch and _paired_low(rows):
+        # Split the batch into two tiles when each can use vector loads.
+        # Six rows still use pairs without padding.
+        tile = rows // 2 if rows % 8 == 0 else 2
+        low, injection = _batch_low()(
+            inputs=[normed, *plan.operands],
+            template=[("Rows", tile)],
+            grid=(32 * (64 + _STREAMS * tile), rows // tile, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(1, rows, 256), gate.shape],
+            output_dtypes=[dtype, dtype],
+        )
+        return raw, normed, injection, low
+    if batch:
+        (injection,) = _batch_gate_kernel()(
+            inputs=[normed, *plan.operands[3:]],
+            grid=(32, _STREAMS, rows),
+            threadgroup=(32, 1, 1),
+            output_shapes=[gate.shape],
+            output_dtypes=[dtype],
+        )
+        return raw, normed, injection
+    low, injection = _project(plan, normed, gate_ready=False, stream_gate=True)
+    return raw, normed, injection, low
+
+
 def _prepare_transition(ctx, hc, residual, branch, gate):
+    batch = ctx.is_qwen4_verify_batch
+    if (
+        (
+            (batch and residual.shape == (1, ctx.num_decode_tokens, _WIDTH))
+            or (ctx.qwen4_verify_policy is not None and can_project_hc(ctx, residual))
+        )
+        and branch.shape == (1, residual.shape[1], _HIDDEN)
+        and gate.shape == (1, residual.shape[1], _STREAMS)
+        and branch.dtype == gate.dtype == residual.dtype == mx.bfloat16
+        and type(hc) is FusedHCUpMix
+        and not hc.training
+        and has_hc_norm(hc)
+        and (plan := hc._hc_projection) is not None
+        and plan.inject is not None
+        and plan.matches(hc)
+    ):
+
+        def reference():
+            raw = write_residual(residual, branch, gate)
+            normed = hc["hc_norm"](raw)
+            injection = stock_injection_gate(hc, normed)
+            if batch and not _paired_low(residual.shape[1]):
+                return raw, normed, injection
+            activate, _, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
+            low = activate(plan.wrapper(normed))
+            return raw, normed, injection, low
+
+        experts = None
+        check = _stream_check
+        result = check.run(
+            residual.shape[1],
+            lambda: _stream_transition(
+                hc, plan, residual, branch, gate, batch=batch, experts=experts
+            ),
+            reference,
+            phase="verify",
+        )
+        return (*result, None) if len(result) == 3 else result
+
     if type(hc) is FusedHCUpMix and hc._decode_down:
         prepared = try_decode_down(hc, ctx, residual, branch, gate)
         if prepared is not None:
@@ -251,6 +396,12 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
                 mixed, mask=mask, cache=cache, position_ids=position_ids
             )
 
+        outputs = self._feed_forward(ctx, residual, branch, gate)
+        if len(outputs) > 1:
+            ctx.qwen4_mixed_hc_transition = (self._next_mixed_hc, *outputs)
+        return outputs[0]
+
+    def _feed_forward(self, ctx, residual, branch, gate):
         mlp_hc = self["mlp_hyper_connection"]
         prepared = _prepare_transition(ctx, mlp_hc, residual, branch, gate)
         if prepared is None:
@@ -262,9 +413,8 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
         if next_hc is not None:
             prepared = _prepare_transition(ctx, next_hc, residual, branch, gate)
             if prepared is not None:
-                ctx.qwen4_mixed_hc_transition = (next_hc, *prepared)
-                return prepared[0]
-        return write_residual(residual, branch, gate)
+                return prepared
+        return (write_residual(residual, branch, gate),)
 
 
 def install_qwen4_mixed_hc(body: Qwen4ExpModel, *, mtp: bool) -> None:

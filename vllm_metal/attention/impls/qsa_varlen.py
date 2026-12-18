@@ -104,8 +104,14 @@ def supports_packed_qsa(
 
 
 def project_singletons(proj: nn.Module, x: mx.array) -> mx.array:
+    """Try MLX QMM only for complete packed verification windows."""
+    from vllm_metal.attention.impls.qwen4_verify_projection import packed_projection
+
     layer = proj.inner if type(proj) is _PrefillLinear else proj
     if type(layer) is nn.QuantizedLinear:
+        result = packed_projection(layer, x)
+        if result is not None:
+            return result
         result = singleton_quantized_linear(layer, x)
         assert result is not None  # checked by _supports_projection
         return result

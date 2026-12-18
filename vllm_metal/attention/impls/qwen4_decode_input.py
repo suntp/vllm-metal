@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from itertools import accumulate
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -19,6 +19,7 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
 )
 from vllm_metal.attention.impls.qwen4_prefill import _unwrap_projection
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
+from vllm_metal.metal import get_ops
 
 _qsa = VerifyFusion("QSA input bank")
 _gdn = VerifyFusion("GDN input bank")
@@ -28,6 +29,7 @@ class _InputBank(NamedTuple):
     arrays: tuple[mx.array, ...]
     cuts: list[int]
     views: tuple[mx.array, ...]
+    bindings: Any = None
 
     def project(self, x: mx.array) -> tuple[mx.array, ...]:
         # MLX 0.32.5 dispatch_qmm_t: M=1, K=2048 and affine8 always use
@@ -104,8 +106,17 @@ def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None
         return None
     if check.ready.get(rows) is False:
         return None
-    linears = tuple(_unwrap_projection(p) for p in projections)
     bank = inner.__dict__.get("_decode_input_bank")
+    if (
+        bank is not None
+        and bank.bindings is not None
+        and check.ready.get(rows)
+        and bank.bindings.matches(inner)
+    ):
+        if rows == 1:
+            return bank.project(x)
+        return project_verify_bank(x, bank.arrays, widths)
+    linears = tuple(_unwrap_projection(p) for p in projections)
     if bank is not None:
         if all(_unchanged(p, bank.views, i * 3) for i, p in enumerate(linears)):
             if check.ready.get(rows):
@@ -148,6 +159,18 @@ def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None
             linear.__dict__.pop("_qwen4_verify_binding", None)
             for j, name in enumerate(_PARAMETERS):
                 linear[name] = bank.views[3 * i + j]
+        if mx.default_device() == mx.gpu and mx.metal.is_available():
+            # Track the projection wrappers too. An adapter may replace the
+            # child without replacing the wrapper in the attention module.
+            children = [*linears]
+            children.extend(
+                p
+                for p, linear in zip(projections, linears, strict=True)
+                if p is not linear
+            )
+            if check is _qsa:
+                children.append(inner.indexer)
+            bank = bank._replace(bindings=get_ops().ModuleBindings(inner, children))
         # Do not register the full arrays a second time in Module.parameters().
         object.__setattr__(inner, "_decode_input_bank", bank)
     return outputs
