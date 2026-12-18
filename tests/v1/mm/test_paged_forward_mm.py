@@ -756,6 +756,7 @@ class TestMixedMmAndText:
             qsa_indexer=SimpleNamespace(compress_ratio=2)
         )
         admit_prefill_request(runner, mm_prefill)
+        admit_prefill_request(runner, text_prefill)
         runner._start_paged_forward(
             batch=MagicMock(),
             prefill_reqs=[mm_prefill, text_prefill],

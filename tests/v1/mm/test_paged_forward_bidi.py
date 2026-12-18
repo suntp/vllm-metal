@@ -22,6 +22,7 @@ from tests.v1.mm.test_paged_forward_mm import (
 )
 from vllm_metal.attention.context import get_context
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange
+from vllm_metal.v1.mm import paged_forward
 from vllm_metal.v1.model_runner import PrefillRequest, RequestState
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
@@ -74,7 +75,7 @@ def _forward(runner, prefill: PrefillRequest, decode_reqs=()) -> None:
 def _warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     seen: list[str] = []
     monkeypatch.setattr(
-        model_runner_module.logger,
+        paged_forward.logger,
         "warning",
         lambda msg, *args: seen.append(msg % args if args else msg),
     )
