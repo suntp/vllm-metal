@@ -628,6 +628,46 @@ def test_qwen4_commit_keeps_verified_logprobs_in_step(
 
 
 class TestVerifySampledQwen:
+    def test_probability_pair_commits_correction_or_bonus_once(self):
+        spec = qwen_mtp_spec_config(qwen4=True)
+        spec.draft_sample_method = "probabilistic"
+        controller = SpeculativeDecodeController(spec)
+        sampler = controller.draft_sampler
+        assert sampler is not None
+        requests = [
+            (
+                str(i),
+                SimpleNamespace(
+                    sampling_params=SamplingParams(temperature=1, seed=seed),
+                    generated_tokens=1,
+                    token_ids=[1, 0],
+                    prompt_len=1,
+                    generator=None,
+                ),
+            )
+            for i, seed in enumerate([None, 7, None])
+        ]
+        q = mx.log(mx.array([[1.0, 0.0, 0.0]] * 3))
+        drafts = sampler.propose(q, requests, 0).tolist()
+        segments = [
+            PagedDecodeSegment(str(i), (0, t), 2 * i, 2, (t,), 1, ((0,),))
+            for i, t in enumerate(drafts)
+        ]
+        x, y, z = mx.eye(3)
+        logits = mx.log(mx.stack([y, z, x, y, x, z]))[None]
+        rows, scores = controller.verify(
+            logits,
+            requests,
+            segments,
+            sampler=Sampler(),
+            vocab_size=3,
+            next_native_rng_key=None,
+        )
+        assert rows == [[1], [0, 1], [0, 2]]
+        assert not scores and all(not sampler.roots(rid) for rid, _ in requests)
+        # Two unseeded proposals, two decisions, only one unseeded bonus.
+        assert sampler._counter == 5
+
     def test_probabilistic_qwen_keeps_target_mass_and_scores(self):
         spec = qwen_mtp_spec_config(qwen4=True)
         spec.draft_sample_method = "probabilistic"

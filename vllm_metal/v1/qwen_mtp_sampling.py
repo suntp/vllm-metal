@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import count
 from typing import TYPE_CHECKING, cast
 
 import mlx.core as mx
+from vllm.logger import init_logger
 
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm_metal.v1.model_runner import RequestState
+    from vllm_metal.v1.spec_decode import PagedDecodeSegment
+
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +35,12 @@ class _Proposal:
     token: mx.array
     probs: mx.array
     position: int
+
+
+def _correction_logits(target: mx.array, draft: mx.array) -> mx.array:
+    residual = mx.maximum(target - draft, 0)
+    # Keep the unselected branch valid when p == q.
+    return mx.log(mx.where(mx.any(residual > 0), residual, target))
 
 
 def rejection_sample(
@@ -42,11 +52,23 @@ def rejection_sample(
 ) -> mx.array:
     """Accept with probability min(1, p[d]/q[d]), else draw from (p-q)+."""
     accept = uniform * draft[token] < target[token]
-    residual = mx.maximum(target - draft, 0)
-    # Keep the unselected branch valid when p == q.
-    weights = mx.where(mx.any(residual > 0), residual, target)
-    correction = mx.random.categorical(mx.log(weights), key=key)
+    correction = mx.random.categorical(_correction_logits(target, draft), key=key)
     return mx.where(accept, token, correction).astype(mx.int32)
+
+
+@mx.compile
+def _sample_proposal(logits, temperature, key):
+    scaled = logits.astype(mx.float32) / temperature
+    return mx.random.categorical(scaled, key=key), mx.softmax(scaled)
+
+
+@mx.compile
+def _sample_pair(accepted, target, draft, bonus, correction_key, bonus_key):
+    # One categorical draw is needed in either case. An accepted draft
+    # uses the second target row; a rejected draft uses the residual.
+    logits = mx.where(accepted, bonus, _correction_logits(target, draft))
+    key = mx.where(accepted, bonus_key, correction_key)
+    return mx.random.categorical(logits, key=key).astype(mx.int32)
 
 
 class QwenDraftSampler:
@@ -54,7 +76,7 @@ class QwenDraftSampler:
 
     def __init__(self, engine_seed: int) -> None:
         self._seed = engine_seed
-        self._counter = count()
+        self._counter = 0
         self._pending: dict[str, list[_Proposal]] = {}
 
     def discard(self, req_id: str) -> None:
@@ -64,8 +86,9 @@ class QwenDraftSampler:
         # Separate the proposal and verification streams from ordinary draws.
         seed = state.sampling_params.seed
         if seed is None:
+            self._counter += 1
             return native_sampling_key(
-                self._seed, next(self._counter), domain="mtp_engine"
+                self._seed, self._counter - 1, domain="mtp_engine"
             )
         return native_sampling_key(
             seed,
@@ -83,21 +106,98 @@ class QwenDraftSampler:
                 tokens.append(mx.argmax(logits[row]))
                 continue
             # vLLM's proposal uses temperature only. Filters apply to p below.
-            scaled = logits[row].astype(mx.float32) / params.temperature
-            token = mx.random.categorical(
-                scaled, key=self._key(state, depth, verify=False)
+            token, probs = _sample_proposal(
+                logits[row],
+                mx.array(params.temperature, mx.float32),
+                self._key(state, depth, verify=False),
             )
             pending = self._pending.setdefault(req_id, [])
             if len(pending) != depth:
                 raise RuntimeError("Qwen MTP proposal depth is out of order")
-            pending.append(
-                _Proposal(token, mx.softmax(scaled), state.generated_tokens + depth)
-            )
+            pending.append(_Proposal(token, probs, state.generated_tokens + depth))
             tokens.append(token)
         return mx.stack(tokens).astype(mx.int32)
 
     def roots(self, req_id: str) -> list[mx.array]:
         return [proposal.probs for proposal in self._pending.get(req_id, ())]
+
+    def _proposal(
+        self, req_id: str, state: RequestState, depth: int, token: int, vocab_size: int
+    ) -> _Proposal:
+        pending = self._pending.get(req_id, [])
+        if (
+            depth >= len(pending)
+            or pending[depth].position != state.generated_tokens + depth
+        ):
+            raise RuntimeError("Missing or stale Qwen MTP proposal distribution")
+        proposal = pending[depth]
+        if not 0 <= token < vocab_size or proposal.probs.shape != (vocab_size,):
+            raise ValueError("Invalid Qwen MTP proposal vocabulary")
+        return proposal
+
+    def verify_pairs(
+        self,
+        logits: mx.array,
+        requests: Sequence[tuple[str, RequestState]],
+        segments: Sequence[PagedDecodeSegment],
+        vocab_size: int,
+    ) -> list[list[int]]:
+        """Validate, correct or draw the bonus with one host handoff."""
+        logger.info_once("Qwen4 probabilistic pair verification active")
+        rows = [seg.start_row for seg in segments]
+        params = [request.sampling_params for _, request in requests]
+        temperatures = mx.array([sp.temperature for sp in params], mx.float32)[:, None]
+        first = logits[0, mx.array(rows), :vocab_size].astype(mx.float32)
+        target = mx.softmax(first / temperatures, axis=-1)
+        work = []
+        for i, ((rid, request), seg) in enumerate(zip(requests, segments, strict=True)):
+            token = seg.draft_token_ids[0]
+            q = self._proposal(rid, request, 0, token, vocab_size)
+            key, correction = mx.random.split(self._key(request, 0, verify=True))
+            accept = mx.random.uniform(key=key) * q.probs[token] < target[i, token]
+            work.append((q, token, accept, correction))
+
+        # Unseeded draws share one stream. Only accepted unseeded requests
+        # consume a bonus key, in active-row order, just like verify().
+        unseeded = [i for i, sp in enumerate(params) if sp.seed is None]
+        if unseeded:
+            ranks = mx.cumsum(mx.stack([work[i][2] for i in unseeded]).astype(mx.int32))
+            keys = mx.stack(
+                [
+                    native_sampling_key(
+                        self._seed, self._counter + j, domain="mtp_engine"
+                    )
+                    for j in range(len(unseeded))
+                ]
+            )
+            bonuses = dict(zip(unseeded, keys[mx.maximum(ranks - 1, 0)], strict=True))
+
+        outputs = []
+        for i, (q, token, accept, correction) in enumerate(work):
+            bonus_key = (
+                bonuses[i]
+                if params[i].seed is None
+                else self._key(requests[i][1], 1, verify=True)
+            )
+            bonus = (
+                logits[0, rows[i] + 1, :vocab_size].astype(mx.float32) / temperatures[i]
+            )
+            draw = _sample_pair(
+                accept, target[i], q.probs, bonus, correction, bonus_key
+            )
+            outputs.append(
+                mx.stack(
+                    [mx.where(q.token == token, accept.astype(mx.int32), -1), draw]
+                )
+            )
+        result = mx.stack(outputs).tolist()
+        emitted = []
+        for i, (accepted, drawn) in enumerate(result):
+            if accepted < 0:
+                raise RuntimeError("Scheduled Qwen MTP token differs from the proposal")
+            self._counter += int(accepted and params[i].seed is None)
+            emitted.append([work[i][1], drawn] if accepted else [drawn])
+        return emitted
 
     def verify(
         self,
@@ -140,18 +240,8 @@ class QwenDraftSampler:
                     mx.random.categorical(scaled[row], key=key).astype(mx.int32)
                 )
                 continue
-            pending = self._pending.get(req_id, [])
-            if (
-                depth >= len(pending)
-                or pending[depth].position != state.generated_tokens + depth
-            ):
-                raise RuntimeError("Missing or stale Qwen MTP proposal distribution")
-            proposal = pending[depth]
             token = drafts[depth]
-            if not 0 <= token < batch.vocab_size or proposal.probs.shape != (
-                batch.vocab_size,
-            ):
-                raise ValueError("Invalid Qwen MTP proposal vocabulary")
+            proposal = self._proposal(req_id, state, depth, token, batch.vocab_size)
             accept_key, correction_key = mx.random.split(key)
             result = rejection_sample(
                 target[row],
