@@ -3735,7 +3735,10 @@ class MetalModelRunner:
         success = (
             isinstance(runtime, HybridPagedAttentionRuntime)
             and not state.prefill_reqs
-            and (state.greedy_verification is not None)
+            and (
+                state.greedy_verification is not None
+                or (self._drafter.parked and envs.VLLM_METAL_GDN_LAZY_KERNELS)
+            )
             and (
                 not self.use_async_scheduling
                 or self._spec_decode_controller.async_qwen4

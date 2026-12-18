@@ -171,6 +171,26 @@ needs at least 12 first-draft hits and at least 12 hits per miss on eligible
 decode steps. Old outputs are evicted first.
 The configured bound counts tokens, with additional host index overhead.
 
+With multiple draft slots, greedy per-row MTP selects depth automatically
+unless a Dynamic SD schedule is supplied. Use a constant schedule of one
+for fixed depth one. The local controller does not require enabling
+vLLM's CUDA graph verification option. With per-row commits the worker estimates
+the chance of reaching each draft position from the current batch’s
+observed acceptances, separately
+for recurrent drafts, local copies and scoped copies. It compares expected
+committed tokens per second using measured step times for the exact vector
+of widths. It interpolates between endpoints for unmeasured shapes. It can
+shorten each request independently.
+The worker starts at one draft. Five consecutive full-batch acceptances
+or rejections can trigger a trial of two drafts or ordinary decoding.
+The worker excludes the five triggering observations when estimating the
+probability of another such run. Each request needs at least a 50% estimate.
+Six earlier hits and no misses give (7/8)⁵, about 51%. Starting without
+history, this requires at least 11 observed first-draft outcomes. A copy stream can keep the
+full scheduler ceiling while its first draft continues to pass. This Metal
+policy does not need CUDA graphs or a separate startup profiling pass. The
+common-prefix fallback keeps batch-wide selection.
+
 During decode, Qwen4 MTP can propose from the first 100,352 rows of a
 248,320-row affine Q6 head. All requests projecting drafts together must
 have generated at least two tokens. For each, at most 3/256 of its last

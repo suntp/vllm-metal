@@ -1038,16 +1038,44 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     logits = mx.zeros((1, 4, cfg.vocab_size))
     for i, token in enumerate([5, 6, 4, 5]):
         logits[0, i, token] = 1
+    from vllm_metal.v1.qwen4_mtp_policy import BatchDepth
+
     assert worker.can_overlap(1) and not worker.can_overlap(15)
+    policy = worker._policy = BatchDepth()
+    policy.choose(("reject", "accept"), 15, (0, 0), 2, 1.0)
+    policy.remaining = 8
+    policy.depth = policy.previous = 1
+    assert worker.can_overlap(15) and not worker.can_overlap(0)
+    ctx = replace(ctx, num_speculative_tokens=15)
     decision = worker.dispatch_pairs(segments, reqs, logits, hidden, None)
     assert decision is not None and decision.tolist() == [5, 6, 4, 5]
     pending = worker.propose(ctx)
     assert isinstance(pending, PendingDraftIds)
     assert pending.resolve().req_ids == ["accept"]
+    assert policy.remaining == 7
     for rid, expected in (("reject", 3), ("accept", 4)):
         state = worker._states[rid]
         assert state.next_position == state.cache[0].offset == expected
         assert not state.round_appended
+    # A live request at its last output position has no room for a
+    # draft. Keep the accepted KV rows and issue a uniform next step.
+    from vllm_metal.v1.qwen4_mtp_policy import VerificationBudget
+
+    policy.verification = VerificationBudget()
+    segments = [
+        replace(seg, cache_start_pos=worker._states[seg.req_id].next_position)
+        for seg in segments
+    ]
+    reqs[0][1].sampling_params.max_tokens = 2
+    reqs[0][1].generated_tokens = 1
+    assert worker.dispatch_pairs(segments, reqs, logits, hidden, None) is not None
+    assert (
+        worker.propose(replace(ctx, decode_segments=segments, draft_caps=None)) is None
+    )
+    assert worker._states["accept"].next_position == 6
+    assert not worker._states["accept"].round_appended
+    worker.clear_cache()
+    assert worker.cache_budget.used_bytes == 0
 
 
 def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
@@ -1059,7 +1087,7 @@ def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
         controller=SpeculativeDecodeController(qwen_mtp_spec_config()),
     )
     worker.cache_budget.limit_bytes = 1
-    policy = worker._policy = BatchDepth(depth_limit=1)
+    policy = worker._policy = BatchDepth()
     ids = ("a", "b", "c")
     phrase = list(range(12))
     parts = [_verify_ctx(rid, 8, [9], [9, 10], 25, None) for rid in ids]
@@ -1081,6 +1109,9 @@ def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
         cu_seqlens=[0, 2, 4, 6],
         draft_caps={"a": 2, "b": 0, "c": 4},
     )
+    policy.choose(ids, 7, (1, 1, 1), 6, 1.0)
+    policy.remaining = 8
+    policy.depth = policy.previous = 1
     with (
         mx.stream(mx.cpu),
         patch.object(
