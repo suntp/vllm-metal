@@ -60,7 +60,7 @@ from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 from vllm_metal.v1.qwen4_mtp import forward_qwen4_mtp_head
-from vllm_metal.v1.qwen_mtp_proposer import Qwen4MTPProposer
+from vllm_metal.v1.qwen4_mtp_proposer import Qwen4MTPProposer
 
 
 def _tiny_qwen4_config() -> TextConfig:

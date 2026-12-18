@@ -10,7 +10,7 @@ import mlx.nn as nn
 import pytest
 
 from tests.test_qwen_mtp_proposer import _request_state, _verify_ctx
-from vllm_metal.v1 import qwen_mtp_proposer as mtp
+from vllm_metal.v1 import qwen4_mtp_proposer as mtp
 from vllm_metal.v1.proposer import PendingDraftIds
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 

@@ -4,7 +4,8 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from vllm_metal.v1.qwen_mtp_proposer import Qwen4MTPProposer, QwenMTPProposer
+from vllm_metal.v1.qwen4_mtp_proposer import Qwen4MTPProposer
+from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
 
 
 def test_qwen4_mtp_preserves_ingestion_and_only_pauses_for_prefill(monkeypatch):

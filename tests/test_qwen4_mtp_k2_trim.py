@@ -7,7 +7,7 @@ import mlx.core as mx
 import pytest
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 
-from vllm_metal.v1.qwen_mtp_proposer import Qwen4MTPProposer
+from vllm_metal.v1.qwen4_mtp_proposer import Qwen4MTPProposer
 
 
 @pytest.mark.parametrize(
