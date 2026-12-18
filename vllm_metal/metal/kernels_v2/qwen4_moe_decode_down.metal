@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from oMLX 5872dbca qwen35_moe_routed_decode.py.
 const uint lane = thread_index_in_simdgroup;
-const uint token = threadgroup_position_in_grid.z;
+const uint token = threadgroup_position_in_grid.y;
 constexpr bool WITH_SHARED = SLOTS > TOPK;
 const auto act = activated + token * (SLOTS * I + uint(WITH_SHARED));
 const uint slot = simdgroup_index_in_threadgroup;
-const uint row = threadgroup_position_in_grid.y * ROWS;
+const uint row = threadgroup_position_in_grid.z * ROWS;
 threadgroup bfloat16_t partial[SLOTS][ROWS];
 bfloat16_t result[ROWS];
 

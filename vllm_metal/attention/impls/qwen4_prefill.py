@@ -35,7 +35,7 @@ from vllm_metal.attention.impls.qwen4_moe import (
     try_fused_experts,
 )
 from vllm_metal.attention.impls.qwen4_moe_decode import try_fused_moe_decode
-from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_matrix_verify
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
@@ -305,13 +305,18 @@ def project_prefill_tile(x: mx.array, *linears: nn.Module) -> tuple[mx.array, ..
     return tuple(outputs)
 
 
+def _sorted_route_threshold(num_experts: int) -> int:
+    # MLX switches to sorted gather-QMM at four routes per expert.
+    return 4 * num_experts
+
+
 class _PrefillExperts(_PackedProjection):
     """Keep short tails on the same sorted expert matmul as a long prefill."""
 
     def _project_prefill(self, x: mx.array, indices: mx.array) -> mx.array:
         # MLX selects sorted gather-QMM at four routes per expert. For Qwen4
         # the 127/128 token boundary otherwise changes the experts' rounding.
-        min_routes = 4 * self.inner.num_experts
+        min_routes = _sorted_route_threshold(self.inner.num_experts)
         if indices.size >= min_routes:
             return self.inner(x, indices)
         rows = x.shape[1]
@@ -333,7 +338,15 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
 
     def __call__(self, x: mx.array) -> mx.array:
         ctx = get_context()
-        if ctx is not None and ctx.num_decode_tokens == x.shape[1] > 0:
+        verify = ctx is not None and is_matrix_verify(ctx, x, PREFILL_TILE_ROWS)
+        if verify and (
+            not envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
+            or x.shape[1] * self.top_k < _sorted_route_threshold(self.num_experts)
+        ):
+            # Below the sorted gather threshold the unpadded reference uses
+            # a different reduction. Skip both incompatible fused attempts.
+            return super().__call__(x)
+        if not verify and ctx is not None and ctx.num_decode_tokens == x.shape[1] > 0:
             decoded = try_fused_moe_decode(self, x, ctx, _unwrap_projection)
             if decoded is not None:
                 return decoded
@@ -343,17 +356,20 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
             or self.num_experts != 256
             or self.top_k != 8
             or type(self.switch_mlp) is not _PrefillExperts
-            or not can_fuse_experts(self.switch_mlp.inner, x, ctx)
+            or not can_fuse_experts(self.switch_mlp.inner, x, ctx, verify=verify)
         ):
             return super().__call__(x)
 
-        n = ctx.num_decode_tokens
+        n = 0 if verify else ctx.num_decode_tokens
         rows = x.shape[1] - n
         # Match _PackedProjection's two possible suffix reductions. A
         # one-row continuation can still be a padded expert matrix.
         vector = rows == 1 and not _short_tail(ctx, x, self.switch_mlp._sparse_budget)
         check = _vector_experts if vector else _matrix_experts
-        ready = check.ready.get(self.top_k)
+        key = self.top_k
+        if verify:
+            check, key = _verify_experts, rows
+        ready = check.ready.get(key)
         if ready is False:
             return super().__call__(x)
 
@@ -374,16 +390,21 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         if routed is None:
             return super().__call__(x)
         if ready is None:
-            # Compare only the prefill suffix. Neither the decode prefix nor
-            # its length participates in the checked projection.
+            # Verification uses the unpadded stock expert matrix, including
+            # below the MLX sorted gather threshold.
             def reference():
-                project = experts if vector else self.switch_mlp._project_prefill
+                project = (
+                    experts if vector or verify else self.switch_mlp._project_prefill
+                )
                 values = project(x[:, n:], indices[:, n:])
                 return (values * scores[:, n:, :, None]).sum(axis=-2)
 
             candidate = routed
             routed = check.run(
-                self.top_k, lambda: candidate, reference, phase="prefill"
+                key,
+                lambda: candidate,
+                reference,
+                phase="verify" if verify else "prefill",
             )
         if n:
             decode = experts(x[:, :n], indices[:, :n])
@@ -411,6 +432,9 @@ class _VerifyMoe(_PrefillMoE):
             )
         ):
             return call(x)
+        if is_matrix_verify(ctx, x, PREFILL_TILE_ROWS):
+            # Use the same router and whole-matrix projection as reference().
+            return call(x)
         single = ctx.num_decode_requests == 1 and x.shape[1] in (2, 3)
 
         def reference():
@@ -420,7 +444,9 @@ class _VerifyMoe(_PrefillMoE):
                     return routed
             return project_verify_decode_rows(call, x, cu, ctx.num_decode_requests)
 
-        if not single and not ctx.is_qwen4_verify_batch:
+        if not single and not (
+            ctx.is_qwen4_verify_batch or ctx.qwen4_matrix_rows == x.shape[1] > 0
+        ):
             return reference()
 
         fused = try_fused_moe_decode(

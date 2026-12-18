@@ -235,6 +235,9 @@ def _paired_low(rows: int) -> bool:
     return MIN_MATRIX_ROWS <= rows <= Q8_TILE_ROWS and rows % 2 == 0
 
 
+_expert_check = VerifyFusion("direct expert outputs to HC")
+
+
 def _stream_transition(hc, plan, residual, branch, gate, *, batch, experts=None):
     rows = residual.shape[1]
     dtype = residual.dtype
@@ -306,7 +309,17 @@ def _prepare_transition(ctx, hc, residual, branch, gate):
             return raw, normed, injection, low
 
         experts = None
-        check = _stream_check
+        previous = ctx.qwen4_expert_transition
+        if previous is not None:
+            ctx.qwen4_expert_transition = None
+            if (
+                previous[0] is branch
+                and previous[1].shape == previous[3].shape == branch.shape
+                and previous[2].shape == (1, residual.shape[1], 1)
+                and all(part.dtype == branch.dtype for part in previous)
+            ):
+                experts = previous[1:]
+        check = _expert_check if experts is not None else _stream_check
         result = check.run(
             residual.shape[1],
             lambda: _stream_transition(

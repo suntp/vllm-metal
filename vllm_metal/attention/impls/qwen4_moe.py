@@ -62,11 +62,11 @@ def has_affine4_experts(experts: SwitchGLU) -> bool:
 
 
 def can_fuse_experts(
-    experts: SwitchGLU, x: mx.array, ctx: PagedAttentionContext
+    experts: SwitchGLU, x: mx.array, ctx: PagedAttentionContext, *, verify: bool = False
 ) -> bool:
     if (
         _ready is False
-        or not ctx.has_text_prefill_suffix
+        or not (verify or ctx.has_text_prefill_suffix)
         or not envs.VLLM_METAL_QWEN4_MOE_PREFILL
         or envs.VLLM_METAL_DISABLE_NAX
         or not ctx.cu_seqlens
