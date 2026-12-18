@@ -20,9 +20,9 @@ from vllm import SamplingParams
 from tests.stub_runner import make_stub_runner, qwen_mtp_spec_config
 from vllm_metal.config import QWEN_MTP_DRAFTER_KEY
 from vllm_metal.v1.proposer import PendingDraftIds, ProposeContext
+from vllm_metal.v1.qwen4_mtp_proposer import Qwen4MTPProposer
 from vllm_metal.v1.qwen_mtp_cache import DraftKVFullError, QwenMTPKVCacheBudget
 from vllm_metal.v1.qwen_mtp_proposer import (
-    Qwen4MTPProposer,
     QwenMTPProposer,
     drafter_source,
     is_qwen_mtp,
@@ -828,7 +828,11 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
 ):
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE", str(int(defer)))
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", mode)
+    from vllm_metal.v1 import qwen4_mtp
+    from vllm_metal.v1.qwen4_draft_attention import install_draft_attention
+
     proposer = make_qwen4_proposer(max_num_seqs=3)
+    install_draft_attention(proposer._drafter)
     cfg = proposer._drafter.args
     hidden = mx.random.normal((5, cfg.hidden_size * cfg.hc_count))
     # The middle request has no draft and is at a state-block boundary.
@@ -878,10 +882,14 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
         )
 
     with (
+        patch.object(
+            qwen4_mtp, "forward_packed_head", wraps=qwen4_mtp.forward_packed_head
+        ) as packed,
         patch.object(mx, "eval", wraps=mx.eval) as wait,
         patch.object(mx, "async_eval", wraps=mx.async_eval) as submit,
     ):
         result = proposer.propose(ctx)
+        packed.assert_called_once()
         if mode == "per_row" and not defer:
             wait.assert_called_once()
             submit.assert_not_called()
@@ -919,7 +927,13 @@ def test_qwen4_drafts_and_caches_follow_each_committed_prefix(
             actual.cache[0].state, reference.cache[0].state, strict=True
         ):
             if isinstance(target, mx.array):
-                assert mx.array_equal(value, target).item()
+                assert value.shape == target.shape and value.dtype == target.dtype
+                if value.dtype == mx.float32:
+                    # Packing changes the FP32 GEMV/GEMM reduction order.
+                    # Positions, cache metadata and draft IDs remain exact.
+                    assert mx.allclose(value, target, atol=1e-5, rtol=0).item()
+                else:
+                    assert mx.array_equal(value, target).item()
             else:
                 assert value == target
     assert set(expected) == {"reject", "accept"}

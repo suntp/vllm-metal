@@ -6,10 +6,15 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import mlx.core as mx
+
+from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
+
+_draft_check = VerifyFusion("MTP routed projection")
+
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import mlx.core as mx
     from mlx_vlm.models.qwen4_exp.language import QSAKVCache
     from mlx_vlm.speculative.drafters.qwen4_exp_mtp import Qwen4ExpMTPDraftModel
 
@@ -53,3 +58,89 @@ def forward_qwen4_mtp_head(
         return head._forward_hidden(embeddings, target_hc, tokens, cache)
     finally:
         head._next_position = previous
+
+
+def forward_packed_head(head, jobs, spans):
+    """Use the native one-layer Qwen4 head on packed committed or feedback rows."""
+    ids = mx.concatenate(
+        [mx.array(tokens, dtype=mx.int32).reshape(-1) for _, tokens, _ in jobs]
+    )[None]
+    target = mx.concatenate([h for _, _, h in jobs], axis=0)[None]
+    return forward_head_rows(head, spans, ids, target, None)
+
+
+def forward_head_rows(head, spans, ids, target, selected):
+    """Use input order directly when verification already supplied packed rows."""
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
+
+    from vllm_metal.v1.qwen4_draft_attention import DraftBatch
+
+    positions = mx.array(
+        [
+            pos
+            for state, n in spans
+            for pos in range(state.next_position, state.next_position + n)
+        ],
+        dtype=mx.int32,
+    )[None]
+    batch = DraftBatch([(state.cache[0], n) for state, n in spans])
+    hidden = head.fuse_inputs(head._input_embed(ids), target)
+    layer = head.layers[0]
+    # The head owns a single KV cache. Append both causal rows before
+    # limiting the stateless expert pass to one chosen row per request.
+    if (
+        selected is not None
+        and type(layer) is Qwen4ExpDecoderLayer
+        and not layer.is_linear
+        and "ple" not in layer
+    ):
+        mixed, residual, gate = layer.attn_hyper_connection(hidden)
+        branch = layer.self_attn(
+            mixed, mask="causal", cache=batch, position_ids=positions
+        )
+        post = residual + (branch[..., None, :] * gate[..., None]).reshape(
+            residual.shape
+        )
+        mixed, residual, gate = layer.mlp_hyper_connection(
+            mx.take(post, selected, axis=1)
+        )
+        branch = _draft_experts(layer.mlp, mixed)
+        last = residual + (branch[..., None, :] * gate[..., None]).reshape(
+            residual.shape
+        )
+        return head.hyper_connection_mixer(last)[0], last[0]
+    hidden = layer(hidden, ids, mask="causal", cache=batch, position_ids=positions)
+    if selected is None:
+        ends = []
+        end = 0
+        for _, n in batch.spans:
+            end += n
+            ends.append(end - 1)
+        selected = mx.array(ends, dtype=mx.int32)
+    last = mx.take(hidden, selected, axis=1)
+    return head.hyper_connection_mixer(last)[0], last[0]
+
+
+def _draft_experts(block, x):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
+
+    from vllm_metal.attention.impls.qwen4_moe_decode import _batch_decode, _plan_for
+
+    if (
+        type(block) is Qwen4ExpSparseMoeBlock
+        and not block.training
+        and x.dtype == mx.bfloat16
+        and x.shape[0] == 1
+        and 1 < x.shape[1] <= 8
+        and x.shape[2] == 2048
+        and mx.default_device() == mx.gpu
+    ):
+        plan = _plan_for(block, lambda layer: layer)
+        if plan is not None:
+            return _draft_check.run(
+                x.shape[1],
+                lambda: _batch_decode(block, plan, x),
+                lambda: block(x),
+                phase="draft",
+            )
+    return block(x)

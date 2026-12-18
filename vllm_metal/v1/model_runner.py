@@ -131,9 +131,9 @@ from vllm_metal.v1.proposer import (
     PendingDraftIds,
     ProposeContext,
 )
+from vllm_metal.v1.qwen4_mtp_proposer import Qwen4MTPProposer
 from vllm_metal.v1.qwen4_replay import AlignedReplayState, forward_qwen4_replay
 from vllm_metal.v1.qwen_mtp_proposer import (
-    Qwen4MTPProposer,
     QwenMTPProposer,
     is_qwen_mtp,
 )
