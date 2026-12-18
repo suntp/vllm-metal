@@ -106,6 +106,34 @@ def test_shortlist_checks_only_active_requests_and_preserves_row_order(head, cou
     assert proposer.stats_snapshot()["num_draft_vocab_shortlist_request_steps"] == count
 
 
+def test_greedy_rescore_keeps_candidates_local_to_each_row():
+    linear = nn.Linear(128, 128, bias=False)
+    linear.weight = mx.eye(128, dtype=mx.bfloat16)
+    head = linear.to_quantized(group_size=64, bits=6)
+    proposer = _proposer(head)
+    from vllm_metal.v1.qwen4_draft_vocab import coarse_candidates, make_coarse
+
+    proposer._coarse = make_coarse(head)
+    ids = [126, 3, 73, 15]
+    hidden = linear.weight[mx.array(ids)]
+    with patch.object(
+        type(head), "__call__", side_effect=AssertionError("full projection")
+    ):
+        assert proposer._greedy(hidden).tolist() == ids
+        assert proposer._greedy(hidden, skip=(16, 64)).tolist() == ids
+        # A prefix ending before the vocabulary tail must not let an
+        # excluded winner back into the rescore, even with fewer than k IDs.
+        prefix_ids = proposer._greedy(hidden, skip=(16, 128)).tolist()
+        assert max(prefix_ids) < 16 and prefix_ids[1::2] == [3, 15]
+        # For a batched shortlist, keep the high token IDs
+        # from the reserved suffix after removing the middle of the vocabulary.
+        candidates, scores = coarse_candidates(
+            head, hidden.reshape(2, 2, -1), proposer._coarse, skip=(16, 64)
+        )
+        best = mx.argmax(scores, axis=-1, keepdims=True)
+        assert mx.take_along_axis(candidates, best, axis=-1).reshape(-1).tolist() == ids
+
+
 def test_shortlist_returns_full_vocab_ids_for_configured_prefix(monkeypatch, head):
     monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE", "4")
     proposer = _proposer(head)
