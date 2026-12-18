@@ -7,8 +7,9 @@ physical allocation and scheduler-owned block IDs for both state and KV.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -18,12 +19,15 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpe
 
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
-from vllm_metal.attention.caches.qsa import QSAPagedCache
+from vllm_metal.attention.caches.qsa import QSAPagedCache, commit_verify_tails
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
-from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
+from vllm_metal.attention.impls.gdn_spec import (
+    apply_spec_decode_acceptance,
+    commit_gdn_pairs,
+)
 from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
@@ -43,6 +47,9 @@ from vllm_metal.attention.runtime.hybrid_plan import (
 )
 from vllm_metal.attention.state import AlignStateManager
 
+if TYPE_CHECKING:
+    from vllm_metal.v1.spec_decode import PagedDecodeSegment
+
 logger = init_logger(__name__)
 
 
@@ -60,6 +67,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     ) -> None:
         self._hybrid_plan = hybrid_plan
         self._qwen4_mtp_max_seqs = qwen4_mtp_max_seqs
+        self._retained_rows: tuple[tuple[str, int, int], ...] = ()
         self._dtype = dtype
         for component in hybrid_plan.state_components:
             family = component.family
@@ -304,16 +312,114 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     def state_cache(self) -> PagedStateCache:
         if not self._state_caches:
             raise RuntimeError("state_cache accessed before initialize()")
-        return self._state_caches[0]
+        storage = self._state_caches[0]
+        return storage.compact_input or storage
+
+    def retain_decode_state(
+        self,
+        segments: Sequence[PagedDecodeSegment],
+        next_positions: dict[str, int],
+        *,
+        retained: list[mx.array] | None = None,
+    ) -> bool:
+        """Fence compact state inside a block. Always publish checkpoints."""
+        stride = self.state_checkpoint_stride
+        if (
+            not stride
+            or not segments
+            or any(
+                s.num_query_tokens not in (1, 2)
+                or s.num_query_tokens != segments[0].num_query_tokens
+                or s.cache_start_pos % stride + s.num_query_tokens >= stride
+                for s in segments
+            )
+        ):
+            return False
+        # Only interior steps, never a prefix checkpoint. The next scheduler
+        # decision can always force the pending writes via the ordinary path.
+        self._retained_rows = tuple(
+            (s.req_id, next_positions[s.req_id], s.num_query_tokens) for s in segments
+        )
+        outputs = list(self.storage.buffers)
+        self.state_manager.extend_forward_eval_outputs(outputs, include_pools=False)
+        if retained is None:
+            mx.eval(*outputs)
+        else:
+            # Same-stream consumer only. Keep all roots alive and fence
+            # them before execute_model exits, including exceptional exits.
+            mx.async_eval(*outputs)
+            retained.extend(outputs)
+        return True
+
+    def _consume_retained_state(
+        self,
+        req_ids: list[str],
+        ctx: PagedAttentionContext,
+        state_block_ids: list[list[list[int]]] | None,
+        positions: list[tuple[int, int]] | None,
+    ) -> None:
+        last, self._retained_rows = self._retained_rows, ()
+        stride = self.state_checkpoint_stride
+        prior_width = last[0][2] if last else 0
+        if (
+            not last
+            or not positions
+            or not state_block_ids
+            or not stride
+            or len(req_ids) != ctx.num_decode_requests
+            or len(last) != len(req_ids)
+            or len(positions) != len(last)
+            or len(state_block_ids) != len(last)
+            or any(
+                (req_ids[i], pos, prior_width) != last[i]
+                or n != prior_width
+                or not pos % stride
+                or pos % stride + n >= stride
+                for i, (pos, n) in enumerate(positions)
+            )
+        ):
+            return
+        rows = [
+            [group[pos // stride] for group in tables]
+            for tables, (pos, _) in zip(state_block_ids, positions, strict=True)
+        ]
+        mapping = [list(group) for group in zip(*rows, strict=True)]
+        if self.state_cache.begin_compact_step(mapping):
+            if positions[0][1] == 1:
+                logger.info_once("Qwen4 compact ordinary GDN carry active")
+            else:
+                logger.info_once("Qwen4 compact GDN carry active")
 
     def clear_verify_state(self) -> None:
         """Drop uncommitted verify spans before preparing a new forward."""
         self.state_cache.spec_verify_stash = None
+        self._state_caches[0].compact_input = None
         for cache in self._state_caches:
             cache.ple_verify_stash.clear()
         kv_cache = self.kv_cache
         if isinstance(kv_cache, QSAPagedCache):
             kv_cache.verify_tails.clear()
+
+    def submit_compact_acceptance(
+        self, counts: mx.array, *, pending: list[Any] | None = None
+    ) -> None:
+        """Resolve device-side pairs only while the prior state is compact."""
+        cache = self._state_caches[0].compact_input
+        if cache is None:
+            if pending:
+                mx.async_eval(*pending)
+            return
+        step = cache.spec_verify_stash
+        roots: list[mx.array] = []
+        if step and commit_gdn_pairs(cache, step.layers, counts, roots):
+            # Both input and output are compact tensors. No shared pages
+            # can be overwritten before the caller submits the raw tails.
+            cache.spec_verify_stash = None
+            logger.info_once("Qwen4 compact acceptance active")
+            if pending:
+                logger.info_once("Qwen4 joint proposal and GDN submission active")
+        if pending or roots:
+            mx.async_eval(*(pending or ()), *roots)
 
     def commit_verify_state(
         self,
@@ -332,7 +438,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         ple_caches = tuple(
             cache for cache in self._state_caches if cache.ple_verify_stash
         )
-        if state_cache.spec_verify_stash is None and not (ple_caches or tails):
+        if state_cache.spec_verify_stash is None and not (
+            ple_caches or tails or self._state_caches[0].compact_input
+        ):
             return False
         counts = [len(ids) for ids in decode_token_ids]
         try:
@@ -358,14 +466,28 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 self.storage.depend(rescan_roots)
             for cache in ple_caches:
                 apply_ple_verify_acceptance(cache, counts)
-            for tail in tails:
-                tail.commit(counts[tail.row])
+            commit_verify_tails(tails, counts)
             if rescanned and draft_roots is not None:
                 draft_roots.extend(self.storage.buffers)
             elif ple_caches or tails:
                 # Submit the accepted scatters now. Otherwise lazy pool writes
                 # retain the verify inputs and charge their time to the next step.
-                mx.async_eval(*self.storage.buffers)
+                if (
+                    self._state_caches[0].compact_input is not None
+                    and tails
+                    and not rescanned
+                    and "MLX_MAX_MB_PER_BUFFER" not in os.environ
+                ):
+                    # A scatter binds the entire backing store even though
+                    # it writes just the committed tail. Let those writes
+                    # share a command buffer. Keep the operator limit intact.
+                    limit = (self.storage.nbytes >> 20) + 64
+                    with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=limit):
+                        mx.async_eval(*self.storage.buffers)
+                    logger.info_once("Qwen4 grouped tail submission active")
+                else:
+                    mx.async_eval(*self.storage.buffers)
+            self._state_caches[0].finish_compact_step()
             return rescanned
         finally:
             self.clear_verify_state()
@@ -408,6 +530,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         step_positions: list[tuple[int, int]] | None = None,
     ) -> None:
         ctx.qwen4_mtp_max_seqs = self._qwen4_mtp_max_seqs
+        self._consume_retained_state(req_ids, ctx, state_block_ids, step_positions)
         self.state_manager.populate_step_context(
             req_ids=req_ids,
             ctx=ctx,
@@ -423,12 +546,17 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         outputs.extend(self.storage.buffers)
         # Each pool is a CacheViews alias of the buffers just submitted.
         # Pending slabs, rollback inputs and PLE tails remain separate roots.
+        pair = self._state_caches[0].compact_input
+        if pair is not None:
+            outputs.extend(pair.updated_state_arrays(include_pools=False))
         stash = self.state_cache.spec_verify_stash
         self.state_manager.extend_forward_eval_outputs(
             outputs, include_pools=not (stash and stash.slim_qwen4)
         )
 
     def release_requests(self, req_ids: set[str]) -> None:
+        if req_ids:
+            self._retained_rows = ()
         self.state_manager.release_requests(req_ids)
 
     def materialize_pending_state(self) -> None:
@@ -436,6 +564,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def release_kv_memory(self) -> None:
         self.clear_verify_state()
+        self._retained_rows = ()
         self.state_manager.discard_pending_state()
         self.storage.release()
 

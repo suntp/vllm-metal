@@ -27,18 +27,4 @@ if (head >= HV) return;
 uint channel = (thread_position_in_grid.x % 32) * 4;
 uint row_head = thread_position_in_grid.y * HV + head;
 uint base = row_head * HEAD_DIM + channel;
-float values[4];
-float square_sum = 0.0f;
-for (uint i = 0; i < 4; ++i) {
-    values[i] = float(y[base + i]);
-    square_sum += values[i] * values[i];
-}
-square_sum = simd_sum(square_sum);
-float inv = metal::precise::rsqrt(square_sum / float(HEAD_DIM) + float(eps));
-for (uint i = 0; i < 4; ++i) {
-    // RMSNorm rounds to T before multiplying by the sigmoid in FP32.
-    T normed = weight[channel + i] * T(values[i] * inv);
-    float gate = float(z[base + i]);
-    float tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
-    out[base + i] = T(float(normed) * (gate < 0.0f ? tail : 1.0f - tail));
-}
+gdn_norm_gate<T>(y + base, z + base, weight, out + base, float(eps), channel);

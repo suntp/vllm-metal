@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm_metal.attention.context import PagedAttentionContext
     from vllm_metal.attention.impls.gdn_spec import GDNSpecVerifyStep
     from vllm_metal.attention.impls.ple import PLEVerifyLayer
+    from vllm_metal.attention.impls.qwen4_gdn_step import PairReplay
 
 
 @functools.cache
@@ -67,6 +68,48 @@ class PagedStateCache:
         # speculative path. Owned by gdn_spec, cleared every step.
         self.spec_verify_stash: GDNSpecVerifyStep | None = None
         self.ple_verify_stash: list[PLEVerifyLayer] = []
+
+        self.compact_input: _CompactStepInput | None = None
+        # The pending state always remains a valid lazy tensor. An interior
+        # batch can additionally consume its last accepted update in registers.
+        self.pending_replay: dict[int, PairReplay] = {}
+        self.input_replay: dict[int, PairReplay] | None = None
+
+    def begin_compact_step(self, mappings: list[list[int]]) -> bool:
+        """Use accepted compact slabs as the next decode or verification input."""
+        # Validate every layer before consuming even one pending slab.
+        if not self.num_layers or not mappings or not mappings[0]:
+            return False
+        slots = [mappings[self.layer_group_ordinal(i)] for i in range(self.num_layers)]
+        if (
+            self.pending_conv_slot_ids != slots
+            or self.pending_recurrent_slot_ids != slots
+            or any(x is None for x in self.pending_conv_states)
+            or any(x is None for x in self.pending_recurrent_states)
+        ):
+            return False
+        self.compact_input = _CompactStepInput(self, slots)
+        for i in range(self.num_layers):
+            self.clear_pending_conv_state(i)
+            self.clear_pending_recurrent_state(i)
+        return True
+
+    def finish_compact_step(self) -> None:
+        """Restore physical slot ownership only after acceptance is known."""
+        src = self.compact_input
+        if src is None:
+            return
+        self.compact_input = None
+        rows = list(range(src.max_seqs))
+        for i, slots in enumerate(src.physical_slots):
+            conv = src.pending_conv_state(i, rows)
+            recurrent = src.pending_recurrent_state(i, rows)
+            if conv is None or recurrent is None:
+                raise RuntimeError("Missing local GDN state updates")
+            self.set_pending_conv_state(i, slots, conv)
+            self.set_pending_recurrent_state(
+                i, slots, recurrent, replay=src.pending_replay.get(i)
+            )
 
     def store_conv_state(self, layer_idx: int, array: mx.array) -> None:
         """Store a layer's updated conv pool, keeping pool siblings aliased."""
@@ -219,7 +262,12 @@ class PagedStateCache:
         )
 
     def set_pending_recurrent_state(
-        self, layer_idx: int, slot_ids: list[int], state_updates: mx.array
+        self,
+        layer_idx: int,
+        slot_ids: list[int],
+        state_updates: mx.array,
+        *,
+        replay: PairReplay | None = None,
     ) -> None:
         """Store compact recurrent updates to be consumed by the next decode."""
         self.require_allocated_slots(slot_ids)
@@ -227,6 +275,8 @@ class PagedStateCache:
             self.apply_pending_recurrent_state(layer_idx)
         self.pending_recurrent_states[layer_idx] = state_updates
         self.pending_recurrent_slot_ids[layer_idx] = list(slot_ids)
+        if replay is not None:
+            self.pending_replay[layer_idx] = replay
 
     def pending_recurrent_state(
         self, layer_idx: int, slot_ids: list[int]
@@ -279,6 +329,7 @@ class PagedStateCache:
 
     def clear_pending_recurrent_state(self, layer_idx: int) -> None:
         """Drop compact recurrent updates after they have been consumed."""
+        self.pending_replay.pop(layer_idx, None)
         self.pending_recurrent_states[layer_idx] = None
         self.pending_recurrent_slot_ids[layer_idx] = None
 
@@ -292,7 +343,16 @@ class PagedStateCache:
         arrays.extend(p for p in self.pending_conv_states if p is not None)
         if include_pools:
             arrays.extend(self.recurrent_states)
-        arrays.extend(p for p in self.pending_recurrent_states if p is not None)
+        for i, pending in enumerate(self.pending_recurrent_states):
+            if pending is None:
+                continue
+            replay = self.pending_replay.get(i)
+            # An interior step only needs the compact inputs. Evaluating the
+            # resolved state here would force a separate full-slab write.
+            if replay is not None and not include_pools:
+                arrays.extend(replay.inputs)
+            else:
+                arrays.append(pending)
         if self.spec_verify_stash is not None:
             # Materialize compact gathers with the forward so they release
             # their full-batch inputs before acceptance, even on full accept.
@@ -360,6 +420,7 @@ class PagedStateCache:
             self.apply_pending_recurrent_state(layer_idx)
 
     def discard_pending_states(self) -> None:
+        self.pending_replay.clear()
         self.spec_verify_stash = None
         self.ple_verify_stash.clear()
         for pending in (
@@ -382,6 +443,22 @@ class PagedStateCache:
                 self.pending_recurrent_slot_ids[layer_idx] or ()
             ):
                 self.apply_pending_recurrent_state(layer_idx)
+
+
+class _CompactStepInput(PagedStateCache):
+    """View of existing slabs in request order. No scheduler blocks are allocated."""
+
+    def __init__(self, owner: PagedStateCache, slots: list[list[int]]):
+        super().__init__(
+            (owner.pending_conv_states.copy(), owner.pending_recurrent_states.copy())
+        )
+        self.physical_slots = slots
+        self.input_replay = owner.pending_replay.copy()
+
+    def step_slot_ids(self, ctx, cache_idx, num_requests) -> list[int]:
+        if num_requests != self.max_seqs:
+            raise RuntimeError("Mismatched GDN verify batch")
+        return list(range(num_requests))
 
 
 class StateSlotArraysCache:
