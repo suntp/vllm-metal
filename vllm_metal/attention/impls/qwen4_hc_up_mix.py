@@ -35,11 +35,16 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
     stock_injection_gate,
     try_hc_projection,
 )
-from vllm_metal.attention.impls.qwen4_verify import VerifyFusion, is_verify_window
+from vllm_metal.attention.impls.qwen4_verify import (
+    VerifyFusion,
+    is_matrix_verify,
+    is_verify_window,
+)
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _TILE_ROWS = 4
 _packed_mix = VerifyFusion("HC up projection and mix")
+_matrix_mix = VerifyFusion("HC matrix up projection and mix")
 _prefill_mix = VerifyFusion("HC up projection and gated stream mix")
 _tiled_prefill_mix = VerifyFusion("HC padded matrix and gated stream mix")
 PREFILL_TILE_ROWS = 64
@@ -145,6 +150,14 @@ def _verify_up_mix(linear, low, normed):
     )[0]
 
 
+def _matrix_hc(ctx, x):
+    return (
+        is_matrix_verify(ctx, x, PREFILL_TILE_ROWS)
+        and x.shape == (1, ctx.num_decode_tokens, _WIDTH)
+        and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
+    )
+
+
 def _verify_hc(ctx, x):
     if ctx is not None and (policy := ctx.qwen4_verify_policy) is not None:
         return policy.fuse_hc and policy.matches(x, _WIDTH)
@@ -162,12 +175,43 @@ def supports_hc_up_mix(linear: nn.Module) -> bool:
     return has_hc_weights(linear, _WIDTH, _RANK)
 
 
+_interleaved_mix = VerifyFusion("interleaved HC NAX")
+
+
+@cache
+def _interleaved_mix_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_interleaved_up_mix",
+        input_names=["low", "weights", "scales", "biases", "streams"],
+        output_names=["mixed"],
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal"),
+        source=_read_v2_metal_source("qwen4_hc_interleaved_up_mix.metal"),
+    )
+
+
+def _interleaved_up_mix(linear, low, normed):
+    # One 16 x 32 fragment covers eight channels across four streams.
+    # The last eight rows are predicated for partially occupied tiles.
+    assert 8 <= low.shape[1] <= 16
+    return _interleaved_mix_kernel()(
+        inputs=[low, linear.weight, linear.scales, linear.biases, normed],
+        template=[("Rows", low.shape[1])],
+        grid=(_WIDTH, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, low.shape[1], _HIDDEN)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
 def _wide_up_mix(linear, low, normed):
     rows = low.shape[1]
+    # Four 64-value groups per stream, four streams per output channel.
+    lanes = (_RANK // 64) * _STREAMS
+    tile = 8 if rows % 8 == 0 else _TILE_ROWS
     return _kernel()(
         inputs=[low, normed, linear.weight, linear.scales, linear.biases],
-        template=[("T", low.dtype), ("Rows", _TILE_ROWS)],
-        grid=(32 * _HIDDEN, (rows + _TILE_ROWS - 1) // _TILE_ROWS, 1),
+        template=[("T", low.dtype), ("Rows", tile), ("Full", rows % tile == 0)],
+        grid=(lanes * _HIDDEN, (rows + tile - 1) // tile, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(1, rows, _HIDDEN)],
         output_dtypes=[low.dtype],
@@ -289,14 +333,17 @@ def _try_prefill_up_mix(
     normed: mx.array,
     *,
     padded: bool,
+    verify: bool = False,
 ) -> mx.array | None:
-    """Run only the prefill suffix. Match MLX's unsplit 64x64 affine8 QMM."""
+    """Run a prefill suffix or complete verification matrix. Match MLX's unsplit 64x64 affine8 QMM."""
     rows = normed.shape[1]
     # Wrapped partial tiles use a padded, gathered matrix. Other
     # tails may use a native vector reduction. A full 64x64 QMM tile has
     # the same K order at every larger M; cap the check cache accordingly.
     check = _tiled_prefill_mix if padded else _prefill_mix
     key = PREFILL_TILE_ROWS if padded else min(rows, PREFILL_TILE_ROWS + 1)
+    if verify:
+        check, key = _matrix_mix, rows
     ready = check.ready.get(key)
     if (
         ready is False
@@ -342,7 +389,7 @@ def _try_prefill_up_mix(
         projected = project_prefill_tile(low, linear)[0] if padded else linear(low)
         return mix(projected, normed)
 
-    return check.run(key, launch, reference, phase="prefill")
+    return check.run(key, launch, reference, phase="verify" if verify else "prefill")
 
 
 def mix_normalized(
@@ -368,7 +415,7 @@ def mix_normalized(
         and not hc.training
         and (ctx := get_context()) is not None
         and decode_rows == ctx.num_decode_tokens
-        and _verify_hc(ctx, normed)
+        and (_verify_hc(ctx, normed) or _matrix_hc(ctx, normed))
         and low.shape == (1, decode_rows, _RANK)
         and low.dtype == normed.dtype
     ):
@@ -385,6 +432,36 @@ def mix_normalized(
                 and _unchanged(up, hc._up_mix_operands, 0)
             )
             if bound or (supports_hc_up_mix(up) and not up.training):
+                # MLX projects wide windows as one matrix. Also group the
+                # paired verification rows when a half tile or more is live.
+                # The complete affine projection rounds decoded weights to
+                # BF16, unlike applying a separate vector kernel per depth.
+                if (
+                    8 <= decode_rows <= 16
+                    and ctx.qwen4_matrix_rows == decode_rows
+                    and (
+                        ctx.verify_window_q > 3
+                        or (ctx.verify_window_q == 2 and ctx.is_qwen4_verify_batch)
+                    )
+                    and not envs.VLLM_METAL_DISABLE_NAX
+                    and (
+                        _interleaved_mix.ready.get(decode_rows) is not None
+                        or get_ops().nax_supported()
+                    )
+                ):
+                    return _interleaved_mix.run(
+                        decode_rows,
+                        lambda: _interleaved_up_mix(up, low, normed),
+                        lambda: mix_streams(up(low), normed),
+                        phase="verify",
+                    )
+                if _matrix_hc(ctx, normed):
+                    mixed = _try_prefill_up_mix(
+                        up, low, normed, padded=False, verify=True
+                    )
+                    if mixed is not None:
+                        return mixed
+                    return mix_streams(wrapped(low), normed)
                 check, project = _verify_mix, _verify_up_mix
                 if ctx.is_qwen4_verify_batch:
                     check, project = _batch_mix(ctx.verify_window_q), _wide_up_mix
@@ -500,6 +577,8 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
             normed = _normalize_decode(self["hc_norm"], hyper_input, step=step)
         elif _verify_hc(ctx, hyper_input):
             normed = _normalize_decode(self.hc_norm, hyper_input, verify=True)
+        elif _matrix_hc(ctx, hyper_input):
+            normed = self.hc_norm(hyper_input)
         elif (self._hc_projection is not None and can_project_hc(ctx, hyper_input)) or (
             (step.hc_up_mix if step else envs.VLLM_METAL_QWEN4_HC_UP_MIX)
             and (

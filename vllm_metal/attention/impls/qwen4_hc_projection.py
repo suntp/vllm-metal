@@ -166,37 +166,52 @@ def stock_injection_gate(hc: Qwen4ExpGatedResidual, normed: mx.array) -> mx.arra
 
 
 @cache
-def _kernel(gate_ready: bool):
+def _kernel(gate_ready: bool, stream_gate: bool):
     names = ["x", "down_w", "down_s", "down_b"]
     outputs = ["low"]
     if not gate_ready:
         names.extend(["inject_w", "inject_s", "inject_b"])
         outputs.append("injection")
+    name = "qwen4_hc_down_silu" if gate_ready else "qwen4_hc_hybrid_projection"
+    defines = f"#define HC_GATE_READY {int(gate_ready)}\n"
+    if stream_gate:
+        name = "qwen4_hc_stream_gate"
+        defines += "#define HC_STREAM_GATE\n"
     return mx.fast.metal_kernel(
-        name="qwen4_hc_down_silu" if gate_ready else "qwen4_hc_hybrid_projection",
+        name=name,
         input_names=names,
         output_names=outputs,
-        header=f"#define HC_GATE_READY {int(gate_ready)}\n"
-        + _read_v2_metal_source("qwen4_hc_qmv.metal"),
+        header=defines + _read_v2_metal_source("qwen4_hc_qmv.metal"),
         source=_read_v2_metal_source("qwen4_hc_hybrid_projection.metal"),
         compile_options={"math_mode": "safe"},
     )
 
 
-def _project(plan: HCProjection, x: mx.array, gate_ready: bool) -> list[mx.array]:
+def _project(
+    plan: HCProjection, x: mx.array, gate_ready: bool, *, stream_gate: bool = False
+) -> list[mx.array]:
     q = x.shape[1]
     shapes = [(1, q, _RANK)]
     if not gate_ready:
         shapes.append((1, q, _STREAMS))
-    # Separate contiguous outputs avoid a strided 260-wide view for verify.
-    return _kernel(gate_ready)(
+    # Verification exposes more independent outputs per launch. Schedule
+    # one down-projection channel per SIMD group and retain the original
+    # four-channel fold for ordinary single-token decode.
+    channels = 1 if q > 1 else 4
+    # Single-window residuals defer their injection to this grid. Each
+    # gate uses its own SIMD group, just like the original residual kernel.
+    if stream_gate:
+        assert not gate_ready and channels == 1
+    extra = _STREAMS if stream_gate else 2 * int(not gate_ready)
+    return _kernel(gate_ready, stream_gate)(
         inputs=[x, *(plan.operands[:3] if gate_ready else plan.operands)],
         template=[
             ("K", _WIDTH),
             ("RANK", _RANK),
             ("GATHER_INJECT", q > 1 and not gate_ready),
+            ("CHANNELS", channels),
         ],
-        grid=(32, 2 * (_RANK // 8 + int(not gate_ready)), q),
+        grid=(32, _RANK // channels + extra, q),
         threadgroup=(32, 2, 1),
         output_shapes=shapes,
         output_dtypes=[x.dtype] * len(shapes),

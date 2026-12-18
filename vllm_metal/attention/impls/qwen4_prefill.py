@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_unflatten
@@ -27,7 +29,11 @@ from vllm_metal.attention.impls.qwen4_hc_up_mix import (
     supports_hc_up_mix,
 )
 from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
-from vllm_metal.attention.impls.qwen4_moe import can_fuse_experts, try_fused_experts
+from vllm_metal.attention.impls.qwen4_moe import (
+    can_fuse_experts,
+    has_affine_weights,
+    try_fused_experts,
+)
 from vllm_metal.attention.impls.qwen4_moe_decode import try_fused_moe_decode
 from vllm_metal.attention.impls.qwen4_verify import VerifyFusion
 from vllm_metal.attention.impls.qwen4_verify_projection import (
@@ -35,8 +41,37 @@ from vllm_metal.attention.impls.qwen4_verify_projection import (
 )
 
 logger = init_logger(__name__)
+_verify_experts = VerifyFusion("segmented verification experts")
 _matrix_experts = VerifyFusion("segmented expert matrix")
 _vector_experts = VerifyFusion("segmented expert vector")
+
+
+_narrow_check = VerifyFusion("two-part narrow HC projection")
+
+
+@cache
+def _narrow_kernel():
+    from vllm_metal.metal import _read_v2_metal_source
+
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_narrow",
+        input_names=["x", "weights", "scales", "biases"],
+        output_names=["out"],
+        source=_read_v2_metal_source("qwen4_hc_narrow.metal"),
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal"),
+    )
+
+
+def _narrow(linear, x):
+    rows = x.shape[1]
+    return _narrow_kernel()(
+        inputs=[x, linear.weight, linear.scales, linear.biases],
+        template=[("Rows", rows)],
+        grid=(256, (rows + 15) // 16, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, rows, 256)],
+        output_dtypes=[x.dtype],
+    )[0]
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -57,7 +92,25 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
             ],
             axis=1,
         )
-    return linear(mx.pad(x, [(0, 0), (0, lower - rows), (0, 0)]))[:, :rows]
+
+    def padded():
+        return linear(mx.pad(x, [(0, 0), (0, lower - rows), (0, 0)]))[:, :rows]
+
+    if (
+        0 < rows <= 128
+        and type(linear) is nn.QuantizedLinear
+        and not linear.training
+        and x.shape == (1, rows, 8192)
+        and x.dtype == mx.bfloat16
+        and has_affine_weights(linear, (256, 8192), bits=8, group_size=64)
+        and not envs.VLLM_METAL_DISABLE_NAX
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_nax_available()
+    ):
+        return _narrow_check.run(
+            rows, lambda: _narrow(linear, x), padded, phase="prefill"
+        )
+    return padded()
 
 
 def needs_sparse_tail_padding(rows: int, past: int, budget: int) -> bool:
@@ -166,6 +219,27 @@ class _PrefillLinear(_PackedProjection):
 def _project_matrix(linear: nn.Module, x: mx.array) -> mx.array:
     if linear.weight.shape[0] == 256 and x.shape[-1] == 8192:
         return _project_narrow_prefill(linear, x)
+
+    # MLX 0.32.5 considers split-K only if two partitions fit in
+    # 256 threadgroups. Above this bound direct Q8 keeps the gathered
+    # reduction order and can use the pipelined NAX kernel.
+    if type(linear) is nn.QuantizedLinear and x.dtype == mx.bfloat16:
+        rows, width = x.shape[1:]
+        outputs = linear.weight.shape[0]
+        tiles = ((rows + 63) // 64) * (outputs // 64)
+        if (
+            rows > 64
+            and outputs % 64 == 0
+            and width % 64 == 0
+            and 2 * tiles > 256
+            and not linear.training
+            and has_affine_weights(linear, (outputs, width), bits=8, group_size=64)
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_nax_available()
+        ):
+            logger.info_once("Qwen4 direct prefill Q8 active: %d -> %d", width, outputs)
+            return linear(x)
 
     # A single RHS index broadcasts the existing weights. Unlike ordinary
     # matmul, the gathered matrix kernels don't repartition K as M changes.

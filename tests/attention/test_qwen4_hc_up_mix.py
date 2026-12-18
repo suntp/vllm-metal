@@ -297,6 +297,22 @@ def test_single_decode_hc_reuses_trace_with_new_weights_and_rounded_streams():
         )
 
 
+def test_interleaved_up_mix_preserves_channel_and_stream_order():
+    if not up_mix.get_ops().nax_supported():
+        pytest.skip("Requires NAX")
+    mx.random.seed(41)
+    up = _affine8(nn.Linear(256, 8192, bias=False))
+    low = mx.random.normal((1, 16, 256), dtype=mx.bfloat16)
+    normed = mx.random.normal((1, 16, 8192), dtype=mx.bfloat16)
+    _, mix, _ = _qwen4_hyper_pointwise(4, 2048)
+    # Cover the second half of a partial tile as well as the full tile.
+    # Reuse the same weights and inputs for both shapes.
+    for n in (12, 16):
+        expected = mix(up(low[:, :n]), normed[:, :n])
+        actual = up_mix._interleaved_up_mix(up, low[:, :n], normed[:, :n])
+        assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+
+
 @pytest.mark.parametrize("scale", [0.25, 1.0, 4.0])
 def test_affine8_up_mix_preserves_stock_packed_bf16_bits(scale):
     mx.random.seed(605)
@@ -450,6 +466,7 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows, 
 def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, width):
     monkeypatch.setattr(up_mix._verify_mix, "ready", {})
     monkeypatch.setattr(up_mix._verify_norm, "ready", {})
+    monkeypatch.setattr(mixed_hc._stream_check, "ready", {})
     mx.random.seed(483)
     body, hc = _affine8_hc(inject=True)
     install_qwen4_prefill(body, mtp=True)
@@ -474,6 +491,14 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
             prepare_verify_window(ctx)
             set_context(ctx)
             actual = hc(x)
+            if seed == 8:
+                branch, gate = x[..., :2048], x[..., -4:]
+                transition = mixed_hc._prepare_transition(ctx, hc, x, branch, gate)
+                assert mixed_hc._stream_check.ready[width]
+                _assert_hc_bits(
+                    mixed_hc._from_normalized(hc, *transition, ctx=ctx),
+                    hc(mixed_hc.write_residual(x, branch, gate)),
+                )
             assert up_mix._verify_norm.ready[width] and up_mix._verify_mix.ready[width]
             carried = up_mix.mix_normalized(hc, hc.hc_norm(x), decode_rows=width)
             np.testing.assert_array_equal(
@@ -494,7 +519,9 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
         clear_context()
 
 
-@pytest.mark.parametrize(("requests", "width"), [(2, 2), (2, 3), (3, 2), (5, 3)])
+@pytest.mark.parametrize(
+    ("requests", "width"), [(2, 2), (2, 3), (3, 2), (5, 3), (4, 2)]
+)
 def test_packed_hc_verify_preserves_per_depth_projection_and_request_order(
     monkeypatch, requests, width
 ):
@@ -524,6 +551,16 @@ def test_packed_hc_verify_preserves_per_depth_projection_and_request_order(
             _assert_hc_bits(hc(x), expected)
             # Warm and cold calls must exercise the kernel, not just the fallback.
             assert check.ready[rows]
+        if rows == 8:
+            monkeypatch.setattr(mixed_hc._stream_check, "ready", {})
+            prepare_verify_window(ctx)
+            branch, gate = x[..., :2048], x[..., -4:]
+            transition = mixed_hc._prepare_transition(ctx, hc, x, branch, gate)
+            assert mixed_hc._stream_check.ready[rows]
+            _assert_hc_bits(
+                mixed_hc._from_normalized(hc, *transition, ctx=ctx),
+                hc(mixed_hc.write_residual(x, branch, gate)),
+            )
     finally:
         clear_context()
 
@@ -849,3 +886,31 @@ def test_verify_warmup_cannot_bypass_singleton_gate_check(hybrid_hc, failure):
             )
         launch.assert_called_once()
     assert mixed_hc._try_hc_norm_inject(hc, x, branch, gate) is not None
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_expert_residual_preserves_bfloat_rounding():
+    mx.random.seed(205)
+
+    def sample(channels):
+        return mx.random.normal((1, 2, channels)).astype(mx.bfloat16)
+
+    residual = sample(8192)
+    routed, shared = sample(2048), sample(2048)
+    scale, gate = sample(1), sample(4)
+    weight = sample(8192)[0, 0]
+
+    def apply(experts):
+        branch = routed if experts else routed + scale * shared
+        return mixed_hc._stream_norm_kernel(experts)(
+            inputs=[residual, branch, gate, mx.array([1e-6]), weight]
+            + ([scale, shared] if experts else []),
+            template=[("T", mx.bfloat16)],
+            grid=(512, 4, 2),
+            threadgroup=(512, 1, 1),
+            output_shapes=[residual.shape] * 2,
+            output_dtypes=[mx.bfloat16] * 2,
+        )
+
+    for a, b in zip(apply(True), apply(False), strict=True):
+        np.testing.assert_array_equal(a.view(mx.uint16), b.view(mx.uint16))
