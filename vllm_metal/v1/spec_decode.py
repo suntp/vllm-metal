@@ -481,6 +481,34 @@ class SpeculativeDecodeController:
         commit_mode = (
             envs.VLLM_METAL_QWEN4_MTP_COMMIT if self.qwen4_mtp_max_seqs else None
         )
+        if (
+            self.draft_sampler is not None
+            and commit_mode == "per_row"
+            and active
+            and not greedy
+            and all(
+                len(segment.draft_token_ids) == 1
+                and segment.num_query_tokens == 2
+                and state.sampling_params.logprobs is None
+                and not 0 < state.sampling_params.top_k < vocab_size
+                and state.sampling_params.top_p == 1
+                and state.sampling_params.min_p == 0
+                and not _reached_stop(
+                    state.sampling_params,
+                    state.generated_tokens + 1,
+                    segment.draft_token_ids,
+                )
+                for (_, state), segment in zip(
+                    decode_reqs, decode_segments, strict=True
+                )
+            )
+        ):
+            rows = self.draft_sampler.verify_pairs(
+                logits, decode_reqs, decode_segments, vocab_size
+            )
+            for rid, _ in decode_reqs:
+                self.draft_sampler.discard(rid)
+            return rows, {}
         if greedy:
             greedy_ids = self.verify_greedy(
                 logits,
