@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from functools import cache
 
 import mlx.core as mx
@@ -40,7 +41,7 @@ def score_window_rows(key_count: int) -> int:
 def _indexer_kernel():
     return mx.fast.metal_kernel(
         name="qwen4_qsa_indexer_nax",
-        input_names=["q", "k", "params"],
+        input_names=["q", "k", "params", "divisor"],
         output_names=["out"],
         header=_HEADER,
         source=_read_v2_metal_source("qwen4_qsa_prefill_scores.metal"),
@@ -54,7 +55,7 @@ def try_qsa_nax_index_scores(
     offset: int,
     block_size: int,
 ) -> mx.array | None:
-    """Score normalized and rotated queries before scaling and partial sort."""
+    """Return scaled FP32 scores, with incomplete blocks masked."""
     global _ready  # noqa: PLW0603
 
     if query.ndim != 4 or keys.ndim != 2:
@@ -83,7 +84,7 @@ def try_qsa_nax_index_scores(
     params = mx.array([rows, key_count, offset], dtype=mx.int32)
     try:
         (scores,) = _indexer_kernel()(
-            inputs=[q, keys, params],
+            inputs=[q, keys, params, mx.array(math.sqrt(query.shape[-1]), mx.float32)],
             template=[("T", mx.bfloat16), ("WM", 2), ("WN", 2)],
             grid=(
                 (key_count + _TILE_KEYS - 1) // _TILE_KEYS * _THREADS,

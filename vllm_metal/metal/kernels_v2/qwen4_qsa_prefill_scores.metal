@@ -40,7 +40,7 @@
 
     if (live) {
         constexpr auto desc = matmul2d_descriptor(
-            16, 32, 16, false, true, true,
+            16, 32, 32, false, true, true,
             matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, execution_simdgroup> op;
 
@@ -75,17 +75,23 @@
             const device T* a01 = q + ulong(qrow[0][1]) * q_row_stride + h * D + fn;
             const device T* a10 = q + ulong(qrow[1][0]) * q_row_stride + h * D + fn;
             const device T* a11 = q + ulong(qrow[1][1]) * q_row_stride + h * D + fn;
-            for (short kk = 0; kk < D; kk += 16) {
-                for (short j = 0; j < 4; ++j) {
-                    ct_a0[j] = a00[kk + j];
-                    ct_a0[4 + j] = a01[kk + j];
-                    ct_a1[j] = a10[kk + j];
-                    ct_a1[4 + j] = a11[kk + j];
-                }
-                for (short tn = 0; tn < 2; ++tn) {
-                    for (short i = 0; i < 2; ++i) {
-                        for (short j = 0; j < 4; ++j) {
-                            ct_b[tn * 8 + i * 4 + j] = kbase[tn][i][kk + j];
+            // Load two consecutive K fragments per MMA. Both query
+            // tiles use the same key fragment, in the original K order.
+            for (short kk = 0; kk < D; kk += 32) {
+                for (short half_k = 0; half_k < 2; ++half_k) {
+                    const int col = kk + 16 * half_k;
+                    for (short j = 0; j < 4; ++j) {
+                        ct_a0[8 * half_k + j] = a00[col + j];
+                        ct_a0[8 * half_k + 4 + j] = a01[col + j];
+                        ct_a1[8 * half_k + j] = a10[col + j];
+                        ct_a1[8 * half_k + 4 + j] = a11[col + j];
+                    }
+                    for (short tn = 0; tn < 2; ++tn) {
+                        for (short i = 0; i < 2; ++i) {
+                            for (short j = 0; j < 4; ++j) {
+                                ct_b[16 * half_k + tn * 8 + i * 4 + j] =
+                                    kbase[tn][i][col + j];
+                            }
                         }
                     }
                 }
@@ -114,7 +120,7 @@
                     }
                     const bool valid = (p + 1) * ratio - 1 <= before + s;
                     const float value = acc[tm][tn * 8 + i * 4 + j];
-                    out[ulong(s) * P + p] = valid ? value : -INFINITY;
+                    out[ulong(s) * P + p] = valid ? value / divisor : -INFINITY;
                 }
             }
         }

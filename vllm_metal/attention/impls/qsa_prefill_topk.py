@@ -15,7 +15,7 @@ from vllm_metal.metal import _read_v2_metal_source
 logger = logging.getLogger(__name__)
 _THREADS = 256
 _COLUMNS_PER_WORD = _THREADS * 32
-_topk_ready: dict[int, bool] = {}
+_topk_ready: dict[tuple[int, int], bool] = {}
 
 _RADIX_HEADER = """
 inline uint qsa_score_key(float score) {
@@ -40,7 +40,10 @@ def _radix_topk_kernel():
 
 
 def try_qsa_radix_topk(
-    scores: mx.array, visible: mx.array, *, topk: int
+    scores: mx.array,
+    visible: mx.array,
+    *,
+    topk: int,
 ) -> mx.array | None:
     """Compact visible blocks in position order, sizing masks to the score tile."""
     if (
@@ -60,26 +63,32 @@ def try_qsa_radix_topk(
     # Each thread compacts a contiguous slice, one 32-bit mask at a time.
     # A failed wider specialization must not disable shorter contexts.
     _, rows, columns = scores.shape
-    words = (columns + _COLUMNS_PER_WORD - 1) // _COLUMNS_PER_WORD
-    ready = _topk_ready.get(words)
+    # Double the readers for long rows without growing the shared
+    # histogram. Leave enough work for each lane and preserve prefill.
+    threads = (
+        2 * _THREADS if rows <= 16 and columns > 2 * _COLUMNS_PER_WORD else _THREADS
+    )
+    words = (columns + 32 * threads - 1) // (32 * threads)
+    key = (threads, words)
+    ready = _topk_ready.get(key)
     if ready is False:
         return None
     try:
         (selected,) = _radix_topk_kernel()(
             inputs=[scores[0], visible[0]],
-            template=[("MASK_WORDS", words)],
-            grid=(_THREADS, rows, 1),
-            threadgroup=(_THREADS, 1, 1),
+            template=[("MASK_WORDS", words), ("THREADS", threads)],
+            grid=(threads, rows, 1),
+            threadgroup=(threads, 1, 1),
             output_shapes=[(1, rows, topk)],
             output_dtypes=[mx.int32],
         )
         if ready is None:
             mx.eval(selected)
-            _topk_ready[words] = True
+            _topk_ready[key] = True
     except RuntimeError as exc:
         if ready:
             raise
-        _topk_ready[words] = False
+        _topk_ready[key] = False
         logger.warning("Qwen4 radix top-k unavailable for %d words: %s", words, exc)
         return None
     return selected

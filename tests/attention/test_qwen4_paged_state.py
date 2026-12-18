@@ -44,7 +44,7 @@ from vllm_metal.attention.context import (
     prepare_grouped,
     set_context,
 )
-from vllm_metal.attention.impls import qsa
+from vllm_metal.attention.impls import qsa, qsa_selection
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper, _GDNForwardState
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
@@ -1032,7 +1032,7 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
     ],
 )
 def test_qsa_score_windows_bound_fp32_scratch(keys, window):
-    assert qsa.score_window_rows(keys) == window
+    assert qsa_selection.score_window_rows(keys) == window
     assert keys * window * 4 <= 128 * 1024**2
 
 
@@ -1053,7 +1053,7 @@ def test_qsa_multirow_scores_cover_ragged_tiles_and_causal_offset(
     k = mx.random.randint(-3, 4, (columns, 128), key=mx.random.key(48))
     q, k = q.astype(mx.bfloat16), k.astype(mx.bfloat16)
     dots = q.astype(mx.float32) @ k.astype(mx.float32).T
-    expected = mx.maximum(dots, 0).sum(axis=1)
+    expected = mx.maximum(dots, 0).sum(axis=1) / (128**0.5)
     visible = (mx.arange(67) + offset + 1) // 4
     expected = mx.where(mx.arange(columns) < visible[:, None], expected, -mx.inf)
     with mx.config.scoped_update(MLX_ENABLE_TF32=0):
@@ -1091,6 +1091,31 @@ def test_qsa_radix_prefill_preserves_order_ties_and_invisible_blocks(
     selected = try_qsa_radix_topk(scores, visible, topk=512)
     assert selected is not None
     np.testing.assert_array_equal(selected, mx.sort(expected, axis=-1))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_qsa_radix_refines_boundary_without_losing_ties(monkeypatch):
+    from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
+
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    n = 8193
+    x = mx.arange(n)
+    # The last 512 winners span two bins. Values in the boundary bin
+    # differ only at low bits. Row 1 overflows the local candidate buffer.
+    low = 1.0 + ((x * 71) % 601).astype(mx.float32) * (2.0**-22)
+    scores = mx.stack(
+        [
+            mx.where(x < 37, 2.0, mx.where(x < 900, low, 0.0)),
+            low,
+            low * (2.0**24),
+        ]
+    )[None]
+    visible = mx.array([[n, n - 1, n]], dtype=mx.int32)
+    result = try_qsa_radix_topk(scores, visible, topk=512)
+    assert result is not None
+    masked = mx.where(x < visible[..., None], scores, -mx.inf)
+    expected = mx.argpartition(masked, kth=-512)[..., -512:].astype(mx.int32)
+    np.testing.assert_array_equal(result, mx.sort(expected, axis=-1))
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
@@ -1142,7 +1167,7 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
 ) -> None:
     if rows == 129:
         # A one-row last window must use the original absolute position.
-        monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
+        monkeypatch.setattr(qsa_selection, "score_window_rows", lambda count: 128)
     end = offset + rows
     query = mx.ones((rows, 4, 128), dtype=mx.bfloat16)
     keys = mx.ones((end // 4, 128), dtype=mx.bfloat16)
@@ -1150,9 +1175,11 @@ def test_qsa_windowed_topk_preserves_absolute_causal_boundary(
     positions = qsa._positions(offset, end)
     with (
         mx.config.scoped_update(MLX_ENABLE_TF32=1),
-        patch.object(qsa, "try_qsa_radix_topk", wraps=qsa.try_qsa_radix_topk) as radix,
+        patch.object(
+            qsa_selection, "try_qsa_radix_topk", wraps=qsa_selection.try_qsa_radix_topk
+        ) as radix,
     ):
-        selected = qsa._select_blocks(
+        selected = qsa_selection.select_blocks(
             prefill_indexer, query, keys, positions, ends, key_len=end, offset=offset
         )
     assert [call.args[0].shape[1] for call in radix.call_args_list] == expected_windows
@@ -1181,18 +1208,18 @@ def test_qsa_split_and_failed_window_match_single_pass(
     ends = mx.arange(start + 1, end + 1, dtype=mx.int32)[None]
 
     def select():
-        return qsa._select_blocks(
+        return qsa_selection.select_blocks(
             prefill_indexer, query, keys, positions, ends, key_len=end, offset=start
         ).selected_blocks
 
-    score = qsa.try_qsa_nax_index_scores
+    score = qsa_selection.try_qsa_nax_index_scores
 
     def maybe_fail(q, k, *, offset, block_size):
         if failure == "scores" and offset != start:
             return None
         return score(q, k, offset=offset, block_size=block_size)
 
-    radix = qsa.try_qsa_radix_topk
+    radix = qsa_selection.try_qsa_radix_topk
 
     def pick(scores, visible, *, topk):
         if failure == "topk" and scores.shape[1] != 128:
@@ -1201,12 +1228,16 @@ def test_qsa_split_and_failed_window_match_single_pass(
 
     with mx.config.scoped_update(MLX_ENABLE_TF32=1):
         expected = select()
-        monkeypatch.setattr(qsa, "score_window_rows", lambda count: 128)
-        monkeypatch.setattr(qsa, "try_qsa_nax_index_scores", maybe_fail)
-        monkeypatch.setattr(qsa, "try_qsa_radix_topk", pick)
+        monkeypatch.setattr(qsa_selection, "score_window_rows", lambda count: 128)
+        monkeypatch.setattr(qsa_selection, "try_qsa_nax_index_scores", maybe_fail)
+        monkeypatch.setattr(qsa_selection, "try_qsa_radix_topk", pick)
         with (
-            patch.object(qsa, "_index_scores", wraps=qsa._index_scores) as fallback,
-            patch.object(qsa, "_visible_topk", wraps=qsa._visible_topk) as sort,
+            patch.object(
+                qsa_selection, "index_scores", wraps=qsa_selection.index_scores
+            ) as fallback,
+            patch.object(
+                qsa_selection, "visible_topk", wraps=qsa_selection.visible_topk
+            ) as sort,
         ):
             actual = select()
         for operation, name in ((fallback, "scores"), (sort, "topk")):
@@ -1220,10 +1251,10 @@ def test_qsa_decode_selection_preserves_rank_across_a_full_tile():
     scores = mx.broadcast_to(mx.arange(1024, dtype=mx.float32), (1, 65, 1024))
     ends = mx.full((1, 65), 4096, dtype=mx.int32)
     indexer = SimpleNamespace(block_topk=512, compress_ratio=4)
-    selected = qsa._pick_blocks(indexer, scores, ends, key_len=4096)
+    selected = qsa_selection.pick_blocks(indexer, scores, ends, key_len=4096)
     assert not selected.in_position_order
     np.testing.assert_array_equal(
-        selected.selected_blocks, qsa._index_topk(scores, 512)
+        selected.selected_blocks, qsa_selection.index_topk(scores, 512)
     )
 
 
@@ -1288,7 +1319,7 @@ def test_decode_index_scores_and_ordered_topk_are_bit_exact(monkeypatch, length,
     bank, ids, stride, row_stride = pages.index_prefix_view(
         table, length, single_decode=True
     )
-    check = qsa.decode_score_check(length, 32, stride, row_stride, nax)
+    check = qsa_selection.decode_score_check(length, 32, stride, row_stride, nax)
     monkeypatch.setattr(check, "ready", {})
     with mx.config.scoped_update(MLX_ENABLE_TF32=tf32):
         keys = pages.read_prefix(table, length, single_decode=True)
@@ -1296,12 +1327,12 @@ def test_decode_index_scores_and_ordered_topk_are_bit_exact(monkeypatch, length,
         # same order even at the first sparse group and across a page tail.
         query = mx.random.normal((1, 4, 1, 128), dtype=mx.bfloat16)
         for q in (query, mx.zeros_like(query)):
-            expected = qsa._index_scores(q, keys) / (128**0.5)
-            scores = qsa.score_decode_index(q, bank, ids, length, nax)
+            expected = qsa_selection.index_scores(q, keys) / (128**0.5)
+            scores = qsa_selection.score_decode_index(q, bank, ids, length, nax)
             np.testing.assert_array_equal(
                 scores.view(mx.uint32), expected.view(mx.uint32)
             )
-            blocks = qsa._decode_index_blocks(indexer, q, pages, table, length)
+            blocks = qsa_selection.decode_index_blocks(indexer, q, pages, table, length)
             np.testing.assert_array_equal(
                 blocks, mx.argpartition(expected, kth=-512)[..., -512:]
             )
@@ -1310,7 +1341,9 @@ def test_decode_index_scores_and_ordered_topk_are_bit_exact(monkeypatch, length,
 
 def test_decode_index_bounds_first_use_checks_from_2k_to_8k():
     def check(length, nax, stride=128, rows=32):
-        return qsa.decode_score_check(length, rows, rows * stride, stride, nax)
+        return qsa_selection.decode_score_check(
+            length, rows, rows * stride, stride, nax
+        )
 
     # A cold 128-token decode crosses up to 32 compressed lengths.
     for nax in (False, True):
@@ -1334,37 +1367,43 @@ def test_decode_index_declines_inexact_scores_even_if_the_blocks_match(monkeypat
     pages = Mock()
     pages.read_prefix.side_effect = lambda table, length, **kw: keys[:length]
     pages.index_prefix_view.return_value = (keys[None], mx.array([0]), keys.size, 128)
-    check = qsa.decode_score_check(513, keys.shape[0], keys.size, 128, False)
+    check = qsa_selection.decode_score_check(513, keys.shape[0], keys.size, 128, False)
     monkeypatch.setattr(check, "ready", {})
     # The sign of zero changes the FP32 bits but leaves argpartition unchanged.
     scored = Mock(return_value=mx.full((1, 1, 513), -0.0))
-    monkeypatch.setattr(qsa, "score_decode_index", scored)
+    monkeypatch.setattr(qsa_selection, "score_decode_index", scored)
     flag = "VLLM_METAL_QWEN4_QSA_DECODE_INDEX_FUSED"
     monkeypatch.setenv(flag, "1")
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
-    qsa._decode_index_blocks(indexer, query, pages, [0], 513)
+    qsa_selection.decode_index_blocks(indexer, query, pages, [0], 513)
     # Exercise the Metal admission path with a CPU scorer stub.
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     with (
         mx.config.scoped_update(MLX_ENABLE_TF32=1),
-        patch.object(qsa, "get_ops") as ops,
+        patch.object(qsa_selection, "get_ops") as ops,
     ):
         monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "1")
         ops.return_value.nax_supported.return_value = True
-        qsa._decode_index_blocks(indexer, query, pages, [0], 513)
+        qsa_selection.decode_index_blocks(indexer, query, pages, [0], 513)
         monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
         ops.side_effect = RuntimeError("Metal unavailable")
-        qsa._decode_index_blocks(indexer, query, pages, [0], 513)
+        qsa_selection.decode_index_blocks(indexer, query, pages, [0], 513)
     with mx.config.scoped_update(MLX_ENABLE_TF32=0):
-        qsa._decode_index_blocks(indexer, query.astype(mx.float16), pages, [0], 513)
+        qsa_selection.decode_index_blocks(
+            indexer, query.astype(mx.float16), pages, [0], 513
+        )
         pages.index_prefix_view.assert_not_called()
         # The failed class must stay on stock as the prefix grows.
         for length in (513, 515):
             monkeypatch.setenv(flag, "0")
-            expected = qsa._decode_index_blocks(indexer, query, pages, [0], length)
+            expected = qsa_selection.decode_index_blocks(
+                indexer, query, pages, [0], length
+            )
             monkeypatch.setenv(flag, "1")
-            actual = qsa._decode_index_blocks(indexer, query, pages, [0], length)
+            actual = qsa_selection.decode_index_blocks(
+                indexer, query, pages, [0], length
+            )
             np.testing.assert_array_equal(actual, expected)
     assert check.ready[1] is False
     scored.assert_called_once()
@@ -2423,6 +2462,9 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(
     from vllm_metal.attention.impls.qwen4_verify import prepare_verify_window
     from vllm_metal.metal import get_ops
 
+    # Isolate the bitwise projection check from the independent NAX
+    # attention reduction, which rounds only after merging FP32 partials.
+    monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_NAX", "0")
     bank = qwen4_decode_input._qsa
     monkeypatch.setattr(bank, "ready", {})
     monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_DECODE_INPUT_BANK", str(int(use_bank)))

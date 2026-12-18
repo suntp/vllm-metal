@@ -7,49 +7,58 @@ import math
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import pairwise
-from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAIndexer
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
+from vllm import envs as vllm_envs
 from vllm.logger import init_logger
 
 from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import (
     QSAPagedLayerCache,
-    QSAPageView,
+    QSAPairTails,
     QSARawVerifyTail,
 )
 from vllm_metal.attention.context import PagedAttentionContext, Qwen4Decode, get_context
+from vllm_metal.attention.impls import qsa_selection
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
 from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
 from vllm_metal.attention.impls.qsa_paged_decode import try_paged_decode
 from vllm_metal.attention.impls.qsa_paged_scores import (
-    decode_score_check,
-    score_decode_index,
     score_paged_index,
     score_paged_index_batch,
+    score_verify_index,
 )
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.attention.impls.qsa_prefill_scores import (
     score_window_rows,
-    try_qsa_nax_index_scores,
 )
-from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
+from vllm_metal.attention.impls.qsa_prefill_topk import (
+    try_qsa_radix_topk,
+)
 from vllm_metal.attention.impls.qsa_qk import (
     PackedDecodeQK,
+    _pack_decode,
+    _supports_text_qk,
     try_decode_qk,
     try_prefill_qk,
 )
 from vllm_metal.attention.impls.qsa_varlen import (
     decode_tokens,
     plan_decode,
+    project_cached_tails,
     project_segments,
     project_singletons,
     supports_packed_qsa,
     update_index,
+)
+from vllm_metal.attention.impls.qsa_verify_index import (
+    _rotate_index_query,
+    index_rows,
+    text_positions,
 )
 from vllm_metal.attention.impls.qwen4_decode_input import (
     supports_decode_input,
@@ -167,9 +176,7 @@ def _verify_score_end(
 
 
 def _text_positions(offsets: list[int]) -> mx.array:
-    return mx.broadcast_to(
-        mx.array(offsets, dtype=mx.int32)[None, None], (3, 1, len(offsets))
-    )
+    return text_positions(mx.array(offsets, dtype=mx.int32))
 
 
 def _packed_qkv(inner, x: mx.array, positions: mx.array):
@@ -177,15 +184,18 @@ def _packed_qkv(inner, x: mx.array, positions: mx.array):
         project_singletons(proj, x)
         for proj in (inner.q_proj, inner.k_proj, inner.v_proj)
     )
+    if (
+        envs.VLLM_METAL_QWEN4_QSA_DECODE_PACKED_QK
+        and envs.VLLM_METAL_QWEN4_QSA_DECODE_QK
+        and value.shape == key.shape
+        and value.dtype == key.dtype
+        and _supports_text_qk(inner, query, key, positions)
+    ):
+        return _pack_decode(inner, query, key, value, positions)
     q, k, v, gate, _ = inner._prepare_projected_qkv(
         query, key, value, None, positions, None, None
     )
     return q, mx.concatenate((k, v), axis=-1)[0].transpose(1, 0, 2), gate
-
-
-def _rotate_index_query(indexer, query, positions):
-    normalized = indexer.q_layernorm(query).transpose(1, 0, 2)[None]
-    return indexer._apply_rope(normalized, positions)
 
 
 def _rotate_index_rows(
@@ -284,10 +294,10 @@ class QSAPagedAttentionWrapper(nn.Module):
                     output = self._try_varlen_decode(ctx, x)
                     if output is not None:
                         return output
-            elif self._can_pack_segments(ctx, x):
+            elif (project_batch := self._segment_projector(ctx, x)) is not None:
                 inner = self._inner
                 projected = tuple(
-                    project_segments(proj, x, ctx)
+                    project_batch(proj, x, ctx)
                     for proj in (
                         inner.q_proj,
                         inner.k_proj,
@@ -311,18 +321,23 @@ class QSAPagedAttentionWrapper(nn.Module):
             outputs.append(part)
         packed = mx.concatenate(outputs, axis=1)
         if projected is not None:
-            return project_segments(self._inner.o_proj, packed, ctx)
+            return project_batch(self._inner.o_proj, packed, ctx)
         return packed
 
-    def _can_pack_segments(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
+    def _segment_projector(self, ctx: PagedAttentionContext, x: mx.array):
         cu = ctx.cu_seqlens
         assert cu is not None
-        for row in range(ctx.num_decode_requests, len(ctx.offsets)):
-            length = cu[row + 1] - cu[row]
-            past = ctx.offsets[row]
-            if self._short_prefill(ctx, x, row, length, past):
-                return False
-        return True
+        n = ctx.num_decode_requests
+        padded = [
+            self._short_prefill(ctx, x, row, hi - lo, ctx.offsets[row])
+            for row, (lo, hi) in enumerate(pairwise(cu[n:]), start=n)
+        ]
+        if len(padded) >= 2 and all(padded):
+            logger.info_once(
+                "Qwen4 batched cached suffixes: %d decode, %d prefill", n, len(padded)
+            )
+            return project_cached_tails
+        return project_segments if n and not any(padded) else None
 
     def _try_varlen_decode(
         self, ctx: PagedAttentionContext, x: mx.array, *, paired: bool = False
@@ -350,22 +365,25 @@ class QSAPagedAttentionWrapper(nn.Module):
                 0, 2
             )
             scores = score_paged_index_batch(rotated, *bank, batch.complete)
-            blocks = _index_topk(scores, indexer.block_topk)
+            blocks = qsa_selection.index_topk(scores, indexer.block_topk)
 
         if paired:
             assert blocks is not None and ctx.kv_groups is not None
             tables = ctx.kv_groups[pool.kv.group_index].block_tables
+            ends = [past + 1 for past in ctx.offsets]
+            output = self._try_paired_attention(
+                q.swapaxes(0, 2), tables, blocks.reshape(len(ends), -1), ends
+            )
+            if output is not None:
+                logger.info_once("Qwen4 packed one-row QSA active")
+                return project_singletons(inner.o_proj, _gate_attention(output, gate))
             rows = [
                 _DecodeRow(
-                    q[:, :, i : i + 1],
-                    gate[:, i : i + 1],
-                    tables[i],
-                    past + 1,
-                    blocks[i],
+                    q[:, :, i : i + 1], gate[:, i : i + 1], tables[i], end, blocks[i]
                 )
-                for i, past in enumerate(ctx.offsets)
+                for i, end in enumerate(ends)
             ]
-            return self._finish_paired_rows(rows, ctx.offsets)
+            return self._gather_rows(rows, verify=False)
 
         tokens, padding = decode_tokens(batch, blocks, indexer.compress_ratio)
         packed = pool.kv.read_batch(batch.kv, tokens)
@@ -383,10 +401,17 @@ class QSAPagedAttentionWrapper(nn.Module):
             and mx.default_device() == mx.gpu
             and x.dtype == mx.bfloat16
             and ctx.segment_positions is None
-            and width in (1, 2, 3)
-            and ctx.num_decode_tokens == x.shape[1] == len(ctx.offsets) * width
-            and ctx.cu_seqlens == list(range(0, x.shape[1] + 1, width))
+            and ctx.num_decode_tokens == x.shape[1]
         ):
+            return False
+        uniform = (
+            (width in (1, 2, 3) or ctx.is_qwen4_verify_batch)
+            and x.shape[1] == len(ctx.offsets) * width
+            and ctx.cu_seqlens == list(range(0, x.shape[1] + 1, width))
+        )
+        # The per-depth fallback stacks equal-width windows. A variable
+        # window must use the packed path or stay on the ordinary row path.
+        if not uniform and not self._can_pack_verify(ctx, x):
             return False
         inner = self._inner
         shape, strides, dtype = self._layer_cache.kv.layout
@@ -438,23 +463,22 @@ class QSAPagedAttentionWrapper(nn.Module):
         scores = score_paged_index_batch(
             mx.concatenate(rotated, axis=0), *bank, lengths
         )
-        return queries, _index_topk(scores, indexer.block_topk)
+        return queries, qsa_selection.index_topk(scores, indexer.block_topk)
 
     def _forward_paired_decode(
         self, ctx: PagedAttentionContext, x: mx.array
     ) -> mx.array:
-        # Equal compressed lengths keep the original batched scores and
-        # argpartition order. Skip page planning entirely for unequal lengths.
+        # The packed score kernel masks each row at its own compressed length.
+        if envs.VLLM_METAL_QSA_VARLEN_DECODE and supports_packed_qsa(
+            self._inner, ctx, x
+        ):
+            output = self._try_varlen_decode(ctx, x, paired=True)
+            if output is not None:
+                return output
         ratio = self._inner.indexer.compress_ratio
         complete = (min(ctx.offsets) + 1) // ratio
         batch_index = None
         if (max(ctx.offsets) + 1) // ratio == complete:
-            if envs.VLLM_METAL_QSA_VARLEN_DECODE and supports_packed_qsa(
-                self._inner, ctx, x
-            ):
-                output = self._try_varlen_decode(ctx, x, paired=True)
-                if output is not None:
-                    return output
             batch_index = self._prepare_batched_index(ctx, x, complete)
         deferred: list[_DecodeRow] = []
         for row, past in enumerate(ctx.offsets):
@@ -468,6 +492,74 @@ class QSAPagedAttentionWrapper(nn.Module):
             )
         return self._finish_paired_rows(deferred, ctx.offsets)
 
+    def _can_pack_verify(self, ctx: PagedAttentionContext, x: mx.array) -> bool:
+        return (
+            (ctx.is_qwen4_verify_batch or ctx.qwen4_matrix_rows == x.shape[1] > 0)
+            and envs.VLLM_METAL_QSA_VARLEN_DECODE
+            and envs.VLLM_METAL_QSA_PAGED_INDEX
+            and envs.VLLM_METAL_QSA_BATCH_INDEX
+            and supports_packed_qsa(self._inner, ctx, x)
+        )
+
+    def _append_index_pairs(self, projected, offsets, raw, compressed):
+        """Read each request's short ring and pool closing groups in one batch."""
+        indexer = self._inner.indexer
+        pool = self._layer_cache
+        n = len(offsets)
+        shape, _, dtype = pool.raw_keys.layout
+        if (
+            indexer.compress_ratio != 4
+            or indexer.head_dim != 128
+            or indexer.n_heads != 4
+            or projected.dtype != dtype
+            or shape[1:] != (4, 128)
+            or len(raw) != n
+            or len(compressed) != n
+            or not all(raw)
+        ):
+            return None
+        lens = [p % 4 for p in offsets]
+        closing = [i for i, t in enumerate(lens) if t >= 2]
+        ids = tuple(raw[i][0] for i in range(n))
+        slots = tuple(
+            pool.compressed_keys.decode_slot_ids(compressed[i], offsets[i] // 4, 1)[0]
+            for i in closing
+        )
+        if min(ids) < 0 or max(ids) >= shape[0] or len(set(slots)) != len(slots):
+            return None
+
+        qk = projected.reshape(n * 2, 5, 128)
+        history = pool.raw_keys.read_pages(mx.array(ids, dtype=mx.int32))
+        # Each path starts at the last compression boundary. The first
+        # row cannot see its draft. Pad unused columns with the current row.
+        windows = []
+        for i, t in enumerate(lens):
+            path = list(range(4 * i, 4 * i + t))
+            for j in range(2):
+                path.append(4 * n + 2 * i + j)
+                windows.append(path + [path[-1]] * (7 - len(path)))
+        ends = mx.array([p + j + 1 for p in offsets for j in range(2)], mx.int32)
+        groups = mx.array([p // 4 for p in offsets for _ in range(2)], mx.int32)
+        rotated, keys, tails = index_rows(
+            indexer,
+            qk,
+            history.reshape(-1, 128),
+            mx.array(windows, mx.int32),
+            ends,
+            groups,
+        )
+        if closing:
+            # A pair closes at most one block. Its first four keys are
+            # identical for both rows if the first row already closed it.
+            pool.compressed_keys.write_slots(
+                slots, keys[mx.array([2 * i + 1 for i in closing], mx.int32)]
+            )
+        # The indexer already emitted the pending tail at each depth.
+        # Keep that matrix intact until the per-request acceptance arrives.
+        pool.verify_tails.append(QSAPairTails(pool.raw_keys, ids, tuple(lens), tails))
+        logger.info_once("QSA pair index fusion active")
+        return rotated
+
     def _forward_paired_verify(
         self, ctx: PagedAttentionContext, x: mx.array
     ) -> mx.array:
@@ -475,56 +567,90 @@ class QSAPagedAttentionWrapper(nn.Module):
         assert ctx.kv_groups is not None
         compressed = ctx.kv_groups[pool.compressed_keys.group_index].block_tables
         raw = ctx.kv_groups[pool.raw_keys.group_index].block_tables
-        packed = (
-            ctx.is_qwen4_verify_batch
-            and envs.VLLM_METAL_QSA_VARLEN_DECODE
-            and envs.VLLM_METAL_QSA_PAGED_INDEX
-            and envs.VLLM_METAL_QSA_BATCH_INDEX
-            and supports_packed_qsa(self._inner, ctx, x)
-        )
+        packed = self._can_pack_verify(ctx, x)
         index = (
             project_singletons(self._inner.indexer.index_qk_proj, x) if packed else None
         )
         width = ctx.verify_window_q
-        starts = range(0, x.shape[1], width)
-        parts = [x[:, i : i + width] for i in starts]
-        queries = [
-            self._update_indexer(
-                part,
-                past,
-                raw[row],
-                compressed[row],
-                None,
-                verify_row=row,
-                projected=index[:, row * width : (row + 1) * width]
-                if index is not None
-                else None,
-            )
-            for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True))
-        ]
+        cu = ctx.cu_seqlens
+        assert cu is not None
+        spans = list(pairwise(cu))
+        parts = [x[:, lo:hi] for lo, hi in spans]
+        if not ctx.is_qwen4_verify_batch and packed:
+            logger.info_once("Qwen4 variable verification QSA active")
+        rotation = None
+        if (
+            packed
+            and index is not None
+            and len(spans) > 1
+            and all(hi - lo == 2 for lo, hi in spans)
+        ):
+            rotation = self._append_index_pairs(index, ctx.offsets, raw, compressed)
+        if rotation is not None:
+            queries = [index[0, lo:hi].reshape(2, 5, 128)[:, :4] for lo, hi in spans]
+        else:
+            queries = [
+                self._update_indexer(
+                    part,
+                    past,
+                    raw[row],
+                    compressed[row],
+                    None,
+                    verify_row=row,
+                    single_decode=packed and width <= 3,
+                    compact_tail=packed,
+                    projected=index[:, cu[row] : cu[row + 1]]
+                    if index is not None
+                    else None,
+                )
+                for row, (part, past) in enumerate(zip(parts, ctx.offsets, strict=True))
+            ]
         if packed:
             # Keep index writes and rollback tails per request. All depths can
             # now read the updated bank, with a separate causal length per row.
-            pasts = [p + d for p in ctx.offsets for d in range(width)]
+            pasts = [
+                p + d
+                for p, (lo, hi) in zip(ctx.offsets, spans, strict=True)
+                for d in range(hi - lo)
+            ]
             blocks = self._verify_index_picks(
                 ctx,
-                [q[d : d + 1] for q in queries for d in range(width)],
+                [q[d : d + 1] for q in queries for d in range(q.shape[0])],
                 pasts,
-                [table for table in compressed for _ in range(width)],
+                [
+                    table
+                    for table, (lo, hi) in zip(compressed, spans, strict=True)
+                    for _ in range(hi - lo)
+                ],
                 packed=True,
+                rotation=rotation,
             )
             q, kv_rows, gate = _packed_qkv(self._inner, x, _text_positions(pasts))
-            tables = ctx.kv_groups[pool.kv.group_index].block_tables
-            for row, past in enumerate(ctx.offsets):
-                start = width * row
-                pool.kv.write(tables[row], past, kv_rows[start : start + width])
-            # QKV is already in request-major order. The per-row endpoints
-            # still hide every future token, including across page boundaries.
+            group = ctx.kv_groups[pool.kv.group_index]
+            tables = group.block_tables
+            slots = tuple(group.slot_mapping)
+            if (
+                group.block_size == pool.kv.layout[0][1]
+                and len(slots) == kv_rows.shape[0]
+                and len(set(slots)) == len(slots)
+                and min(slots) >= 0
+                and max(slots) < pool.kv.layout[0][0] * group.block_size
+            ):
+                pool.kv.write_slots(slots, kv_rows)
+                logger.info_once("Qwen4 verify KV batch scatter active")
+            else:
+                for row, past in enumerate(ctx.offsets):
+                    lo, hi = spans[row]
+                    pool.kv.write(tables[row], past, kv_rows[lo:hi])
+            # Both kernels consume request-major rows with causal endpoints.
+            row_tables = [
+                table
+                for table, (lo, hi) in zip(tables, spans, strict=True)
+                for _ in range(hi - lo)
+            ]
+            ends = [p + 1 for p in pasts]
             result = self._try_paired_attention(
-                q.swapaxes(0, 2),
-                [table for table in tables for _ in range(width)],
-                blocks,
-                [p + 1 for p in pasts],
+                q.swapaxes(0, 2), row_tables, blocks, ends
             )
             if result is not None:
                 logger.info_once("Qwen4 packed MTP QSA attention active")
@@ -537,7 +663,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                 _DecodeRow(
                     q[:, :, i : i + 1],
                     gate[:, i : i + 1],
-                    tables[i // width],
+                    row_tables[i],
                     past + 1,
                     blocks[i],
                 )
@@ -572,6 +698,47 @@ class QSAPagedAttentionWrapper(nn.Module):
         # Convert the per-depth results back to packed request order.
         return mx.stack(outputs, axis=2).flatten(1, 2)
 
+    def _packed_index_picks(self, rotated, bank, completes, width):
+        """Keep independent depth masks when adjacent windows share index pages."""
+        count = len(completes)
+        if (
+            bank is None
+            or not envs.VLLM_METAL_QWEN4_QSA_NAX
+            or not envs.VLLM_METAL_QSA_PAIRED_ATTN
+            or mx.config.get("MLX_SDPA_BLOCKS", 0) > 0
+            or width < 1
+            or count % width
+            or rotated.shape != (count, 4, 1, 128)
+            or rotated.dtype != mx.bfloat16
+            or self._inner.indexer.block_topk != 512
+            or self._inner.indexer.compress_ratio != 4
+            or min(completes) < 1024
+            or count > score_window_rows(max(completes))
+            or vllm_envs.VLLM_BATCH_INVARIANT
+            or envs.VLLM_METAL_DISABLE_NAX
+            or not mx.config.get("MLX_ENABLE_TF32", 1)
+            or not get_ops().nax_supported()
+        ):
+            return None
+        keys, pages, _, _ = bank
+        scores = score_verify_index(rotated, keys, pages, completes, width)
+        selected = try_qsa_radix_topk(
+            scores.reshape(1, count, -1),
+            mx.array([completes], dtype=mx.int32),
+            topk=512,
+        )
+        if selected is None:
+            return None
+        logger.info_once(
+            "Qwen4 MTP packed NAX index active: %d rows, width %d, key bits %d",
+            count,
+            width,
+            (max(completes) - 1).bit_length(),
+        )
+        # The sparse kernel takes the entire matrix. Slice per row only if
+        # its layout forces the ordinary attention fallback.
+        return selected[0]
+
     def _verify_index_picks(
         self,
         ctx: PagedAttentionContext,
@@ -580,7 +747,8 @@ class QSAPagedAttentionWrapper(nn.Module):
         compressed: list[list[int]],
         *,
         packed: bool = False,
-    ) -> list[mx.array]:
+        rotation=None,
+    ) -> list[mx.array] | mx.array:
         pool = self._layer_cache
         indexer = self._inner.indexer
         completes = [(p + 1) // indexer.compress_ratio for p in pasts]
@@ -593,7 +761,9 @@ class QSAPagedAttentionWrapper(nn.Module):
                 pool.compressed_keys.batch_pages(compressed, completes)
             )
             if bank is not None:
-                if packed:
+                if rotation is not None:
+                    rotated = rotation
+                elif packed:
                     rotated = _rotate_index_query(
                         indexer, mx.concatenate(queries), _text_positions(pasts)
                     ).swapaxes(0, 2)
@@ -601,15 +771,20 @@ class QSAPagedAttentionWrapper(nn.Module):
                     rotated = mx.concatenate(
                         _rotate_index_rows(indexer, queries, pasts)
                     )
+                if packed:
+                    # The index kernel shares one page table across WINDOW rows.
+                    # Uneven requests bind one table per row to prevent a tile
+                    # from sharing a page with the next request.
+                    width = (
+                        ctx.verify_window_q
+                        if ctx.num_decode_requests == 1 or ctx.is_qwen4_verify_batch
+                        else 1
+                    )
+                    picked = self._packed_index_picks(rotated, bank, completes, width)
+                    if picked is not None:
+                        return picked
                 scores = score_paged_index_batch(rotated, *bank, completes)
-                if not uniform:
-                    # Padding can change argpartition's tie order.
-                    return [
-                        _index_topk(scores[i : i + 1, :, :length], indexer.block_topk)
-                        for i, length in enumerate(completes)
-                    ]
-                result = _index_topk(scores, indexer.block_topk)
-                return [result[i : i + 1] for i in range(len(queries))]
+                return qsa_selection.row_topk(scores, completes, indexer.block_topk)
 
         picks = []
         for q, p, c, table in zip(queries, pasts, completes, compressed, strict=True):
@@ -618,9 +793,13 @@ class QSAPagedAttentionWrapper(nn.Module):
             end = mx.array([[p + 1]], dtype=mx.int32)
             if scores is None:
                 keys = pool.compressed_keys.read_prefix(table, c)
-                selection = _select_blocks(indexer, q, keys, pos, end, key_len=p + 1)
+                selection = qsa_selection.select_blocks(
+                    indexer, q, keys, pos, end, key_len=p + 1
+                )
             else:
-                selection = _pick_blocks(indexer, scores, end, key_len=p + 1)
+                selection = qsa_selection.pick_blocks(
+                    indexer, scores, end, key_len=p + 1
+                )
             picks.append(selection.selected_blocks)
         return picks
 
@@ -628,7 +807,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         self,
         queries: mx.array,
         tables: list[list[int]],
-        blocks: list[mx.array],
+        blocks: list[mx.array] | mx.array,
         ends: list[int],
     ) -> mx.array | None:
         kv = self._layer_cache.kv
@@ -651,7 +830,9 @@ class QSAPagedAttentionWrapper(nn.Module):
         return run_paged_head_pairs(
             queries,
             kv.read_bank(first, last + 1),
-            mx.stack([b.reshape(-1) for b in blocks]),
+            blocks
+            if isinstance(blocks, mx.array)
+            else mx.stack([b.reshape(-1) for b in blocks]),
             ends,
             page_ids,
             self._inner.scale,
@@ -752,6 +933,48 @@ class QSAPagedAttentionWrapper(nn.Module):
             query, keys, values, scale=self._inner.scale
         )
 
+    def _single_verify_picks(
+        self, ctx, index_query, positions, past, dense, compressed_table, rows
+    ):
+        pool = self._layer_cache
+        indexer = self._inner.indexer
+        ratio = indexer.compress_ratio
+        graph = ctx.qwen4_verify_graph
+        keys = pool.compressed_keys.read_prefix(
+            compressed_table, (past + rows) // ratio, single_decode=True
+        )
+        picks = []
+        share = _share_verify_scores(indexer, index_query)
+        start = dense
+        while start < rows:
+            stop = _verify_score_end(past, start, rows, ratio, share=share)
+            complete = (past + start + 1) // ratio
+            span = (
+                graph.position_span(positions, start, stop)
+                if graph is not None
+                else positions[..., start:stop]
+            )
+            query = _rotate_index_query(indexer, index_query[start:stop], span)
+            if stop > start + 1:
+                query = query.swapaxes(0, 2)
+            # This span sees exactly the same complete groups. Slicing
+            # before scoring makes both visibility masks all true.
+            scores = qsa_selection.index_scores(query, keys[:complete]) / math.sqrt(
+                indexer.head_dim
+            )
+            blocks = qsa_selection.index_topk(
+                scores, indexer.block_topk, single_decode=True
+            )
+            for j in range(start, stop):
+                selected = (
+                    blocks
+                    if graph is not None and stop == start + 1
+                    else blocks[j - start]
+                )
+                picks.append(selected)
+            start = stop
+        return picks, share
+
     def _attend_verify_window(
         self,
         ctx: PagedAttentionContext,
@@ -783,37 +1006,18 @@ class QSAPagedAttentionWrapper(nn.Module):
                     self._decode_attention(queries[j], prefix[: past + j + 1])
                 )
         if dense < rows:
-            keys = pool.compressed_keys.read_prefix(
-                compressed_table, (past + rows) // ratio, single_decode=True
-            )
-            share = _share_verify_scores(indexer, index_query)
-            selected_blocks = []
-            start = dense
-            while start < rows:
-                stop = _verify_score_end(past, start, rows, ratio, share=share)
-                complete = (past + start + 1) // ratio
-                span = (
-                    graph.position_span(positions, start, stop)
-                    if graph is not None
-                    else positions[..., start:stop]
+            if not dense and _verify_sparse.ready.get(rows):
+                output = self._single_packed_attention(
+                    q, index_query, positions, past, kv_table, compressed_table
                 )
-                query = _rotate_index_query(indexer, index_query[start:stop], span)
-                if stop > start + 1:
-                    query = query.swapaxes(0, 2)
-                # This span sees exactly the same complete groups. Slicing
-                # before scoring makes both visibility masks all true.
-                scores = _index_scores(query, keys[:complete]) / math.sqrt(
-                    indexer.head_dim
-                )
-                blocks = _index_topk(scores, indexer.block_topk, single_decode=True)
-                for j in range(start, stop):
-                    selected = (
-                        blocks
-                        if graph is not None and stop == start + 1
-                        else blocks[j - start]
+                if output is not None:
+                    return _verify_projection(
+                        self._inner.o_proj,
+                        _gate_attention(output, gate, compile_gate=True),
                     )
-                    selected_blocks.append(selected)
-                start = stop
+            picks, share = self._single_verify_picks(
+                ctx, index_query, positions, past, dense, compressed_table, rows
+            )
             if (
                 not dense
                 and share
@@ -823,7 +1027,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                 output = self._try_paired_attention(
                     q.swapaxes(0, 2),
                     [kv_table] * rows,
-                    selected_blocks,
+                    picks,
                     [past + j + 1 for j in range(rows)],
                 )
                 if output is not None:
@@ -831,7 +1035,7 @@ class QSAPagedAttentionWrapper(nn.Module):
                         self._inner.o_proj,
                         _gate_attention(output, gate, compile_gate=True),
                     )
-            for j, selected in enumerate(selected_blocks, start=dense):
+            for j, selected in enumerate(picks, start=dense):
                 packed = pool.kv.read_decode_blocks(
                     kv_table, selected, ratio, past + j + 1
                 )
@@ -1011,6 +1215,127 @@ class QSAPagedAttentionWrapper(nn.Module):
                 else batch_index[0][row]
             )
 
+        q, gate = self._project_and_write_kv(
+            ctx,
+            x,
+            row,
+            past,
+            positions,
+            kv_table,
+            projected_qkv,
+            decode_indices,
+            decode_input,
+            single_decode,
+            fused_verify,
+        )
+
+        indexer = inner.indexer
+        ratio = indexer.compress_ratio
+        complete = end // ratio
+        if decode_indices:
+            blocks = None
+            if complete > indexer.block_topk:
+                # A single query sees every key in this exact prefix. Skip
+                # both all-true masks without changing score or tie order.
+                rotated = _rotate_index_query(indexer, index_query, positions)
+                blocks = qsa_selection.decode_index_blocks(
+                    indexer, rotated, pool.compressed_keys, compressed_table, complete
+                )
+            return project(
+                self._gather_decode(
+                    _DecodeRow(q, gate, kv_table, end, blocks),
+                    single_decode=True,
+                    compile_gate=compile_gate,
+                    step=ctx.qwen4_decode,
+                )
+            )
+        # A chunk that straddles the budget must not switch its entire
+        # dense prefix to the indexed kernel. At the first partial block the
+        # selected complete blocks still cover the whole budget.
+        decode_segment = row < ctx.num_decode_requests
+        decode = decode_segment and length == 1
+        dense = _dense_prefix_length(
+            past, length, ratio, indexer.block_topk, decode=decode_segment
+        )
+        if decode_segment and length > 1 and ctx.segment_positions is None:
+            return self._verify_row(
+                ctx,
+                x,
+                q,
+                gate,
+                index_query,
+                positions,
+                past,
+                dense,
+                kv_table,
+                compressed_table,
+                project,
+                verify_blocks,
+                verify_deferred,
+                fused_verify,
+            )
+        # K/V and both index-cache writes above always cover the entire input.
+        # Earlier layers continue to consume every query. The final layer needs
+        # only the sampling tile; pad before o_proj to preserve its reduction.
+        tail_only = (
+            0 < ctx.qwen4_final_tail_rows <= length - dense
+            and getattr(inner, "_sampled_prefill_tail", False)
+            and not inner.training
+            and ctx.cu_seqlens == [0, length]
+            and x.dtype == mx.bfloat16
+        )
+        sparse_start = length - ctx.qwen4_final_tail_rows if tail_only else dense
+        selection = None
+        if sparse_start < length:
+            selection = self._select_sparse_suffix(
+                ctx,
+                row,
+                past,
+                end,
+                sparse_start,
+                compressed_table,
+                batch_index,
+                index_query,
+                positions,
+                decode,
+            )
+
+        if decode:
+            blocks = selection.selected_blocks if selection is not None else None
+            selected = _DecodeRow(q, gate, kv_table, end, blocks)
+            if deferred is not None:
+                deferred.append(selected)
+                return None
+            return project(
+                self._gather_decode(
+                    selected, compile_gate=compile_gate, step=ctx.qwen4_decode
+                )
+            )
+
+        output = self._attend_prefix(
+            q, kv_table, past, end, dense, selection, sparse_start, tail_only
+        )
+        gated = _gate_attention(output, gate)
+        if short_prefill and projected is None:
+            return project_prefill_tile(gated, inner.o_proj)[0]
+        return project(gated)
+
+    def _project_and_write_kv(
+        self,
+        ctx,
+        x,
+        row,
+        past,
+        positions,
+        kv_table,
+        projected_qkv,
+        decode_indices,
+        decode_input,
+        single_decode,
+        fused_verify,
+    ) -> tuple[mx.array, mx.array]:
+        inner, pool = self._inner, self._layer_cache
+        length = x.shape[1]
         verify = row < ctx.num_decode_requests and length > 1
         if projected_qkv is not None:
             query, key, value = projected_qkv
@@ -1063,35 +1388,28 @@ class QSAPagedAttentionWrapper(nn.Module):
             kv_rows,
             single_decode=decode_indices or fused_verify,
         )
+        return q, gate
 
-        indexer = inner.indexer
-        ratio = indexer.compress_ratio
-        complete = end // ratio
-        if decode_indices:
-            blocks = None
-            if complete > indexer.block_topk:
-                # A single query sees every key in this exact prefix. Skip
-                # both all-true masks without changing score or tie order.
-                rotated = _rotate_index_query(indexer, index_query, positions)
-                blocks = _decode_index_blocks(
-                    indexer, rotated, pool.compressed_keys, compressed_table, complete
-                )
-            return project(
-                self._gather_decode(
-                    _DecodeRow(q, gate, kv_table, end, blocks),
-                    single_decode=True,
-                    compile_gate=compile_gate,
-                    step=ctx.qwen4_decode,
-                )
-            )
-        # A chunk that straddles the budget must not switch its entire
-        # dense prefix to the indexed kernel. At the first partial block the
-        # selected complete blocks still cover the whole budget.
-        decode_segment = row < ctx.num_decode_requests
-        decode = decode_segment and length == 1
-        dense = _dense_prefix_length(
-            past, length, ratio, indexer.block_topk, decode=decode_segment
-        )
+    def _verify_row(
+        self,
+        ctx,
+        x,
+        q,
+        gate,
+        index_query,
+        positions,
+        past,
+        dense,
+        kv_table,
+        compressed_table,
+        project,
+        verify_blocks,
+        verify_deferred,
+        fused_verify,
+    ) -> mx.array | None:
+        inner = self._inner
+        indexer, pool = inner.indexer, self._layer_cache
+        ratio, length = indexer.compress_ratio, x.shape[1]
         if fused_verify:
             check = _verify_dense if dense == length else _verify_sparse
 
@@ -1110,183 +1428,192 @@ class QSAPagedAttentionWrapper(nn.Module):
 
             if check.ready.get(length):
                 return attend_window()
-        if verify and ctx.segment_positions is None:
-            # Only queries seeing exactly the same completed index groups may
-            # share a score bank. Their visible KV tails remain row-specific.
-            group_picks = None
-            group_start = dense
-            group_end = dense
-            share = _share_verify_scores(indexer, index_query)
-            pieces = []
-            for j in range(length):
-                qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
-                visible = past + j + 1
-                if j < dense:
-                    packed = pool.kv.read_prefix(kv_table, visible)
-                    pieces.append(
-                        project(
-                            self._attend_decode(qj, gate_j, packed, compile_gate=False)
-                        )
+        # Only queries seeing exactly the same completed index groups may
+        # share a score bank. Their visible KV tails remain row-specific.
+        group_picks = None
+        group_start = dense
+        group_end = dense
+        share = _share_verify_scores(indexer, index_query)
+        pieces = []
+        for j in range(length):
+            qj, gate_j = q[:, :, j : j + 1], gate[:, j : j + 1]
+            visible = past + j + 1
+            if j < dense:
+                packed = pool.kv.read_prefix(kv_table, visible)
+                pieces.append(
+                    project(self._attend_decode(qj, gate_j, packed, compile_gate=False))
+                )
+                continue
+            groups_j = visible // ratio
+            if verify_blocks is not None:
+                blocks = verify_blocks[j]
+            else:
+                if j == group_end:
+                    group_start = j
+                    group_end = _verify_score_end(past, j, length, ratio, share=share)
+                    batched = group_end > j + 1
+                    if batched:
+                        logger.info_once("Qwen4 MTP shared index spans active")
+                    queries = index_query[j:group_end]
+                    pos = positions[..., j:group_end]
+                    ends = (
+                        mx.arange(visible, past + group_end + 1, dtype=mx.int32)[None]
+                        if batched
+                        else mx.array([[visible]], dtype=mx.int32)
                     )
-                    continue
-                groups_j = visible // ratio
-                if verify_blocks is not None:
-                    blocks = verify_blocks[j]
-                else:
-                    if j == group_end:
-                        group_start = j
-                        group_end = _verify_score_end(
-                            past, j, length, ratio, share=share
+                    # Never score against a group closed by a later draft.
+                    paged = (
+                        self._paged_decode_scores(
+                            ctx, compressed_table, queries, pos, groups_j
                         )
-                        batched = group_end > j + 1
-                        if batched:
-                            logger.info_once("Qwen4 MTP shared index spans active")
-                        queries = index_query[j:group_end]
-                        pos = positions[..., j:group_end]
-                        ends = (
-                            mx.arange(visible, past + group_end + 1, dtype=mx.int32)[
-                                None
-                            ]
-                            if batched
-                            else mx.array([[visible]], dtype=mx.int32)
-                        )
-                        # Never score against a group closed by a later draft.
-                        paged = (
-                            self._paged_decode_scores(
-                                ctx, compressed_table, queries, pos, groups_j
-                            )
-                            if not is_verify_window(ctx, x)
-                            else None
-                        )
-                        if paged is not None:
-                            logger.info_once(
-                                "Qwen4 multi-request verify paged index active"
-                            )
-                            group_picks = _pick_blocks(
-                                indexer, paged, ends, key_len=visible
-                            ).selected_blocks
-                        else:
-                            keys_j = pool.compressed_keys.read_prefix(
-                                compressed_table, groups_j
-                            )
-                            group_picks = _select_blocks(
-                                indexer,
-                                queries,
-                                keys_j,
-                                pos,
-                                ends,
-                                key_len=past + group_end,
-                                batch_single_queries=batched,
-                            ).selected_blocks
-                    assert group_picks is not None
-                    offset = j - group_start
-                    blocks = (
-                        group_picks
-                        if group_end == group_start + 1
-                        else group_picks[:, offset : offset + 1]
+                        if not is_verify_window(ctx, x)
+                        else None
                     )
-                sparse_row = _DecodeRow(qj, gate_j, kv_table, visible, blocks)
-                if verify_deferred is None:
-                    pieces.append(project(self._gather_decode(sparse_row, verify=True)))
-                else:
-                    verify_deferred[j].append(sparse_row)
-            if verify_deferred is not None:
-                return None
-            reference = mx.concatenate(pieces, axis=1)
-            if fused_verify:
-                # Both attention paths only read the pages written above.
-                return check.run(length, attend_window, lambda: reference)
-            return reference
-        # K/V and both index-cache writes above always cover the entire input.
-        # Earlier layers continue to consume every query. The final layer needs
-        # only the sampling tile; pad before o_proj to preserve its reduction.
-        tail_only = (
-            0 < ctx.qwen4_final_tail_rows <= length - dense
-            and getattr(inner, "_sampled_prefill_tail", False)
-            and not inner.training
-            and ctx.cu_seqlens == [0, length]
-            and x.dtype == mx.bfloat16
-        )
-        sparse_start = length - ctx.qwen4_final_tail_rows if tail_only else dense
-        selection = None
-        if sparse_start < length:
-            query_ends = mx.arange(past + sparse_start + 1, end + 1, dtype=mx.int32)[
-                None
-            ]
-            scores = None
-            precomputed = batch_index[1] if batch_index is not None else None
-            if precomputed is not None:
-                selection = _make_selection(
-                    precomputed[row : row + 1], query_ends, query_ends // ratio, end
+                    if paged is not None:
+                        logger.info_once(
+                            "Qwen4 multi-request verify paged index active"
+                        )
+                        group_picks = qsa_selection.pick_blocks(
+                            indexer, paged, ends, key_len=visible
+                        ).selected_blocks
+                    else:
+                        keys_j = pool.compressed_keys.read_prefix(
+                            compressed_table, groups_j
+                        )
+                        group_picks = qsa_selection.select_blocks(
+                            indexer,
+                            queries,
+                            keys_j,
+                            pos,
+                            ends,
+                            key_len=past + group_end,
+                            batch_single_queries=batched,
+                        ).selected_blocks
+                assert group_picks is not None
+                offset = j - group_start
+                blocks = (
+                    group_picks
+                    if group_end == group_start + 1
+                    else group_picks[:, offset : offset + 1]
+                )
+            sparse_row = _DecodeRow(qj, gate_j, kv_table, visible, blocks)
+            if verify_deferred is None:
+                pieces.append(project(self._gather_decode(sparse_row, verify=True)))
+            else:
+                verify_deferred[j].append(sparse_row)
+        if verify_deferred is not None:
+            return None
+        reference = mx.concatenate(pieces, axis=1)
+        if fused_verify:
+            # Both attention paths only read the pages written above.
+            return check.run(length, attend_window, lambda: reference)
+        return reference
+
+    def _select_sparse_suffix(
+        self,
+        ctx,
+        row,
+        past,
+        end,
+        sparse_start,
+        compressed_table,
+        batch_index,
+        index_query,
+        positions,
+        decode,
+    ):
+        inner, pool = self._inner, self._layer_cache
+        indexer = inner.indexer
+        ratio = indexer.compress_ratio
+        complete = end // ratio
+        query_ends = mx.arange(past + sparse_start + 1, end + 1, dtype=mx.int32)[None]
+        scores = None
+        precomputed = batch_index[1] if batch_index is not None else None
+        if precomputed is not None:
+            selection = qsa_selection.make_selection(
+                precomputed[row : row + 1], query_ends, query_ends // ratio, end
+            )
+        else:
+            if (
+                decode
+                and ctx.num_decode_tokens == ctx.num_decode_requests
+                and not ctx.is_single_text_decode
+            ):
+                scores = self._paged_decode_scores(
+                    ctx, compressed_table, index_query, positions, complete
+                )
+            if scores is None:
+                keys = pool.compressed_keys.read_prefix(compressed_table, complete)
+                selection = qsa_selection.select_blocks(
+                    indexer,
+                    index_query[sparse_start:],
+                    keys,
+                    positions[..., sparse_start:],
+                    query_ends,
+                    key_len=end,
+                    offset=(
+                        past + sparse_start
+                        if not decode
+                        and ctx.segment_positions is None
+                        and ctx.verify_window_q == 1
+                        and not ctx.all_rows_consumed
+                        else None
+                    ),
                 )
             else:
-                if (
-                    decode
-                    and ctx.num_decode_tokens == ctx.num_decode_requests
-                    and not ctx.is_single_text_decode
-                ):
-                    scores = self._paged_decode_scores(
-                        ctx, compressed_table, index_query, positions, complete
-                    )
-                if scores is None:
-                    keys = pool.compressed_keys.read_prefix(compressed_table, complete)
-                    selection = _select_blocks(
-                        indexer,
-                        index_query[sparse_start:],
-                        keys,
-                        positions[..., sparse_start:],
-                        query_ends,
-                        key_len=end,
-                        offset=(
-                            past + sparse_start
-                            if not decode
-                            and ctx.segment_positions is None
-                            and ctx.verify_window_q == 1
-                            and not ctx.all_rows_consumed
-                            else None
-                        ),
-                    )
-                else:
-                    selection = _pick_blocks(indexer, scores, query_ends, key_len=end)
-
-        if decode:
-            blocks = selection.selected_blocks if selection is not None else None
-            selected = _DecodeRow(q, gate, kv_table, end, blocks)
-            if deferred is not None:
-                deferred.append(selected)
-                return None
-            return project(
-                self._gather_decode(
-                    selected, compile_gate=compile_gate, step=ctx.qwen4_decode
+                selection = qsa_selection.pick_blocks(
+                    indexer, scores, query_ends, key_len=end
                 )
-            )
+        return selection
 
-        packed = pool.kv.read_prefix(kv_table, end)
-        k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
-        parts = []
-        if dense and not tail_only:
-            parts.append(
-                mx.fast.scaled_dot_product_attention(
-                    q[:, :, :dense],
-                    k[:, :, : past + dense],
-                    v[:, :, : past + dense],
-                    scale=inner.scale,
-                    mask="causal",
-                )
-            )
+    def _attend_prefix(
+        self,
+        q,
+        kv_table,
+        past,
+        end,
+        dense,
+        selection,
+        sparse_start,
+        tail_only,
+    ) -> mx.array:
+        inner, pool = self._inner, self._layer_cache
+        indexer = inner.indexer
+        ratio = indexer.compress_ratio
+        sparse = None
         if selection is not None:
             sparse_queries = q[:, :, sparse_start:]
-            sparse = try_qsa_nax_prefill(
-                sparse_queries,
-                k,
-                v,
-                selection.selected_blocks,
-                q_offset=past + sparse_start,
-                scale=inner.scale,
-                block_size=ratio,
-                indices_in_position_order=selection.in_position_order,
-            )
-            if sparse is None:
+            if pool.kv.supports_vector_loads(8):
+                view = pool.kv.decode_view(kv_table, end)
+                if view is not None:
+                    sparse = try_qsa_nax_prefill(
+                        sparse_queries,
+                        *view,
+                        selection.selected_blocks,
+                        q_offset=past + sparse_start,
+                        scale=inner.scale,
+                        block_size=ratio,
+                        indices_in_position_order=selection.in_position_order,
+                    )
+
+        # Only SDPA and the non-NAX fallback need a materialized prefix.
+        parts = []
+        dense_rows = 0 if tail_only else dense
+        if dense_rows or sparse is None:
+            needed = end if sparse is None else past + dense_rows
+            packed = pool.kv.read_prefix(kv_table, needed)
+            k, v = mx.split(packed.astype(q.dtype).transpose(1, 0, 2)[None], 2, axis=-1)
+            if dense_rows:
+                parts.append(
+                    mx.fast.scaled_dot_product_attention(
+                        q[:, :, :dense_rows],
+                        k[:, :, : past + dense_rows],
+                        v[:, :, : past + dense_rows],
+                        scale=inner.scale,
+                        mask="causal",
+                    )
+                )
+            if selection is not None and sparse is None:
                 sparse = try_grouped_qsa_prefill(
                     sparse_queries,
                     k,
@@ -1297,29 +1624,27 @@ class QSAPagedAttentionWrapper(nn.Module):
                     block_size=ratio,
                     indices_in_position_order=selection.in_position_order,
                 )
-            if sparse is None:
-                sparse = dispatch_qsa_attention(
-                    sparse_queries,
-                    k,
-                    v,
-                    selection.selected_blocks,
-                    selection.query_ends,
-                    cache=None,
-                    scale=inner.scale,
-                    block_size=ratio,
-                    causal=True,
-                    mask=None,
-                    mask_factory=lambda: indexer.build_mask(selection),
-                    allow_sparse_decode=True,
-                )
+                if sparse is None:
+                    sparse = dispatch_qsa_attention(
+                        sparse_queries,
+                        k,
+                        v,
+                        selection.selected_blocks,
+                        selection.query_ends,
+                        cache=None,
+                        scale=inner.scale,
+                        block_size=ratio,
+                        causal=True,
+                        mask=None,
+                        mask_factory=lambda: indexer.build_mask(selection),
+                        allow_sparse_decode=True,
+                    )
+        if sparse is not None:
             parts.append(sparse)
         output = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
         if tail_only:
             output = mx.pad(output, [(0, 0), (0, 0), (sparse_start, 0), (0, 0)])
-        gated = _gate_attention(output, gate)
-        if short_prefill:
-            return project_prefill_tile(gated, inner.o_proj)[0]
-        return project(gated)
+        return output
 
     def _update_indexer(
         self,
@@ -1393,151 +1718,3 @@ class QSAPagedAttentionWrapper(nn.Module):
                 )
             )
         return query
-
-
-def _prefill_topk(
-    indexer: Qwen4ExpQSAIndexer,
-    query: mx.array,
-    keys: mx.array,
-    query_ends: mx.array,
-    *,
-    key_len: int,
-    offset: int,
-) -> SimpleNamespace:
-    """Limit FP32 scratch by the compressed key span, even on fallback."""
-    rows = query.shape[2]
-    window = max(1, score_window_rows(keys.shape[0]))
-    complete_counts = query_ends // indexer.compress_ratio
-    parts = []
-    for start in range(0, rows, window):
-        stop = min(start + window, rows)
-        chunk = query[:, :, start:stop]
-        visible = complete_counts[:, start:stop]
-        scores = try_qsa_nax_index_scores(
-            chunk, keys, offset=offset + start, block_size=indexer.compress_ratio
-        )
-        if scores is None:
-            scores = _index_scores(chunk, keys)
-        scores = scores / math.sqrt(indexer.head_dim)
-        indices = try_qsa_radix_topk(scores, visible, topk=indexer.block_topk)
-        if indices is None:
-            # Match the position order of adjacent radix windows. A partial
-            # group can leave some of the selected slots invalid.
-            indices = _visible_topk(scores, visible, indexer.block_topk)
-            indices = mx.sort(
-                mx.where(indices < visible[..., None], indices, -1), axis=-1
-            )
-        parts.append(indices)
-    return _make_selection(
-        parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1),
-        query_ends,
-        complete_counts,
-        key_len,
-        in_position_order=True,
-    )
-
-
-def _index_scores(query: mx.array, keys: mx.array) -> mx.array:
-    dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
-    return mx.sum(mx.maximum(dots, 0), axis=1)
-
-
-def _decode_index_blocks(
-    indexer: Qwen4ExpQSAIndexer,
-    rotated: mx.array,
-    cache: QSAPageView,
-    table: list[int],
-    length: int,
-) -> mx.array:
-    # The paged attention kernel partitions the selected blocks by rank,
-    # so changing even the order of equal scores can change its FP32 sums.
-    def select(scores):
-        return scores, _index_topk(scores, indexer.block_topk, single_decode=True)
-
-    def stock():
-        keys = cache.read_prefix(table, length, single_decode=True)
-        return select(_index_scores(rotated, keys) / math.sqrt(indexer.head_dim))
-
-    if (
-        not envs.VLLM_METAL_QWEN4_QSA_DECODE_INDEX_FUSED
-        or rotated.shape != (1, 4, 1, 128)
-        or rotated.dtype != mx.bfloat16
-        or (indexer.compress_ratio, indexer.block_topk, indexer.head_dim)
-        != (4, 512, 128)
-        or not 512 < length < 2**31
-        or mx.default_device() != mx.gpu
-        or not mx.metal.is_available()
-    ):
-        return stock()[1]
-    try:
-        nax = bool(mx.config.get("MLX_ENABLE_TF32", 1)) and get_ops().nax_supported()
-    except RuntimeError as exc:
-        logger.warning_once("Qwen4 index capability check failed: %s", str(exc))
-        return stock()[1]
-    if nax and envs.VLLM_METAL_DISABLE_NAX:
-        return stock()[1]
-    bank = cache.index_prefix_view(table, length, single_decode=True)
-    if bank is None:
-        return stock()[1]
-    keys, pages, page_stride, row_stride = bank
-    check = decode_score_check(length, keys.shape[1], page_stride, row_stride, nax)
-
-    def fused():
-        return select(score_decode_index(rotated, keys, pages, length, nax))
-
-    return check.run(1, fused, stock)[1]
-
-
-def _select_blocks(
-    indexer: Qwen4ExpQSAIndexer,
-    query: mx.array,
-    keys: mx.array,
-    positions: mx.array,
-    query_ends: mx.array,
-    *,
-    key_len: int,
-    offset: int | None = None,
-    batch_single_queries: bool = False,
-) -> SimpleNamespace:
-    query = _rotate_index_query(indexer, query, positions)
-    if offset is not None and not batch_single_queries and indexer.block_topk == 512:
-        return _prefill_topk(
-            indexer, query, keys, query_ends, key_len=key_len, offset=offset
-        )
-    if batch_single_queries:
-        query = query.swapaxes(0, 2)
-    scores = _index_scores(query, keys) / math.sqrt(indexer.head_dim)
-    if batch_single_queries:
-        scores = scores.swapaxes(0, 1)
-    return _pick_blocks(indexer, scores, query_ends, key_len=key_len)
-
-
-def _visible_topk(scores, complete_counts, topk):
-    valid = mx.arange(scores.shape[-1], dtype=mx.int32) < complete_counts[..., None]
-    return _index_topk(mx.where(valid, scores, -mx.inf), topk)
-
-
-def _pick_blocks(indexer, scores, query_ends, *, key_len):
-    # Decode and verification consume rank order, even for many rows.
-    complete_counts = query_ends // indexer.compress_ratio
-    selected = _visible_topk(scores, complete_counts, indexer.block_topk)
-    return _make_selection(selected, query_ends, complete_counts, key_len)
-
-
-def _index_topk(scores, topk, *, single_decode=False):
-    indices = mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:]
-    # MLX returns uint32. Valid compressed block indices fit in signed int32.
-    return indices.view(mx.int32) if single_decode else indices.astype(mx.int32)
-
-
-def _make_selection(
-    selected, query_ends, complete_counts, key_len, *, in_position_order=False
-):
-    return SimpleNamespace(
-        in_position_order=in_position_order,
-        selected_blocks=mx.where(selected < complete_counts[..., None], selected, -1),
-        query_ends=query_ends,
-        complete_counts=complete_counts,
-        left_padding=mx.zeros((1,), dtype=mx.int32),
-        key_len=key_len,
-    )
