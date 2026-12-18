@@ -21,12 +21,18 @@ from vllm_metal.v1.qwen4_draft_vocab import (
     make_coarse,
     proposal_skip,
 )
+from vllm_metal.v1.qwen4_mtp_policy import (
+    BatchDepth,
+    OutputCorpus,
+    SuffixHistory,
+)
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
     _DraftInput,
     _DraftSeed,
     _RequestDraftState,
 )
+from vllm_metal.v1.sampling_policy import is_greedy_temperature
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,6 +57,9 @@ class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
     _defer_drafts = True
+    _policy: BatchDepth | None = None
+    _copy_ceiling: int = 0
+    _corpus: OutputCorpus | None = None
     _coarse: tuple[mx.array, ...] | None = None
     _qsa_bytes: tuple[int, int, int, int] | None = None
 
@@ -80,6 +89,31 @@ class Qwen4MTPProposer(QwenMTPProposer):
             raise ValueError("Qwen4 target and draft HC geometry do not match")
         drafter.bind(runner.model)
         worker = cls(drafter=drafter, controller=runner._spec_decode_controller)
+        ceiling = spec.num_speculative_tokens
+        scheduled = bool(spec.num_speculative_tokens_per_batch_size)
+        # Upstream supplies nonzero defaults for method=suffix. Do not
+        # silently activate a shared corpus for ordinary MTP services.
+        from vllm.config import SpeculativeConfig
+
+        defaults = SpeculativeConfig.__dataclass_fields__
+        capacity = spec.suffix_decoding_corpus_tokens
+        requests = spec.suffix_decoding_max_cached_requests
+        if capacity < 0 or requests < 0:
+            raise ValueError("Suffix corpus limits must be nonnegative")
+        if (
+            capacity
+            and requests
+            and (
+                capacity != defaults["suffix_decoding_corpus_tokens"].default
+                or requests != defaults["suffix_decoding_max_cached_requests"].default
+            )
+        ):
+            if ceiling < 2 or worker._controller.draft_sampler is not None:
+                raise ValueError("Output reuse needs greedy MTP and at least two slots")
+            worker._corpus = OutputCorpus(capacity, max_requests=requests)
+        if ceiling > 1:
+            worker._copy_ceiling = ceiling if scheduled else 0
+            worker._policy = BatchDepth(depth_limit=ceiling if scheduled else 1)
         if (
             worker._shortlist is not None
             and worker._controller.draft_sampler is None
@@ -216,8 +250,61 @@ class Qwen4MTPProposer(QwenMTPProposer):
 
     _pair_batch: tuple[Sequence[PagedDecodeSegment], mx.array] | None = None
 
+    def release_requests(self, req_ids: set[str]) -> None:
+        if self._policy is not None:
+            for rid in req_ids:
+                self._policy.histories.pop(rid, None)
+        super().release_requests(req_ids)
+
+    @staticmethod
+    def _corpus_scope(request: RequestState) -> str | None:
+        from vllm_metal.v1.sampling_policy import has_structured_outputs
+
+        params = request.sampling_params
+        scope = (params.extra_args or {}).get("qwen4_corpus_scope")
+        if (
+            not isinstance(scope, str)
+            or not 1 <= len(scope) <= 128
+            or request.lora_id is not None
+            or not is_greedy_temperature(params)
+            or params.stop
+            or has_structured_outputs(params)
+        ):
+            return None
+        return scope
+
+    def finish_output(self, request: RequestState) -> None:
+        """Only index a full output ending at a length or token boundary."""
+        if self._corpus is None or request.generated_tokens <= 0:
+            return
+        end = len(request.token_ids)
+        if end != request.prompt_len + request.generated_tokens:
+            return
+        scope = self._corpus_scope(request)
+        if scope is None:
+            return
+        params = request.sampling_params
+        last = request.token_ids[-1]
+        if last == params.eos_token_id or last in (params.stop_token_ids or ()):
+            end -= 1
+        elif request.generated_tokens != params.max_tokens:
+            return
+        if not self._corpus.reliable(request.copy_hits, request.copy_misses):
+            return
+        start = max(request.prompt_len, end - self._corpus.capacity)
+        self._corpus.add(scope, request.token_ids[start:end])
+
+    def clear_cache(self) -> None:
+        if self._corpus is not None:
+            self._corpus.clear()
+        if self._policy is not None:
+            self._policy.interrupt()
+        super().clear_cache()
+
     def can_overlap(self, scheduled: int) -> bool:
-        return scheduled == 1
+        if self._policy is None:
+            return scheduled == 1
+        return scheduled > 0 and self._policy.depth == 1 and not self._policy.copying
 
     def dispatch_pairs(
         self,
@@ -369,6 +456,169 @@ class Qwen4MTPProposer(QwenMTPProposer):
         packed = proposals if len(active) == len(segments) > 1 else None
         return PendingDraftIds(active, packed)
 
+    def _lookup(self, ctx, histories):
+        ids = tuple(rid for rid, _ in ctx.decode_reqs)
+        copies = {}
+        from_corpus = set()
+        if len(ids) == 1 or envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row":
+            # A positive Dynamic SD entry sets the recurrent depth. Copies
+            # use the separately reserved global window, still clipped by
+            # output length and the next hybrid checkpoint. Zero parks both.
+            lookup_ctx = (
+                replace(ctx, num_speculative_tokens=self._copy_ceiling)
+                if self._copy_ceiling
+                else ctx
+            )
+            for (rid, request), tokens in zip(
+                ctx.decode_reqs, ctx.decode_token_ids, strict=True
+            ):
+                if rid not in histories:
+                    histories[rid] = SuffixHistory()
+                lookup = histories[rid]
+                limit = self._draft_length(rid, lookup_ctx)
+                row = lookup.propose(request.token_ids, limit, len(tokens))
+                if not row and self._corpus and not lookup.quiet:
+                    scope = self._corpus_scope(request)
+                    if scope is not None:
+                        row = self._corpus.propose(scope, request.token_ids, limit)
+                        if row:
+                            from_corpus.add(rid)
+                            logger.info_once("Qwen4 scoped completion copy active")
+                if row:
+                    copies[rid] = row
+
+            # A full suffix match on one stream must not suppress a
+            # high-confidence startup match on a slightly later stream.
+            # Stage short keys until every non-copying peer corroborates
+            # its own prompt. Preserve every existing long/corpus match.
+            if len(ids) > 1 and len(copies) < len(ids):
+                startup_matches = {}
+                for rid, request in ctx.decode_reqs:
+                    if rid in copies:
+                        continue
+                    limit = self._draft_length(rid, lookup_ctx)
+                    history = histories[rid]
+                    start = history.startup_match(
+                        request.token_ids, request.generated_tokens, limit
+                    )
+                    if not start:
+                        break
+                    end = min(
+                        start + limit, len(request.token_ids) - request.generated_tokens
+                    )
+                    startup_matches[rid] = (
+                        start,
+                        len(request.token_ids),
+                        request.token_ids[start:end],
+                    )
+                else:
+                    for rid, (start, length, row) in startup_matches.items():
+                        history = histories[rid]
+                        history.cursor = start
+                        history.matched_length = length
+                        copies[rid] = row
+                    logger.info_once("Qwen4 aligned prompt copies active")
+
+        return copies, from_corpus
+
+    def _propose_with_lookup(self, ctx: ProposeContext, policy: BatchDepth):
+        if (
+            not ctx.decode_reqs
+            or ctx.prefill_reqs
+            or not ctx.num_speculative_tokens
+            or not self.cache_budget.limit_bytes
+            or self._controller.draft_sampler is not None
+            or ctx.target_hidden_states is None
+            or any(
+                not is_greedy_temperature(req.sampling_params)
+                for _, req in ctx.decode_reqs
+            )
+        ):
+            policy.interrupt()
+            return super()._propose(ctx)
+        if any(
+            not tokens or not self._controller.can_draft(req, tokens)
+            for (_, req), tokens in zip(
+                ctx.decode_reqs, ctx.decode_token_ids, strict=True
+            )
+        ):
+            # A finishing peer must not send all remaining requests through
+            # as many serial head evaluations as the copy ceiling allows.
+            policy.interrupt(
+                tuple(
+                    rid for rid, _ in ctx.decode_reqs if rid not in ctx.finished_req_ids
+                )
+            )
+            ctx = replace(
+                ctx,
+                num_speculative_tokens=min(
+                    ctx.num_speculative_tokens,
+                    policy.depth_limit,
+                ),
+            )
+            return super()._propose(ctx)
+        if self._corpus is not None:
+            for (_, req), segment, tokens in zip(
+                ctx.decode_reqs, ctx.decode_segments, ctx.decode_token_ids, strict=True
+            ):
+                if segment.draft_token_ids:
+                    if len(tokens) > 1:
+                        req.copy_hits += 1
+                    else:
+                        req.copy_misses += 1
+        ids = tuple(rid for rid, _ in ctx.decode_reqs)
+        if ctx.finished_req_ids.intersection(ids):
+            policy.interrupt()
+        depth = policy.choose(ids, ctx.num_speculative_tokens)
+        copies, _ = self._lookup(ctx, policy.histories)
+        if not copies and depth:
+            if depth == 1 and self._pair_batch is not None:
+                return self._resolve_batch(replace(ctx, num_speculative_tokens=1))
+            return super()._propose(replace(ctx, num_speculative_tokens=depth))
+
+        return self._merge_copies(ctx, policy, ids, copies, depth)
+
+    def _merge_copies(self, ctx, policy, ids, copies, depth):
+        # A parked or copied request has no draft-layer history. Leave the
+        # target's full hidden layout intact so uncopied peers keep their offsets.
+        super().release_requests(set(copies) if depth else set(ids))
+        if not depth:
+            self._stats.num_zero_width_request_steps += len(ids) - len(copies)
+        if depth and len(copies) < len(ids):
+            sampled = [
+                () if rid in copies else row
+                for rid, row in zip(ids, ctx.decode_token_ids, strict=True)
+            ]
+            pending = super()._propose(
+                replace(ctx, num_speculative_tokens=depth, decode_token_ids=sampled)
+            )
+        else:
+            if ctx.verify_state_roots:
+                mx.async_eval(*ctx.verify_state_roots)
+            pending = None
+        if not copies:
+            logger.info_once("Qwen4 adaptive MTP parked")
+            return None
+
+        policy.copying = True
+        logger.info_once("Qwen4 context-copy proposal active")
+        if len(copies) > 1:
+            logger.info_once("Qwen4 concurrent context-copy active")
+        self._stats.num_drafted_request_steps += len(copies)
+        self._stats.num_drafted_tokens += sum(map(len, copies.values()))
+        if isinstance(pending, PendingDraftIds):
+            rows = dict(pending.rows)
+            rows.update(
+                (rid, mx.array(row, dtype=mx.int32)) for rid, row in copies.items()
+            )
+            return PendingDraftIds({rid: rows[rid] for rid in ids if rid in rows})
+        if pending is not None:
+            copies.update(zip(pending.req_ids, pending.draft_token_ids, strict=True))
+        issued = [rid for rid in ids if rid in copies]
+        return DraftTokenIds(
+            req_ids=issued, draft_token_ids=[copies[rid] for rid in issued]
+        )
+
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         # A peer can join on the very next scheduler tick, even after an
         # isolated prefill. Ingest the prompt but leave the first decode
@@ -376,9 +626,13 @@ class Qwen4MTPProposer(QwenMTPProposer):
         if ctx.prefill_reqs:
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
-            if self._pair_batch is not None:
+            if self._pair_batch is not None and self._policy is None:
                 return self._resolve_batch(ctx)
-            result = super()._propose(ctx)
+            result = (
+                super()._propose(ctx)
+                if self._policy is None
+                else self._propose_with_lookup(ctx, self._policy)
+            )
             if result is None:
                 return None
             issued = (

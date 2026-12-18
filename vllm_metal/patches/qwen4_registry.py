@@ -65,11 +65,10 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                     "Use 'standard' for verification."
                 )
             if (
-                spec.num_speculative_tokens not in (1, 2)
-                or spec.model != model_config.model
-            ):
+                spec.num_speculative_tokens or 0
+            ) < 1 or spec.model != model_config.model:
                 raise NotImplementedError(
-                    "Qwen4 MTP requires one or two draft tokens from the embedded target head."
+                    "Qwen4 MTP requires a positive draft count from the embedded target head."
                 )
             if getattr(spec, "revision", None) not in (
                 None,
