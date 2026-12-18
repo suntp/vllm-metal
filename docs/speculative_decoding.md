@@ -26,9 +26,13 @@ These methods currently have these Metal-specific constraints:
 - All methods draft plain greedy requests (`temperature=0`). See the
   [Qwen MTP sampling rules](#sampling-and-request-admission) for random requests
   and per-request fallback.
-- Text-only N-gram on dense full-attention MLX models supports async scheduling
-  with the single-process executor and no KV connector. Other MLX speculative
-  configurations use synchronous scheduling.
+- The MLX worker can fill asynchronous draft slots for text-only dense
+  N-gram and Qwen4 MTP with the single-process executor and no KV
+  connector. Qwen4 requires the stock scheduler and non-probabilistic
+  drafts. The worker resolves reserved slots from the preceding step
+  after committing the accepted path. Dynamic depth,
+  output limits and recurrent checkpoints can all shorten the proposal.
+  Unused reservations do not count as attempted drafts.
 - Pipeline parallelism is not supported with speculative decoding.
 - Qwen3.5-family MTP supports mixed image and text batches on the native MLX
   multimodal path when the adapter can reproduce the target output head. Other
@@ -76,28 +80,94 @@ events retain the upstream hash policy. Setting `disable_lookahead_block_hashes`
 explicitly to true retains vLLM's trailing-block fallback.
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.
-Use `num_speculative_tokens=2` to chain the same head twice. The second
-draft uses the raw hyper-connection state. Verification replaces speculative
+The scheduler can shorten a window at a checkpoint or output boundary. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
-Both depths can run slower than ordinary decoding, especially at low acceptance.
+Wider windows can reduce throughput when acceptance is low.
+
+On multi-request decode steps the draft layer packs the newly committed rows
+and recurrent feedback for shared projections and expert evaluation. Each
+request attends to its own cache. If the combined reservation exceeds the
+budget, the worker admits draft updates in request order.
+
+On NAX devices, a long verification window can share matrix projections
+with other requests, including shorter windows, in a pure decode batch
+of at least six rows. Uniform multi-request windows have the same minimum.
+Each QSA row retains its own causal end and request page table. A change of reduction
+order can change greedy tokens near a tie. Setting `VLLM_BATCH_INVARIANT=1`
+keeps the per-depth projections. Wide verification uses the fused HC
+matrix at 64 or more rows. The routed MoE also needs enough routes for
+MLX's sorted matrix reduction (128 rows with 256 experts and top-8).
+The first use compares each fused result with its reference bit for bit.
+A mismatch keeps the reference for that shape. The 64-row threshold
+also requires at least one request to have a verification width above
+three. Attention still observes each request's own causal boundaries.
+
+When several cached prompts have short sparse tails, QSA can project
+the tails together while keeping preceding one-token decode rows separate.
+This only changes projections. Cache ownership and positions stay with
+the scheduler's original requests.
+
+
+Eligible two-row batches and wide verification windows with 8 to 16
+rows can use one affine matrix for the HC up projection. A 16-row NAX
+tile interleaves the four stream gates and writes only the live rows.
+The worker checks the fused result against the original MLX projection
+of the same matrix followed by stream mixing. MLX can round the
+dequantized weights to BF16 on this path. Projecting each depth
+separately can instead use FP32 dequantization. Greedy tokens may
+change even when the fused and unfused matrix results match exactly.
+
+K=1 verification can also combine GDN rollback and convolution state updates across requests, using each layer's
+own block mapping. On a local worker, consecutive two-row
+windows can reuse the accepted GDN state directly. Request order, positions
+and every layer's physical slots must match. For multiple requests the
+two-row kernel retains the first recurrent state and the second row's
+solved update. It applies that update inside the next compatible step only
+for requests that accepted both rows. A change of layout, a checkpoint or
+a cache transfer can still materialize the accepted state for paged
+writeback. Capture, acceptance and resume each check their first result
+against the original path for each batch width.
 
 During decode, Qwen4 MTP can propose from the first 100,352 rows of a
 248,320-row affine Q6 head. All requests projecting drafts together must
 have generated at least two tokens. For each, at most 3/256 of its last
 256 tokens (or the available history if shorter) may have IDs from the
-prefix size up to but excluding 248,044. Otherwise the shared projection
-uses the full head. Paused requests do not participate. The target always
-verifies against the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable the
-shortlist or change `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` before startup.
+prefix size up to but excluding 248,044. Otherwise, a greedy draft can
+use a 2-bit copy of the Q6 head to select candidates for rescoring with
+the original weights. The shared copy costs about 136 MiB for
+Qwen4-35B. Paused requests do not participate. The target always
+verifies against the full vocabulary. Set `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB=0` to disable both
+draft vocabulary optimizations or change `VLLM_METAL_QWEN4_MTP_DRAFT_VOCAB_SIZE` before startup.
+
+For multi-request greedy pairs, the built-in MTP head also screens
+the fixed shortlist with the two-bit projection when available. It
+rescores up to 32 entries from that prefix using the original Q6 weights.
+When the fixed shortlist does not apply, the built-in MTP head can
+adapt the prefix to the active text. The largest text ID among the last 32 tokens of all
+active requests selects a shared prefix of 95,744 or 148,288 entries,
+or the full vocabulary. IDs from 248,000 onward stay available.
+With a narrowed range the two-bit projection proposes 32 candidates
+for rescoring by the original head. The full range still uses 64.
+The target always verifies over the full vocabulary. Proposal changes
+can affect acceptance and the batch shapes seen by later steps.
+
+With asynchronous Qwen4 MTP, one more anchor can already be queued
+when a request reaches its output cap. If another request has a live
+draft and the completed request has only that anchor left, the worker
+preserves its empty result slot and runs the live queries. The scheduler
+still owns request retirement and KV release. The ordinary sampling
+path stays in place when no speculative peer is active.
 
 Set `--max-num-seqs` to the desired concurrency within the available KV
-and draft cache budgets. Metal uses the active text windows for both draft
-depths. When prefill shares the step with other requests, the runner updates
+and draft cache budgets. Metal uses the active text windows at the scheduled draft
+depth. When prefill shares the step with other requests, the runner updates
 the draft cache without reserving new verification rows. Omit the speculative
 configuration to turn MTP off.
 
-The worker submits draft IDs with the accepted state and reads them when
-the synchronous vLLM scheduler collects drafts. Each row keeps its own
+For a greedy pair the target can feed the next draft directly on the GPU.
+The worker trims rejected rows before reusing each cache. It resolves draft IDs when
+the synchronous scheduler collects proposals or when the async worker
+fills the next step's reserved slots. Each row keeps its own
 request ID and draft length, including checkpoint caps. Set
 `VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE=0` to wait in the worker for any
 batch containing a one-token draft.
@@ -248,7 +318,7 @@ stats_per_worker = llm.collective_rpc("get_qwen_mtp_stats")
 | Counter | What it counts |
 |---|---|
 | `num_drafted_request_steps`, `num_drafted_tokens` | Nonempty proposals and their token counts before the scheduler uses them. |
-| `num_draft_vocab_shortlist_request_steps` | Qwen4 request steps that use the draft vocabulary prefix, counted once for either draft depth. |
+| `num_draft_vocab_shortlist_request_steps` | Qwen4 request steps that use the draft vocabulary prefix, counted once per step regardless of depth. |
 | `num_sampling_fallback_request_steps` | Continuing requests with sampling parameters outside MTP eligibility. |
 | `num_zero_width_request_steps` | Eligible requests paused by a scheduled K of zero. |
 | `num_boundary_clipped_request_steps` | Positive widths reduced by the output budget or an aligned state-block boundary. |

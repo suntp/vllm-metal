@@ -905,7 +905,16 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         ``__call__``, so callers must gate it on
         :meth:`supports_selective_logits`; this method trusts them.
         """
-        if logits_indices is None and not collect_hidden_states:
+        # mlx-vlm's native single-token Qwen4 path reaches through every
+        # attention layer for its raw projections. Paged wrappers own both
+        # those projections and the cache updates, so call the backbone.
+        paged_qwen4 = (
+            cache is not None
+            and input_ids.shape == (1, 1)
+            and get_context() is not None
+            and is_qwen4_moe(getattr(self.text_model(model), "args", None))
+        )
+        if logits_indices is None and not collect_hidden_states and not paged_qwen4:
             output = model(input_ids, cache=cache)
             return TargetModelForwardOutput(
                 logits=self.extract_logits(output),

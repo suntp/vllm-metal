@@ -15,11 +15,14 @@ from vllm.v1.outputs import DraftTokenIds
 
 from tests.stub_runner import qwen_mtp_spec_config
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
+from vllm_metal.v1.proposer import PendingDraftIds
 from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
-    resolve_async_ngram_drafts,
+    bind_async_pairs,
+    greedy_pair_lengths,
+    resolve_async_drafts,
 )
 
 
@@ -140,12 +143,18 @@ class TestBuildPagedDecodeSegments:
         assert segments[0].cache_start_pos == 2
 
     def test_draft_tokens_expand_the_row_span(self) -> None:
+        class History(list[int]):
+            def __iter__(self):
+                raise AssertionError("decode must not scan the prompt")
+
+        history = History([5, 9])
         segments = SpeculativeDecodeController().build_decode_segments(
-            [("r0", _state([5, 9], [41, 42]))],
+            [("r0", _state(history, [41, 42]))],
             scheduled_spec_decode_tokens={"r0": [23, 24]},
             paged_request_seq_lens={"r0": 7},
         )
 
+        history[-1] = 11
         segment = segments[0]
         assert segment.input_token_ids == (9, 23, 24)
         assert segment.num_query_tokens == 3
@@ -198,7 +207,7 @@ class TestAsyncNgramDraftSlots:
         scheduler_output = _scheduler_output(scheduled_spec_decode_tokens=slots)
         scheduler_output.scheduled_cached_reqs.req_ids = list(slots)
 
-        prepared = resolve_async_ngram_drafts(
+        prepared = resolve_async_drafts(
             scheduler_output, DraftTokenIds(["wide", "short"], [[8, 9, 10], [6]])
         )
 
@@ -229,9 +238,7 @@ class TestAsyncNgramDraftSlots:
         elif lifecycle == "preempted":
             scheduler_output.preempted_req_ids = {"r0"}
 
-        prepared = resolve_async_ngram_drafts(
-            scheduler_output, DraftTokenIds(["r0"], [[8]])
-        )
+        prepared = resolve_async_drafts(scheduler_output, DraftTokenIds(["r0"], [[8]]))
 
         assert prepared.scheduled_spec_decode_tokens == {}
         assert prepared.num_scheduled_tokens == {"r0": 1}
@@ -239,6 +246,46 @@ class TestAsyncNgramDraftSlots:
 
 
 class TestSpecDecodePolicy:
+    def test_async_pairs_preserve_device_and_host_order(self):
+        slots = {"b": [0], "a": [0]}
+        schedule = _scheduler_output(scheduled_spec_decode_tokens=slots)
+        segments = SpeculativeDecodeController().build_decode_segments(
+            [("b", _state([8], [2])), ("a", _state([9], [5]))], slots, {}
+        )
+        vector = mx.array([17, 0], dtype=mx.uint32)
+        drafts = PendingDraftIds({"b": vector[:1], "a": vector[1:]}, packed=vector)
+        inputs, bound, local = bind_async_pairs(drafts, segments, schedule)
+        assert inputs.tolist() == [[8, 17, 9, 0]]
+        assert [s.input_token_ids for s in bound] == [(8, 17), (9, 0)]
+        assert [s.draft_token_ids for s in bound] == [(17,), (0,)]
+        assert local.scheduled_spec_decode_tokens == {"b": [17], "a": [0]}
+        assert schedule.scheduled_spec_decode_tokens == {"b": [0], "a": [0]}
+        with pytest.raises(RuntimeError, match="Invalid resident MTP layout"):
+            bind_async_pairs(drafts, segments[::-1], schedule)
+
+    def test_async_qwen4_worker_resolves_hybrid_draft(self):
+        config = qwen_mtp_spec_config(qwen4=True)
+        config.num_speculative_tokens = 127
+        controller = SpeculativeDecodeController(
+            config, use_async_scheduling=True, max_num_seqs=4
+        )
+        raw = _scheduler_output(scheduled_spec_decode_tokens={"r0": [-1] * 127})
+        raw.scheduled_cached_reqs.req_ids = ["r0"]
+        assert controller.worker_drafts
+        resolved = resolve_async_drafts(raw, DraftTokenIds(["r0"], [[6, 7, 8]]))
+        controller.validate_supported(
+            resolved,
+            [("r0", _request_state())],
+            is_hybrid=True,
+            hybrid_family="gdn",
+            use_async_scheduling=True,
+            speculative_config=config,
+        )
+        assert resolved.scheduled_spec_decode_tokens == {"r0": [6, 7, 8]}
+        assert resolved.num_scheduled_tokens == {"r0": 4}
+        assert raw.num_scheduled_tokens == {"r0": 128}
+        assert raw.num_invalid_spec_tokens == {"r0": 124}
+
     def test_async_ngram_accepts_only_plain_greedy_drafts(self) -> None:
         config = SimpleNamespace(method="ngram")
         controller = SpeculativeDecodeController(config, use_async_scheduling=True)
@@ -994,6 +1041,21 @@ class TestVerifySampledQwen:
 
 
 class TestVerifyGreedySpecDecode:
+    def test_pair_lengths_clip_the_bonus_only_on_terminating_rows(self):
+        states = [
+            _request_state(),
+            _request_state(stop_token_ids=[4]),
+            _request_state(max_tokens=2),
+            _request_state(),
+        ]
+        requests = [(str(i), r) for i, r in enumerate(states)]
+        segments = [
+            PagedDecodeSegment(rid, (3, 4), 2 * i, 2, (4,), 1, ((i,),))
+            for i, (rid, _) in enumerate(requests)
+        ]
+        targets = mx.array([4, 5, 4, 5, 4, 5, 6, 4])
+        assert greedy_pair_lengths(requests, segments, targets).tolist() == [2, 1, 1, 1]
+
     @pytest.mark.parametrize(
         "params",
         [

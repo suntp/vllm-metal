@@ -637,6 +637,7 @@ class TestV1MetalModelRunnerExecuteModel:
             ("ready", 8192, 0, 2048, True, True),
             ("ready", 8192, 6144, 2048, True, True),
             ("ready", 8192, 0, 511, True, False),
+            ("mtp", 8, 4, 4, False, True),
         ],
         ids=[
             "ready-output",
@@ -647,9 +648,10 @@ class TestV1MetalModelRunnerExecuteModel:
             "interleaved-chunk",
             "final-chunk",
             "tiny-chunk",
+            "mtp-cached",
         ],
     )
-    def test_async_ngram_submits_prefill_after_ready_output(
+    def test_async_draft_submits_prefill_after_ready_output(
         self,
         monkeypatch,
         previous,
@@ -660,9 +662,25 @@ class TestV1MetalModelRunnerExecuteModel:
         deferred,
     ) -> None:
         first_has_token = previous != "intermediate"
-        spec = SimpleNamespace(method="ngram")
+        if previous == "mtp":
+            spec = qwen_mtp_spec_config(qwen4=True)
+            spec.num_speculative_tokens = 1
+        else:
+            spec = SimpleNamespace(method="ngram")
         runner = make_stub_runner(
             num_layers=0,
+            is_hybrid=previous == "mtp",
+            hybrid_runtime_plan=make_gdn_hybrid_plan(
+                2,
+                [1],
+                conv_kernel_dim=4,
+                conv_dim=64,
+                num_v_heads=1,
+                value_head_dim=64,
+                key_head_dim=64,
+            )
+            if previous == "mtp"
+            else None,
             _paged_group_block_sizes=(4,),
             _paged_scheduler_group_indices=(0,),
             _paged_attention_runtime=SDPAPagedAttentionRuntime(
@@ -670,7 +688,7 @@ class TestV1MetalModelRunnerExecuteModel:
             ),
             _intermediate_forward_supported=False,
             _spec_decode_controller=mr.SpeculativeDecodeController(
-                spec, use_async_scheduling=True
+                spec, use_async_scheduling=True, max_num_seqs=4
             ),
         )
         runner.vllm_config.speculative_config = spec
@@ -4443,6 +4461,48 @@ class TestRequestAdmission:
             generated_tokens=3,
         )
         return runner
+
+    def test_async_qwen4_keeps_output_slot_after_final_pair(self):
+        runner = self._preempted_runner()
+        runner._spec_decode_controller.async_qwen4 = True
+        state = runner._request_states["r"]
+        state.sampling_params = SamplingParams(temperature=0, max_tokens=3)
+        runner._request_states["live"] = mr.RequestState(
+            token_ids=[1, 2],
+            prompt_len=1,
+            sampling_params=state.sampling_params,
+            generated_tokens=1,
+            generator=None,
+        )
+
+        cached = CachedRequestData(
+            req_ids=["r", "live"],
+            new_token_ids=[],
+            new_block_ids=[None, None],
+            num_computed_tokens=[6, 1],
+            num_output_tokens=[3, 1],
+        )
+        scheduled = SimpleNamespace(
+            num_scheduled_tokens={"r": 1, "live": 2},
+            total_num_scheduled_tokens=3,
+            scheduled_spec_decode_tokens={"live": [4]},
+            has_structured_output_requests=False,
+        )
+        batch = mr._ExecutionBatch()
+        runner._collect_cached_requests(batch, cached, scheduled)
+        assert [rid for rid, _ in batch.paged_decode_reqs] == ["live"]
+        batch.add_output("live", [4, 5])
+        runner._validate_scheduled_outputs(batch, scheduled)
+        assert batch.sampled_tokens == [[], [4, 5]]
+        assert state.generated_tokens == 3
+        # Without an active speculating peer the final pending step must
+        # still set up sampling, even if every reserved slot was unused.
+        singleton = mr._ExecutionBatch()
+        cached = CachedRequestData.make_empty()
+        cached.req_ids.append("r")
+        scheduled.scheduled_spec_decode_tokens = {}
+        runner._collect_cached_requests(singleton, cached, scheduled)
+        assert singleton.paged_decode_reqs == [("r", state)]
 
     @pytest.mark.parametrize("num_scheduled", [2, 4])
     def test_empty_output_is_allowed_only_for_intermediate_prefill(

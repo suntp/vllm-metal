@@ -170,6 +170,7 @@ def make_cache_config(**kwargs: Any) -> CacheConfig:
 def qwen_mtp_spec_config(*, qwen4: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
         method="mtp",
+        draft_sample_method="greedy",
         draft_model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 model_type="qwen4_exp_mtp" if qwen4 else "qwen3_5_mtp"

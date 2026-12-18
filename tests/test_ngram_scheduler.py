@@ -12,7 +12,7 @@ from vllm.v1.request import RequestStatus
 from tests.scheduler_helpers import add_request as _add
 from tests.scheduler_helpers import make_scheduler, update_scheduler
 from vllm_metal.v1.ngram_scheduler import InterleavedNgramScheduler
-from vllm_metal.v1.spec_decode import resolve_async_ngram_drafts
+from vllm_metal.v1.spec_decode import resolve_async_drafts
 
 
 @pytest.fixture(autouse=True)
@@ -66,7 +66,7 @@ def test_interleave_mixed_steps_and_drain_all_requests(tmp_path, first_max):
             if new.req_id != "a":
                 active = "a" if new.req_id == "b" else "b"
                 ready_at_admission.append(requests[active].num_output_tokens)
-        actual = resolve_async_ngram_drafts(raw, None)
+        actual = resolve_async_drafts(raw, None)
         rows = actual.num_scheduled_tokens
         if any(rows.get(key, 0) > 1 for key in ("b", "c")):
             # If A has its last sample in flight, the spare decode slot
