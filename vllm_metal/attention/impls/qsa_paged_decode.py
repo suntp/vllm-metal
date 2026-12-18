@@ -77,29 +77,45 @@ _SPLIT = r"""
 """
 
 _MERGE = r"""
-    // One SIMD group reduces four channels. Lane l owns splits l, l+32, ...
+    // Reuse peak and denominator across neighboring channel vectors.
     const uint lane = thread_index_in_simdgroup;
     const uint head = thread_position_in_grid.y;
-    const uint col = (thread_position_in_grid.x / 32) * 4;
-    const uint first = head * PARTS + lane;
-    float peak = stats[2 * first];
-    for (uint j = 32; j < PARTS; j += 32) {
-        peak = max(peak, stats[2 * (first + j)]);
+    const uint col = (thread_position_in_grid.x / 32) * (4 * Vecs);
+    // A short split leaves idle lanes. Keep them in the collective
+    // with neutral inputs, without reading into the next head.
+    float peak = -INFINITY;
+    for (uint j = lane; j < PARTS; j += 32) {
+        peak = max(peak, stats[2 * (head * PARTS + j)]);
     }
     peak = simd_max(peak);
     float total = 0.0f;
-    float4 acc(0.0f);
-    for (uint j = 0; j < PARTS; j += 32) {
-        const uint row = first + j;
+    float4 acc[Vecs] = {};
+    for (uint j = lane; j < PARTS; j += 32) {
+        const uint row = head * PARTS + j;
         const float weight = fast::exp(stats[2 * row] - peak);
         total += weight * stats[2 * row + 1];
         const device P* src = partials + row * D + col;
-        acc += weight * float4(*reinterpret_cast<const device vec<P, 4>*>(src));
+        const device vec<P, 4>* v = reinterpret_cast<const device vec<P, 4>*>(src);
+        #pragma unroll
+        for (uint jv = 0; jv < Vecs; ++jv)
+            acc[jv] += weight * float4(v[jv]);
     }
     total = simd_sum(total);
-    for (uint c = 0; c < 4; ++c) {
-        const float sum = simd_sum(acc[c]);
-        if (lane == 0) output[head * D + col + c] = T(total == 0 ? sum : sum / total);
+    #pragma unroll
+    for (uint c = 0; c < 4 * Vecs; ++c) {
+        const float sum = simd_sum(acc[c / 4][c % 4]);
+        if (lane == 0) {
+            const uint i = head * D + col + c;
+            const T result = T(total == 0 ? sum : sum / total);
+#ifdef QSA_OUTPUT_GATE
+            const T x = gate[i];
+            const auto tail = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            const T sigmoid = x < 0 ? tail : 1 - tail;
+            output[i] = result * sigmoid;
+#else
+            output[i] = result;
+#endif
+        }
     }
 """
 
@@ -223,7 +239,7 @@ def try_paged_decode(
     if reduction is None:
         return None
     parts, partial_dtype = reduction
-    split, merge = _kernels()
+    split, _ = _kernels()
     bounds, factor = _parameters(end, count, scale)
     template = [("T", query.dtype), ("P", partial_dtype), ("D", dim), ("PARTS", parts)]
     partials, stats = split(
@@ -246,10 +262,33 @@ def try_paged_decode(
         output_shapes=[(heads, parts, dim), (heads, parts, 2)],
         output_dtypes=[partial_dtype, mx.float32],
     )
+    return merge_paged_partials(query, partials, stats)
+
+
+@cache
+def _gated_merge():
+    return mx.fast.metal_kernel(
+        name="qsa_paged_gated_merge",
+        input_names=["partials", "stats", "gate"],
+        output_names=["output"],
+        source="#define QSA_OUTPUT_GATE 1\n" + _MERGE,
+    )
+
+
+def merge_paged_partials(query, partials, stats, gate=None):
+    """Reduce split-KV partials in flattened (row, head) order."""
+    _, merge = _kernels()
+    heads, parts, dim = partials.shape
+    template = [("T", query.dtype), ("P", partials.dtype), ("D", dim), ("PARTS", parts)]
+    vectors = 4 if parts <= 32 and dim == 256 and heads >= 64 else 1
+    template.append(("Vecs", vectors))
+    if gate is not None:
+        assert gate.size == heads * dim and gate.dtype == query.dtype
+        merge = _gated_merge()
     return merge(
-        inputs=[partials, stats],
+        inputs=[partials, stats] if gate is None else [partials, stats, gate],
         template=template,
-        grid=(32 * (dim // 4), heads, 1),
+        grid=(32 * (dim // (4 * vectors)), heads, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[query.shape],
         output_dtypes=[query.dtype],

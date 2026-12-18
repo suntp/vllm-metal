@@ -7,7 +7,7 @@ import pytest
 from mlx_vlm.models.qwen4_exp.qsa_kernel import qsa_sparse_attention
 
 from vllm_metal import envs
-from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
+from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill, try_qsa_nax_verify
 from vllm_metal.attention.impls.qsa_prefill import try_grouped_qsa_prefill
 from vllm_metal.metal import get_ops
 
@@ -41,6 +41,15 @@ def _inputs(offset: int, length: int, seed: int, *, packed: bool, qmul: float = 
     return queries, keys, values, blocks, ends
 
 
+def _pages(k, v):
+    """Use reversed pages with a partial last page and physical padding."""
+    rows = mx.concatenate([k, v], axis=-1).transpose(0, 2, 1, 3)
+    rows = mx.pad(rows, [(0, 0), (0, -rows.shape[1] % 128), (0, 0), (0, 0)])
+    physical = mx.contiguous(rows.reshape(-1, 128, 2, 512)[::-1])
+    pages = mx.arange(physical.shape[0] - 1, -1, -1, dtype=mx.int32)
+    return mx.pad(physical, [(0, 0), (0, 1), (0, 0), (0, 0)])[:, :128], pages
+
+
 def _f32(x: mx.array) -> np.ndarray:
     return np.array(x.astype(mx.float32))
 
@@ -62,7 +71,7 @@ def test_nax_qsa_prefill_matches_reference_and_grouped(offset, length, packed, q
     _requires_nax()
     q, k, v, blocks, ends = _inputs(offset, length, 0, packed=packed, qmul=qmul)
     kwargs = {"scale": _SCALE, "block_size": 4}
-    actual = try_qsa_nax_prefill(q, k, v, blocks, q_offset=offset, **kwargs)
+    actual = try_qsa_nax_prefill(q, *_pages(k, v), blocks, q_offset=offset, **kwargs)
     assert actual is not None
     expected = qsa_sparse_attention(q, k, v, blocks, ends, **kwargs)
     grouped = try_grouped_qsa_prefill(q, k, v, blocks, ends, **kwargs)
@@ -78,12 +87,13 @@ def test_nax_qsa_prefill_matches_reference_and_grouped(offset, length, packed, q
 def test_nax_qsa_prefill_ignores_selection_order():
     _requires_nax()
     q, k, v, blocks, _ = _inputs(2052, 24, 1, packed=True)
+    view = _pages(k, v)
     shuffled = mx.array(np.random.default_rng(2).permuted(np.array(blocks), axis=-1))
     kwargs = {"q_offset": 2052, "scale": _SCALE, "block_size": 4}
-    a = try_qsa_nax_prefill(q, k, v, blocks, **kwargs)
-    b = try_qsa_nax_prefill(q, k, v, shuffled, **kwargs)
+    a = try_qsa_nax_prefill(q, *view, blocks, **kwargs)
+    b = try_qsa_nax_prefill(q, *view, shuffled, **kwargs)
     ordered = mx.sort(blocks, axis=-1)
-    c = try_qsa_nax_prefill(q, k, v, ordered, indices_in_position_order=True, **kwargs)
+    c = try_qsa_nax_prefill(q, *view, ordered, indices_in_position_order=True, **kwargs)
     assert a is not None and b is not None and c is not None
     assert mx.array_equal(a, b).item()
     assert mx.array_equal(a, c).item()
@@ -102,7 +112,7 @@ def test_nax_qsa_prefill_keeps_the_causal_tail(length):
     expected = qsa_sparse_attention(
         q, k, v, blocks, ends, allow_sparse_decode=True, **kwargs
     )
-    actual = try_qsa_nax_prefill(q, k, v, blocks, q_offset=offset, **kwargs)
+    actual = try_qsa_nax_prefill(q, *_pages(k, v), blocks, q_offset=offset, **kwargs)
     assert actual is not None
     np.testing.assert_allclose(_f32(actual), _f32(expected), atol=1e-3, rtol=1e-2)
 
@@ -110,18 +120,70 @@ def test_nax_qsa_prefill_keeps_the_causal_tail(length):
 def test_nax_qsa_prefill_declines_unsupported_inputs(monkeypatch):
     _requires_nax()
     q, k, v, blocks, _ = _inputs(2052, 24, 0, packed=False)
+    bank, pages = _pages(k, v)
     kwargs = {"scale": _SCALE, "block_size": 4}
     # Empty input, incomplete selection budget, FP16 and block 8.
     assert (
-        try_qsa_nax_prefill(q[:, :, :0], k, v, blocks[:, :0], q_offset=2052, **kwargs)
+        try_qsa_nax_prefill(
+            q[:, :, :0], bank, pages, blocks[:, :0], q_offset=2052, **kwargs
+        )
         is None
     )
-    assert try_qsa_nax_prefill(q, k, v, blocks, q_offset=2046, **kwargs) is None
-    half = [x.astype(mx.float16) for x in (q, k, v)]
+    assert try_qsa_nax_prefill(q, bank, pages, blocks, q_offset=2046, **kwargs) is None
+    assert (
+        try_qsa_nax_prefill(q, bank, pages[:-1], blocks, q_offset=2052, **kwargs)
+        is None
+    )
+    half = (q.astype(mx.float16), bank.astype(mx.float16), pages)
     assert try_qsa_nax_prefill(*half, blocks, q_offset=2052, **kwargs) is None
     assert (
-        try_qsa_nax_prefill(q, k, v, blocks, q_offset=2052, scale=_SCALE, block_size=8)
+        try_qsa_nax_prefill(
+            q, bank, pages, blocks, q_offset=2052, scale=_SCALE, block_size=8
+        )
         is None
     )
     monkeypatch.setenv("VLLM_METAL_QWEN4_QSA_NAX", "0")
-    assert try_qsa_nax_prefill(q, k, v, blocks, q_offset=2052, **kwargs) is None
+    assert try_qsa_nax_prefill(q, bank, pages, blocks, q_offset=2052, **kwargs) is None
+
+
+def test_qsa_verify_uses_each_rows_sparse_pages_and_causal_tail():
+    _requires_nax()
+    q, k, v, blocks, ends = _inputs(2078, 2, 17, packed=True)
+    # Row 0 sees three tail tokens. Row 1 closes a group and uses a different
+    # selection. Reverse the two physical pages, with the tail on the second.
+    v[:, :, -4:] *= 32
+    bank = mx.concatenate([k, v], axis=-1).transpose(0, 2, 1, 3)
+    bank = mx.contiguous(bank.reshape(2, 1040, 2, 512)[::-1])
+    tables = mx.array([[1, 0], [1, 0]], dtype=mx.int32)
+    query = mx.contiguous(q.swapaxes(0, 2))
+    args = (query, bank, blocks[0], [2079, 2080], tables, _SCALE)
+    expected = qsa_sparse_attention(q, k, v, blocks, ends, scale=_SCALE, block_size=4)
+    actual = try_qsa_nax_verify(*args)
+    assert actual is not None
+    np.testing.assert_allclose(
+        _f32(actual.swapaxes(0, 2)), _f32(expected), atol=2e-3, rtol=8e-3
+    )
+
+
+def test_verify_parts_follow_available_parallelism():
+    from vllm_metal.attention.impls.qsa_nax import _verify_parts
+
+    assert _verify_parts(20, 2, 2) == 32
+    assert _verify_parts(20, 8, 2) == 16
+    assert _verify_parts(40, 8, 2) == _verify_parts(20, 8, 1) == 32
+    assert _verify_parts(10, 40, 2) == 1
+    assert _verify_parts(0, 8, 2) == 32
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_short_verify_reduction_excludes_inactive_lanes():
+    from vllm_metal.attention.impls.qsa_paged_decode import merge_paged_partials
+
+    # Adjacent heads have different peaks. Reading the next head underflows
+    # the first one even if the out-of-range lanes skip the summation.
+    q = mx.zeros((1, 2, 1, 4), dtype=mx.bfloat16)
+    partials = mx.arange(64, dtype=mx.float32).reshape(2, 8, 4)
+    peaks = mx.broadcast_to(mx.array([0.0, 200.0])[:, None], (2, 8))
+    stats = mx.stack([peaks, mx.ones_like(peaks)], axis=-1)
+    output = merge_paged_partials(q, partials, stats)
+    assert mx.array_equal(output.reshape(2, 4), mx.mean(partials, axis=1)).item()
