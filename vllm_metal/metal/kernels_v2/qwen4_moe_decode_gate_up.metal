@@ -2,9 +2,9 @@
 // Adapted from oMLX 5872dbca qwen35_moe_routed_decode.py.
 const uint lane = thread_index_in_simdgroup;
 const uint group = simdgroup_index_in_threadgroup;
-const uint block = threadgroup_position_in_grid.y;
-// One independent copy of the decode launch per verification depth.
-const uint token = threadgroup_position_in_grid.z;
+// Group neighbouring tokens and routed slots by output channel tile.
+const uint token = threadgroup_position_in_grid.y;
+const uint block = threadgroup_position_in_grid.z;
 const auto hidden = x + token * H;
 const auto routing = logits + token * 256;
 const auto ids = indices + token * TOPK;
@@ -28,7 +28,8 @@ if (block == 0) {
     return;
 }
 
-const uint row = ((block - 1) % BLOCKS * 2 + group) * ROWS;
+const uint tile = WITH_SHARED ? (block - 1) % BLOCKS : (block - 1) / TOPK;
+const uint row = (tile * 2 + group) * ROWS;
 bfloat16_t result[2 * ROWS];
 uint slot;
 if (WITH_SHARED && block <= BLOCKS) {
@@ -39,20 +40,10 @@ if (WITH_SHARED && block <= BLOCKS) {
     };
     moe_qmv<H, 8, 128, ROWS>(hidden, banks, row, lane, result);
 } else {
-    slot = (block - 1) / BLOCKS - uint(WITH_SHARED);
+    slot = WITH_SHARED ? (block - 1) / BLOCKS - 1 : (block - 1) % TOPK;
     const uint expert = moe_select<false>(routing, lane, slot, ids, probs);
     const AffineBank banks[] = {{gate_w, gate_s, gate_b}, {up_w, up_s, up_b}};
     moe_qmv<H, 4, 64, ROWS>(hidden, banks, expert * I + row, lane, result);
 }
 
-if (lane == 0) {
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < ROWS; ++r) {
-        // The compiled mlx-vlm SwiGLU rounds gate, up and both products.
-        const bfloat16_t g = result[r];
-        const auto tail = 1 / (1 + metal::precise::exp(metal::abs(g)));
-        const bfloat16_t sigmoid = (g < 0) ? tail : 1 - tail;
-        const bfloat16_t silu = g * sigmoid;
-        act[slot * I + row + r] = silu * result[ROWS + r];
-    }
-}
+if (lane == 0) moe_store_swiglu<ROWS>(act + slot * I + row, result);
