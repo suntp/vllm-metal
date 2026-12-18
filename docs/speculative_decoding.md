@@ -30,7 +30,7 @@ These methods currently have these Metal-specific constraints:
   N-gram and Qwen4 MTP with the single-process executor and no KV
   connector. Qwen4 requires the stock scheduler and non-probabilistic
   drafts. The worker resolves reserved slots from the preceding step
-  after committing the accepted path. Dynamic depth,
+  after committing the accepted path. Dynamic depth, prompt copies,
   output limits and recurrent checkpoints can all shorten the proposal.
   Unused reservations do not count as attempted drafts.
 - Pipeline parallelism is not supported with speculative decoding.
@@ -80,7 +80,15 @@ events retain the upstream hash policy. Setting `disable_lookahead_block_hashes`
 explicitly to true retains vLLM's trailing-block fallback.
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.
-The scheduler can shorten a window at a checkpoint or output boundary. Verification replaces speculative
+`num_speculative_tokens` limits the entire proposal, including copies.
+Greedy text starts at one recurrent draft on a miss. To fix the recurrent
+depth at three while reserving a larger copy window, use
+`--speculative-config '{"method":"mtp","num_speculative_tokens":127,"num_speculative_tokens_per_batch_size":[[1,4,3]]}'`.
+Metal uses positive Dynamic SD entries as the recurrent depth. Prompt
+copies can use the global maximum in synchronous mode. The asynchronous
+worker is also bounded by the slots vLLM reserved for that batch. A zero
+entry parks both. The scheduler may shorten
+a window at a checkpoint or output boundary. Verification replaces speculative
 history with committed target rows and retains only complete index groups.
 Wider windows can reduce throughput when acceptance is low.
 
@@ -128,6 +136,41 @@ a cache transfer can still materialize the accepted state for paged
 writeback. Capture, acceptance and resume each check their first result
 against the original path for each batch width.
 
+Greedy Qwen4 MTP normally reuses a continuation after matching at least 12 committed
+tokens in the same request. New searches prefer the longest match up to
+24 tokens, breaking ties by recency. A sparse index records one four-token
+key every nine tokens. A 12-token match always contains one such key.
+A request with an established match can continue copying while peers
+start. The remaining peers can start together with 6–13 generated tokens
+if each independently matches at least six tokens at a unique location in
+its own prompt, with room for at least 12 drafts.
+Lookup runs automatically when at least two
+draft slots are available. The scheduler limit, distance to a state
+checkpoint and remaining output allowance minus one all apply. For
+example, a scheduler limit of 15 permits one recurrent draft on a miss
+and up to 15 copied tokens on a match. With per-row commit, different requests can
+copy, use the MTP head, or reach a checkpoint in the same batch. The
+target verifies each proposal. Requests that copy or park release their
+draft KV and resume from the next available target position. Sampled
+drafting and mixed prefill retain the configured scheduling policy.
+
+A dedicated trusted server can opt into worker-local reuse of completed
+outputs with `--speculative-config '{"method":"mtp","num_speculative_tokens":127,"suffix_decoding_corpus_tokens":32768}'`.
+MTP keeps the corpus off when both upstream suffix limits are at their
+defaults or either is zero. Set a nondefault positive corpus size to opt in.
+The worker evicts whole outputs when either the token or request limit would be exceeded.
+Only explicitly participating requests with the same nonempty
+`vllm_xargs.qwen4_corpus_scope` can share. Use a trusted gateway to set
+the scope and enforce access control separately. The worker cannot see
+cache salts, cancellation reasons or frontend filtering. Keep this
+disabled on shared services. Greedy text ending at the output limit,
+EOS or a stop token is eligible. Requests with stop strings, adapters or
+structured output are excluded. The corpus excludes prompt and terminal
+stop IDs. To avoid long guesses from unpredictable completions, a producer
+needs at least 12 first-draft hits and at least 12 hits per miss on eligible
+decode steps. Old outputs are evicted first.
+The configured bound counts tokens, with additional host index overhead.
+
 During decode, Qwen4 MTP can propose from the first 100,352 rows of a
 248,320-row affine Q6 head. All requests projecting drafts together must
 have generated at least two tokens. For each, at most 3/256 of its last
@@ -150,6 +193,11 @@ With a narrowed range the two-bit projection proposes 32 candidates
 for rescoring by the original head. The full range still uses 64.
 The target always verifies over the full vocabulary. Proposal changes
 can affect acceptance and the batch shapes seen by later steps.
+
+When a peer finishes, each continuing request keeps its own committed
+suffix index. Batch timing and copy progress reset. A shorter history
+invalidates the index. During the first few generated tokens, startup
+matching can reuse a packed copy of the prompt local to that request.
 
 With asynchronous Qwen4 MTP, one more anchor can already be queued
 when a request reaches its output cap. If another request has a live

@@ -1048,3 +1048,120 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
         state = worker._states[rid]
         assert state.next_position == state.cache[0].offset == expected
         assert not state.round_appended
+
+
+def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
+    from vllm_metal.v1.qwen4_mtp_policy import BatchDepth
+
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
+    worker = Qwen4MTPProposer(
+        drafter=SimpleNamespace(),
+        controller=SpeculativeDecodeController(qwen_mtp_spec_config()),
+    )
+    worker.cache_budget.limit_bytes = 1
+    policy = worker._policy = BatchDepth(depth_limit=1)
+    ids = ("a", "b", "c")
+    phrase = list(range(12))
+    parts = [_verify_ctx(rid, 8, [9], [9, 10], 25, None) for rid in ids]
+    requests = [part.decode_reqs[0] for part in parts]
+    for (_, state), offset in zip(requests, (20, 40, 60), strict=True):
+        state.token_ids = phrase + list(range(offset, offset + 8)) + phrase
+    segments = [
+        replace(p.decode_segments[0], start_row=2 * i) for i, p in enumerate(parts)
+    ]
+    ctx = replace(
+        parts[0],
+        decode_reqs=requests,
+        request_states=dict(requests),
+        decode_segments=segments,
+        decode_token_ids=[[9, 10]] * 3,
+        target_hidden_states=object(),
+        num_decode_segments=3,
+        num_speculative_tokens=7,
+        cu_seqlens=[0, 2, 4, 6],
+        draft_caps={"a": 2, "b": 0, "c": 4},
+    )
+    with (
+        mx.stream(mx.cpu),
+        patch.object(
+            QwenMTPProposer, "_propose", return_value=PendingDraftIds({})
+        ) as head,
+    ):
+        assert _drafts(worker.propose(ctx).resolve()) == {
+            "a": [20, 21],
+            "c": [60, 61, 62, 63],
+        }
+        assert head.call_args.args[0].decode_token_ids == [(), [9, 10], ()]
+        # A rejects its first draft. B can now copy. C continues its own passage.
+        requests[0][1].token_ids.append(97)
+        requests[2][1].token_ids.extend([60, 61])
+        head.return_value = PendingDraftIds({"a": mx.array([77])})
+        result = worker.propose(
+            replace(
+                ctx,
+                draft_caps={"b": 2, "c": 3},
+                decode_token_ids=[[97], [9, 10], [60, 61]],
+            )
+        ).resolve()
+        assert result.req_ids == list(ids)
+        assert result.draft_token_ids == [[77], [40, 41], [62, 63, 64]]
+        worker.release_requests({"a", "c"})
+        assert set(policy.histories) == {"b"}
+
+        # A regular match on A must not starve the two later requests.
+        worker.release_requests({"b"})
+        for (_, state), start, width in zip(
+            requests, (40, 80, 120), (12, 7, 6), strict=True
+        ):
+            state.token_ids = list(range(start, start + 32)) + list(
+                range(start, start + width)
+            )
+            state.generated_tokens = width
+            state.sampling_params.max_tokens = 48
+        out = worker.propose(replace(ctx, num_speculative_tokens=15, draft_caps=None))
+        if isinstance(out, PendingDraftIds):
+            out = out.resolve()
+        assert _drafts(out) == {
+            "a": list(range(52, 67)),
+            "b": list(range(87, 102)),
+            "c": list(range(126, 141)),
+        }
+
+
+def test_qwen4_finished_corpus_excludes_prompt_and_partial_output():
+    from vllm_metal.v1.qwen4_mtp_policy import OutputCorpus
+
+    worker = Qwen4MTPProposer(
+        drafter=SimpleNamespace(),
+        controller=SpeculativeDecodeController(qwen_mtp_spec_config()),
+    )
+    corpus = worker._corpus = OutputCorpus(32)
+    req = _request_state(max_tokens=15, generated_tokens=14)
+    req.prompt_len, req.lora_id = 15, None
+    req.copy_hits, req.copy_misses = 12, 0
+    req.token_ids = list(range(29))
+    req.sampling_params.ignore_eos = True
+    req.sampling_params.extra_args = {"qwen4_corpus_scope": "group"}
+    worker.finish_output(req)
+    assert not corpus.propose("group", list(range(15, 27)), 3)
+    req.token_ids.append(29)
+    req.generated_tokens += 1
+    req.copy_misses = 2
+    worker.finish_output(req)
+    assert not corpus.propose("group", list(range(15, 27)), 3)
+    req.copy_misses = 0
+    worker.finish_output(req)
+    assert not corpus.propose("group", list(range(12)), 3)
+    assert corpus.propose("group", list(range(15, 27)), 3) == [27, 28, 29]
+    worker.clear_cache()
+    assert not corpus.propose("group", list(range(15, 27)), 3)
+    req.sampling_params = SamplingParams(
+        temperature=0, max_tokens=32, extra_args={"qwen4_corpus_scope": "group"}
+    )
+    req.sampling_params.update_from_generation_config({}, eos_token_id=29)
+    req.sampling_params.stop = ["private"]
+    worker.finish_output(req)
+    assert not corpus.propose("group", list(range(15, 27)), 3)
+    req.sampling_params.stop = []
+    worker.finish_output(req)
+    assert corpus.propose("group", list(range(15, 27)), 3) == [27, 28]

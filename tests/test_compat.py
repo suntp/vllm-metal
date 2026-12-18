@@ -1795,7 +1795,8 @@ def test_qwen4_mtp_rejects_unimplemented_sampling_methods(apc, option, method):
     [
         (1, False, 0, "target", None),
         (2, False, 0, "target", None),
-        (3, False, 0, "target", "one or two draft tokens"),
+        (5, False, 0, "target", None),
+        (0, False, 0, "target", "positive draft count"),
         (1, True, 0, "target", None),
         (2, True, 0, "target", None),
         (1, False, 1, "target", "text only"),

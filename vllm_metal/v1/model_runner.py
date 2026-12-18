@@ -225,6 +225,9 @@ class RequestState:
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
     qsa_mrope: QSAMRoPE | None = None
+    # First-position evidence for optional Qwen4 completed-output reuse.
+    copy_hits: int = 0
+    copy_misses: int = 0
 
 
 class PrefillRequest(NamedTuple):
@@ -3353,7 +3356,10 @@ class MetalModelRunner:
         runtime = self._paged_attention_runtime
 
         for req_id in sorted(evicted_req_ids):
-            self._request_states.pop(req_id, None)
+            finished = self._request_states.pop(req_id, None)
+            if finished is not None and isinstance(self._drafter, Qwen4MTPProposer):
+                self._drafter.finish_output(finished)
+
             self._remove_request_mm_features(req_id)
 
             # Block freeing is handled by the scheduler's kv_cache_manager.
