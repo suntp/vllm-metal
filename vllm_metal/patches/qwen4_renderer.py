@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -17,12 +18,17 @@ from vllm.utils.func_utils import supports_kw
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+    from vllm.inputs import (
+        MultiModalDataDict,
+        MultiModalUUIDDict,
+        TextPrompt,
+        TokensPrompt,
+    )
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
         ConversationMessage,
     )
-    from vllm.renderers.params import ChatParams
+    from vllm.renderers.params import ChatParams, TokenizeParams
 
 
 def _continue_reasoning(
@@ -66,10 +72,61 @@ def _open_assistant_turn(
     return tokens[:end]
 
 
+def _native_text_compatible(tokenizer: TokenizerLike, text: str) -> bool:
+    """Only bypass HF when added tokens have the native spelling and ID."""
+    specials = getattr(tokenizer, "special_tokens", None)
+    added = getattr(tokenizer, "added_tokens_decoder", None)
+    if not isinstance(specials, Mapping) or not isinstance(added, Mapping):
+        return False
+    unknown = [re.escape(s) for s, idx in specials.items() if idx not in added]
+    return (
+        # Qwen4 reserves additional native IDs which HF may treat as
+        # literal text. Do not promote an unregistered control string.
+        not (unknown and re.search("|".join(unknown), text))
+        and not getattr(tokenizer, "do_lower_case", False)
+        and not getattr(tokenizer, "split_special_tokens", False)
+        and all(
+            specials.get(token.content) == token_id
+            and not (
+                token.lstrip or token.rstrip or token.single_word or token.normalized
+            )
+            for token_id, token in added.items()
+        )
+    )
+
+
 class Qwen4Renderer(BaseRenderer[TokenizerLike]):
     def __init__(self, config: VllmConfig, tokenizer: TokenizerLike | None) -> None:
         super().__init__(config, tokenizer)
         self._encode_async = make_async(self._encode, executor=self._executor)
+
+    def _tokenize_prompt(
+        self, prompt: TextPrompt, params: TokenizeParams
+    ) -> TokensPrompt:
+        """Avoid Qwen4's ID-to-string-to-ID conversion for plain completions."""
+        tokenizer = self.get_tokenizer()
+        encode = getattr(tokenizer, "tokenize_segment", None)
+        opts = params.get_encode_kwargs()
+        text = prompt["prompt"]
+        if (
+            callable(encode)
+            and isinstance(text, str)
+            and not prompt.get("multi_modal_data")
+            and not self._wants_offsets(prompt, params)
+            and opts.keys() <= {"truncation", "add_special_tokens", "max_length"}
+            and (
+                not opts.get("add_special_tokens", True)
+                or tokenizer.num_special_tokens_to_add(pair=False) == 0
+            )
+            and _native_text_compatible(tokenizer, text)
+        ):
+            # The HF tokenizer treats controls in raw completions as special.
+            # Chat templates still own the encoding of literal user messages.
+            ids = encode(text, allow_special=True)
+            limit = opts.get("max_length")
+            if not opts.get("truncation") or (limit is not None and len(ids) <= limit):
+                return self._build_tokens_prompt(ids, prompt)
+        return super()._tokenize_prompt(prompt, params)
 
     def _encode(
         self,

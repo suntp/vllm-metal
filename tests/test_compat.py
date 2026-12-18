@@ -418,6 +418,52 @@ class TestModelMetadataCompat:
         assert hashes(2, 3) == hashes(2, 4)
         assert hashes(2, 3) != hashes(3, 3)
 
+    def test_qwen4_completion_keeps_control_ids_and_falls_back_for_truncation(self):
+        from unittest.mock import patch
+
+        from vllm.renderers.base import BaseRenderer
+
+        from vllm_metal.patches.qwen4_renderer import Qwen4Renderer
+
+        token = SimpleNamespace(
+            content="<control>",
+            normalized=False,
+            single_word=False,
+            lstrip=False,
+            rstrip=False,
+        )
+        tokenizer = SimpleNamespace(
+            special_tokens={token.content: 7},
+            added_tokens_decoder={7: token},
+            tokenize_segment=lambda text, allow_special: (
+                [2, 7] if allow_special else [2, 3, 4]
+            ),
+        )
+        renderer = object.__new__(Qwen4Renderer)
+        prompt = {"prompt": "hi<control>"}
+        kwargs = {"add_special_tokens": False, "truncation": True, "max_length": 2}
+        params = SimpleNamespace(
+            get_encode_kwargs=lambda: kwargs, return_token_offsets=False
+        )
+        with (
+            patch.object(renderer, "get_tokenizer", return_value=tokenizer),
+            patch.object(
+                BaseRenderer, "_tokenize_prompt", return_value={"prompt_token_ids": [2]}
+            ) as fallback,
+        ):
+            assert renderer._tokenize_prompt(prompt, params)["prompt_token_ids"] == [
+                2,
+                7,
+            ]
+            fallback.assert_not_called()
+            tokenizer.special_tokens["<reserved>"] = 8
+            renderer._tokenize_prompt({"prompt": "<reserved>"}, params)
+            fallback.assert_called_once()
+            fallback.reset_mock()
+            kwargs["max_length"] = 1
+            assert renderer._tokenize_prompt(prompt, params)["prompt_token_ids"] == [2]
+            fallback.assert_called_once_with(prompt, params)
+
     async def test_qwen4_uses_native_chat_and_per_request_state(
         self, registry, monkeypatch, qwen4_repo
     ) -> None:
