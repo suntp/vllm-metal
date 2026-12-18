@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 MTP suffix indexes and request-local copy state."""
+"""Cost-based greedy Qwen4 MTP policy, local to a stable decode batch."""
 
 from array import array
 from collections import deque
+from statistics import median
 
 _MATCH = 12
 _MAX_MATCH = 2 * _MATCH
@@ -177,13 +178,26 @@ class SuffixHistory:
 
 
 class BatchDepth:
-    """Keep a fixed recurrent depth while copies use their own limit."""
+    """Compare committed tokens per second, including ordinary decode.
 
-    def __init__(self, *, depth_limit: int) -> None:
+    Measure between successive target completions so the cost of the previous
+    draft, rollback and scheduler handoff is counted once. Ignore transitions
+    and clipped widths. Periodically remeasure to allow recovery after a park.
+    """
+
+    def __init__(
+        self, *, adaptive: bool = True, depth_limit: int | None = None
+    ) -> None:
+        self.verification: VerificationBudget | None = None
         self.depth_limit = depth_limit
+        self.adaptive = adaptive
         self.histories: dict[str, SuffixHistory] = {}
         self.batch: tuple[str, ...] = ()
         self.depth = 0
+        self.last = 0.0
+        self.previous: int | None = None
+        self.costs: dict[int, deque[tuple[float, int]]] = {}
+        self.remaining = 0
         self.copying = False
 
     def interrupt(self, keep: tuple[str, ...] = ()) -> None:
@@ -194,13 +208,254 @@ class BatchDepth:
         }
         for history in self.histories.values():
             history.reset_progress()
+        if self.verification is not None:
+            self.verification.reset()
         self.batch = ()
+        self.previous = None
         self.copying = False
 
-    def choose(self, ids: tuple[str, ...], limit: int) -> int:
-        if ids != self.batch:
+    def choose(
+        self,
+        ids: tuple[str, ...],
+        limit: int,
+        widths: tuple[int, ...],
+        emitted: int,
+        now: float,
+    ) -> int:
+        if self.depth_limit is not None:
+            limit = min(limit, self.depth_limit)
+        if not self.adaptive or self.verification is not None:
+            # Keep the configured recursive depth for every lookup miss.
+            if ids != self.batch:
+                self.interrupt(ids)
+                self.batch = ids
+            self.copying = False
+            self.depth = limit
+            return limit
+
+        # Deeper recurrent heads add serial work. Longer proposals use the
+        # context lookup, which needs no additional head passes.
+        cap = min(2, limit)
+        if self.batch != ids or len(self.costs) != cap + 1:
             self.interrupt(ids)
             self.batch = ids
-        self.copying = False
-        self.depth = min(limit, self.depth_limit)
+            self.costs = {i: deque(maxlen=12) for i in range(cap + 1)}
+            self.depth = 0
+            self.remaining = 0
+        complete = all(width == self.depth for width in widths)
+        if self.copying:
+            self.copying = False
+            complete = False
+        if complete and self.previous == self.depth and now > self.last:
+            self.costs[self.depth].append((now - self.last, emitted))
+            if self.remaining:
+                self.remaining -= 1
+                if not self.remaining and self.depth == 0:
+                    # Ordinary decoding has no acceptance observations. Refresh
+                    # its nearest alternative without discarding all timings.
+                    if 1 in self.costs:
+                        self.costs[1].clear()
+        self.previous = self.depth if complete else None
+        self.last = now
+        if not self.remaining:
+            for k, samples in self.costs.items():
+                if len(samples) < 6:
+                    self.depth = k
+                    break
+            else:
+                self.depth = max(self.costs, key=self._rate)
+                # At positive depth the moving window already tracks changing
+                # acceptance and cost. No need to re-run every losing depth.
+                self.remaining = 64 if self.depth == 0 else 12
         return self.depth
+
+    def _rate(self, k: int) -> float:
+        observations = self.costs[k]
+        return (sum(n for _, n in observations) / len(observations)) / median(
+            t for t, _ in observations
+        )
+
+
+_TRIAL_STEPS = 5
+
+
+class VerificationBudget:
+    """Use observed step costs and conditional acceptance within one decode batch."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.batch: tuple[str, ...] = ()
+        self.sources: tuple[str, ...] = ()
+        self.last: tuple[int, ...] = ()
+        self.start = 0.0
+        self.stats: dict[tuple[str, str, int], tuple[int, int]] = {}
+        self.costs: dict[tuple[int, ...], deque[float]] = {}
+        self.parked_steps = 0
+        self.streak = 0
+        self.alternative: tuple[int, ...] | None = None
+
+    def _observe(
+        self, widths: tuple[int, ...], emitted: tuple[int, ...], now: float
+    ) -> None:
+        if not self.last or len(widths) != len(self.last):
+            return
+        if widths == self.last and now > self.start:
+            self.costs.setdefault(widths, deque(maxlen=12)).append(now - self.start)
+        for rid, source, scheduled, proposed, count in zip(
+            self.batch, self.sources, widths, self.last, emitted, strict=True
+        ):
+            if not count or scheduled > proposed:
+                continue
+            # A verifier observes accepted slots and at most one rejection.
+            for position in range(min(scheduled, count)):
+                key = (rid, source, position)
+                ok, n = self.stats.get(key, (0, 0))
+                self.stats[key] = (ok + int(position < count - 1), n + 1)
+
+    def _rank(self, limits: tuple[int, ...]) -> list[tuple[float, int, int]]:
+        slots = []
+        for i, (rid, source, limit) in enumerate(
+            zip(self.batch, self.sources, limits, strict=True)
+        ):
+            survival = 1.0
+            for position in range(limit):
+                ok, n = self.stats.get((rid, source, position), (0, 0))
+                survival *= (ok + 1) / (n + 2)
+                slots.append((survival, position, i))
+        slots.sort(key=lambda item: (-item[0], item[1], item[2]))
+        return slots
+
+    def plan(
+        self,
+        ids: tuple[str, ...],
+        sources: tuple[str, ...],
+        limits: tuple[int, ...],
+        widths: tuple[int, ...],
+        emitted: tuple[int, ...],
+        now: float,
+    ) -> tuple[int, ...]:
+        if ids != self.batch:
+            self.reset()
+            self.batch = ids
+        self._observe(widths, emitted, now)
+        if sources != self.sources:
+            self.costs.clear()
+            self.streak = self.parked_steps = 0
+            self.alternative = None
+            self.sources = sources
+        self.start = now
+        copies = any(src != "mtp" for src in sources)
+        single = (1,) * len(ids)
+        ordinary = (0,) * len(ids)
+        full = tuple(
+            min(k, 1) if copies and src == "mtp" else k
+            for src, k in zip(sources, limits, strict=True)
+        )
+        if not all(limits):
+            self.last = ()
+            return tuple(
+                min(k, 1) if src == "mtp" else k
+                for k, src in zip(full, sources, strict=True)
+            )
+        if copies:
+            # Avoid interrupting a proven copy stream for calibration.
+            for rid, src in zip(ids, sources, strict=True):
+                ok, n = self.stats.get((rid, src, 0), (0, 0))
+                if src != "mtp" and n > ok:
+                    break
+            else:
+                self.last = full
+                return full
+            probes = (full, single)
+        else:
+            # A single speculative row can overlap the target. Only spend
+            # steps measuring a competing depth after sustained evidence.
+            if self.alternative is None and widths == single:
+                if all(count == 2 for count in emitted):
+                    self.streak = max(self.streak, 0) + 1
+                elif all(count == 1 for count in emitted):
+                    self.streak = min(self.streak, 0) - 1
+                else:
+                    self.streak = 0
+                if abs(self.streak) >= _TRIAL_STEPS:
+                    # A run alone is common in long free-form responses.
+                    # With the same smoothing as _rank, require another
+                    # run to be more likely than not on each request.
+                    deepen = self.streak > 0
+                    for rid in ids:
+                        hits, trials = self.stats.get((rid, "mtp", 0), (0, 0))
+                        good = hits if deepen else trials - hits
+                        # The recent run selected this trial. Exclude it
+                        # from the evidence used to validate the selection.
+                        if good < _TRIAL_STEPS:
+                            break
+                        prior = (good - _TRIAL_STEPS + 1) / (trials - _TRIAL_STEPS + 2)
+                        if prior**_TRIAL_STEPS < 0.5:
+                            break
+                    else:
+                        if not deepen:
+                            self.alternative = ordinary
+                        elif full != single:
+                            self.alternative = full
+            if self.alternative is None or any(
+                j > k for j, k in zip(self.alternative, full, strict=True)
+            ):
+                self.last = single
+                return single
+            probes = (single, self.alternative)
+            full = single if self.alternative == ordinary else self.alternative
+        for sample in probes:
+            if len(self.costs.get(sample, ())) < 3:
+                self.last = sample
+                return sample
+        selected = self._choose_by_rate(full, probes)
+        self.parked_steps = self.parked_steps + 1 if selected == ordinary else 0
+        if self.parked_steps == 64:
+            self.costs[single].clear()
+            self.parked_steps = 0
+            selected = single
+        self.last = selected
+        return selected
+
+    def _choose_by_rate(self, full, probes) -> tuple[int, ...]:
+        # The best B positions always form contiguous prefixes. Use measured
+        # endpoints to price intermediate shapes; remeasure the winner.
+        ranking = self._rank(full)
+        measured = {s: median(self.costs[s]) for s in probes}
+        costs = {sum(s): t for s, t in measured.items()}
+        totals = sorted(costs)
+
+        # A packed matrix and a ragged batch of the same total length can
+        # dispatch different kernels. Price measured shapes before estimating
+        # any unseen ones. Preserve the identity of each row and source.
+        def rate(shape):
+            gain = sum(p for p, j, i in ranking if j < shape[i])
+            return (len(full) + gain) / measured[shape]
+
+        best_rate, selected = max(
+            ((rate(s), s) for s in probes), key=lambda item: item[0]
+        )
+        candidate = [0] * len(full)
+        expected = float(len(full))
+        for count in range(len(ranking) + 1):
+            if count:
+                probability, _, row = ranking[count - 1]
+                expected += probability
+                candidate[row] += 1
+            if count < totals[0]:
+                continue
+            shape = tuple(candidate)
+            samples = self.costs.get(shape)
+            if samples and len(samples) >= 3:
+                cost = median(samples)
+            else:
+                lo, hi = totals[0], totals[-1]
+                cost = costs[lo]
+                if hi > lo:
+                    cost += (costs[hi] - cost) * (count - lo) / (hi - lo)
+            if expected / cost > best_rate:
+                best_rate = expected / cost
+                selected = shape
+        return selected
