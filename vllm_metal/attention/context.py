@@ -203,6 +203,11 @@ class PagedAttentionContext:
     # Next HC, raw state, norm, injection gate (absent for the final mixer),
     # and optional activated down projection.
     qwen4_mixed_hc_transition: tuple[Any, Any, Any, Any, Any] | None = None
+    # QSA page addresses only. Never retain cache contents or a layer view.
+    qsa_verify_pages: dict[tuple, tuple[int, int, Any, Any]] = field(
+        default_factory=dict, init=False
+    )
+
     # Sequence limit of the active Qwen4 drafter, zero without Qwen4 MTP.
     qwen4_mtp_max_seqs: int = 0
     # Installed only for a complete Qwen4 MTP text window. A replaced

@@ -11,6 +11,7 @@ from functools import cache
 import mlx.core as mx
 
 from vllm_metal import envs
+from vllm_metal.attention.impls.qsa_paged_decode import merge_paged_partials
 from vllm_metal.metal import get_ops
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 """
 
-_ATTN_SOURCE = r"""
+_GEOMETRY = r"""
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
     // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA heads of
@@ -50,18 +51,39 @@ _ATTN_SOURCE = r"""
     const short fm = (qid & 4) | ((lane >> 1) & 3);
     const short fn = ((qid & 2) | (lane & 1)) * 4;
 
-    const int q_offset = params[0];
-    const int kL = params[1];
-    const float score_scale = scale[0];
-    const int p = q_offset + tq;
-    const int complete = (p + 1) >> 2;
-    const int nsel = min(TOPK, complete);        // valid selected blocks
-    const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
-    const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
+"""
+
+_PREFILL_INPUT = r"""
+    const int kL = params[0] + tq + 1;
+    constexpr int first_step = 0, step_stride = 1;
+    constexpr int table_start = 0;
+"""
+
+_VERIFY_INPUT = r"""
+    const int kL = ends[tq];
+    const int first_step = int(threadgroup_position_in_grid.z);
+    constexpr int step_stride = PARTS;
+    const int table_start = tq * pages_shape[1];
+"""
+
+_ATTENTION = r"""
+    // Each query sees exactly 512 complete blocks and its own 0..3 token tail.
+    const int complete = kL >> 2;
+    constexpr int nsel = TOPK;
+    const int ntail = kL & 3;
+    const int U = nsel + int(ntail != 0);
     const int nsteps = (U + SB - 1) / SB;
-    const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
+    const float score_scale = scale[0];
+    const short fcol = 2 * fn;
+    const device bfloat* kb = bank + kvh * bank_strides[2] + dh * 128 + fcol;
+    auto row_address = [&](int token) -> const device bfloat* {
+        const int page_rows = bank_shape[1];
+        const int page = pages[table_start + token / page_rows];
+        return kb+ulong(page) * bank_strides[0] + ulong(token % page_rows) * bank_strides[1];
+    };
+
+    static_assert(GQA == 8, "Only the low half of each NAX fragment is live");
     const int h0 = kvh * GQA + fm;
-    const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
 
     // Strides (elements): q [1, H, Lq, D], k/v [1, KVH, kL, D]; the last dim is
     // contiguous and rows are 16-byte aligned. Head dims are permuted per lane:
@@ -70,12 +92,7 @@ _ATTN_SOURCE = r"""
     // feeds both fragments. Q and K share the permutation (only the Q K^T
     // summation order changes); O undoes V's at the store.
     const int64_t sqh = q_strides[1], sql = q_strides[2];
-    const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
-    const short fcol = 2 * fn;
-    const device bfloat* kb = (const device bfloat*)k + kvh * k_strides[1] + dh * 128 + fcol;
-    const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;
     const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tq * sql + dh * 128 + fcol;
-    const device bfloat* qp1 = (const device bfloat*)q + h1 * sqh + tq * sql + dh * 128 + fcol;
     const device int* blk = sel + size_t(tq) * TOPK;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -94,34 +111,17 @@ _ATTN_SOURCE = r"""
     auto vb_ct = pv_op.template get_right_input_cooperative_tensor<PT, bfloat, float>();
     using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
     using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
-    // O over this half of D: of<j> holds dim fragments (2 j, 2 j + 1).
-    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto accumulate_pv = [&](thread auto& running) {
-      auto tile = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-      UNROLL for (short i = 0; i < 16; ++i) {
-        tile[i] = 0.0f;
-      }
-      pv_op.run(pa_ct, vb_ct, tile);
-      UNROLL for (short i = 0; i < 16; ++i) {
-        running[i] += tile[i];
-      }
-    };
-    UNROLL for (short i = 0; i < 16; ++i) {
-      of0[i] = 0.0f;
-      of1[i] = 0.0f;
-      of2[i] = 0.0f;
-      of3[i] = 0.0f;
-    }
-    float max_s[2] = {-FLT_MAX, -FLT_MAX};
-    float sum_s[2] = {0.0f, 0.0f};
+    // Each lane owns four live channels in each 16-column half. Retain
+    // eight FP32 values across steps, leaving the MMA padding ephemeral.
+    float4 numerator[TDH];
+    UNROLL for (short j = 0; j < TDH; ++j) numerator[j] = float4(0.0f);
+    float max_s = -FLT_MAX;
+    float sum_s = 0.0f;
 
     // Step metadata, prefetched one step ahead: the block of each key row this
     // lane loads (keys 16 (r / 2) + fm + 8 (r % 2) -> slot key / 4) and the
     // number of visible tokens of this lane's S column block (slot 4 f + fn / 4).
-    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+    auto blk_at = [&](int u) -> int { return u < nsel ? clamp(blk[u], 0, complete - 1) : complete; };
     int nrow_b[4];
     int ncol_n[2];
     auto fetch = [&](int u0) {
@@ -134,22 +134,22 @@ _ATTN_SOURCE = r"""
         ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
       }
     };
-    fetch(0);
+    fetch(first_step * SB);
 
-    for (int step = 0; step < nsteps; ++step) {
+    for (int step = first_step; step < nsteps; step += step_stride) {
       // The tail block can extend up to three rows past kL: those keys are
       // masked, but P = 0 must never meet unwritten V (0 * NaN = NaN), so
       // they re-read the last valid row instead.
-      uint krow[4];
+      const device bfloat *krow[4];
       UNROLL for (short r = 0; r < 4; ++r) {
-        krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
+        krow[r] = row_address(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
       }
       int nvis[2];
       UNROLL for (short f = 0; f < 2; ++f) {
         nvis[f] = ncol_n[f];
       }
-      if (step + 1 < nsteps) {
-        fetch((step + 1) * SB);
+      if (step + step_stride < nsteps) {
+        fetch((step + step_stride) * SB);
       }
 
       // S = Q K^T over this half of D: one 16x32x32 op per 32 head dims.
@@ -159,16 +159,15 @@ _ATTN_SOURCE = r"""
       }
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
-        const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
-        const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
-        const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
-        const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
-        const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
+        const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)((krow[0] + 32 * jj));
+        const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)((krow[1] + 32 * jj));
+        const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)((krow[2] + 32 * jj));
+        const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)((krow[3] + 32 * jj));
         UNROLL for (short j = 0; j < 4; ++j) {
           qa_ct[j] = qa[j];
-          qa_ct[4 + j] = qb[j];
+          qa_ct[4 + j] = bfloat(0);
           qa_ct[8 + j] = qa[4 + j];
-          qa_ct[12 + j] = qb[4 + j];
+          qa_ct[12 + j] = bfloat(0);
           kb_ct[j] = a0[j];
           kb_ct[4 + j] = a1[j];
           kb_ct[8 + j] = a2[j];
@@ -180,84 +179,59 @@ _ATTN_SOURCE = r"""
         }
         qk_op.run(qa_ct, kb_ct, s_ct);
       }
-      vec<float, 8> s[2];
-      UNROLL for (short i = 0; i < 8; ++i) {
-        s[0][i] = s_ct[i];
-        s[1][i] = s_ct[8 + i];
-      }
-
-      // Add the other half's partial scores, one 16-key fragment at a time.
-      UNROLL for (short f = 0; f < 2; ++f) {
-        threadgroup float* mine = xchg[dh];
-        const threadgroup float* peer = xchg[1 - dh];
-        UNROLL for (short i = 0; i < 8; ++i) {
-          mine[lane * 8 + i] = s[f][i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        UNROLL for (short i = 0; i < 8; ++i) {
-          s[f][i] += peer[lane * 8 + i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-
-      // Scale and mask: this lane's columns fn..fn+3 of fragment f are the four
-      // tokens of one block; the first nvis of them are visible.
+      // Exchange both 16-key fragments together. Each SIMD group owns
+      // half the head dimension, so both need the complete dot product.
+      float4 s[2];
       UNROLL for (short f = 0; f < 2; ++f) {
         UNROLL for (short j = 0; j < 4; ++j) {
-          const bool ok = j < nvis[f];
-          s[f][j] = ok ? s[f][j] * score_scale : -INFINITY;
-          s[f][4 + j] = ok ? s[f][4 + j] * score_scale : -INFINITY;
+          s[f][j] = s_ct[8 * f + j];
+          xchg[dh][lane * 8 + 4 * f + j] = s[f][j];
         }
       }
-      // Online softmax per row (rows fm and fm + 8 of the fragments).
-      float factor[2];
-      UNROLL for (short i = 0; i < 2; ++i) {
-        float m = -INFINITY;
-        UNROLL for (short f = 0; f < 2; ++f) {
-          m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3])));
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          s[f][j] += xchg[1 - dh][lane * 8 + 4 * f + j];
+          s[f][j] = j < nvis[f] ? s[f][j] * score_scale : -INFINITY;
         }
-        m = max(m, simd_shuffle_xor(m, ushort(1)));
-        m = max(m, simd_shuffle_xor(m, ushort(8)));
-        const float new_max = max(max_s[i], m);
-        float rs = 0.0f;
-        UNROLL for (short f = 0; f < 2; ++f) {
-          UNROLL for (short j = 0; j < 4; ++j) {
-            s[f][4 * i + j] = fast::exp(s[f][4 * i + j] - new_max);
-            rs += s[f][4 * i + j];
-          }
-        }
-        rs += simd_shuffle_xor(rs, ushort(1));
-        rs += simd_shuffle_xor(rs, ushort(8));
-        factor[i] = fast::exp(max_s[i] - new_max);
-        max_s[i] = new_max;
-        sum_s[i] = sum_s[i] * factor[i] + rs;
       }
-      // O *= factor (exact no-op when every factor of the simdgroup is 1).
-      if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
-        UNROLL for (short h = 0; h < 2; ++h) {
-          UNROLL for (short j = 0; j < 4; ++j) {
-            of0[8 * h + j] *= factor[0];
-            of0[8 * h + 4 + j] *= factor[1];
-            of1[8 * h + j] *= factor[0];
-            of1[8 * h + 4 + j] *= factor[1];
-            of2[8 * h + j] *= factor[0];
-            of2[8 * h + 4 + j] *= factor[1];
-            of3[8 * h + j] *= factor[0];
-            of3[8 * h + 4 + j] *= factor[1];
-          }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      float m = -INFINITY;
+      UNROLL for (short f = 0; f < 2; ++f) {
+        m = max(m, max(max(s[f][0], s[f][1]), max(s[f][2], s[f][3])));
+      }
+      m = max(m, simd_shuffle_xor(m, ushort(1)));
+      m = max(m, simd_shuffle_xor(m, ushort(8)));
+      const float new_max = max(max_s, m);
+      float rs = 0.0f;
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          s[f][j] = fast::exp(s[f][j] - new_max);
+          rs += s[f][j];
         }
+      }
+      rs += simd_shuffle_xor(rs, ushort(1));
+      rs += simd_shuffle_xor(rs, ushort(8));
+      const float factor = fast::exp(max_s - new_max);
+      max_s = new_max;
+      sum_s = sum_s * factor + rs;
+      if (simd_any(factor != 1.0f)) {
+        UNROLL for (short j = 0; j < TDH; ++j) numerator[j] *= factor;
       }
       // Pack the two FP16 pieces of each probability along K for one MMA.
       UNROLL for (short f = 0; f < 2; ++f) {
-        UNROLL for (short i = 0; i < 8; ++i) {
+        UNROLL for (short i = 0; i < 4; ++i) {
           const float scaled = s[f][i] * PV_SCALE;
           const half hi = half(scaled);
           pa_ct[i] = hi;
+          pa_ct[4 + i] = half(0);
           pa_ct[8 + i] = half(scaled - float(hi));
+          pa_ct[12 + i] = half(0);
         }
         UNROLL for (short id = 0; id < TDH; id += 2) {
-          const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
-          const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
+          const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(D + (krow[2 * f] + 16 * id));
+          const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(D + (krow[2 * f + 1] + 16 * id));
           UNROLL for (short j = 0; j < 4; ++j) {
             vb_ct[j] = ra[j];
             vb_ct[4 + j] = rb[j];
@@ -268,47 +242,45 @@ _ATTN_SOURCE = r"""
             vb_ct[24 + j] = ra[4 + j];
             vb_ct[28 + j] = rb[4 + j];
           }
-          if (id == 0) {
-            accumulate_pv(of0);
-          } else if (id == 2) {
-            accumulate_pv(of1);
-          } else if (id == 4) {
-            accumulate_pv(of2);
-          } else {
-            accumulate_pv(of3);
+          auto tile = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+          UNROLL for (short j = 0; j < 16; ++j) tile[j] = 0.0f;
+          pv_op.run(pa_ct, vb_ct, tile);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            numerator[id][j] += tile[j];
+            numerator[id + 1][j] += tile[8 + j];
           }
         }
       }
     }
+    const size_t head = size_t(tq) * (2 * GQA) + h0;
+"""
 
-    UNROLL for (short i = 0; i < 2; ++i) {
-      if (i == 1 && !r1_ok) {
-        continue;
+_PREFILL_OUTPUT = r"""
+      const float rr = 1.0f / (sum_s * PV_SCALE);
+      using Output = bfloat;
+      device Output* o = out + head * D + dh * 128 + fcol;
+"""
+
+_VERIFY_OUTPUT = r"""
+      // Merge unnormalized FP32 partials with the existing paged reducer.
+      const float rr = 1.0f / PV_SCALE;
+      const size_t row = head * PARTS + first_step;
+      if (dh == 0 && fn == 0) {
+        stats[2 * row] = max_s;
+        stats[2 * row + 1] = sum_s;
       }
-      const float rr = 1.0f / (sum_s[i] * PV_SCALE);
-      device bfloat* o = (device bfloat*)out + (size_t(tq) * (2 * GQA) + (i == 0 ? h0 : h1)) * D + dh * 128 + fcol;
-      UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
-        vec<bfloat, 8> w;
-        UNROLL for (short j = 0; j < 4; ++j) {
-          float e0, e1;
-          if (jj == 0) {
-            e0 = of0[4 * i + j];
-            e1 = of0[8 + 4 * i + j];
-          } else if (jj == 1) {
-            e0 = of1[4 * i + j];
-            e1 = of1[8 + 4 * i + j];
-          } else if (jj == 2) {
-            e0 = of2[4 * i + j];
-            e1 = of2[8 + 4 * i + j];
-          } else {
-            e0 = of3[4 * i + j];
-            e1 = of3[8 + 4 * i + j];
-          }
-          w[j] = bfloat(e0 * rr);
-          w[4 + j] = bfloat(e1 * rr);
-        }
-        *(device vec<bfloat, 8>*)(o + 32 * jj) = w;
+      using Output = float;
+      device Output* o = partials + row * D + dh * 128 + fcol;
+"""
+
+_STORE = r"""
+    UNROLL for (short id = 0; id < TDH; id += 2) {
+      vec<Output, 8> w;
+      UNROLL for (short j = 0; j < 4; ++j) {
+        w[j] = Output(numerator[id][j] * rr);
+        w[4 + j] = Output(numerator[id + 1][j] * rr);
       }
+      *(device vec<Output, 8>*)(o + 16 * id) = w;
     }
 """
 
@@ -317,9 +289,9 @@ _ATTN_SOURCE = r"""
 def _nax_kernel():
     return mx.fast.metal_kernel(
         name="qwen4_qsa_nax_prefill",
-        input_names=["q", "k", "v", "sel", "params", "scale"],
+        input_names=["q", "bank", "pages", "sel", "params", "scale"],
         output_names=["out"],
-        source=_ATTN_SOURCE,
+        source=_GEOMETRY + _PREFILL_INPUT + _ATTENTION + _PREFILL_OUTPUT + _STORE,
         header=_ATTN_HEADER,
         ensure_row_contiguous=False,
     )
@@ -327,8 +299,8 @@ def _nax_kernel():
 
 def try_qsa_nax_prefill(
     queries: mx.array,
-    keys: mx.array,
-    values: mx.array,
+    bank: mx.array,
+    pages: mx.array,
     block_indices: mx.array,
     *,
     q_offset: int,
@@ -338,15 +310,15 @@ def try_qsa_nax_prefill(
 ) -> mx.array | None:
     """Attend over the selected blocks and causal tail of a paged Qwen4 row.
 
-    The paged wrapper supplies 16-byte-aligned views with a contiguous head
-    dimension. Its query offset is the zero-based position in the K/V prefix.
+    The cache supplies an aligned packed K/V view and validated physical
+    page IDs relative to that view. All queries share one logical page table.
     Scores and the online softmax use FP32. P @ V uses two power-of-two
     scaled FP16 pieces and combines tile outputs in scalar FP32.
     """
     global _nax_ready  # noqa: PLW0603
 
     length = queries.shape[2]
-    key_length = keys.shape[2]
+    key_length = q_offset + length
     if (
         not envs.VLLM_METAL_QWEN4_QSA_NAX
         or _nax_ready is False
@@ -354,14 +326,16 @@ def try_qsa_nax_prefill(
         or block_size != 4
         or length <= 0
         or queries.shape != (1, _KV_HEADS * _GQA, length, _HEAD_DIM)
-        or keys.shape != (1, _KV_HEADS, key_length, _HEAD_DIM)
-        or values.shape != keys.shape
+        or bank.ndim != 4
+        or bank.shape[2:] != (_KV_HEADS, 2 * _HEAD_DIM)
+        or bank.shape[1] <= 0
+        or pages.ndim != 1
+        or pages.dtype != mx.int32
+        or pages.size * bank.shape[1] < key_length
         or queries.dtype != mx.bfloat16
-        or keys.dtype != mx.bfloat16
-        or values.dtype != mx.bfloat16
+        or bank.dtype != mx.bfloat16
         or block_indices.shape != (1, length, _TOPK)
         or q_offset < _TOPK * block_size - 1
-        or q_offset + length > key_length
         or mx.default_device() != mx.gpu
     ):
         return None
@@ -378,10 +352,10 @@ def try_qsa_nax_prefill(
         (output,) = _nax_kernel()(
             inputs=[
                 queries,
-                keys,
-                values,
+                bank,
+                mx.contiguous(pages),
                 selected,
-                mx.array([q_offset, key_length], dtype=mx.int32),
+                mx.array([q_offset], dtype=mx.int32),
                 mx.array([scale], dtype=mx.float32),
             ],
             template=[("GQA", _GQA), ("TOPK", _TOPK)],
@@ -393,10 +367,90 @@ def try_qsa_nax_prefill(
         if _nax_ready is None:
             # MLX compiles the optional kernel on evaluation.
             mx.eval(output)
-            logger.info("Qwen4 sparse prefill is using Metal tensor units")
+            logger.info(
+                "Qwen4 sparse prefill is using Metal tensor units with paged KV"
+            )
     except RuntimeError as exc:
         _nax_ready = False
         logger.warning("Qwen4 NAX QSA prefill unavailable: %s", exc)
         return None
     _nax_ready = True
     return output.transpose(0, 2, 1, 3)
+
+
+@cache
+def _verify_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_qsa_nax_verify",
+        input_names=["q", "bank", "pages", "sel", "ends", "scale"],
+        output_names=["partials", "stats"],
+        source=_GEOMETRY + _VERIFY_INPUT + _ATTENTION + _VERIFY_OUTPUT + _STORE,
+        header=_ATTN_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+_verify_ready: bool | None = None
+
+
+def _verify_parts(cores: int, rows: int, kv_heads: int) -> int:
+    """Target eight threadgroups per core, matching the decode occupancy target.
+
+    Round up to a power of two so the 64 full KV tiles divide evenly.
+    Keep at least two full tiles per partition and at most one SIMD
+    group's worth of partials per output channel.
+    """
+    if cores <= 0:
+        return 32
+    groups = rows * kv_heads
+    return min(32, 1 << ((8 * cores - 1) // groups).bit_length())
+
+
+def try_qsa_nax_verify(
+    q,
+    bank,
+    blocks,
+    ends,
+    tables,
+    scale,
+    *,
+    gate=None,
+):
+    """Split each independently selected 2K-key row across SIMD-group pairs."""
+    global _verify_ready  # noqa: PLW0603
+    if (
+        _verify_ready is False
+        or envs.VLLM_METAL_DISABLE_NAX
+        or (_verify_ready is None and not get_ops().nax_supported())
+    ):
+        return None
+    parts = _verify_parts(get_ops().detected_gpu_core_count(), len(ends), _KV_HEADS)
+    logger.info_once("Qwen4 NAX verify split: %d rows, %d parts", len(ends), parts)
+    heads = len(ends) * _KV_HEADS * _GQA
+    try:
+        partials, stats = _verify_kernel()(
+            inputs=[
+                mx.contiguous(q).swapaxes(0, 2),
+                bank,
+                mx.contiguous(tables),
+                mx.contiguous(blocks),
+                ends if isinstance(ends, mx.array) else mx.array(ends, dtype=mx.int32),
+                mx.array([scale], dtype=mx.float32),
+            ],
+            template=[("GQA", _GQA), ("TOPK", _TOPK), ("PARTS", parts)],
+            grid=(len(ends) * 64, _KV_HEADS, parts),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(heads, parts, _HEAD_DIM), (heads, parts, 2)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        output = merge_paged_partials(q, partials, stats, gate)
+        if _verify_ready is None:
+            mx.eval(output)
+    except (RuntimeError, ValueError) as exc:
+        if _verify_ready:
+            raise
+        logger.warning("Qwen4 NAX verify unavailable: %s", exc)
+        _verify_ready = False
+        return None
+    _verify_ready = True
+    return output

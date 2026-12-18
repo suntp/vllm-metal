@@ -25,7 +25,7 @@ from vllm_metal.attention.context import PagedAttentionContext, Qwen4Decode, get
 from vllm_metal.attention.impls import qsa_selection
 from vllm_metal.attention.impls.affine_q8_verify import affine_q8_verify
 from vllm_metal.attention.impls.qsa_decode_pairs import run_paged_head_pairs
-from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill
+from vllm_metal.attention.impls.qsa_nax import try_qsa_nax_prefill, try_qsa_nax_verify
 from vllm_metal.attention.impls.qsa_paged_decode import try_paged_decode
 from vllm_metal.attention.impls.qsa_paged_scores import (
     score_paged_index,
@@ -649,9 +649,22 @@ class QSAPagedAttentionWrapper(nn.Module):
                 for _ in range(hi - lo)
             ]
             ends = [p + 1 for p in pasts]
-            result = self._try_paired_attention(
-                q.swapaxes(0, 2), row_tables, blocks, ends
-            )
+            result = None
+            if isinstance(blocks, mx.array):
+                result = self._packed_verify_attention(
+                    q,
+                    blocks,
+                    ends,
+                    row_tables,
+                    gate=gate,
+                    page_cache=ctx.qsa_verify_pages,
+                )
+                if result is not None:
+                    return project_singletons(self._inner.o_proj, result)
+            if result is None:
+                result = self._try_paired_attention(
+                    q.swapaxes(0, 2), row_tables, blocks, ends
+                )
             if result is not None:
                 logger.info_once("Qwen4 packed MTP QSA attention active")
                 return project_singletons(
@@ -697,6 +710,55 @@ class QSAPagedAttentionWrapper(nn.Module):
         ]
         # Convert the per-depth results back to packed request order.
         return mx.stack(outputs, axis=2).flatten(1, 2)
+
+    def _packed_verify_attention(
+        self,
+        q: mx.array,
+        blocks: mx.array,
+        ends: list[int],
+        tables: list[list[int]],
+        *,
+        gate=None,
+        page_cache=None,
+    ) -> mx.array | None:
+        """Batch sparse rows in request order, with independent block IDs and tails."""
+        kv = self._layer_cache.kv
+        shape, _, dtype = kv.layout
+        if (
+            q.shape != (1, 16, len(ends), 256)
+            or q.dtype != mx.bfloat16
+            or dtype != q.dtype
+            or shape[2:] != (2, 512)
+            or blocks.shape != (len(ends), 512)
+            or blocks.dtype != mx.int32
+            or not kv.supports_vector_loads(8)
+        ):
+            return None
+        # Bind the address map once per forward, even when KV page ids are
+        # non-monotone. Each layer still reads its own bank after its scatter.
+        address = None
+        if page_cache is not None:
+            key = (kv.group_index, shape, tuple(ends), tuple(map(tuple, tables)))
+            address = page_cache.get(key)
+        if address is None:
+            batch = kv.batch_pages(tables, ends)
+            if batch is None:
+                return None
+            first, last = int(batch.pages.min()), int(batch.pages.max())
+            pages = mx.array(batch.pages - first, dtype=mx.int32)
+            address = first, last + 1, pages, mx.array(ends, dtype=mx.int32)
+            if page_cache is not None:
+                page_cache[key] = address
+        first, stop, pages, endpoints = address
+        bank = kv.read_bank(first, stop)
+        queries = q.swapaxes(0, 2)
+        output = try_qsa_nax_verify(
+            queries, bank, blocks, endpoints, pages, self._inner.scale, gate=gate
+        )
+        if output is None:
+            return None
+        logger.info_once("Qwen4 MTP packed sparse NAX active: %d rows", len(ends))
+        return output.swapaxes(0, 2) if gate is None else output.reshape(gate.shape)
 
     def _packed_index_picks(self, rotated, bank, completes, width):
         """Keep independent depth masks when adjacent windows share index pages."""
@@ -932,6 +994,29 @@ class QSAPagedAttentionWrapper(nn.Module):
         return mx.fast.scaled_dot_product_attention(
             query, keys, values, scale=self._inner.scale
         )
+
+    def _single_packed_attention(
+        self, q, index_query, positions, past, kv_table, compressed_table
+    ):
+        if (
+            not envs.VLLM_METAL_QWEN4_QSA_NAX
+            or envs.VLLM_METAL_DISABLE_NAX
+            or not envs.VLLM_METAL_QSA_PAGED_INDEX
+        ):
+            return None
+        rows = q.shape[2]
+        indexer = self._inner.indexer
+        ends = list(range(past + 1, past + rows + 1))
+        completes = [end // indexer.compress_ratio for end in ends]
+        cache = self._layer_cache.compressed_keys
+        bank = cache.index_batch_prefix_view(
+            cache.batch_pages([compressed_table] * rows, completes)
+        )
+        rotated = _rotate_index_query(indexer, index_query, positions).swapaxes(0, 2)
+        picks = self._packed_index_picks(rotated, bank, completes, rows)
+        if picks is None:
+            return None
+        return self._packed_verify_attention(q, picks, ends, [kv_table] * rows)
 
     def _single_verify_picks(
         self, ctx, index_query, positions, past, dense, compressed_table, rows
@@ -1428,6 +1513,23 @@ class QSAPagedAttentionWrapper(nn.Module):
 
             if check.ready.get(length):
                 return attend_window()
+        # Wide windows use regular projections and the same causal QSA
+        # tiles. Keep short-window fusion and its first-use probe intact.
+        if (
+            not dense
+            and length > 3
+            and ctx.qwen4_mtp_max_seqs
+            and ctx.num_decode_requests == len(ctx.offsets) == 1
+            and length == ctx.verify_window_q
+            and not ctx.all_rows_consumed
+        ):
+            output = self._single_packed_attention(
+                q, index_query, positions, past, kv_table, compressed_table
+            )
+            if output is not None:
+                return _verify_singleton_projection(
+                    inner.o_proj, _gate_attention(output, gate)
+                )
         # Only queries seeing exactly the same completed index groups may
         # share a score bank. Their visible KV tails remain row-specific.
         group_picks = None
