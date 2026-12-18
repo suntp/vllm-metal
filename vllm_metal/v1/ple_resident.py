@@ -171,6 +171,50 @@ def _window_operands(
     return tuple(operands[window] for window in windows)
 
 
+class _HostGather:
+    """Read only selected rows through shared memory, without evaluating MLX IDs."""
+
+    def __init__(self, embedding):
+        first = embedding.shards[0]
+        self.bits = first.bits
+        self.group_size = first.group_size
+        self.dims = embedding.dims
+        self.offsets = embedding.shard_offsets
+        self.dtype = first.scales.dtype
+        self.shards = [
+            tuple(
+                np.frombuffer(
+                    memoryview(x), dtype=np.uint32 if x.itemsize == 4 else np.uint16
+                ).reshape(x.shape)
+                for x in (shard.weight, shard.scales, shard.biases)
+            )
+            for shard in embedding.shards
+        ]
+
+    def __call__(self, indices: np.ndarray) -> mx.array:
+        rows = indices.reshape(-1)
+        if rows.min() < 0 or rows.max() >= self.offsets[-1]:
+            raise IndexError("PLE row outside resident table")
+        packed, scales, biases = columns = tuple(
+            np.empty((rows.size, col.shape[1]), dtype=col.dtype)
+            for col in self.shards[0]
+        )
+        for dst, row in enumerate(rows.tolist()):
+            shard = bisect_right(self.offsets, row) - 1
+            local = row - self.offsets[shard]
+            for column, source in zip(columns, self.shards[shard], strict=True):
+                column[dst] = source[local]
+        values = mx.dequantize(
+            mx.array(packed),
+            scales=mx.array(scales).view(self.dtype),
+            biases=mx.array(biases).view(self.dtype),
+            group_size=self.group_size,
+            bits=self.bits,
+            mode="affine",
+        )
+        return values.reshape(*indices.shape, self.dims)
+
+
 def _windowed_lookup(embedding: nn.Module, indices: mx.array) -> mx.array:
     heads = len(embedding._column_ranges)
     rows = indices.size // heads
@@ -294,6 +338,12 @@ def install_windowed_ple_lookup(model: Any) -> int:
             continue
         names = ("weight",) if layout[0] == "dense" else ("weight", "scales", "biases")
         operands = _window_operands(embedding, windows, names)
+        if layout[0] != "dense" and all(
+            memoryview(x).c_contiguous
+            for shard in embedding.shards
+            for x in (shard.weight, shard.scales, shard.biases)
+        ):
+            object.__setattr__(embedding, "_host_gather", _HostGather(embedding))
         # Keep cached views and metadata out of nn.Module's parameter tree.
         object.__setattr__(embedding, "_column_ranges", ranges)
         object.__setattr__(embedding, "_window_layout", layout)

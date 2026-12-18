@@ -305,6 +305,33 @@ class TestShouldForceTextBackbone:
 
 
 class TestTargetForward:
+    def test_paged_qwen4_single_token_uses_wrapped_backbone(self, monkeypatch):
+        sentinel = object()
+
+        class Model:
+            args = SimpleNamespace(model_type="qwen4_moe_text")
+
+            def __call__(self, inputs, *, cache):
+                raise AssertionError("native single-token path bypassed paged layers")
+
+            def model(self, inputs, *, cache):
+                assert cache is sentinel
+                return inputs[:, :, None]
+
+            def lm_head(self, hidden):
+                return hidden + 1
+
+        monkeypatch.setattr(
+            model_adapter_module,
+            "get_context",
+            lambda: SimpleNamespace(cu_seqlens=None),
+        )
+        result = DefaultModelAdapter().target_forward(
+            Model(), mx.array([[7]]), cache=sentinel
+        )
+        assert result.logits.tolist() == [[[8]]]
+        assert result.hidden_states is None
+
     def test_plain_forward_extracts_logits_without_hidden_states(self) -> None:
         class Model:
             def __call__(self, input_ids, *, cache=None):

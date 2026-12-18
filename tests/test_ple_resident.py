@@ -123,6 +123,8 @@ def test_largest_supported_window_selects_all_shards(resident_table, quantized):
     ).reshape(1, -1, 1)
     expected = table(ids)
     assert ple_resident.install_windowed_ple_lookup(parent) == 1
+    if quantized:
+        assert_bit_equal(table._host_gather(np.asarray(ids)), expected)
     assert_bit_equal(table(ids), expected)
 
 

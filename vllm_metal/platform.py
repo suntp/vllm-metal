@@ -734,14 +734,16 @@ class MetalPlatform(Platform):
         scheduler_config = vllm_config.scheduler_config
         parallel_config = vllm_config.parallel_config
         speculative_config = vllm_config.speculative_config
-        # Dense N-gram can resolve AsyncScheduler's draft slots in the worker.
+        # Worker-owned drafts can fill AsyncScheduler placeholders locally.
         # Other MLX proposers still use the synchronous draft handoff.
         if (
             speculative_config is not None
             and backend == "mlx"
             and scheduler_config.async_scheduling
         ):
-            if not cls._supports_async_ngram(vllm_config):
+            if cls._supports_async_qwen4_mtp(vllm_config):
+                logger.info("Qwen4 MTP asynchronous scheduling with worker draft slots")
+            elif not cls._supports_async_ngram(vllm_config):
                 scheduler_config.async_scheduling = False
                 logger.warning(
                     "This speculative decoding configuration on Metal requires "
@@ -986,6 +988,20 @@ class MetalPlatform(Platform):
         logger.info(
             f"Metal memory: {total_mem / 1e9:.1f}GB total, "
             f"{available_mem / 1e9:.1f}GB available"
+        )
+
+    @staticmethod
+    def _supports_async_qwen4_mtp(vllm_config: "VllmConfig") -> bool:
+        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+
+        spec = vllm_config.speculative_config
+        return (
+            is_qwen4_mtp(spec)
+            and (spec.num_speculative_tokens or 0) > 0
+            and spec.draft_sample_method != "probabilistic"
+            and vllm_config.parallel_config.distributed_executor_backend == "uni"
+            and vllm_config.scheduler_config.scheduler_cls is None
+            and vllm_config.kv_transfer_config is None
         )
 
     @staticmethod
@@ -1422,6 +1438,33 @@ class MetalPlatform(Platform):
             or cache.kv_offloading_size
         ):
             return
+
+        # An align checkpoint can live inside a physical page. vLLM
+        # splits the last prefill there and forks the partial page on
+        # append, including the compressed index and operator states.
+        from vllm_metal.attention.synthetic_backend import MetalBackend
+
+        ratio = getattr(
+            getattr(model, "hf_text_config", None), "indexer_compress_ratio", None
+        )
+        if (
+            ratio
+            and not cache.prefix_match_unit
+            and vllm_config.kv_events_config is None
+        ):
+            # Hash two attention tiles together to bound the CPU cost
+            # of long cache hits while keeping partial checkpoints.
+            unit = lcm(2 * MetalBackend.PREFERRED_BLOCK_SIZE, ratio)
+            if (
+                cache.block_size % unit == 0
+                and cache.mamba_block_size == cache.block_size
+            ):
+                cache.prefix_match_unit = unit
+                logger.info(
+                    "Qwen4 prefix match unit %d within %d-token pages",
+                    unit,
+                    cache.block_size,
+                )
 
         # Match the scheduler's chunk budget after hybrid page alignment.
         # Only vLLM decides which materialized states to keep and evict.

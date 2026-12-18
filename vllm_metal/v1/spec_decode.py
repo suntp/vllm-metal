@@ -16,7 +16,7 @@ from vllm_metal import envs
 from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
-from vllm_metal.v1.proposer import DraftEligibility
+from vllm_metal.v1.proposer import DraftEligibility, PendingDraftIds
 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 from vllm_metal.v1.qwen_mtp_sampling import QwenDraftSampler
 from vllm_metal.v1.sampling_batch import SamplingBatch, sample_from_logits
@@ -144,7 +144,29 @@ def gather_verified_logprobs(
     }
 
 
-def resolve_async_ngram_drafts(
+def greedy_pair_lengths(
+    requests: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+    segments: Sequence[PagedDecodeSegment],
+    targets: mx.array,
+) -> mx.array:
+    """Count committed rows for unscored K=1 pairs without a host read.
+
+    The first target either rejects the draft (one row) or matches it.
+    In the latter case the scheduled token already tells us whether a
+    stop or the length limit excludes the bonus row.
+    """
+    eligible = []
+    for (_, state), segment in zip(requests, segments, strict=True):
+        (draft,) = segment.draft_token_ids
+        stop = _reached_stop(
+            state.sampling_params, state.generated_tokens + 1, (draft,)
+        )
+        eligible.append(-1 if stop else draft)
+    accepted = targets[::2] == mx.array(eligible, dtype=mx.int32)
+    return accepted.astype(mx.int32) + 1
+
+
+def resolve_async_drafts(
     scheduler_output: SchedulerOutput,
     proposals: DraftTokenIds | None,
 ) -> SchedulerOutput:
@@ -172,7 +194,7 @@ def resolve_async_ngram_drafts(
             any(token != -1 for token in slots)
             or effective_counts.get(req_id) != width + 1
         ):
-            raise ValueError(f"Invalid async N-gram draft slots for {req_id!r}")
+            raise ValueError(f"Invalid async draft slots for {req_id!r}")
         draft = (
             proposed.get(req_id, [])[:width]
             if req_id in continuing and req_id not in retired
@@ -195,6 +217,43 @@ def resolve_async_ngram_drafts(
         total_num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens
         - sum(unused_slots.values()),
         num_invalid_spec_tokens=None,
+    )
+
+
+def bind_async_pairs(
+    pending: PendingDraftIds,
+    segments: tuple[PagedDecodeSegment, ...],
+    schedule: SchedulerOutput,
+) -> tuple[mx.array, tuple[PagedDecodeSegment, ...], SchedulerOutput]:
+    """Join the device vector to its anchors after page and state preparation.
+
+    The target can consume the original vector. Host PLE, stop checks and
+    sampling share a single read of the same drafts in request order.
+    """
+    vector = pending.packed
+    if (
+        vector is None
+        or vector.size != len(segments)
+        or tuple(pending.rows) != tuple(s.req_id for s in segments)
+        or any(s.num_query_tokens != 2 for s in segments)
+    ):
+        raise RuntimeError("Invalid resident MTP layout")
+    anchors = mx.array([s.input_token_ids[0] for s in segments], mx.int32)
+    inputs = mx.stack([anchors, vector.reshape(-1).astype(mx.int32)], axis=1)
+    drafts = pending.resolve()
+    mapping = dict(zip(drafts.req_ids, drafts.draft_token_ids, strict=True))
+    bound = tuple(
+        replace(
+            s,
+            draft_token_ids=tuple(mapping[s.req_id]),
+            input_token_ids=(s.input_token_ids[0], *mapping[s.req_id]),
+        )
+        for s in segments
+    )
+    return (
+        inputs.reshape(1, -1),
+        bound,
+        replace(schedule, scheduled_spec_decode_tokens=mapping),
     )
 
 
@@ -227,6 +286,14 @@ class SpeculativeDecodeController:
             and speculative_config is not None
             and speculative_config.method == "ngram"
         )
+
+        self.async_qwen4 = (
+            use_async_scheduling
+            and bool(self.qwen4_mtp_max_seqs)
+            and speculative_config is not None
+            and (speculative_config.num_speculative_tokens or 0) > 0
+        )
+        self.worker_drafts = self.async_ngram or self.async_qwen4
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -278,7 +345,8 @@ class SpeculativeDecodeController:
         if (
             use_async_scheduling
             and speculative_config is not None
-            and (not self.async_ngram or is_hybrid)
+            and not (self.async_qwen4 and is_hybrid)
+            and not (self.async_ngram and not is_hybrid)
         ):
             raise NotImplementedError(
                 "Speculative decoding on Metal requires synchronous scheduling "
@@ -381,7 +449,9 @@ class SpeculativeDecodeController:
         start_row = 0
 
         for req_id, state in decode_reqs:
-            token_ids = tuple(state.token_ids)
+            # Only the anchor is part of this step. Snapshot the input span
+            # below without copying the entire prompt on every decode step.
+            token_ids = state.token_ids
             block_ids = tuple(tuple(group) for group in state.block_ids)
             draft_token_ids = tuple(spec_tokens.get(req_id, ()))
             if any(token_id < 0 for token_id in draft_token_ids):

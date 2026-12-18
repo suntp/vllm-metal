@@ -999,3 +999,52 @@ def test_qwen4_probabilistic_proposal_lifetime(make_qwen4_proposer, depth):
     assert round_trip() == first
     proposer.clear_cache()
     assert not sampler.roots("r")
+
+
+def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer):
+    from vllm_metal.v1.qwen4_draft_attention import install_draft_attention
+
+    worker = make_qwen4_proposer(max_num_seqs=2)
+    install_draft_attention(worker._drafter)
+    cfg = worker._drafter.args
+    hidden = mx.random.normal((4, cfg.hc_count * cfg.hidden_size))
+    parts = []
+    for i, rid in enumerate(("reject", "accept")):
+        assert worker.propose(_prefill_ctx(rid, [1, 2], 0, hidden[:2], 3)) is None
+        parts.append(
+            _verify_ctx(
+                rid, 3, [4], [5] if not i else [4, 5], 2, hidden[2 * i : 2 * i + 2]
+            )
+        )
+    reqs = [part.decode_reqs[0] for part in parts]
+    for _, request in reqs:
+        request.sampling_params = SamplingParams(temperature=0, ignore_eos=True)
+        request.token_ids = [1, 2, 3]
+    segments = [
+        replace(p.decode_segments[0], start_row=i * 2) for i, p in enumerate(parts)
+    ]
+    ctx = replace(
+        parts[0],
+        decode_reqs=reqs,
+        request_states=dict(reqs),
+        decode_segments=segments,
+        decode_token_ids=[[5], [4, 5]],
+        target_hidden_states=hidden,
+        num_decode_segments=2,
+        num_speculative_tokens=1,
+        cu_seqlens=[0, 2, 4],
+        draft_caps={"reject": 0},
+    )
+    logits = mx.zeros((1, 4, cfg.vocab_size))
+    for i, token in enumerate([5, 6, 4, 5]):
+        logits[0, i, token] = 1
+    assert worker.can_overlap(1) and not worker.can_overlap(15)
+    decision = worker.dispatch_pairs(segments, reqs, logits, hidden, None)
+    assert decision is not None and decision.tolist() == [5, 6, 4, 5]
+    pending = worker.propose(ctx)
+    assert isinstance(pending, PendingDraftIds)
+    assert pending.resolve().req_ids == ["accept"]
+    for rid, expected in (("reject", 3), ("accept", 4)):
+        state = worker._states[rid]
+        assert state.next_position == state.cache[0].offset == expected
+        assert not state.round_appended

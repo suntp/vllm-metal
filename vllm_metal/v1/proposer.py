@@ -110,11 +110,17 @@ class PendingDraftIds:
     """Device-resident draft IDs, resolved at the synchronous scheduler handoff."""
 
     rows: Mapping[str, mx.array]
+    # Set only for a complete, request-ordered vector of one draft per row.
+    packed: mx.array | None = None
 
     def resolve(self) -> DraftTokenIds:
         return DraftTokenIds(
             req_ids=list(self.rows),
-            draft_token_ids=[tokens.tolist() for tokens in self.rows.values()],
+            draft_token_ids=(
+                self.packed.reshape(len(self.rows), 1).tolist()
+                if self.packed is not None
+                else [tokens.tolist() for tokens in self.rows.values()]
+            ),
         )
 
 

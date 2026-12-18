@@ -11,8 +11,10 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.metadata import entry_points
@@ -160,8 +162,10 @@ from vllm_metal.v1.sampling_policy import (
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
+    bind_async_pairs,
     committed_greedy_ids,
-    resolve_async_ngram_drafts,
+    greedy_pair_lengths,
+    resolve_async_drafts,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
@@ -176,6 +180,8 @@ logger = init_logger(__name__)
 # Long, per-request prefills can spend seconds in MLX submission.
 _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS = 4096
 _MIN_DEFERRED_INTERLEAVED_CHUNK = 512
+# Larger batches use MLX's sharded PLE lookup instead of the small host gather.
+_PLE_HOST_MAX_TOKENS = 8
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
@@ -256,6 +262,8 @@ class _ExecutionBatch:
     pooler_outputs: list[torch.Tensor | None] = field(default_factory=list)
     paged_prefill_entries: list[_PendingPrefillEntry] = field(default_factory=list)
     paged_decode_reqs: list[tuple[str, RequestState]] = field(default_factory=list)
+    # Outstanding async anchors that have already exhausted the output budget.
+    completed_async: set[str] = field(default_factory=set)
     # Completed prompt-logprobs tensors, delivered on the step that finishes
     # each requesting prompt (the vLLM v1 ``prompt_logprobs_dict`` contract).
     prompt_logprobs_dict: dict[str, LogprobsTensors] = field(default_factory=dict)
@@ -402,8 +410,11 @@ class MetalModelRunner:
     _kv_step_finished_req_ids: set[str] | None = None
     _block_updates_applied_to: SchedulerOutput | None = None
     _expert_store: "ExpertStore | None" = None
-    _pending_ngram_sample: DeferredSamplingOutput | None = None
-    _pending_ngram_forward: Callable[[], None] | None = None
+    _pending_draft_sample: DeferredSamplingOutput | None = None
+    _next_pair_schedule: SchedulerOutput | None = None
+    _device_pairs: PendingDraftIds | None = None
+    _held_roots: list[mx.array] | None = None
+    _pending_draft_forward: Callable[[], None] | None = None
 
     def __init__(self, vllm_config: VllmConfig):
         """Initialize model runner.
@@ -1589,9 +1600,28 @@ class MetalModelRunner:
             if replay is not None:
                 self._execute_model_state = replay
                 return
-        self._execute_model_state = self._forward_paged(
-            batch, prefill_reqs, decode_reqs, scheduler_output
-        )
+        # Bindings for a whole expert or KV bank can force frequent commits
+        # even when each verification row reads just a small part of it.
+        # Scope the larger limit to the runner thread, leaving profiling,
+        # prompt work, mixed batches and environment overrides untouched.
+        buffers: AbstractContextManager[object] = nullcontext()
+        if (
+            isinstance(self._drafter, Qwen4MTPProposer)
+            and not prefill_reqs
+            and decode_reqs
+            and "MLX_MAX_MB_PER_BUFFER" not in os.environ
+        ):
+            widths = {
+                len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
+                for rid, _ in decode_reqs
+            }
+            if widths == {1}:
+                buffers = mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=2000)
+                logger.info_once("Qwen4 one-draft scoped command buffers active")
+        with buffers:
+            self._execute_model_state = self._forward_paged(
+                batch, prefill_reqs, decode_reqs, scheduler_output
+            )
 
     def _populate_paged_step(
         self,
@@ -1646,6 +1676,105 @@ class MetalModelRunner:
             aligned_replay.populate(
                 runtime, ctx, step_req_ids, step_state_ids, step_positions
             )
+
+    def _bind_paged_inputs(
+        self,
+        ctx: PagedAttentionContext | None,
+        decode_segments: tuple[PagedDecodeSegment, ...],
+        scheduler_output: SchedulerOutput,
+        all_token_ids: list[int],
+        *,
+        has_prefill: bool,
+        replay: bool,
+        has_pooling_work: bool,
+        use_mm_forward: bool,
+    ) -> tuple[mx.array, tuple[PagedDecodeSegment, ...], SchedulerOutput]:
+        # On a pipeline-eligible step with a pending deferred sample, the
+        # decode inputs are the previous step's lazy tokens (device
+        # gather) — the host list still ends in placeholders there.
+        pipeline_input_ids = self._decode_pipeline.assemble_decode_input_ids(
+            decode_segments
+        )
+        device_pairs = self._device_pairs
+        if device_pairs is not None:
+            if (
+                pipeline_input_ids is not None
+                or has_prefill
+                or replay
+                or has_pooling_work
+                or use_mm_forward
+                or ctx is None
+            ):
+                raise RuntimeError("Invalid resident MTP layout")
+            pipeline_input_ids, decode_segments, scheduler_output = bind_async_pairs(
+                device_pairs, decode_segments, scheduler_output
+            )
+            all_token_ids = [t for s in decode_segments for t in s.input_token_ids]
+            logger.info_once("Qwen4 GPU resident pair handoff active")
+        if pipeline_input_ids is not None and has_prefill:
+            raise RuntimeError(
+                "Pipelined decode input assembled on a step with prefill "
+                "work — the pipeline gate desynced from the batch."
+            )
+        input_ids = (
+            pipeline_input_ids
+            if pipeline_input_ids is not None
+            else mx.array([all_token_ids], dtype=mx.int32)
+        )
+        if (
+            ctx is not None
+            and ctx.qwen4_mtp_max_seqs
+            and (pipeline_input_ids is None or device_pairs is not None)
+            and not has_prefill
+            and 1 < len(all_token_ids) <= _PLE_HOST_MAX_TOKENS
+            and len(all_token_ids) > len(decode_segments)
+        ):
+            ctx.qwen4_ple_tokens = input_ids, all_token_ids
+        return input_ids, decode_segments, scheduler_output
+
+    def _submit_pair_drafts(
+        self,
+        decode_segments: tuple[PagedDecodeSegment, ...],
+        decode_reqs: list[tuple[str, RequestState]],
+        scheduler_output: SchedulerOutput,
+        logits: mx.array,
+        target_hidden_states: mx.array | None,
+        greedy_verification: mx.array | None,
+    ) -> mx.array | None:
+        runtime = self._paged_attention_runtime
+        if (
+            isinstance(self._drafter, Qwen4MTPProposer)
+            and target_hidden_states is not None
+            and decode_reqs
+            and (self.tp is None or self.tp.size == 1)
+            and self._drafter.can_overlap(scheduler_output.num_spec_tokens_to_schedule)
+            and not scheduler_output.has_structured_output_requests
+            and not scheduler_output.finished_req_ids
+        ):
+            # Keep one default-stream submission for the speculative
+            # head and the target's independent accepted GDN suffix.
+            pair_runtime = (
+                runtime
+                if len(decode_reqs) > 1
+                and isinstance(runtime, HybridPagedAttentionRuntime)
+                and envs.VLLM_METAL_QWEN4_MTP_BATCH_RESCAN
+                else None
+            )
+            pending_pairs: list[Any] | None = [] if pair_runtime is not None else None
+            early = self._drafter.dispatch_pairs(
+                decode_segments,
+                decode_reqs,
+                logits,
+                target_hidden_states,
+                greedy_verification,
+                pending=pending_pairs,
+            )
+            if early is not None:
+                greedy_verification = early
+                if pair_runtime is not None:
+                    keep = greedy_pair_lengths(decode_reqs, decode_segments, early)
+                    pair_runtime.submit_compact_acceptance(keep, pending=pending_pairs)
+        return greedy_verification
 
     def _forward_paged(
         self,
@@ -1786,21 +1915,15 @@ class MetalModelRunner:
 
             # ---- forward (lazy graph + async submit) ----
             offset_caches = [OffsetCache(0, index=i) for i in range(self.num_layers)]
-            # On a pipeline-eligible step with a pending deferred sample, the
-            # decode inputs are the previous step's lazy tokens (device
-            # gather) — the host list still ends in placeholders there.
-            pipeline_input_ids = self._decode_pipeline.assemble_decode_input_ids(
-                decode_segments
-            )
-            if pipeline_input_ids is not None and prefill_reqs:
-                raise RuntimeError(
-                    "Pipelined decode input assembled on a step with prefill "
-                    "work — the pipeline gate desynced from the batch."
-                )
-            input_ids = (
-                pipeline_input_ids
-                if pipeline_input_ids is not None
-                else mx.array([all_token_ids], dtype=mx.int32)
+            input_ids, decode_segments, scheduler_output = self._bind_paged_inputs(
+                ctx,
+                decode_segments,
+                scheduler_output,
+                all_token_ids,
+                has_prefill=bool(prefill_reqs),
+                replay=replay_segment is not None,
+                has_pooling_work=has_pooling_work,
+                use_mm_forward=use_mm_forward,
             )
             if has_pooling_work:
                 assert self._pooling_backend is not None
@@ -1998,6 +2121,15 @@ class MetalModelRunner:
                     if greedy_verification is not None:
                         forward_outputs.append(greedy_verification)
             self._submit_paged_forward_outputs(*forward_outputs)
+            if not prefill_reqs:
+                greedy_verification = self._submit_pair_drafts(
+                    decode_segments,
+                    decode_reqs,
+                    scheduler_output,
+                    logits,
+                    target_hidden_states,
+                    greedy_verification,
+                )
 
         # `cu_seqlens` keeps describing the packed hidden states, which the
         # pooler and the Gemma4 MTP proposer index; `logits_layout.cu_seqlens`
@@ -2234,6 +2366,17 @@ class MetalModelRunner:
         decode_reqs = state.decode_reqs
         decode_segments = state.decode_segments
         if state.greedy_verification is not None and grammar_output is None:
+            if len(decode_reqs) > 1:
+                values = state.greedy_verification.tolist()
+                emitted = []
+                for i, ((_, request), segment) in enumerate(
+                    zip(decode_reqs, decode_segments, strict=True)
+                ):
+                    ids = values[2 * i : 2 * i + 2]
+                    if ids[0] != segment.draft_token_ids[0]:
+                        ids = ids[:1]
+                    emitted.append(committed_greedy_ids(request, ids, "per_row"))
+                return emitted, {}, _SamplingResult([])
             accepted, token = cast(list[int], state.greedy_verification.tolist())
             drafts = decode_segments[0].draft_token_ids
             ids = committed_greedy_ids(
@@ -3046,6 +3189,27 @@ class MetalModelRunner:
                 )
                 continue
 
+            # A previous verify can consume the final two output positions
+            # after the scheduler has queued another anchor. Preserve its
+            # output slot and lifecycle, but do not run a phantom query or
+            # mix it with the remaining requests' paired verification.
+            if (
+                self._spec_decode_controller.async_qwen4
+                and state.sampling_params is not None
+                and state.sampling_params.max_tokens is not None
+                and state.generated_tokens >= state.sampling_params.max_tokens
+                and scheduler_output.num_scheduled_tokens[req_id] == 1
+                # AsyncScheduler still expects sample_tokens when it has
+                # reserved slots. A real peer must own a draft, so at
+                # least one query remains in the forward after filtering.
+                and scheduler_output.scheduled_spec_decode_tokens
+                and req_id not in scheduler_output.scheduled_spec_decode_tokens
+                and not scheduler_output.has_structured_output_requests
+            ):
+                batch.completed_async.add(req_id)
+                batch.add_output(req_id, [])
+                logger.info_once("Qwen4 skipped completed asynchronous anchor")
+                continue
             batch.paged_decode_reqs.append((req_id, state))
 
     def _is_mm_request(self, req_id: str) -> bool:
@@ -3054,7 +3218,11 @@ class MetalModelRunner:
             return False
         return bool(self.encoder_cache.mm_features.get(req_id))
 
-    def _defer_ngram_prefill(self, prefill: PrefillRequest) -> bool:
+    def _defer_draft_prefill(self, prefill: PrefillRequest) -> bool:
+        # A hybrid cache hit can still leave almost a full state block
+        # of work. Return the previous tokens before submitting that batch.
+        if self._spec_decode_controller.async_qwen4:
+            return True
         size = len(prefill.token_ids)
         if size >= _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS:
             return True
@@ -3151,7 +3319,10 @@ class MetalModelRunner:
             ):
                 continue
 
-            if req_id not in intermediate_req_ids:
+            if (
+                req_id not in intermediate_req_ids
+                and req_id not in batch.completed_async
+            ):
                 unexpected_empty_req_ids.append(req_id)
 
         if missing_req_ids or unexpected_empty_req_ids:
@@ -3181,9 +3352,8 @@ class MetalModelRunner:
         """Reconcile runner metadata and runtime-owned recurrent state."""
         runtime = self._paged_attention_runtime
 
-        for req_id in evicted_req_ids:
+        for req_id in sorted(evicted_req_ids):
             self._request_states.pop(req_id, None)
-
             self._remove_request_mm_features(req_id)
 
             # Block freeing is handled by the scheduler's kv_cache_manager.
@@ -3222,6 +3392,20 @@ class MetalModelRunner:
     def execute_model(
         self, scheduler_output: SchedulerOutput
     ) -> ModelRunnerOutput | None:
+        """Fence local pair handoff even on failure or early exit."""
+        try:
+            return self._execute_with_pairs(scheduler_output)
+        finally:
+            held = self._held_roots
+            self._next_pair_schedule = None
+            self._held_roots = None
+            self._device_pairs = None
+            if held:
+                mx.eval(*held)
+
+    def _execute_with_pairs(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput | None:
         """Execute model forward pass and submit to GPU.
 
         Paged sampling is deferred to ``sample_tokens``. A TP worker completes
@@ -3234,16 +3418,18 @@ class MetalModelRunner:
                 "step can run"
             )
         unread_output = None
-        pending = self._pending_ngram_sample
+        pending = self._pending_draft_sample
         if pending is not None:
-            self._pending_ngram_sample = None
+            self._pending_draft_sample = None
             # The next packed span needs the previous committed tokens and
-            # their CPU N-gram proposals before it can build its forward.
+            # their proposals before it can build its forward.
+            self._next_pair_schedule = scheduler_output
             output = pending.resolve()
+            self._next_pair_schedule = None
             if not pending.output_read:
                 unread_output = output
-        if self._pending_ngram_forward is not None:
-            raise RuntimeError("Async N-gram prefill reached the next step unsampled")
+        if self._pending_draft_forward is not None:
+            raise RuntimeError("Deferred prefill reached the next step unsampled")
         if self.model is None:
             raise RuntimeError("Model not loaded")
         if self._uses_encoder_pooling_backend():
@@ -3267,10 +3453,17 @@ class MetalModelRunner:
         has_scheduled_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
         spec_decode_error: Exception | None = None
         try:
-            if self._spec_decode_controller.async_ngram:
-                scheduler_output = resolve_async_ngram_drafts(
-                    scheduler_output, self.take_draft_token_ids()
-                )
+            if self._spec_decode_controller.worker_drafts:
+                if self._device_pairs is None:
+                    proposals = self.take_draft_token_ids()
+                else:
+                    # Only lengths matter during layout. bind_async_pairs
+                    # restores real draft IDs before any forward or sampling.
+                    ids = list(self._device_pairs.rows)
+                    proposals = DraftTokenIds(
+                        req_ids=ids, draft_token_ids=[[0] for _ in ids]
+                    )
+                scheduler_output = resolve_async_drafts(scheduler_output, proposals)
             self._validate_spec_decode_supported(scheduler_output)
         except (NotImplementedError, ValueError) as exc:
             spec_decode_error = exc
@@ -3347,11 +3540,13 @@ class MetalModelRunner:
                 prefill_pack
                 and unread_output is not None
                 and any(unread_output.sampled_token_ids)
-                and any(self._defer_ngram_prefill(pr) for pr in prefill_pack)
+                and any(self._defer_draft_prefill(pr) for pr in prefill_pack)
             ):
                 # UniProc dispatches the next batch inline before reading the
                 # queued output. Keep prefill work out of that delivery path.
-                self._pending_ngram_forward = partial(
+                if self._device_pairs is not None:
+                    raise RuntimeError("Invalid resident MTP layout at prefill")
+                self._pending_draft_forward = partial(
                     self._start_paged_forward, *forward_args
                 )
                 return None
@@ -3399,22 +3594,22 @@ class MetalModelRunner:
         a lazy native sample is submitted and an async output is returned.
         """
         if (
-            self._spec_decode_controller.async_ngram
+            self._spec_decode_controller.worker_drafts
             and not self._decode_pipeline.step_eligible
             and envs.VLLM_METAL_DECODE_PIPELINE
             and (
                 self._execute_model_state is not None
-                or self._pending_ngram_forward is not None
+                or self._pending_draft_forward is not None
             )
         ):
-            if self._pending_ngram_sample is not None:
-                raise RuntimeError("Async N-gram sampling was already submitted")
+            if self._pending_draft_sample is not None:
+                raise RuntimeError("Async draft sampling was already submitted")
             # Let EngineCore deliver the previous batch while this forward is
             # still running. UniProc would otherwise sample this batch inline.
             output = DeferredSamplingOutput(
                 partial(self._sample_tokens_with_failure_tracking, grammar_output)
             )
-            self._pending_ngram_sample = output
+            self._pending_draft_sample = output
             return output
         return self._sample_tokens_with_failure_tracking(grammar_output)
 
@@ -3422,9 +3617,9 @@ class MetalModelRunner:
         self, grammar_output: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         try:
-            forward = self._pending_ngram_forward
+            forward = self._pending_draft_forward
             if forward is not None:
-                self._pending_ngram_forward = None
+                self._pending_draft_forward = None
                 forward()
             return self._sample_tokens(grammar_output)
         except Exception as exc:
@@ -3460,9 +3655,12 @@ class MetalModelRunner:
                         "the gate must block structured-output steps."
                     )
                 return self._submit_deferred_decode_sample()
+            state = self._execute_model_state
             batch, scheduler_output = self._sample_paged_batch(grammar_output)
             runtime = self._paged_attention_runtime
-            if runtime is not None:
+            if runtime is not None and not self._retain_local_decode_state(
+                runtime, state
+            ):
                 runtime.materialize_pending_state()
             self._validate_scheduled_outputs(batch, scheduler_output)
             return self._finalize_model_runner_output(batch)
@@ -3473,6 +3671,83 @@ class MetalModelRunner:
         self.finish_kv_connector_step()
         logger.error("sample_tokens called with no pending _execute_model_state.")
         return None
+
+    def _continuing_pairs(self, state: _PagedForwardState) -> PendingDraftIds | None:
+        nxt = self._next_pair_schedule
+        drafts = self._draft_token_ids
+        if (
+            nxt is None
+            or not self._spec_decode_controller.worker_drafts
+            or not self._spec_decode_controller.async_qwen4
+            or not isinstance(drafts, PendingDraftIds)
+            or drafts.packed is None
+            or state.greedy_verification is None
+            or state.prefill_reqs
+            or nxt.scheduled_new_reqs
+            or nxt.finished_req_ids
+            or nxt.preempted_req_ids
+            or nxt.scheduled_encoder_inputs
+            or nxt.has_structured_output_requests
+            or nxt.new_block_ids_to_zero
+            or nxt.kv_cache_block_copies
+            or nxt.num_invalid_spec_tokens
+            or any(r in self._awaiting_readmission for r in drafts.rows)
+            or any(
+                blocks and any(blocks)
+                for blocks in nxt.scheduled_cached_reqs.new_block_ids
+            )
+            or self._mm_forward_forced(self._multimodal_adapter)
+        ):
+            return None
+        ids = tuple(drafts.rows)
+        if (
+            len(ids) < 2
+            or 2 * len(ids) > _PLE_HOST_MAX_TOKENS
+            or drafts.packed.size != len(ids)
+            or ids != tuple(nxt.scheduled_cached_reqs.req_ids)
+            or ids != tuple(s.req_id for s in state.decode_segments)
+            or nxt.total_num_scheduled_tokens != 2 * len(ids)
+            or set(nxt.scheduled_spec_decode_tokens) != set(ids)
+            or any(
+                nxt.num_scheduled_tokens.get(r) != 2
+                or list(nxt.scheduled_spec_decode_tokens[r]) != [-1]
+                or self._request_states[r].mrope_position_delta is not None
+                or self._is_mm_request(r)
+                for r in ids
+            )
+        ):
+            return None
+        return drafts
+
+    def _retain_local_decode_state(
+        self, runtime: PagedAttentionRuntime, state: _PagedForwardState
+    ) -> bool:
+        if not isinstance(self._drafter, Qwen4MTPProposer):
+            return False
+        pairs = self._continuing_pairs(state)
+        held = [] if pairs is not None else None
+        success = (
+            isinstance(runtime, HybridPagedAttentionRuntime)
+            and not state.prefill_reqs
+            and (state.greedy_verification is not None)
+            and (
+                not self.use_async_scheduling
+                or self._spec_decode_controller.async_qwen4
+            )
+            and not has_kv_transfer_group()
+            and (self.tp is None or self.tp.size == 1)
+            and (self.pp is None or self.pp.size == 1)
+            and runtime.retain_decode_state(
+                state.decode_segments,
+                self._paged_request_seq_lens,
+                retained=held,
+            )
+        )
+        if success and pairs is not None:
+            self._held_roots = held
+            self._device_pairs = pairs
+            self._draft_token_ids = None
+        return success
 
     def _submit_deferred_decode_sample(self) -> MetalAsyncModelRunnerOutput:
         """Submit a lazy sample and defer its sync one step.

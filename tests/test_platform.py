@@ -2088,6 +2088,7 @@ print("admission_without_mlx_core")
             ),
             scheduler_config=SimpleNamespace(
                 async_scheduling=True,
+                scheduler_cls=None,
                 enable_chunked_prefill=True,
                 max_num_batched_tokens=2048,
                 max_num_scheduled_tokens=None,
@@ -3343,3 +3344,30 @@ def test_qwen4_prefix_retention_respects_group_and_connector_alignment(
     )
     MetalPlatform._retain_qwen4_prefill_checkpoints(config)
     assert config.cache_config.prefix_cache_retention_interval == expected
+
+
+def test_qwen4_prefix_match_preserves_the_physical_state_page():
+    cache = SimpleNamespace(
+        block_size=1056,
+        mamba_block_size=1056,
+        kv_offloading_size=None,
+        mamba_cache_mode="align",
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        prefix_match_unit=None,
+    )
+    config = SimpleNamespace(
+        cache_config=cache,
+        model_config=SimpleNamespace(
+            is_hybrid=True,
+            hf_config=SimpleNamespace(model_type="qwen4_moe"),
+            hf_text_config=SimpleNamespace(indexer_compress_ratio=4),
+        ),
+        kv_transfer_config=None,
+        kv_events_config=None,
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=8448),
+    )
+    MetalPlatform._retain_qwen4_prefill_checkpoints(config)
+    assert cache.prefix_match_unit == 32
+    assert cache.block_size == cache.mamba_block_size == 1056
+    assert cache.prefix_cache_retention_interval == 8448

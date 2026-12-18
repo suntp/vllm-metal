@@ -17,7 +17,9 @@ from vllm_metal.attention.impls.affine_q6 import is_affine_q6_head
 from vllm_metal.v1.proposer import DraftEligibility, PendingDraftIds
 from vllm_metal.v1.qwen4_draft_vocab import (
     coarse_candidates,
+    draft_prefix,
     make_coarse,
+    proposal_skip,
 )
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
     from vllm_metal.v1.proposer import ProposeContext
     from vllm_metal.v1.spec_decode import (
+        PagedDecodeSegment,
         SpeculativeDecodeController,
     )
 
@@ -63,8 +66,8 @@ class Qwen4MTPProposer(QwenMTPProposer):
         from vllm_metal.v1.qwen4_mtp import load_qwen4_mtp_head
 
         spec = runner.vllm_config.speculative_config
-        if spec is None or spec.num_speculative_tokens not in (1, 2):
-            raise ValueError("Qwen4 MTP requires a supported draft depth")
+        if spec is None or (spec.num_speculative_tokens or 0) < 1:
+            raise ValueError("Qwen4 MTP requires a positive draft count")
         checkpoint = runner._model_lifecycle.checkpoint_dir
         if checkpoint is None:
             raise ValueError("Qwen4 MTP requires the local target checkpoint")
@@ -211,6 +214,161 @@ class Qwen4MTPProposer(QwenMTPProposer):
             )
         )
 
+    _pair_batch: tuple[Sequence[PagedDecodeSegment], mx.array] | None = None
+
+    def can_overlap(self, scheduled: int) -> bool:
+        return scheduled == 1
+
+    def dispatch_pairs(
+        self,
+        segments: Sequence[PagedDecodeSegment],
+        reqs: Sequence[tuple[str, RequestState]],
+        logits: mx.array,
+        hidden: mx.array,
+        decision: mx.array | None,
+        *,
+        pending: list[Any] | None = None,
+    ) -> mx.array | None:
+        """Submit draft pairs or append all their roots to the caller's acceptance batch."""
+        from vllm_metal.v1.qwen4_draft_attention import DraftAttention
+        from vllm_metal.v1.sampling_policy import (
+            has_structured_outputs,
+            params_allow_native_greedy,
+        )
+
+        if (
+            self._controller.draft_sampler is not None
+            or self._pair_batch is not None
+            or not segments
+            or (len(segments) == 1 and decision is None)
+            or len(segments) != len(reqs)
+            or logits.shape[:2] != (1, len(segments) * 2)
+            or not envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
+            or envs.VLLM_METAL_QWEN4_MTP_COMMIT != "per_row"
+            or not isinstance(self._drafter.layers[0].self_attn, DraftAttention)
+        ):
+            return None
+        states = []
+        bounds = []
+        before = 0
+        for i, (segment, (rid, request)) in enumerate(zip(segments, reqs, strict=True)):
+            state = self._states.get(rid)
+            if (
+                state is None
+                or state.round_appended
+                or state.pending_hidden is not None
+                or state.next_position != segment.cache_start_pos
+                or segment.req_id != rid
+                or segment.num_query_tokens != 2
+                or segment.start_row != 2 * i
+                or request.sampling_params.prompt_logprobs is not None
+                or has_structured_outputs(request.sampling_params)
+                or not params_allow_native_greedy(
+                    [request.sampling_params], [request.generated_tokens]
+                )
+            ):
+                return None
+            states.append(state)
+            bounds.append(self._reservation(state, 2))
+            before += state.cache[0].nbytes
+        if (
+            self.cache_budget.used_bytes + sum(bounds) - before
+            > self.cache_budget.limit_bytes
+        ):
+            return None
+        # Two causally ordered rows per request. A rejected second row
+        # remains speculative until the host trims it below. Reuse the
+        # existing singleton decision to avoid a second vocabulary scan.
+        if decision is None:
+            targets = mx.argmax(logits[0], axis=-1).astype(mx.int32)
+        else:
+            first = mx.where(
+                decision[:1] == 0, decision[1:], segments[0].draft_token_ids[0]
+            )
+            targets = mx.concatenate((first, decision[1:]))
+        # Publish the small target decision before submitting the MTP
+        # head so the host can handle acceptance while the draft runs.
+        if decision is None:
+            mx.async_eval(targets)
+        draft = mx.array([s.draft_token_ids[0] for s in segments], dtype=mx.int32)
+        accept = (targets[::2] == draft).astype(mx.int32)
+        selected = mx.arange(len(segments), dtype=mx.int32) * 2 + accept
+        from vllm_metal.v1.qwen4_mtp import forward_head_rows
+
+        spans = [(st, 2) for st in states]
+        matrix = self._packed_rows(
+            spans,
+            bounds,
+            before,
+            lambda: forward_head_rows(
+                self._drafter,
+                spans,
+                targets[None],
+                hidden[: 2 * len(states)][None],
+                selected,
+            ),
+        )
+        select = (
+            self._shortlist
+            if self._shortlist is not None
+            and all(self._within_draft_vocabulary(r) for _, r in reqs)
+            else self._greedy
+        )
+        if select is self._shortlist:
+            self._stats.num_draft_vocab_shortlist_request_steps += len(states)
+        if self._coarse is not None and len(reqs) > 1:
+            # Narrow only the proposal. Rescore with the original weights,
+            # then verify all draft tokens against the full target vocabulary.
+            skip = (
+                (self._draft_vocab_size, _QWEN4_VOCAB_SIZE)
+                if select is self._shortlist
+                else proposal_skip(draft_prefix(reqs))
+            )
+            proposals = self._greedy(matrix, skip=skip)
+        else:
+            proposals = select(matrix)
+        for st in states:
+            st.round_appended = 2
+        if pending is None:
+            mx.async_eval(proposals, *(st.cache[0].state for st in states))
+        else:
+            pending.append(proposals)
+            pending.extend(st.cache[0].state for st in states)
+        self._pair_batch = segments, proposals
+        logger.info_once("Qwen4 overlapping packed pair proposals active")
+        return targets if decision is None else decision
+
+    def _resolve_batch(
+        self, ctx: ProposeContext
+    ) -> PendingDraftIds | DraftTokenIds | None:
+        assert self._pair_batch is not None
+        segments, proposals = self._pair_batch
+        if (
+            ctx.prefill_reqs
+            or ctx.decode_segments is not segments
+            or not all(ctx.decode_token_ids)
+        ):
+            return super()._propose(ctx)
+        active = {}
+        for i, ((rid, request), sampled) in enumerate(
+            zip(ctx.decode_reqs, ctx.decode_token_ids, strict=True)
+        ):
+            state = self._states[rid]
+            state.round_appended = 2 - len(sampled)
+            self._rewind_feedback(state)
+            if self._next_draft_width(ctx, rid, request, sampled, has_output=True):
+                active[rid] = proposals[i : i + 1]
+        if ctx.verify_state_roots:
+            mx.async_eval(*ctx.verify_state_roots)
+        self._stats.num_drafted_request_steps += len(active)
+        self._stats.num_drafted_tokens += len(active)
+        if not active:
+            return None
+        # Reuse the vector already submitted by dispatch_pairs. A clipped
+        # batch must preserve the individual slices and their request IDs.
+        packed = proposals if len(active) == len(segments) > 1 else None
+        return PendingDraftIds(active, packed)
+
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         # A peer can join on the very next scheduler tick, even after an
         # isolated prefill. Ingest the prompt but leave the first decode
@@ -218,6 +376,8 @@ class Qwen4MTPProposer(QwenMTPProposer):
         if ctx.prefill_reqs:
             ctx = replace(ctx, num_speculative_tokens=0)
         try:
+            if self._pair_batch is not None:
+                return self._resolve_batch(ctx)
             result = super()._propose(ctx)
             if result is None:
                 return None
@@ -231,6 +391,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
                 )
             return result
         finally:
+            self._pair_batch = None
             # Feedback is consumed within a single round. A slice of the last
             # prompt row must not pin an entire prefill tensor across rounds.
             for state in self._states.values():

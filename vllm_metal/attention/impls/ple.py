@@ -14,6 +14,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
+from vllm.logger import init_logger
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import get_context
@@ -26,6 +27,8 @@ from vllm_metal.attention.impls.ple_decode import DecodeRows
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
+
+logger = init_logger(__name__)
 
 
 class _VerifyMMapLookup(QuantizedMMapNGramEmbedding):
@@ -285,7 +288,14 @@ class PLEPagedWrapper(nn.Module):
         if any(len(tokens) > embedding.context_len for tokens in history):
             raise RuntimeError("Paged PLE n-gram context exceeds the history window")
         xp = np if isinstance(table, QuantizedMMapNGramEmbedding) else mx
-        if xp is np:
+        host = ctx.qwen4_ple_tokens
+        gather = getattr(table, "_host_gather", None) if host is not None else None
+        if gather is not None and host is not None and host[0] is input_ids:
+            xp = np
+            tokens = np.array([host[1]], dtype=np.int64)
+            table = gather
+            logger.info_once("Qwen4 resident PLE host gather active")
+        elif xp is np:
             prepared = ctx.qwen4_input
             if (
                 prepared is not None
