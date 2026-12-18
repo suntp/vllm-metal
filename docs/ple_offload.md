@@ -21,7 +21,11 @@ Auto reads safetensors headers and offloads when `weights + kv_reserve > budget`
 - `weights` includes PLE weights, scales and biases, excluding dropped `mtp.*` tensors.
   When expert offload is enabled, routed experts become `min(expert_bytes, cache_bytes)`;
   shared experts and routers stay resident. The existing mlx-vlm/MoE offload restriction remains.
-- `kv_reserve = request_kv + max(0.10 * working_set, 1 GiB)`.
+- The request estimate is `request_kv + max(0.10 * working_set, 1 GiB)`.
+  With explicit `--kv-cache-memory-bytes`, `kv_reserve` is the larger of that
+  estimate and the pool size plus the KV commit margin
+  `max(working_set / 16, 1 GiB)`. The pool already includes request KV.
+  Otherwise `kv_reserve` is the request estimate.
   `request_kv = 4 * kv_layers * num_key_value_heads * head_dim * max_model_len`
   estimates full-length 16-bit K/V. `kv_layers` counts entries in `layer_types` other
   than `linear_attention`, falling back to `num_hidden_layers` when absent. Head dimension
@@ -30,7 +34,7 @@ Auto reads safetensors headers and offloads when `weights + kv_reserve > budget`
 
 One INFO line starts `PLE auto: offload enabled` or `PLE auto: load resident` and reports
 working-set, fraction, budget, resident, PLE, experts, expert-cache-cap, expert-resident,
-weights, request-KV and KV-reserve (byte quantities in GiB). Non-PLE models are unchanged.
+weights, request-KV, explicit-KV and KV-reserve (byte quantities in GiB). Non-PLE models are unchanged.
 Temporary `safetensors_ranges` manifests reference checkpoint bytes without copying;
 the config override and manifest are removed after construction or failure.
 
