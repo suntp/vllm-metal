@@ -177,19 +177,27 @@ for fixed depth one. The local controller does not require enabling
 vLLM's CUDA graph verification option. With per-row commits the worker estimates
 the chance of reaching each draft position from the current batch’s
 observed acceptances, separately
-for recurrent drafts, local copies and scoped copies. It compares expected
-committed tokens per second using measured step times for the exact vector
-of widths. It interpolates between endpoints for unmeasured shapes. It can
-shorten each request independently.
-The worker starts at one draft. Five consecutive full-batch acceptances
-or rejections can trigger a trial of two drafts or ordinary decoding.
-The worker excludes the five triggering observations when estimating the
-probability of another such run. Each request needs at least a 50% estimate.
-Six earlier hits and no misses give (7/8)⁵, about 51%. Starting without
-history, this requires at least 11 observed first-draft outcomes. A copy stream can keep the
-full scheduler ceiling while its first draft continues to pass. This Metal
-policy does not need CUDA graphs or a separate startup profiling pass. The
-common-prefix fallback keeps batch-wide selection.
+for recurrent drafts, local copies and scoped copies. For each observed vector of widths, it divides
+committed tokens by elapsed time, including drafting and rollback.
+It interpolates costs and estimates accepted prefixes for unseen vectors.
+
+A request can try a second recurrent draft after five consecutive hits.
+The earlier observations must predict at least a 50% chance of another
+such run, excluding the five triggering steps. Peers can stay at one.
+If all requests meet the corresponding rejection criterion the worker
+tries ordinary decoding. If a deeper step would lose to one draft even
+with every proposed token accepted at its measured cost, the worker stops
+repeating that trial while the current measurements hold. These trials
+never grow to the copy capacity.
+Supplying a positive Dynamic SD entry explicitly sets the recurrent depth.
+
+In a mixed batch the first copy window is limited to the mean available
+width across live requests. Ordinary peers keep one draft when eligible.
+An accepted copy prefix allows up to twice its length on the next step,
+subject to the same capacity and checkpoint constraints. A rejection
+limits further attempts at that position. A copy-only batch can use the
+full window immediately. The common-prefix fallback retains batch-wide
+selection.
 
 During decode, Qwen4 MTP can propose from the first 100,352 rows of a
 248,320-row affine Q6 head. All requests projecting drafts together must
