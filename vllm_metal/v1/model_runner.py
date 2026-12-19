@@ -163,6 +163,7 @@ from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
     bind_async_pairs,
+    can_bind_async_pairs,
     committed_greedy_ids,
     greedy_pair_lengths,
     resolve_async_drafts,
@@ -3712,12 +3713,9 @@ class MetalModelRunner:
             or drafts.packed.size != len(ids)
             or ids != tuple(nxt.scheduled_cached_reqs.req_ids)
             or ids != tuple(s.req_id for s in state.decode_segments)
-            or nxt.total_num_scheduled_tokens != 2 * len(ids)
-            or set(nxt.scheduled_spec_decode_tokens) != set(ids)
+            or not can_bind_async_pairs(nxt, ids)
             or any(
-                nxt.num_scheduled_tokens.get(r) != 2
-                or list(nxt.scheduled_spec_decode_tokens[r]) != [-1]
-                or self._request_states[r].mrope_position_delta is not None
+                self._request_states[r].mrope_position_delta is not None
                 or self._is_mm_request(r)
                 for r in ids
             )
