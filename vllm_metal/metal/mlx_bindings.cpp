@@ -17,6 +17,7 @@
 #include <nanobind/stl/vector.h>
 
 namespace nb = nanobind;
+void register_ple_reader(nb::module_& m);
 void register_mlx_patch(nb::module_& m);
 using hardware::override_detected_gpu_core_count_for_test;
 
@@ -292,6 +293,7 @@ class ModuleBindings {
 };
 
 NB_MODULE(_paged_ops, m) {
+  register_ple_reader(m);
   register_mlx_patch(m);
   nb::class_<ModuleBindings>(m, "ModuleBindings")
       .def(nb::init<nb::dict, nb::list>())

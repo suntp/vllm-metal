@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 _THIS_DIR = Path(__file__).resolve().parent
 _SRC = _THIS_DIR / "mlx_bindings.cpp"
 _PAGED_ATTENTION = _THIS_DIR / "paged_attention.cpp"
+_PLE_READER = _THIS_DIR / "ple_reader.cpp"
 _GDN = _THIS_DIR / "gdn.cpp"
 _SAMPLING = _THIS_DIR / "sampling.cpp"
 _MLA = _THIS_DIR / "mla.cpp"
@@ -282,6 +283,7 @@ def _build_extension(sources: dict[str, str], build_dir: Path) -> None:
             str(_SRC),
             str(_PAGED_ATTENTION),
             str(_GDN),
+            str(_PLE_READER),
             str(_SAMPLING),
             str(_MLA),
             str(_MLX_PATCH),
@@ -398,6 +400,7 @@ def _input_hash() -> str:
         _SRC,
         _PAGED_ATTENTION,
         _GDN,
+        _PLE_READER,
         _SAMPLING,
         _MLA,
         _INTERNAL,

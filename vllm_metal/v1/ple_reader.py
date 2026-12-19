@@ -346,6 +346,7 @@ class _ReaderState:
         self.files: dict[str, _MappedFile] = {}
         self.region_groups: list[tuple[int, int, list[_MappedRows]]] = []
         self.region_starts = np.empty(0, dtype=np.int64)
+        self.native_reader: Any = None
         self.max_row_bytes = 0
         self.use_mmap = True
 
@@ -403,8 +404,51 @@ class _ReaderState:
                     min(mmap.PAGESIZE, len(file.mapping) - offset),
                 )
 
+    def bind_native_reader(self) -> None:
+        # NumPy holds buffer exports for the lifetime of the native reader.
+        # Use the same mapping and page bitmap as the large pread path.
+        if self.io_threads <= 1 or not self.region_groups or sys.platform != "darwin":
+            return
+        from vllm_metal.metal import _load_native_module
+        from vllm_metal.metal.build import output_path
+
+        if not output_path().is_file():
+            return
+        reader_type = getattr(_load_native_module(), "MappedPLEReader", None)
+        if reader_type is None:
+            return
+
+        def column(region: _MappedRows) -> tuple[np.ndarray, np.ndarray, int]:
+            rows = np.frombuffer(
+                region.file.mapping,
+                dtype=np.uint8,
+                offset=region.offset,
+                count=region.shape[0] * region.row_bytes,
+            ).reshape(region.shape[0], region.row_bytes)
+            seen = np.frombuffer(region.file.seen, dtype=np.uint8)
+            return rows, seen, region.offset
+
+        self.native_reader = reader_type(
+            [
+                (start, [column(r) for r in regions])
+                for start, _, regions in self.region_groups
+            ]
+        )
+
+        logger.info(
+            "PLE parallel mmap gather active with up to %d workers", self.io_threads
+        )
+
     def read_mapped_rows(self, ids: np.ndarray) -> tuple[np.ndarray, ...]:
         """Resolve each packed miss once, including pages crossing a boundary."""
+        if self.native_reader is not None:
+            raw = self.native_reader.read(ids, self.io_threads)
+            return tuple(
+                np.frombuffer(buf, dtype=region.dtype).reshape(
+                    ids.size, region.shape[1]
+                )
+                for buf, region in zip(raw, self.region_groups[0][2], strict=True)
+            )
         indices = np.searchsorted(self.region_starts, ids, side="right") - 1
         sources = []
         needed: dict[_MappedFile, list[int]] = {}
@@ -461,6 +505,7 @@ class _ReaderState:
             for _, _, regions in self.region_groups:
                 for region in regions:
                     region.view = None
+            self.native_reader = None
             self.region_groups.clear()
             self.region_starts = np.empty(0, dtype=np.int64)
             for file in self.files.values():
@@ -534,6 +579,8 @@ def __getattr__(name: str) -> Any:
                             for name in reader._tensor_names
                         }
                         reader._shards.append((start, end, wrapped))
+                    if not reader.cache_rows:
+                        state.bind_native_reader()
             except BaseException:
                 reader.close()
                 raise

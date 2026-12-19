@@ -20,6 +20,7 @@ from vllm_metal.metal import build
 class _Paths:
     src: Path
     paged_attention: Path
+    ple_reader: Path
     gdn: Path
     sampling: Path
     mla: Path
@@ -42,6 +43,7 @@ class _Paths:
 def patched(tmp_path, monkeypatch) -> _Paths:
     src = tmp_path / "mlx_bindings.cpp"
     paged_attention = tmp_path / "paged_attention.cpp"
+    ple_reader = tmp_path / "ple_reader.cpp"
     gdn = tmp_path / "gdn.cpp"
     sampling = tmp_path / "sampling.cpp"
     mla = tmp_path / "mla.cpp"
@@ -58,6 +60,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     hsh = tmp_path / "_paged_ops.so.sha256"
     ver = tmp_path / "_paged_ops.mlx-version"
 
+    ple_reader.write_bytes(b"// PLE reader v1")
     src.write_bytes(b"// source v1")
     patch.write_bytes(b"// patch v1")
     kernels.write_bytes(b"// kernel descriptions v1")
@@ -73,6 +76,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     for attr, path in (
         ("_PAGED_ATTENTION", paged_attention),
         ("_GDN", gdn),
+        ("_PLE_READER", ple_reader),
         ("_SAMPLING", sampling),
         ("_MLA", mla),
         ("_INTERNAL", internal),
@@ -97,6 +101,7 @@ def patched(tmp_path, monkeypatch) -> _Paths:
     return _Paths(
         src,
         paged_attention,
+        ple_reader,
         gdn,
         sampling,
         mla,
@@ -173,6 +178,7 @@ def test_old_content_with_newer_so_mtime_still_rebuilds(patched):
         "nax_trace",
         "device",
         "paged_attention",
+        "ple_reader",
         "gdn",
         "sampling",
         "mla",
