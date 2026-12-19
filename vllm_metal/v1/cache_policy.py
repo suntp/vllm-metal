@@ -49,7 +49,7 @@ from vllm_metal.config import (
 )
 from vllm_metal.stt.policy import STT_SCHED_AVAILABLE_BYTES
 from vllm_metal.tensor_bridge import MLX_TO_TORCH_DTYPE
-from vllm_metal.utils import CommitProbe, probe_commit
+from vllm_metal.utils import CommitProbe, kv_commit_reserve_bytes, probe_commit
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPTargetMetadata
 from vllm_metal.v1.kv_offload.config import (
     AUTO_POOL_KEY,
@@ -335,11 +335,6 @@ class _PagedAttentionPlan:
 # out to swap, small enough that the pages it forces resident (and then drops)
 # never amount to the full multi-GB pool.
 KV_COMMIT_SAMPLE_BYTES = 512 << 20
-
-# Free memory the pool has to leave for everything else on the machine. Scaled
-# off Metal's recommended working set, with a floor so a small machine keeps a
-# small margin.
-KV_COMMIT_RESERVE_FLOOR_BYTES = 1 << 30
 
 # Memory the kernel may compress or swap out before the probe calls it
 # pressure. A touch can stir a few MB of background paging out of other
@@ -1292,10 +1287,7 @@ class WorkerCachePlanner:
         future_reserved_bytes += plan.kv_offload_pool
 
         probe = probe_commit(min(plan.kv_budget, KV_COMMIT_SAMPLE_BYTES))
-        reserve_bytes = max(
-            KV_COMMIT_RESERVE_FLOOR_BYTES,
-            plan.metal_limit // 16,
-        )
+        reserve_bytes = kv_commit_reserve_bytes(plan.metal_limit)
         logger.info(
             "KV commit probe: %s; holding back %.2f GB for the rest of the machine%s",
             probe.describe(),

@@ -71,6 +71,7 @@ def ple_auto_budget(
     memory_fraction: float = 0.9,
     max_model_len: int = 0,
     moe_expert_cache_bytes: int = 0,
+    kv_cache_memory_bytes: int | None = None,
 ) -> PleAutoBudget:
     """Reserve full-length 16-bit K/V plus max(10% working set, 1 GiB).
 
@@ -91,6 +92,15 @@ def ple_auto_budget(
     )
     kv_heads = config.get("num_key_value_heads", config.get("num_attention_heads", 0))
     request_kv = 4 * kv_layers * kv_heads * head_dim * max_model_len
+    # The pool includes the request, and in hybrid models also its state.
+    # Charge the larger estimate only, before allocating resident PLE.
+    reserve = request_kv + max(int(0.1 * working_set_bytes), 1 << 30)
+    if kv_cache_memory_bytes:
+        from vllm_metal.utils import kv_commit_reserve_bytes
+
+        reserve = max(
+            reserve, kv_cache_memory_bytes + kv_commit_reserve_bytes(working_set_bytes)
+        )
     experts = facts.expert_bytes
     return PleAutoBudget(
         working_set_bytes,
@@ -99,7 +109,7 @@ def ple_auto_budget(
         experts,
         min(experts, moe_expert_cache_bytes) if moe_expert_cache_bytes > 0 else experts,
         request_kv,
-        request_kv + max(int(0.1 * working_set_bytes), 1 << 30),
+        reserve,
     )
 
 
@@ -182,6 +192,7 @@ def ple_offload_config(
     memory_fraction: float = 0.9,
     max_model_len: int = 0,
     moe_expert_cache_bytes: int = 0,
+    kv_cache_memory_bytes: int | None = None,
 ) -> Iterator[Path | None]:
     """Override config only while mlx-vlm constructs the mmap-backed PLE table."""
     model_path = model_path.resolve()
@@ -192,6 +203,7 @@ def ple_offload_config(
         memory_fraction=memory_fraction,
         max_model_len=max_model_len,
         moe_expert_cache_bytes=moe_expert_cache_bytes,
+        kv_cache_memory_bytes=kv_cache_memory_bytes,
     )
     action = decide_ple_offload(options, facts, budget)
     if options.mode == "auto" and facts.kind == "quantized":
@@ -199,7 +211,7 @@ def ple_offload_config(
             "PLE auto: %s; working-set=%.3f GiB, fraction=%.3f, budget=%.3f GiB, "
             "resident=%.3f GiB, PLE=%.3f GiB, experts=%.3f GiB, "
             "expert-cache-cap=%.3f GiB, expert-resident=%.3f GiB, weights=%.3f GiB, "
-            "request-KV=%.3f GiB, KV-reserve=%.3f GiB",
+            "request-KV=%.3f GiB, explicit-KV=%.3f GiB, KV-reserve=%.3f GiB",
             "offload enabled" if action == "offload" else "load resident",
             working_set_bytes / 2**30,
             memory_fraction,
@@ -211,6 +223,7 @@ def ple_offload_config(
             budget.expert_resident_bytes / 2**30,
             budget.weights_bytes / 2**30,
             budget.request_kv_bytes / 2**30,
+            (kv_cache_memory_bytes or 0) / 2**30,
             budget.kv_reserve_bytes / 2**30,
         )
     if action == "native_float":
