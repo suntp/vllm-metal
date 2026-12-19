@@ -81,7 +81,7 @@ explicitly to true retains vLLM's trailing-block fallback.
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.
 `num_speculative_tokens` limits the entire proposal, including copies.
-Greedy text starts at one recurrent draft on a miss. To fix the recurrent
+Automatic depth starts at one recurrent draft on a miss. To fix the recurrent
 depth at three while reserving a larger copy window, use
 `--speculative-config '{"method":"mtp","num_speculative_tokens":127,"num_speculative_tokens_per_batch_size":[[1,4,3]]}'`.
 Metal uses positive Dynamic SD entries as the recurrent depth. Prompt
@@ -136,7 +136,7 @@ a cache transfer can still materialize the accepted state for paged
 writeback. Capture, acceptance and resume each check their first result
 against the original path for each batch width.
 
-Greedy Qwen4 MTP normally reuses a continuation after matching at least 12 committed
+Qwen4 MTP normally reuses a continuation after matching at least 12 committed
 tokens in the same request. New searches prefer the longest match up to
 24 tokens, breaking ties by recency. A sparse index records one four-token
 key every nine tokens. A 12-token match always contains one such key.
@@ -151,8 +151,8 @@ example, a scheduler limit of 15 permits one recurrent draft on a miss
 and up to 15 copied tokens on a match. With per-row commit, different requests can
 copy, use the MTP head, or reach a checkpoint in the same batch. The
 target verifies each proposal. Requests that copy or park release their
-draft KV and resume from the next available target position. Sampled
-drafting and mixed prefill retain the configured scheduling policy.
+draft KV and resume from the next available target position. Mixed prefill
+updates draft state without issuing speculative tokens.
 
 A dedicated trusted server can opt into worker-local reuse of completed
 outputs with `--speculative-config '{"method":"mtp","num_speculative_tokens":127,"suffix_decoding_corpus_tokens":32768}'`.
@@ -171,7 +171,7 @@ needs at least 12 first-draft hits and at least 12 hits per miss on eligible
 decode steps. Old outputs are evicted first.
 The configured bound counts tokens, with additional host index overhead.
 
-With multiple draft slots, greedy per-row MTP selects depth automatically
+With multiple draft slots, per-row MTP selects depth automatically
 unless a Dynamic SD schedule is supplied. Use a constant schedule of one
 for fixed depth one. The local controller does not require enabling
 vLLM's CUDA graph verification option. With per-row commits the worker estimates
@@ -339,8 +339,13 @@ the positive part of `p - q`, normalized over the vocabulary. After all
 drafts match, it samples a bonus from the target. Greedy requests remain
 deterministic. Both methods require standard rejection sampling.
 
-One FP32 distribution per proposed random token stays on device until
-verification. Seeded requests use separate proposal and verification keys
+One FP32 distribution per sampled model proposal stays on device until
+verification. A history copy stores only token IDs and their starting
+position. Its proposal distribution puts all mass on the copied token.
+A direct draw from the filtered target therefore gives both acceptance
+and correction. For seeded native requests without output scores, the
+worker can verify multiple matches together when top-p leaves a single
+possible token. Other rows retain the ordinary sampling path. Seeded requests use separate proposal and verification keys
 per output position. The same seed can produce different text across
 draft methods. Unseeded requests depend on scheduling order.
 

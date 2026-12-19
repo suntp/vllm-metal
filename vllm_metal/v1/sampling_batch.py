@@ -199,6 +199,7 @@ class SamplingBatch:
         *,
         vocab_size: int,
         accepted_prefixes: Sequence[list[int]] | None = None,
+        include_prompt: bool = True,
     ) -> "SamplingBatch":
         """Build ordinary decode histories, including any drafts accepted this step."""
         outputs = [state.token_ids[state.prompt_len :] for state in states]
@@ -207,7 +208,10 @@ class SamplingBatch:
                 history.extend(prefix)
         return cls(
             [state.sampling_params for state in states],
-            [state.token_ids[: state.prompt_len] for state in states],
+            [
+                state.token_ids[: state.prompt_len] if include_prompt else []
+                for state in states
+            ],
             outputs,
             vocab_size=vocab_size,
             generators={

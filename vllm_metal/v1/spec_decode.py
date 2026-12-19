@@ -19,7 +19,11 @@ from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.proposer import DraftEligibility, PendingDraftIds
 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 from vllm_metal.v1.qwen_mtp_sampling import QwenDraftSampler
-from vllm_metal.v1.sampling_batch import SamplingBatch, sample_from_logits
+from vllm_metal.v1.sampling_batch import (
+    SamplingBatch,
+    _SamplingResult,
+    sample_from_logits,
+)
 from vllm_metal.v1.sampling_policy import (
     has_structured_outputs,
     is_greedy_temperature,
@@ -539,6 +543,45 @@ class SpeculativeDecodeController:
         )
         return mx.concatenate([accepted, targets[accepted]])
 
+    def _forced_matches(
+        self,
+        logits: mx.array,
+        requests: Sequence[tuple[str, RequestState]],
+        segments: Sequence[PagedDecodeSegment],
+        active: list[int],
+        vocab_size: int,
+        native: bool,
+    ) -> dict[int, list[bool]]:
+        """Prove singleton nuclei in parallel without advancing a stateful RNG."""
+        matches: dict[int, mx.array] = {}
+        for i in active:
+            rid, state = requests[i]
+            sp = state.sampling_params
+            seg = segments[i]
+            drafts = seg.draft_token_ids
+            if self.draft_sampler is not None:
+                if not self.draft_sampler.is_copy(rid):
+                    continue
+                self.draft_sampler.validate_copy(rid, state.generated_tokens, drafts)
+            elif not native:
+                continue
+            if (
+                len(drafts) < 2
+                or sp.seed is None
+                or sp.logprobs is not None
+                or sp.top_p >= 1
+            ):
+                continue
+            rows = logits[0, seg.start_row : seg.start_row + len(drafts), :vocab_size]
+            probs = mx.softmax(rows.astype(mx.float32) / sp.temperature, axis=-1)
+            mass = mx.take_along_axis(probs, mx.array(drafts)[:, None], axis=-1)
+            # Above (1+p)/2 this token is the unique maximum and clears
+            # top-p with margin. Top-k and min-p can only raise its mass.
+            matches[i] = mass[:, 0] > (1.0 + sp.top_p) * 0.5
+        if matches:
+            mx.eval(*matches.values())
+        return {i: row.tolist() for i, row in matches.items()}
+
     def verify(
         self,
         logits: mx.array,
@@ -579,6 +622,7 @@ class SpeculativeDecodeController:
             and commit_mode == "per_row"
             and active
             and not greedy
+            and not any(self.draft_sampler.is_copy(rid) for rid, _ in decode_reqs)
             and all(
                 len(segment.draft_token_ids) == 1
                 and segment.num_query_tokens == 2
@@ -629,31 +673,59 @@ class SpeculativeDecodeController:
         # as ordinary single-token decode for its stateless seeded draws.
         # Active batch indices and its score width can change after each rejection.
         score_rows: dict[int, list[tuple[LogprobsLists, int]]] = {}
+        forced = (
+            self._forced_matches(
+                logits,
+                decode_reqs,
+                decode_segments,
+                active,
+                vocab_size,
+                next_native_rng_key is not None,
+            )
+            if self.qwen4_mtp_max_seqs
+            and active
+            and (
+                self.draft_sampler is not None
+                or any(len(decode_segments[i].draft_token_ids) > 1 for i in active)
+            )
+            else {}
+        )
         depth = 0
         while active:
-            rows = [decode_segments[i].start_row + depth for i in active]
-            batch = SamplingBatch.from_decode_states(
-                [decode_reqs[i][1] for i in active],
-                vocab_size=vocab_size,
-                accepted_prefixes=[emitted[i] for i in active],
-            )
-            depth_logits = logits[0, mx.array(rows)]
-            if self.draft_sampler is not None:
-                draw = self.draft_sampler.verify(
-                    depth_logits,
-                    [decode_reqs[i] for i in active],
-                    [decode_segments[i].draft_token_ids for i in active],
-                    depth,
-                    batch,
-                    sampler.logprobs_mode if batch.needs_logprobs else None,
+            if forced and all(
+                i in forced and depth < len(forced[i]) and forced[i][depth]
+                for i in active
+            ):
+                draw = _SamplingResult(
+                    [decode_segments[i].draft_token_ids[depth] for i in active]
                 )
             else:
-                draw = sample_from_logits(
-                    depth_logits,
-                    batch,
-                    sampler,
-                    next_native_rng_key=next_native_rng_key,
+                rows = [decode_segments[i].start_row + depth for i in active]
+                batch = SamplingBatch.from_decode_states(
+                    [decode_reqs[i][1] for i in active],
+                    vocab_size=vocab_size,
+                    accepted_prefixes=[emitted[i] for i in active],
+                    # Speculative admission excludes history penalties and
+                    # constraints. Do not slice a long prompt at every depth.
+                    include_prompt=False,
                 )
+                depth_logits = logits[0, mx.array(rows)]
+                if self.draft_sampler is not None:
+                    draw = self.draft_sampler.verify(
+                        depth_logits,
+                        [decode_reqs[i] for i in active],
+                        [decode_segments[i].draft_token_ids for i in active],
+                        depth,
+                        batch,
+                        sampler.logprobs_mode if batch.needs_logprobs else None,
+                    )
+                else:
+                    draw = sample_from_logits(
+                        depth_logits,
+                        batch,
+                        sampler,
+                        next_native_rng_key=next_native_rng_key,
+                    )
             matched = []
             for row, (i, token) in enumerate(zip(active, draw.token_ids, strict=True)):
                 emitted[i].append(token)
