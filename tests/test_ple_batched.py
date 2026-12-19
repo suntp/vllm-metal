@@ -274,6 +274,18 @@ def test_batched_layer_matches_native_requests(
         ctx.verify_window_q = lengths[0]
         ctx.qwen4_verify_graph = VerifyGraph()
         ctx.qwen4_verify_index_ple = True
+    if storage == "parallel":
+        # Already resolved verification IDs must not trigger another GPU read.
+        ctx.qwen4_ple_tokens = inputs, tokens[0].tolist()
+        asarray = np.asarray
+
+        def no_readback(value, *args, **kwargs):
+            assert value is not inputs, "unexpected PLE token readback"
+            return asarray(value, *args, **kwargs)
+
+        monkeypatch.setattr(np, "asarray", no_readback)
+    elif storage == "mmap":
+        ctx.qwen4_ple_tokens = mx.zeros_like(inputs), [0] * tokens.size
     monkeypatch.setattr(ple, "get_context", lambda: ctx)
     state_cache = Mock(spec=PagedStateCache)
     state_cache.ple_verify_stash = []
@@ -294,7 +306,15 @@ def test_batched_layer_matches_native_requests(
                 boundaries[:-1], boundaries[1:], history, strict=True
             )
         ]
-        wrapper.prefetch(chunks)
+        if storage == "parallel" and committed is not None:
+            wrapper.stage_verification(ctx)
+            monkeypatch.setattr(
+                wrapper,
+                "_hash_ids",
+                Mock(side_effect=AssertionError("rehashed staged IDs")),
+            )
+        else:
+            wrapper.prefetch(chunks)
         assert wrapper.prefetch_enabled == (storage == "parallel")
         if storage == "parallel":
             assert_array_equal(table._io_state.stages[0].ids, np.unique(expected_ids))

@@ -26,6 +26,8 @@ from mlx_lm.models.base import create_causal_mask
 from vllm_metal import envs
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
     from vllm_metal.attention.impls.qwen4_verify import VerifyGraph, VerifyPolicy
     from vllm_metal.attention.nax_split import NaxTileWork
@@ -34,6 +36,10 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Global context (thread-local)
 # ---------------------------------------------------------------------------
+
+# Existing budget for the resident table's Python gather and paired handoff.
+# Mapped tables already consume host IDs regardless of the lookup length.
+PLE_RESIDENT_HOST_MAX_TOKENS = 8
 
 # Thread-local storage used to pass per-request metadata (slot_mapping,
 # block_tables, etc.) to attention wrappers buried inside the model.
@@ -223,6 +229,10 @@ class PagedAttentionContext:
     qwen4_verify_index_ple: bool = field(default=False, init=False)
     # Keep IDs paired with their exact MLX input, never a deferred placeholder.
     qwen4_ple_tokens: tuple[Any, list[int]] | None = field(default=None, init=False)
+    # Per-layer hashes belong to this forward and the original token tensor.
+    qwen4_ple_hashes: dict[int, tuple[Any, np.ndarray]] | None = field(
+        default=None, init=False
+    )
     qwen4_matrix_rows: int = field(default=0, init=False)
     qwen4_decode: Qwen4Decode | None = field(default=None, init=False)
     qwen4_input: PreparedDecodeInput | None = field(default=None, init=False)
