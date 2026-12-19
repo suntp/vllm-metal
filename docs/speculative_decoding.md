@@ -329,14 +329,37 @@ or a bonus token. The HTTP validation for `min_p` and `logit_bias` applies
 before Metal selects a route for the request. vLLM resets `min_p` to zero
 for greedy requests before this validation.
 
-For native Qwen4, set
+For native Qwen4 MTP, an explicit `draft_sample_method` pins the proposal
+method. `greedy` uses argmax and a point mass. `probabilistic` draws from
+the draft distribution and retains its probabilities for verification.
+Only `rejection_sample_method="standard"` is supported.
+
+Standard `vllm serve` defaults to greedy drafting, including for sampled
+targets.
+
+For example, set
 `--speculative-config '{"method":"mtp","num_speculative_tokens":1,"draft_sample_method":"probabilistic"}'`
-to sample each random request's proposals from the full draft vocabulary.
-The proposal distribution `q` uses the request temperature. The target
-distribution `p` also applies request filters. The verifier accepts token
+to sample proposals for random requests. On a multi-request step with one
+draft per request, top-p alone, and a compatible quantized draft head, the
+worker samples the next draft from its rescored shortlist. The proposal
+assigns zero probability to all other tokens. Other model proposal paths
+use the full draft vocabulary. The target always considers the full
+vocabulary before applying request filters.
+
+Metal can combine top-p selection, acceptance and residual sampling for
+these pairs and pass the result directly to the next draft. Each request
+uses separate random coordinates for the acceptance test, correction and
+bonus. Only proposals that survive scheduler and output limits are retained.
+Switching proposal paths can change individual seeded draws.
+
+The proposal distribution `q` inherits the request temperature. On versions
+of vLLM that expose `draft_temperature_scale`, a positive scale applies to
+the draft temperature alone, with a minimum of 0.01. The upstream config
+resolves a zero scale to greedy drafting. vLLM 0.34 lacks this option.
+The target distribution `p` also applies request filters. The verifier accepts token
 `d` with probability `min(1, p[d] / q[d])`. On rejection it samples from
-the positive part of `p - q`, normalized over the vocabulary. After all
-drafts match, it samples a bonus from the target. Greedy requests remain
+the positive part of `p - q`, normalized over the vocabulary. If rounding
+leaves no residual mass, the verifier samples from the filtered target. After all drafts match, it samples a bonus from the target. Greedy requests remain
 deterministic. Both methods require standard rejection sampling.
 
 One FP32 distribution per sampled model proposal stays on device until

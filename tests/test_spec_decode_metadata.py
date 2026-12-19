@@ -746,6 +746,7 @@ class TestVerifySampledQwen:
             for i, t in enumerate(drafts)
         ]
         x, y, z = mx.eye(3)
+        requests[1][1].sampling_params.top_p = 0.8
         logits = mx.log(mx.stack([y, z, x, y, x, z]))[None]
         rows, scores = controller.verify(
             logits,
@@ -759,6 +760,48 @@ class TestVerifySampledQwen:
         assert not scores and all(not sampler.roots(rid) for rid, _ in requests)
         # Two unseeded proposals, two decisions, only one unseeded bonus.
         assert sampler._counter == 5
+
+    def test_pair_correction_preserves_target_outside_draft_shortlist(self):
+        from vllm_metal.v1.qwen_mtp_sampling import QwenDraftSampler
+
+        sampler = QwenDraftSampler(19)
+        requests = [("a", _request_state(1)), ("b", _request_state(1))]
+        for _, state in requests:
+            state.sampling_params.top_p = 0.9
+        # Token 1 is absent from q. Rejection must restore its mass.
+        ids = mx.array([[2, 0], [0, 2]])
+        tokens, probs = sampler.propose_after_pairs(
+            mx.log(mx.array([[1.0, 0.0], [1.0, 0.0]])),
+            ids,
+            requests,
+            mx.array([0, 1]),
+            3,
+        )
+        assert tokens.tolist() == [2, 0]
+        assert probs.tolist() == [[0, 0, 1], [1, 0, 0]]
+        segments = []
+        for i, (rid, state) in enumerate(requests):
+            sampler.retain_pair(rid, state.generated_tokens, tokens[i], probs[i])
+            token = 2 if i == 0 else 0
+            segments.append(
+                PagedDecodeSegment(rid, (0, token), 2 * i, 2, (token,), 1, ((0,),))
+            )
+        x, y, z = mx.eye(3)
+        # The first acceptance coin exceeds p[2]/q[2] = 0.5.
+        # Both tokens survive top-p, only token 1 has positive residual.
+        logits = mx.log(mx.stack([(y + z) / 2, z, x, y]))
+        assert sampler.verify_on_device(logits, requests, segments).tolist() == [
+            1,
+            2,
+            0,
+            1,
+        ]
+        # Reject a mismatched handoff before using the output.
+        segments[0] = PagedDecodeSegment("a", (0, 0), 0, 2, (0,), 1, ((0,),))
+        assert sampler.verify_on_device(logits, requests, segments).tolist()[:2] == [
+            -1,
+            -1,
+        ]
 
     def test_probabilistic_qwen_keeps_target_mass_and_scores(self):
         spec = qwen_mtp_spec_config(qwen4=True)

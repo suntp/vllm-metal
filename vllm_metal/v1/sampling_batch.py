@@ -48,6 +48,7 @@ from vllm_metal.v1.sampling_policy import (
     has_penalties,
     has_token_constraints,
     is_greedy_temperature,
+    is_nucleus_only,
     needs_full_vocab_sample_logprobs,
     needs_sample_logprobs,
     params_allow_native_greedy,
@@ -496,6 +497,64 @@ class SamplingBatch:
         return sorted_desc, sorted_idx
 
     @classmethod
+    def pair_tokens(
+        cls,
+        logits: mx.array,
+        states: Sequence["RequestState"],
+        *,
+        engine_rng: tuple[int, int] | None = None,
+        bonus_drafts: Sequence[int] | None = None,
+    ) -> mx.array:
+        """Preview engine keys. Bonus row positions depend on first-row matches."""
+        params = []
+        keys = []
+        shared = []
+        if engine_rng is not None:
+            seed, step = engine_rng
+            shared = [
+                native_sampling_key(seed, step + d, domain="engine") for d in range(2)
+            ]
+        for state in states:
+            sp = state.sampling_params
+            for offset in (0, 1):
+                params.append(sp)
+                if is_greedy_temperature(sp):
+                    keys.append(None)
+                elif sp.seed is None:
+                    keys.append(shared[offset])
+                else:
+                    pos = len(state.token_ids) - state.prompt_len
+                    keys.append(native_sampling_key(sp.seed, pos + offset))
+        if mx.default_device() == mx.gpu and all(is_nucleus_only(sp) for sp in params):
+            from vllm_metal.v1.compact_nucleus import draw_nucleus
+
+            # Each first row owns a lane. Defer unseeded bonuses until
+            # the first draw gives their compacted positions.
+            lanes = [
+                0 if sp.seed is not None else (-1 if i % 2 else i // 2)
+                for i, sp in enumerate(params)
+            ]
+            temps = mx.array([sp.temperature for sp in params], mx.float32)
+            scaled = logits.astype(mx.float32) / temps[:, None]
+            seeds = mx.stack(keys).view(mx.int64).reshape(-1)
+            return draw_nucleus(
+                scaled,
+                [sp.top_p for sp in params],
+                seeds,
+                mx.array(lanes, mx.int32),
+                bonus_drafts,
+            )[2]
+
+        sample = cls._native_random_sample(
+            logits,
+            params,
+            None,
+            row_keys=keys,
+            bonus_drafts=bonus_drafts,
+        )
+        return sample.token_ids.astype(mx.int32)
+
+    @classmethod
     def _native_random_tokens(
         cls,
         logits_2d: mx.array,
@@ -518,8 +577,9 @@ class SamplingBatch:
         *,
         row_keys: Sequence[mx.array | None] | None = None,
         return_processed_logits: bool = False,
+        bonus_drafts: Sequence[int] | None = None,
     ) -> _NativeSample:
-        """Lazy per-row temperature/top-k/top-p/min-p token ids.
+        """Native per-row temperature/top-k/top-p/min-p token ids.
 
         Rows with an entry in ``row_keys`` (seeded requests) draw over their
         own row with an MLX key derived from the seed and output position.
@@ -574,17 +634,40 @@ class SamplingBatch:
             scales = mx.array(
                 [t if t != 0 else 1.0 for t in temperatures], dtype=mx.float32
             )
+            scaled = values / scales[:, None]
             values, token_ids = cls._sorted_candidate_logits(
-                values / scales[:, None], top_k, top_p, min_p
+                scaled, top_k, top_p, min_p
             )
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
-        tokens = get_ops().gumbel_sample(
-            values,
-            seeds,
-            positions,
-            mx.array(temperatures, dtype=mx.float32),
-            token_ids,
-        )
+        draw = get_ops().gumbel_sample
+        temps = mx.array(temperatures, dtype=mx.float32)
+        if bonus_drafts is None:
+            tokens = draw(values, seeds, positions, temps, token_ids)
+        else:
+            # The ordinary verifier removes greedy rows before drawing.
+            # Seeded peers occupy a lane but use position zero themselves.
+            params = sampling_params_list[::2]
+            random = [not is_greedy_temperature(sp) for sp in params]
+            unseeded = mx.array([sp.seed is None for sp in params])
+
+            def ranks(active):
+                rank = mx.cumsum(active.astype(mx.int32)) - 1
+                return mx.where(active & unseeded, rank, 0).astype(mx.int64)
+
+            active = mx.array(random)
+
+            def draw_depth(offset, mask):
+                return draw(
+                    values[offset::2],
+                    seeds[offset::2],
+                    ranks(mask),
+                    temps[offset::2],
+                    None if token_ids is None else token_ids[offset::2],
+                )
+
+            first = draw_depth(0, active)
+            bonus = draw_depth(1, active & (first == mx.array(bonus_drafts)))
+            tokens = mx.stack([first, bonus], axis=1).reshape(-1)
         processed = None
         if return_processed_logits:
             if token_ids is None:
