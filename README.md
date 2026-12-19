@@ -11,6 +11,8 @@
 
 vLLM Metal is a plugin that enables vLLM to run on Apple Silicon Macs using MLX as the primary compute backend. It unifies MLX and PyTorch under a single lowering path.
 
+**[Install this fork and serve Qwen4](docs/fork-quickstart.md)** · [Speculative decoding](docs/speculative_decoding.md) · [PLE offload](docs/ple_offload.md)
+
 ---
 *Latest News* 🔥
 

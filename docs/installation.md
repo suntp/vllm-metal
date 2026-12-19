@@ -1,5 +1,7 @@
 # Installation
 
+For this fork, follow the [source installation and Qwen4 serving guide](fork-quickstart.md). The release channels below install upstream packages.
+
 Requires Apple Silicon and macOS 15 or later. Both methods default to Python 3.12,
 vLLM core, and prebuilt vllm-metal wheels. No compiler is needed.
 For an editable checkout, see [Contributing](CONTRIBUTING.md#development-setup).
