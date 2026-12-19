@@ -1063,7 +1063,20 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     ]
     reqs[0][1].sampling_params.max_tokens = 2
     reqs[0][1].generated_tokens = 1
-    assert worker.dispatch_pairs(segments, reqs, logits, hidden, None) is not None
+    sampled_req = reqs[1][1]
+    sampled_req.sampling_params = SamplingParams(temperature=0.7, top_k=1)
+    sampled_req.token_ids, sampled_req.prompt_len = [1, 2, 3], 2
+    assert (
+        worker.dispatch_pairs(
+            segments, reqs, logits, hidden, None, sampling_vocab_size=cfg.vocab_size
+        )
+        is None
+    )
+    sampled_req.sampling_params.seed = 5
+    decision = worker.dispatch_pairs(
+        segments, reqs, logits, hidden, None, sampling_vocab_size=cfg.vocab_size
+    )
+    assert decision is not None and decision.tolist() == [5, 6, 4, 5]
     pending = worker.propose(replace(ctx, decode_segments=segments, draft_caps=None))
     assert isinstance(pending, PendingDraftIds)
     assert pending.resolve().req_ids == ["accept"]

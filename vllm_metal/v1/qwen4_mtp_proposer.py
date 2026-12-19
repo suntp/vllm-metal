@@ -33,7 +33,7 @@ from vllm_metal.v1.qwen_mtp_proposer import (
     _DraftSeed,
     _RequestDraftState,
 )
-from vllm_metal.v1.sampling_policy import is_greedy_temperature
+from vllm_metal.v1.sampling_policy import is_greedy_temperature, is_nucleus_only
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -119,25 +119,30 @@ class Qwen4MTPProposer(QwenMTPProposer):
             )
         if (
             worker._shortlist is not None
-            and worker._controller.draft_sampler is None
             and drafter.args.hidden_size % 128 == 0
             and mx.default_device() == mx.gpu
         ):
             worker._coarse = make_coarse(drafter._lm_head_fn)
         return worker
 
-    def _greedy(
-        self, hidden: mx.array, *, skip: tuple[int, int] | None = None
-    ) -> mx.array:
-        if self._coarse is None or hidden.shape[0] == 0:
-            return super()._greedy(hidden)
-        ids, scores = coarse_candidates(
+    def _rank_candidates(
+        self, hidden: mx.array, skip: tuple[int, int] | None
+    ) -> tuple[mx.array, mx.array]:
+        assert self._coarse is not None
+        return coarse_candidates(
             self._drafter._lm_head_fn,
             hidden,
             self._coarse,
             skip=skip,
             candidates=32 if skip is not None else 64,
         )
+
+    def _greedy(
+        self, hidden: mx.array, *, skip: tuple[int, int] | None = None
+    ) -> mx.array:
+        if self._coarse is None or hidden.shape[0] == 0:
+            return super()._greedy(hidden)
+        ids, scores = self._rank_candidates(hidden, skip)
         best = mx.argmax(scores, axis=-1, keepdims=True)
         logger.info_once(
             "Qwen4 draft coarse candidate rescore active for %d rows", hidden.shape[0]
@@ -251,6 +256,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
             )
         )
 
+    _pair_probs: mx.array | None = None
     _pair_batch: tuple[Sequence[PagedDecodeSegment], mx.array] | None = None
 
     def release_requests(self, req_ids: set[str]) -> None:
@@ -330,17 +336,20 @@ class Qwen4MTPProposer(QwenMTPProposer):
         decision: mx.array | None,
         *,
         pending: list[Any] | None = None,
+        sampling_vocab_size: int | None = None,
+        engine_rng: tuple[int, int] | None = None,
     ) -> mx.array | None:
         """Submit draft pairs or append all their roots to the caller's acceptance batch."""
         from vllm_metal.v1.qwen4_draft_attention import DraftAttention
         from vllm_metal.v1.sampling_policy import (
             has_structured_outputs,
             params_allow_native_greedy,
+            params_allow_native_random,
         )
 
+        sampler = self._controller.draft_sampler
         if (
-            self._controller.draft_sampler is not None
-            or self._pair_batch is not None
+            self._pair_batch is not None
             or not segments
             or (len(segments) == 1 and decision is None)
             or len(segments) != len(reqs)
@@ -353,6 +362,8 @@ class Qwen4MTPProposer(QwenMTPProposer):
         states = []
         bounds = []
         before = 0
+        random_targets = False
+        shared_rng = False
         for i, (segment, (rid, request)) in enumerate(zip(segments, reqs, strict=True)):
             state = self._states.get(rid)
             if (
@@ -365,11 +376,32 @@ class Qwen4MTPProposer(QwenMTPProposer):
                 or segment.start_row != 2 * i
                 or request.sampling_params.prompt_logprobs is not None
                 or has_structured_outputs(request.sampling_params)
-                or not params_allow_native_greedy(
-                    [request.sampling_params], [request.generated_tokens]
-                )
             ):
                 return None
+            params = request.sampling_params
+            if sampler is not None and (
+                self._coarse is None
+                or sampling_vocab_size != self._drafter.args.vocab_size
+                or not is_nucleus_only(params)
+                or sampler.is_copy(rid)
+            ):
+                return None
+            if not params_allow_native_greedy([params], [request.generated_tokens]):
+                if (
+                    sampling_vocab_size is None
+                    or decision is not None
+                    or (
+                        params.seed is None
+                        and (engine_rng is None or request.generator is not None)
+                    )
+                    or is_greedy_temperature(params)
+                    or not params_allow_native_random(
+                        [params], [request.generated_tokens], allow_seed=True
+                    )
+                ):
+                    return None
+                random_targets = True
+                shared_rng |= params.seed is None
             states.append(state)
             bounds.append(self._reservation(state, 2))
             before += state.cache[0].nbytes
@@ -378,16 +410,14 @@ class Qwen4MTPProposer(QwenMTPProposer):
             > self.cache_budget.limit_bytes
         ):
             return None
-        # Two causally ordered rows per request. A rejected second row
-        # remains speculative until the host trims it below. Reuse the
-        # existing singleton decision to avoid a second vocabulary scan.
-        if decision is None:
-            targets = mx.argmax(logits[0], axis=-1).astype(mx.int32)
-        else:
-            first = mx.where(
-                decision[:1] == 0, decision[1:], segments[0].draft_token_ids[0]
-            )
-            targets = mx.concatenate((first, decision[1:]))
+        targets = self._pair_targets(
+            logits,
+            segments,
+            reqs,
+            decision,
+            sampling_vocab_size if random_targets else None,
+            engine_rng if shared_rng else None,
+        )
         # Publish the small target decision before submitting the MTP
         # head so the host can handle acceptance while the draft runs.
         if decision is None:
@@ -405,11 +435,74 @@ class Qwen4MTPProposer(QwenMTPProposer):
             lambda: forward_head_rows(
                 self._drafter,
                 spans,
-                targets[None],
+                mx.maximum(targets, 0)[None] if sampler is not None else targets[None],
                 hidden[: 2 * len(states)][None],
                 selected,
             ),
         )
+        proposals = self._pair_proposals(matrix, reqs, accept)
+        for st in states:
+            st.round_appended = 2
+        roots = [proposals, *(st.cache[0].state for st in states)]
+        if self._pair_probs is not None:
+            roots.append(self._pair_probs)
+        if pending is None:
+            mx.async_eval(*roots)
+        else:
+            pending.extend(roots)
+        self._pair_batch = segments, proposals
+        logger.info_once("Qwen4 overlapping packed pair proposals active")
+        return targets if decision is None else decision
+
+    def _pair_targets(
+        self,
+        logits: mx.array,
+        segments: Sequence[PagedDecodeSegment],
+        reqs: Sequence[tuple[str, RequestState]],
+        decision: mx.array | None,
+        vocab_size: int | None,
+        engine_rng: tuple[int, int] | None,
+    ) -> mx.array:
+        sampler = self._controller.draft_sampler
+        # Two causally ordered rows per request. A rejected second row
+        # remains speculative until the host trims it below. Reuse the
+        # existing singleton decision to avoid a second vocabulary scan.
+        if sampler is not None:
+            targets = sampler.verify_on_device(
+                logits[0, :, :vocab_size], reqs, segments
+            )
+            logger.info_once("Qwen4 fused probability verification active")
+        elif vocab_size is not None:
+            from vllm_metal.v1.sampling_batch import SamplingBatch
+            from vllm_metal.v1.spec_decode import pair_bonus_drafts
+
+            targets = SamplingBatch.pair_tokens(
+                logits[0, :, :vocab_size],
+                [r for _, r in reqs],
+                engine_rng=engine_rng,
+                bonus_drafts=pair_bonus_drafts(reqs, segments)
+                if engine_rng is not None
+                else None,
+            )
+            if engine_rng is not None:
+                logger.info_once("Qwen4 unseeded target pairs active")
+            logger.info_once("Qwen4 sampled target pairs active")
+        elif decision is None:
+            targets = mx.argmax(logits[0], axis=-1).astype(mx.int32)
+        else:
+            first = mx.where(
+                decision[:1] == 0, decision[1:], segments[0].draft_token_ids[0]
+            )
+            targets = mx.concatenate((first, decision[1:]))
+        return targets
+
+    def _pair_proposals(
+        self,
+        matrix: mx.array,
+        reqs: Sequence[tuple[str, RequestState]],
+        accept: mx.array,
+    ) -> mx.array:
+        sampler = self._controller.draft_sampler
         select = (
             self._shortlist
             if self._shortlist is not None
@@ -417,7 +510,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
             else self._greedy
         )
         if select is self._shortlist:
-            self._stats.num_draft_vocab_shortlist_request_steps += len(states)
+            self._stats.num_draft_vocab_shortlist_request_steps += len(reqs)
         if self._coarse is not None and len(reqs) > 1:
             # Narrow only the proposal. Rescore with the original weights,
             # then verify all draft tokens against the full target vocabulary.
@@ -426,19 +519,16 @@ class Qwen4MTPProposer(QwenMTPProposer):
                 if select is self._shortlist
                 else proposal_skip(draft_prefix(reqs))
             )
-            proposals = self._greedy(matrix, skip=skip)
+            if sampler is not None:
+                ids, scores = self._rank_candidates(matrix, skip)
+                proposals, self._pair_probs = sampler.propose_after_pairs(
+                    scores, ids, reqs, accept, self._drafter.args.vocab_size
+                )
+            else:
+                proposals = self._greedy(matrix, skip=skip)
         else:
             proposals = select(matrix)
-        for st in states:
-            st.round_appended = 2
-        if pending is None:
-            mx.async_eval(proposals, *(st.cache[0].state for st in states))
-        else:
-            pending.append(proposals)
-            pending.extend(st.cache[0].state for st in states)
-        self._pair_batch = segments, proposals
-        logger.info_once("Qwen4 overlapping packed pair proposals active")
-        return targets if decision is None else decision
+        return proposals
 
     def _resolve_batch(
         self, ctx: ProposeContext
@@ -460,6 +550,12 @@ class Qwen4MTPProposer(QwenMTPProposer):
             self._rewind_feedback(state)
             if self._next_draft_width(ctx, rid, request, sampled, has_output=True):
                 active[rid] = proposals[i : i + 1]
+                if self._pair_probs is not None:
+                    sampler = self._controller.draft_sampler
+                    assert sampler is not None
+                    sampler.retain_pair(
+                        rid, request.generated_tokens, proposals[i], self._pair_probs[i]
+                    )
         if ctx.verify_state_roots:
             mx.async_eval(*ctx.verify_state_roots)
         self._stats.num_drafted_request_steps += len(active)
@@ -698,6 +794,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
             return result
         finally:
             self._pair_batch = None
+            self._pair_probs = None
             # Feedback is consumed within a single round. A slice of the last
             # prompt row must not pin an entire prefill tensor across rounds.
             for state in self._states.values():

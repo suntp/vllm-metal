@@ -998,7 +998,6 @@ class MetalPlatform(Platform):
         return (
             is_qwen4_mtp(spec)
             and (spec.num_speculative_tokens or 0) > 0
-            and spec.draft_sample_method != "probabilistic"
             and vllm_config.parallel_config.distributed_executor_backend == "uni"
             and vllm_config.scheduler_config.scheduler_cls is None
             and vllm_config.kv_transfer_config is None

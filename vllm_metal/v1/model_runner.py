@@ -398,7 +398,8 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
-    # [accepted draft count, correction or bonus ID] for a single Qwen4 window.
+    # Singleton [accepted count, correction or bonus], or packed pairs
+    # of native target decisions (greedy or position-keyed sampling).
     greedy_verification: mx.array | None = None
 
 
@@ -1772,6 +1773,12 @@ class MetalModelRunner:
                 target_hidden_states,
                 greedy_verification,
                 pending=pending_pairs,
+                engine_rng=(self.model_config.seed, self._native_sampling_step)
+                if self._native_sampling_enabled
+                else None,
+                sampling_vocab_size=self._vocab_size
+                if self._native_sampling_enabled
+                else None,
             )
             if early is not None:
                 greedy_verification = early
@@ -2347,7 +2354,8 @@ class MetalModelRunner:
         The zero-based counter advances per native sampling sub-batch with
         unseeded random rows (decode and prefill count separately). Greedy,
         seeded-only and torch calls do not advance it. Deferred sampling
-        advances at graph construction, never again at resolution.
+        advances at graph construction, never again at resolution. Qwen4
+        pairs instead preview keys and advance once at commit.
         """
         if not self._native_sampling_enabled:
             raise RuntimeError(
@@ -2372,6 +2380,10 @@ class MetalModelRunner:
         if state.greedy_verification is not None and grammar_output is None:
             if len(decode_reqs) > 1:
                 values = state.greedy_verification.tolist()
+                if -1 in values:
+                    raise RuntimeError(
+                        "Scheduled Qwen MTP token differs from the proposal"
+                    )
                 emitted = []
                 for i, ((_, request), segment) in enumerate(
                     zip(decode_reqs, decode_segments, strict=True)
@@ -2380,6 +2392,19 @@ class MetalModelRunner:
                     if ids[0] != segment.draft_token_ids[0]:
                         ids = ids[:1]
                     emitted.append(committed_greedy_ids(request, ids, "per_row"))
+                # Pair draws preview two keys. Only a committed unseeded
+                # bonus occupies the second sub-batch in the engine stream.
+                draws = max(
+                    (
+                        len(row)
+                        for row, (_, req) in zip(emitted, decode_reqs, strict=True)
+                        if req.sampling_params.seed is None
+                        and not is_greedy_temperature(req.sampling_params)
+                    ),
+                    default=0,
+                )
+                if draws and self._spec_decode_controller.draft_sampler is None:
+                    self._native_sampling_step += draws
                 return emitted, {}, _SamplingResult([])
             accepted, token = cast(list[int], state.greedy_verification.tolist())
             drafts = decode_segments[0].draft_token_ids

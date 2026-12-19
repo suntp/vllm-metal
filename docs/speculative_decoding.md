@@ -28,8 +28,8 @@ These methods currently have these Metal-specific constraints:
   and per-request fallback.
 - The MLX worker can fill asynchronous draft slots for text-only dense
   N-gram and Qwen4 MTP with the single-process executor and no KV
-  connector. Qwen4 requires the stock scheduler and non-probabilistic
-  drafts. The worker resolves reserved slots from the preceding step
+  connector. Qwen4 uses the stock scheduler for both deterministic and
+  probabilistic drafts. The worker resolves reserved slots from the preceding step
   after committing the accepted path. Dynamic depth, prompt copies,
   output limits and recurrent checkpoints can all shorten the proposal.
   Unused reservations do not count as attempted drafts.
@@ -240,7 +240,32 @@ depth. When prefill shares the step with other requests, the runner updates
 the draft cache without reserving new verification rows. Omit the speculative
 configuration to turn MTP off.
 
-For a greedy pair the target can feed the next draft directly on the GPU.
+For a pair of target rows with a deterministic MTP proposal, the worker
+can pass the sampled tokens straight to the next draft on the GPU. This
+covers greedy requests, seeded sampling and unseeded sampling. A rejection,
+stop or output limit drops the unused bonus. Requests with explicit
+generators unrelated to a request seed, unsupported controls or sample
+scores keep the sequential verification path.
+
+Seeded draws use the ordinary request key at each output position.
+Unseeded draws preview the current engine key and the next one. On the GPU,
+each unseeded bonus uses its position among random requests that matched
+and can continue. Seeded peers occupy a position in this ordering. Greedy
+peers do not. When the runner commits the output, it advances the engine
+counter once per depth containing a committed unseeded draw. This preserves
+the random stream for a given sequence of scheduled batches.
+
+For top-p alone, Metal compacts likely candidates and selects the inclusive
+cutoff using the original softmax weights. If the scratch buffer overflows
+or the selected mass is insufficient, the same kernel searches the entire
+row. Equal logits follow the native descending sort's token order. Selection,
+Gumbel sampling and bonus indexing need no host check. The host still reads
+the committed output and maintains scheduler state. As with other parallel
+reductions, a rounding difference at the cutoff can change a boundary token.
+
+For either kind of pair, the worker can reuse a resident proposal vector
+even if vLLM reserved more than one slot per request. The scheduler still
+owns the original reservations and rolls back any unused slots.
 The worker trims rejected rows before reusing each cache. It resolves draft IDs when
 the synchronous scheduler collects proposals or when the async worker
 fills the next step's reserved slots. Each row keeps its own
