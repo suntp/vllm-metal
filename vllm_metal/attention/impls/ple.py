@@ -17,7 +17,11 @@ from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
 from vllm.logger import init_logger
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
-from vllm_metal.attention.context import get_context
+from vllm_metal.attention.context import (
+    PLE_RESIDENT_HOST_MAX_TOKENS,
+    PagedAttentionContext,
+    get_context,
+)
 from vllm_metal.attention.impls.ple_batch import (
     pack_with_prefixes,
     packed_conv_tail_positions,
@@ -236,9 +240,70 @@ class PLEPagedWrapper(nn.Module):
         )
         history = [tail for _, tail in chunks]
         boundaries = np.cumsum([0, *(len(ids) for ids, _ in chunks)]).tolist()
-        self._inner.ple_embedding.ngram_embedding.prefetch(
-            self._hash_ids(tokens, history, boundaries, xp=np)
+        self._prefetch_ids(tokens, history, boundaries)
+
+    def _prefetch_ids(self, tokens, history, boundaries) -> np.ndarray:
+        hashes = self._hash_ids(tokens, history, boundaries, xp=np)
+        self._inner.ple_embedding.ngram_embedding.prefetch(hashes)
+        return hashes
+
+    def stage_verification(self, ctx: PagedAttentionContext) -> None:
+        """Overlap a resolved draft's mapped reads with the first target layers."""
+        host = ctx.qwen4_ple_tokens
+        if not (
+            host and ctx.ngram_context and ctx.cu_seqlens and self.prefetch_enabled
+        ):
+            return
+        inputs, ids = host
+        hashes = self._prefetch_ids(
+            np.array([ids], dtype=np.int64), ctx.ngram_context, ctx.cu_seqlens
         )
+        if ctx.qwen4_ple_hashes is None:
+            ctx.qwen4_ple_hashes = {}
+        ctx.qwen4_ple_hashes[id(self)] = inputs, hashes
+
+    @staticmethod
+    def _mapped_tokens(
+        ctx: PagedAttentionContext, input_ids: mx.array, host_ids: list[int] | None
+    ) -> np.ndarray:
+        if host_ids is not None:
+            return np.array([host_ids], dtype=np.int64)
+        prepared = ctx.qwen4_input
+        if (
+            prepared is not None
+            and prepared.ids is input_ids
+            and prepared.host_token is not None
+        ):
+            return np.array([[prepared.host_token.result()]], dtype=np.int64)
+        return np.asarray(input_ids).astype(np.int64, copy=False)
+
+    def _lookup_inputs(self, ctx, input_ids, history, boundaries, varlen):
+        table = self._inner.ple_embedding.ngram_embedding
+        # Match the bound tensor, not just its shape. An async handoff can
+        # replace a reservation with a different vector of the same length.
+        host = ctx.qwen4_ple_tokens
+        host_ids = host[1] if host is not None and host[0] is input_ids else None
+        if isinstance(table, QuantizedMMapNGramEmbedding):
+            if host_ids is not None and ctx.qwen4_ple_hashes is not None:
+                staged = ctx.qwen4_ple_hashes.get(id(self))
+                if staged is not None and staged[0] is input_ids:
+                    return staged[1], table
+            tokens = self._mapped_tokens(ctx, input_ids, host_ids)
+            xp = np
+        elif (
+            host_ids is not None
+            and len(host_ids) <= PLE_RESIDENT_HOST_MAX_TOKENS
+            and (gather := getattr(table, "_host_gather", None)) is not None
+        ):
+            tokens = np.array([host_ids], dtype=np.int64)
+            xp = np
+            table = gather
+            logger.info_once("Qwen4 resident PLE host gather active")
+        else:
+            tokens = input_ids.astype(mx.int64)
+            xp = mx
+        hashed = self._hash_ids(tokens, history, boundaries, xp=xp, varlen=varlen)
+        return hashed, table
 
     def __call__(
         self,
@@ -284,32 +349,9 @@ class PLEPagedWrapper(nn.Module):
             and mx.default_device() == mx.gpu
         )
         embedding = inner.ple_embedding
-        table = embedding.ngram_embedding
         if any(len(tokens) > embedding.context_len for tokens in history):
             raise RuntimeError("Paged PLE n-gram context exceeds the history window")
-        xp = np if isinstance(table, QuantizedMMapNGramEmbedding) else mx
-        host = ctx.qwen4_ple_tokens
-        gather = getattr(table, "_host_gather", None) if host is not None else None
-        if gather is not None and host is not None and host[0] is input_ids:
-            xp = np
-            tokens = np.array([host[1]], dtype=np.int64)
-            table = gather
-            logger.info_once("Qwen4 resident PLE host gather active")
-        elif xp is np:
-            prepared = ctx.qwen4_input
-            if (
-                prepared is not None
-                and prepared.ids is input_ids
-                and prepared.host_token is not None
-            ):
-                tokens = np.array([[prepared.host_token.result()]], dtype=np.int64)
-            else:
-                tokens = np.asarray(input_ids).astype(np.int64, copy=False)
-        else:
-            tokens = input_ids.astype(mx.int64)
-        # Every selected token has a full context prefix, so no hash window
-        # reaches another request, even without an intervening EOS.
-        hashed = self._hash_ids(tokens, history, boundaries, xp=xp, varlen=varlen)
+        hashed, table = self._lookup_inputs(ctx, input_ids, history, boundaries, varlen)
         if (
             ctx.qwen4_verify_index_ple
             and type(table) is QuantizedMMapNGramEmbedding

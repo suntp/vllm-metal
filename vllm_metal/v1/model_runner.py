@@ -58,6 +58,7 @@ from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 from vllm_metal import envs
 from vllm_metal.attention.caches.qsa import QSAMRoPE
 from vllm_metal.attention.context import (
+    PLE_RESIDENT_HOST_MAX_TOKENS,
     OffsetCache,
     PagedAttentionContext,
     clear_context,
@@ -181,8 +182,6 @@ logger = init_logger(__name__)
 # Long, per-request prefills can spend seconds in MLX submission.
 _ASYNC_NGRAM_MIN_DEFERRED_PREFILL_TOKENS = 4096
 _MIN_DEFERRED_INTERLEAVED_CHUNK = 512
-# Larger batches use MLX's sharded PLE lookup instead of the small host gather.
-_PLE_HOST_MAX_TOKENS = 8
 
 
 SchedulerMemoryReportingMode: TypeAlias = Literal[
@@ -1731,10 +1730,13 @@ class MetalModelRunner:
             and ctx.qwen4_mtp_max_seqs
             and (pipeline_input_ids is None or device_pairs is not None)
             and not has_prefill
-            and 1 < len(all_token_ids) <= _PLE_HOST_MAX_TOKENS
             and len(all_token_ids) > len(decode_segments)
         ):
             ctx.qwen4_ple_tokens = input_ids, all_token_ids
+            for wrapper in getattr(
+                self._paged_attention_runtime, "ple_prefetchers", ()
+            ):
+                wrapper.stage_verification(ctx)
         return input_ids, decode_segments, scheduler_output
 
     def _submit_pair_drafts(
@@ -3734,7 +3736,7 @@ class MetalModelRunner:
         ids = tuple(drafts.rows)
         if (
             len(ids) < 2
-            or 2 * len(ids) > _PLE_HOST_MAX_TOKENS
+            or 2 * len(ids) > PLE_RESIDENT_HOST_MAX_TOKENS
             or drafts.packed.size != len(ids)
             or ids != tuple(nxt.scheduled_cached_reqs.req_ids)
             or ids != tuple(s.req_id for s in state.decode_segments)

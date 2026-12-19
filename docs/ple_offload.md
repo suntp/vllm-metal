@@ -83,7 +83,13 @@ mmap tables (including the parallel reader) use NumPy int64 n-gram hashing, with
 constants cached per wrapper; resident tables keep hashing on MLX without an added
 host sync. Each request supplies its own EOS-padded token history and convolution
 state prefix, preventing cross-request leakage through either operation. Projections
-and convolution run once over the packed batch. Host tokens are read once per layer.
+and convolution run once over the packed batch.
+
+During text-only MTP verification, mapped tables can reuse the resolved host
+token IDs bound to the current input tensor. With prefetch enabled, each PLE
+layer hashes those IDs once and starts reading before the target forward.
+Replacing the input tensor invalidates the staged hashes. Deferred inputs
+without resolved host IDs use the existing lookup path.
 
 ### Gather-ahead
 
