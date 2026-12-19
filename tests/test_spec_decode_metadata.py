@@ -21,6 +21,7 @@ from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
     SpeculativeDecodeController,
     bind_async_pairs,
+    can_bind_async_pairs,
     greedy_pair_lengths,
     resolve_async_drafts,
 )
@@ -248,7 +249,16 @@ class TestAsyncNgramDraftSlots:
 class TestSpecDecodePolicy:
     def test_async_pairs_preserve_device_and_host_order(self):
         slots = {"b": [0], "a": [0]}
-        schedule = _scheduler_output(scheduled_spec_decode_tokens=slots)
+        reserved = _scheduler_output(
+            scheduled_spec_decode_tokens={"b": [-1] * 3, "a": [-1]}
+        )
+        reserved.scheduled_cached_reqs.req_ids = ["b", "a"]
+        assert can_bind_async_pairs(reserved, ("b", "a"))
+        schedule = resolve_async_drafts(reserved, DraftTokenIds(["b", "a"], [[0], [0]]))
+        assert reserved.num_invalid_spec_tokens == {"b": 2}
+        assert reserved.total_num_scheduled_tokens == 6
+        assert schedule.total_num_scheduled_tokens == 4
+        assert not can_bind_async_pairs(schedule, ("b", "a"))
         segments = SpeculativeDecodeController().build_decode_segments(
             [("b", _state([8], [2])), ("a", _state([9], [5]))], slots, {}
         )

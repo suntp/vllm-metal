@@ -155,6 +155,17 @@ def greedy_pair_lengths(
     In the latter case the scheduled token already tells us whether a
     stop or the length limit excludes the bonus row.
     """
+    accepted = targets[::2] == mx.array(
+        pair_bonus_drafts(requests, segments), dtype=mx.int32
+    )
+    return accepted.astype(mx.int32) + 1
+
+
+def pair_bonus_drafts(
+    requests: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+    segments: Sequence[PagedDecodeSegment],
+) -> list[int]:
+    """Return an impossible draft where a stop forbids the next draw."""
     eligible = []
     for (_, state), segment in zip(requests, segments, strict=True):
         (draft,) = segment.draft_token_ids
@@ -162,8 +173,23 @@ def greedy_pair_lengths(
             state.sampling_params, state.generated_tokens + 1, (draft,)
         )
         eligible.append(-1 if stop else draft)
-    accepted = targets[::2] == mx.array(eligible, dtype=mx.int32)
-    return accepted.astype(mx.int32) + 1
+    return eligible
+
+
+def can_bind_async_pairs(schedule: SchedulerOutput, ids: tuple[str, ...]) -> bool:
+    """One real draft per anchor fits even when the scheduler reserved more."""
+    slots = schedule.scheduled_spec_decode_tokens
+    counts = schedule.num_scheduled_tokens
+    return (
+        len(slots) == len(counts) == len(ids)
+        and schedule.total_num_scheduled_tokens == sum(counts.values())
+        and all(
+            (row := slots.get(rid))
+            and counts.get(rid) == len(row) + 1
+            and row.count(-1) == len(row)
+            for rid in ids
+        )
+    )
 
 
 def resolve_async_drafts(
@@ -190,10 +216,7 @@ def resolve_async_drafts(
     unused_slots: dict[str, int] = {}
     for req_id, slots in slots_by_request.items():
         width = len(slots)
-        if (
-            any(token != -1 for token in slots)
-            or effective_counts.get(req_id) != width + 1
-        ):
+        if slots.count(-1) != width or effective_counts.get(req_id) != width + 1:
             raise ValueError(f"Invalid async draft slots for {req_id!r}")
         draft = (
             proposed.get(req_id, [])[:width]
