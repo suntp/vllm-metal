@@ -720,6 +720,92 @@ class TestVerifySampledQwen:
         )
         assert rows == [[0, 1]]
 
+    def test_engine_pair_keys_follow_compacted_random_rows(self):
+        from vllm_metal.v1.model_runner import MetalModelRunner
+        from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+        from vllm_metal.v1.spec_decode import pair_bonus_drafts
+
+        params = [
+            SamplingParams(temperature=t, seed=seed, top_p=p)
+            for t, seed, p in [
+                (0, None, 1),
+                (1, None, 0.9),
+                (1, 7, 0.9),
+                (1, None, 0.9),
+            ]
+        ]
+        requests = [
+            (
+                str(i),
+                SimpleNamespace(
+                    sampling_params=sp,
+                    generated_tokens=1,
+                    token_ids=[0, 0],
+                    prompt_len=1,
+                    generator=None,
+                ),
+            )
+            for i, sp in enumerate(params)
+        ]
+        runner = SimpleNamespace(_native_sampling_step=11)
+        logits = mx.random.normal((8, 64), key=mx.random.key(13))
+        # Compare against the sequential verifier with the same keys,
+        # including a stop, a seeded peer and an unused unseeded bonus.
+        ctrl = SpeculativeDecodeController(
+            qwen_mtp_spec_config(qwen4=True), max_num_seqs=4
+        )
+        runner._spec_decode_controller = ctrl
+        for finish in (False, True):
+            step = runner._native_sampling_step
+            # Include a rejected first row. In the second round its greedy
+            # replacement does not occupy a random lane.
+            params[0] = SamplingParams(
+                temperature=0 if finish else 1, seed=6, top_p=0.9
+            )
+            requests[0][1].sampling_params = params[0]
+            params[1].max_tokens = 2
+            params[3].max_tokens = 2 if finish else 3
+            keys = [
+                native_sampling_key(19, step + d, domain="engine") for d in range(2)
+            ]
+            start = int(finish)
+            first = SamplingBatch._draw_native_random(
+                logits[2 * start :: 2],
+                params[start:],
+                [1] * (4 - start),
+                iter(keys).__next__,
+            ).token_ids.tolist()
+            if finish:
+                first.insert(0, 0)
+            else:
+                first[0] = (first[0] + 1) % 64
+            segs = [
+                PagedDecodeSegment(str(i), (0, d), 2 * i, 2, (d,), 1, ((0,),))
+                for i, d in enumerate(first)
+            ]
+            ref, _ = ctrl.verify(
+                logits[None],
+                requests,
+                segs,
+                sampler=Sampler(),
+                vocab_size=64,
+                next_native_rng_key=iter(keys).__next__,
+            )
+            draws = SamplingBatch.pair_tokens(
+                logits,
+                [r for _, r in requests],
+                engine_rng=(19, step),
+                bonus_drafts=pair_bonus_drafts(requests, segs),
+            )
+            state = SimpleNamespace(
+                decode_reqs=requests, decode_segments=segs, greedy_verification=draws
+            )
+            actual, _, _ = MetalModelRunner._draw_paged_samples(
+                runner, state, logits[None], None
+            )
+            assert actual == ref
+            assert runner._native_sampling_step == step + (1 if finish else 2)
+
     def test_probability_pair_commits_correction_or_bonus_once(self):
         spec = qwen_mtp_spec_config(qwen4=True)
         spec.draft_sample_method = "probabilistic"
