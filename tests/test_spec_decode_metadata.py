@@ -685,6 +685,41 @@ def test_qwen4_commit_keeps_verified_logprobs_in_step(
 
 
 class TestVerifySampledQwen:
+    def test_seeded_copy_uses_only_forced_prefix_before_target_correction(self):
+        spec = qwen_mtp_spec_config(qwen4=True)
+        spec.draft_sample_method = "probabilistic"
+        spec.num_speculative_tokens = 2
+        controller = SpeculativeDecodeController(spec, use_async_scheduling=True)
+        sampler = controller.draft_sampler
+        assert sampler is not None
+        state = _request_state(temperature=1.0)
+        state.sampling_params = SamplingParams(temperature=1, seed=7, top_p=0.9)
+        state.token_ids, state.prompt_len, state.generator = [0, 1], 1, None
+        requests = [("a", state)]
+        segments = [PagedDecodeSegment("a", (1, 0, 0), 0, 3, (0, 0), 1, ((0,),))]
+        logits = mx.log(mx.array([[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]]))
+        sampler.record_copy("a", 1, (0, 1))
+        with pytest.raises(RuntimeError, match="stale"):
+            controller.verify(
+                logits,
+                requests,
+                segments,
+                sampler=Sampler(),
+                vocab_size=2,
+                next_native_rng_key=None,
+            )
+        sampler.discard("a")
+        sampler.record_copy("a", 1, (0, 0))
+        rows, _ = controller.verify(
+            logits,
+            requests,
+            segments,
+            sampler=Sampler(),
+            vocab_size=2,
+            next_native_rng_key=None,
+        )
+        assert rows == [[0, 1]]
+
     def test_probability_pair_commits_correction_or_bonus_once(self):
         spec = qwen_mtp_spec_config(qwen4=True)
         spec.draft_sample_method = "probabilistic"
@@ -802,6 +837,11 @@ class TestVerifySampledQwen:
         assert sampler.propose(draft_logits, requests, 0).tolist() == [0] * 4
         assert sampler.propose(draft_logits, requests, 1).tolist() == [0] * 4
         assert not sampler.roots("b")
+        # Exercise a clipped model distribution and a clipped suffix
+        # alongside full proposals without doubling this matrix.
+        if mode == "processed_logprobs":
+            sampler.discard("c")
+            sampler.record_copy("c", 1, (0, 1))
         segments = []
         cursor = 0
         for rid, _ in requests:
@@ -842,6 +882,7 @@ class TestVerifySampledQwen:
         assert scores[0].logprobs[:, 0].tolist() == pytest.approx([expected, expected])
         assert scores[2].logprobs[:, 0].tolist() == pytest.approx([expected, 0])
         assert all(not sampler.roots(rid) for rid, _ in requests)
+        assert not sampler.is_copy("c")
 
     @pytest.mark.parametrize("error", ["position", "token", "missing"])
     def test_probabilistic_rejects_unmatched_draft_state(self, error):
@@ -998,7 +1039,7 @@ class TestVerifySampledQwen:
                 segments,
                 sampler=Sampler(),
                 vocab_size=3,
-                next_native_rng_key=lambda: next(keys),
+                next_native_rng_key=iter(keys).__next__,
             )
 
         tokens, scores = verify()

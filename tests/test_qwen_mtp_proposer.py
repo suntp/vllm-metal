@@ -1087,6 +1087,7 @@ def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
     phrase = list(range(12))
     parts = [_verify_ctx(rid, 8, [9], [9, 10], 25, None) for rid in ids]
     requests = [part.decode_reqs[0] for part in parts]
+    requests[0][1].sampling_params.temperature = 0.7
     for (_, state), offset in zip(requests, (20, 40, 60), strict=True):
         state.token_ids = phrase + list(range(offset, offset + 8)) + phrase
     segments = [

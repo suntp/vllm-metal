@@ -78,9 +78,27 @@ class QwenDraftSampler:
         self._seed = engine_seed
         self._counter = 0
         self._pending: dict[str, list[_Proposal]] = {}
+        self._copies: dict[str, tuple[int, tuple[int, ...]]] = {}
+
+    def record_copy(self, req_id: str, position: int, tokens: Sequence[int]) -> None:
+        """A suffix proposal is a point mass, not a model distribution."""
+        if req_id in self._pending:
+            raise RuntimeError("Conflicting Qwen MTP proposals")
+        self._copies[req_id] = position, tuple(tokens)
+
+    def is_copy(self, req_id: str) -> bool:
+        return req_id in self._copies
+
+    def validate_copy(
+        self, req_id: str, position: int, drafts: tuple[int, ...]
+    ) -> None:
+        start, expected = self._copies[req_id]
+        if start != position or drafts != expected[: len(drafts)]:
+            raise RuntimeError("Missing or stale Qwen MTP copy")
 
     def discard(self, req_id: str) -> None:
         self._pending.pop(req_id, None)
+        self._copies.pop(req_id, None)
 
     def _key(self, state: RequestState, depth: int, *, verify: bool) -> mx.array:
         # Separate the proposal and verification streams from ordinary draws.
@@ -235,7 +253,9 @@ class QwenDraftSampler:
             zip(requests, draft_ids, strict=True)
         ):
             key = self._key(state, depth, verify=True)
-            if depth == len(drafts):
+            # For a point mass at d, sampling p directly accepts d with
+            # probability p[d] and otherwise samples the exact residual.
+            if depth == len(drafts) or self.is_copy(req_id):
                 tokens.append(
                     mx.random.categorical(scaled[row], key=key).astype(mx.int32)
                 )

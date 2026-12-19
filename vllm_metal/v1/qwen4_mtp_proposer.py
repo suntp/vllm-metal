@@ -115,8 +115,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
             worker._policy = BatchDepth(
                 ceiling,
                 scheduled=scheduled,
-                per_row=worker._controller.draft_sampler is None
-                and envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row",
+                per_row=envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row",
             )
         if (
             worker._shortlist is not None
@@ -544,19 +543,12 @@ class Qwen4MTPProposer(QwenMTPProposer):
             or ctx.prefill_reqs
             or not ctx.num_speculative_tokens
             or not self.cache_budget.limit_bytes
-            or self._controller.draft_sampler is not None
             or ctx.target_hidden_states is None
             or any(
-                not is_greedy_temperature(req.sampling_params)
-                for _, req in ctx.decode_reqs
-            )
-        ):
-            policy.interrupt()
-            return super()._propose(ctx)
-        if any(
-            not tokens or not self._controller.can_draft(req, tokens)
-            for (_, req), tokens in zip(
-                ctx.decode_reqs, ctx.decode_token_ids, strict=True
+                not tokens or not self._controller.can_draft(req, tokens)
+                for (_, req), tokens in zip(
+                    ctx.decode_reqs, ctx.decode_token_ids, strict=True
+                )
             )
         ):
             # A finishing peer must not send all remaining requests through
@@ -656,6 +648,10 @@ class Qwen4MTPProposer(QwenMTPProposer):
             logger.info_once("Qwen4 adaptive MTP parked")
             return None
 
+        sampler = self._controller.draft_sampler
+        if sampler is not None:
+            for rid, row in copies.items():
+                sampler.record_copy(rid, ctx.request_states[rid].generated_tokens, row)
         policy.copying = True
         logger.info_once("Qwen4 context-copy proposal active")
         if len(copies) > 1:
