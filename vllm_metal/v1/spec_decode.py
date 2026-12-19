@@ -302,7 +302,12 @@ class SpeculativeDecodeController:
             max_num_seqs if is_qwen4_mtp(speculative_config) else 0
         )
         self.draft_sampler = (
-            QwenDraftSampler(engine_seed)
+            QwenDraftSampler(
+                engine_seed,
+                temperature_scale=getattr(
+                    speculative_config, "draft_temperature_scale", None
+                ),
+            )
             if self.qwen4_mtp_max_seqs
             and getattr(speculative_config, "draft_sample_method", None)
             == "probabilistic"
@@ -627,9 +632,6 @@ class SpeculativeDecodeController:
                 len(segment.draft_token_ids) == 1
                 and segment.num_query_tokens == 2
                 and state.sampling_params.logprobs is None
-                and not 0 < state.sampling_params.top_k < vocab_size
-                and state.sampling_params.top_p == 1
-                and state.sampling_params.min_p == 0
                 and not _reached_stop(
                     state.sampling_params,
                     state.generated_tokens + 1,

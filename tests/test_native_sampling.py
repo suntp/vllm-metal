@@ -170,6 +170,21 @@ class TestTopKTopPMaskParity:
         kept_ref = (masked_ref != float("-inf")).tolist()
         assert kept_mlx == kept_ref
 
+    @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+    def test_nucleus_selects_per_row_without_host_fallback(self):
+        from vllm_metal.v1.compact_nucleus import compact_nucleus
+
+        logits = mx.zeros((3, 2048))
+        logits[0:2] = -mx.inf
+        logits[0:2, :3] = mx.log(mx.array([0.25, 0.5, 0.25]))
+        # Last row exceeds compact scratch. Equal logits use descending
+        # vocabulary ID just like the native descending sort.
+        result = compact_nucleus(logits, [0.7, 0.5, 0.25])
+        kept = mx.isfinite(result)
+        assert kept.sum(axis=1).tolist() == [2, 1, 512]
+        assert kept[0, :3].tolist() == [False, True, True]
+        assert kept[2, -512:].all().item()
+
     def test_top_p_boundary_ties_are_masked_positionally(self) -> None:
         """Boundary ties must not all survive (vLLM masks sorted positions).
 
@@ -539,6 +554,24 @@ class TestSeededNativeSampling:
             mixed = self._sample(logits, neighbors, [0, 3, 5, 1], engine_seed)
             assert mixed[2] == alone
             assert mixed[0] == int(mx.argmax(logits[0]).item())
+
+    def test_seeded_pair_matches_two_position_keyed_draws(self):
+        from types import SimpleNamespace
+
+        logits = mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(71))
+        params = [_random_params(seed=12), _random_params(top_k=-1, seed=4)]
+        states = [
+            SimpleNamespace(sampling_params=sp, token_ids=[0] * n, prompt_len=3)
+            for sp, n in zip(params, (5, 11), strict=True)
+        ]
+        first = self._sample(logits[::2], params, [2, 8])
+        bonus = self._sample(logits[1::2], params, [3, 9])
+        assert SamplingBatch.pair_tokens(logits, states).tolist() == [
+            first[0],
+            bonus[0],
+            first[1],
+            bonus[1],
+        ]
 
     def test_seeded_draws_respect_candidate_set(self) -> None:
         logits = mx.random.normal((1, VOCAB_SIZE), key=mx.random.key(13))

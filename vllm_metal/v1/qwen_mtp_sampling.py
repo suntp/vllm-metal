@@ -16,6 +16,7 @@ from vllm_metal.v1.sampling_batch import (
 )
 from vllm_metal.v1.sampling_policy import (
     is_greedy_temperature,
+    is_nucleus_only,
     returns_logits,
     uses_processed_scores,
 )
@@ -74,7 +75,10 @@ def _sample_pair(accepted, target, draft, bonus, correction_key, bonus_key):
 class QwenDraftSampler:
     """Keep only the latest proposal for each request until verification."""
 
-    def __init__(self, engine_seed: int) -> None:
+    def __init__(
+        self, engine_seed: int, *, temperature_scale: float | None = None
+    ) -> None:
+        self._temperature_scale = temperature_scale
         self._seed = engine_seed
         self._counter = 0
         self._pending: dict[str, list[_Proposal]] = {}
@@ -114,6 +118,12 @@ class QwenDraftSampler:
             domain="mtp_verify" if verify else "mtp_draft",
         )
 
+    def _draft_temperature(self, temperature: float) -> float:
+        # Newer vLLM resolves a zero scale to greedy before sampler creation.
+        if self._temperature_scale is None or self._temperature_scale == 1:
+            return temperature
+        return max(0.01, temperature * self._temperature_scale)
+
     def propose(
         self, logits: mx.array, requests: Sequence[tuple[str, RequestState]], depth: int
     ) -> mx.array:
@@ -126,7 +136,7 @@ class QwenDraftSampler:
             # vLLM's proposal uses temperature only. Filters apply to p below.
             token, probs = _sample_proposal(
                 logits[row],
-                mx.array(params.temperature, mx.float32),
+                mx.array(self._draft_temperature(params.temperature), mx.float32),
                 self._key(state, depth, verify=False),
             )
             pending = self._pending.setdefault(req_id, [])
@@ -153,6 +163,119 @@ class QwenDraftSampler:
             raise ValueError("Invalid Qwen MTP proposal vocabulary")
         return proposal
 
+    @staticmethod
+    def _target_logits(raw: mx.array, params) -> mx.array:
+        scaled = (
+            raw.astype(mx.float32)
+            / mx.array([sp.temperature for sp in params], dtype=mx.float32)[:, None]
+        )
+        # Mixed verification widths still need dense probabilities. Find
+        # the inclusive nucleus without sorting and scattering a full row.
+        if mx.default_device() == mx.gpu and all(is_nucleus_only(sp) for sp in params):
+            from vllm_metal.v1.compact_nucleus import compact_nucleus
+
+            return compact_nucleus(scaled, [sp.top_p for sp in params])
+        if any(
+            0 < sp.top_k < raw.shape[-1] or sp.top_p < 1 or sp.min_p > 0
+            for sp in params
+        ):
+            values, ids = SamplingBatch._sorted_candidate_logits(
+                scaled,
+                [sp.top_k for sp in params],
+                [sp.top_p for sp in params],
+                [sp.min_p for sp in params],
+            )
+            scaled = mx.put_along_axis(
+                mx.full(scaled.shape, -mx.inf), ids, values, axis=-1
+            )
+
+        return scaled
+
+    def verify_on_device(
+        self,
+        logits: mx.array,
+        requests: Sequence[tuple[str, RequestState]],
+        segments: Sequence[PagedDecodeSegment],
+    ) -> mx.array:
+        """Return alternating verified and bonus IDs for top-p pairs."""
+        from vllm_metal.v1.compact_nucleus import draw_nucleus
+
+        scheduled = [seg.draft_token_ids[0] for seg in segments]
+        proposals = [
+            self._proposal(rid, req, 0, token, logits.shape[-1])
+            for (rid, req), token in zip(requests, scheduled, strict=True)
+        ]
+        params = [req.sampling_params for _, req in requests for _ in range(2)]
+        scaled = (
+            logits.astype(mx.float32)
+            / mx.array([sp.temperature for sp in params], mx.float32)[:, None]
+        )
+        # A single key per pair. The accept coin and the correction and
+        # bonus Gumbels use disjoint (position, token) coordinates.
+        keys = mx.stack([self._key(req, 0, verify=True) for _, req in requests])
+        drafts = mx.array(scheduled, mx.int32)
+        draws = draw_nucleus(
+            scaled,
+            [sp.top_p for sp in params],
+            mx.repeat(keys.view(mx.int64).reshape(-1), 2),
+            verification=(drafts, mx.stack([q.probs for q in proposals])),
+        )[2]
+        matches = mx.stack([q.token for q in proposals]) == drafts
+        return mx.where(mx.repeat(matches, 2), draws, -1)
+
+    def propose_after_pairs(
+        self,
+        scores: mx.array,
+        ids: mx.array,
+        requests: Sequence[tuple[str, RequestState]],
+        accepted: mx.array,
+        vocab_size: int,
+    ) -> tuple[mx.array, mx.array]:
+        """Sample the rescored shortlist, retaining its exact q for correction."""
+        from vllm_metal.metal import get_ops
+
+        keys = []
+        for i, (_, req) in enumerate(requests):
+            # The runner hasn't committed the verified output yet.
+            key = self._key(req, 1, verify=False)
+            if req.sampling_params.seed is not None:
+                key = mx.where(accepted[i] != 0, self._key(req, 2, verify=False), key)
+            keys.append(key)
+        temp = mx.array(
+            [
+                self._draft_temperature(r.sampling_params.temperature)
+                for _, r in requests
+            ],
+            mx.float32,
+        )
+        scaled = scores.astype(mx.float32) / temp[:, None]
+        tokens = (
+            get_ops()
+            .gumbel_sample(
+                scaled,
+                mx.stack(keys).view(mx.int64).reshape(-1),
+                mx.zeros((len(keys),), mx.int64),
+                mx.ones_like(temp),
+                ids.astype(mx.uint32),
+            )
+            .astype(mx.int32)
+        )
+        probs = mx.put_along_axis(
+            mx.zeros((len(keys), vocab_size), mx.float32),
+            ids,
+            mx.softmax(scaled, axis=-1),
+            axis=-1,
+        )
+        return tokens, probs
+
+    def retain_pair(
+        self, rid: str, position: int, token: mx.array, probs: mx.array
+    ) -> None:
+        """Publish only surviving proposals after policy and scheduler clipping."""
+        if rid in self._pending or rid in self._copies:
+            raise RuntimeError("Conflicting Qwen MTP proposals")
+        self._pending[rid] = [_Proposal(token, probs, position)]
+
     def verify_pairs(
         self,
         logits: mx.array,
@@ -164,9 +287,12 @@ class QwenDraftSampler:
         logger.info_once("Qwen4 probabilistic pair verification active")
         rows = [seg.start_row for seg in segments]
         params = [request.sampling_params for _, request in requests]
-        temperatures = mx.array([sp.temperature for sp in params], mx.float32)[:, None]
-        first = logits[0, mx.array(rows), :vocab_size].astype(mx.float32)
-        target = mx.softmax(first / temperatures, axis=-1)
+        indices = [i for start in rows for i in (start, start + 1)]
+        scaled = self._target_logits(
+            logits[0, mx.array(indices), :vocab_size],
+            [sp for sp in params for _ in range(2)],
+        )
+        target = mx.softmax(scaled[::2], axis=-1)
         work = []
         for i, ((rid, request), seg) in enumerate(zip(requests, segments, strict=True)):
             token = seg.draft_token_ids[0]
@@ -197,9 +323,7 @@ class QwenDraftSampler:
                 if params[i].seed is None
                 else self._key(requests[i][1], 1, verify=True)
             )
-            bonus = (
-                logits[0, rows[i] + 1, :vocab_size].astype(mx.float32) / temperatures[i]
-            )
+            bonus = scaled[2 * i + 1]
             draw = _sample_pair(
                 accept, target[i], q.probs, bonus, correction, bonus_key
             )
@@ -229,24 +353,7 @@ class QwenDraftSampler:
         """Verify one active depth, including any shorter rows' bonus draws."""
         raw = logits[:, : batch.vocab_size]
         params = batch.sampling_params_list
-        scaled = (
-            raw.astype(mx.float32)
-            / mx.array([sp.temperature for sp in params], dtype=mx.float32)[:, None]
-        )
-        if any(
-            0 < sp.top_k < batch.vocab_size or sp.top_p < 1 or sp.min_p > 0
-            for sp in params
-        ):
-            values, ids = SamplingBatch._sorted_candidate_logits(
-                scaled,
-                [sp.top_k for sp in params],
-                [sp.top_p for sp in params],
-                [sp.min_p for sp in params],
-            )
-            scaled = mx.put_along_axis(
-                mx.full(scaled.shape, -mx.inf), ids, values, axis=-1
-            )
-
+        scaled = self._target_logits(raw, params)
         target = mx.softmax(scaled, axis=-1)
         tokens = []
         for row, ((req_id, state), drafts) in enumerate(

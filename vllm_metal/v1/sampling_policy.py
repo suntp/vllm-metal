@@ -37,6 +37,16 @@ def is_greedy_temperature(params: SamplingParams) -> bool:
     return params.temperature < GREEDY_TEMPERATURE_EPS
 
 
+def is_nucleus_only(params: SamplingParams) -> bool:
+    """Whether a random row needs top-p alone after temperature scaling."""
+    return (
+        not is_greedy_temperature(params)
+        and params.top_p < 1
+        and params.top_k <= 0
+        and not params.min_p
+    )
+
+
 def has_penalties(params: SamplingParams) -> bool:
     """Whether any frequency/presence/repetition penalty is non-neutral."""
     return (
