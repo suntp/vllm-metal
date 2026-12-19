@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-from vllm_metal.v1.qwen4_mtp_policy import BatchDepth, SuffixHistory
+from vllm_metal.v1.qwen4_mtp_policy import BatchDepth, SuffixHistory, VerificationBudget
 
 
 def test_copy_is_bounded_and_does_not_overlap_the_matching_suffix():
@@ -13,40 +13,36 @@ def test_copy_is_bounded_and_does_not_overlap_the_matching_suffix():
     assert not SuffixHistory().propose(phrase + phrase, 7, 1)
 
 
-def test_mtp_uses_committed_rate_and_reprobes_after_parking():
-    policy = BatchDepth()
-    now, k = 0.0, 0
-    for i in range(112):
-        now += (1.0, 1.5, 2.5)[k]
-        emitted = 1 if i < 80 else k + 1
-        k = policy.choose(("r",), 7, (k,), emitted, now)
-        if i == 32:
-            assert k == 0 and policy.remaining
-    assert k == 1 and policy.remaining
-    for _ in range(80):
-        now += 1.5
-        assert policy.choose(("r",), 7, (1,), 2, now) == 1
-    assert policy.choose(("new",), 1, (0,), 1, now + 2) == 0
-    assert not any(policy.costs.values())
+def test_verification_reprobes_after_parking():
+    budget = VerificationBudget()
+    args = ("r",), ("mtp",), (2,)
+    width = (1,)
+    now = 0.0
+    for step in range(80):
+        now += 1 + width[0]
+        width = budget.plan(*args, width, (1,), now)
+        if step == 24:
+            assert width == (0,)
+    assert width == (1,)
 
 
 def test_fixed_lookups_preserve_the_configured_depth_without_probing():
-    policy = BatchDepth(adaptive=False)
-    assert policy.choose(("a", "b"), 3, (0, 0), 2, 1.0) == 3
+    policy = BatchDepth(15, scheduled=True, per_row=True)
+    assert policy.begin(("a", "b"), 3) == 3
     phrase = list(range(12))
     history = phrase + [42, 43] + phrase
     live = SuffixHistory()
     assert live.propose(history, 2, 1) == [42, 43]
     policy.histories.update(a=live, b=SuffixHistory())
-    assert policy.choose(("a",), 2, (1,), 1, 2.0) == 2
+    assert policy.begin(("a",), 2) == 2
     assert policy.histories == {"a": live}
     assert live.length == len(history) and not live.cursor
     assert live.propose(history + [7, 8] + phrase, 2, 1) == [7, 8]
     policy.interrupt()
     assert not policy.histories
-    assert not policy.costs
-    policy = BatchDepth(adaptive=False, depth_limit=1)
-    assert policy.choose(("a",), 15, (1,), 2, 1.0) == 1
+    assert policy.verification is None and policy.copy_limit == 15
+    policy = BatchDepth(15, scheduled=False, per_row=False)
+    assert policy.begin(("a",), 15) == 1
 
 
 def test_corpus_scopes_and_evicts_whole_outputs_without_losing_newer_matches():
@@ -71,8 +67,6 @@ def test_corpus_scopes_and_evicts_whole_outputs_without_losing_newer_matches():
 
 
 def test_budget_prices_verified_prefixes_and_resets_on_batch_change():
-    from vllm_metal.v1.qwen4_mtp_policy import VerificationBudget
-
     budget = VerificationBudget()
     ids, sources = ("a", "b"), ("own", "corpus")
     budget.batch, budget.sources = ids, sources
@@ -94,8 +88,6 @@ def test_budget_prices_verified_prefixes_and_resets_on_batch_change():
 
 
 def test_adaptive_probe_needs_evidence_and_leaves_good_copies_intact():
-    from vllm_metal.v1.qwen4_mtp_policy import VerificationBudget
-
     budget = VerificationBudget()
     for step in range(10):
         assert budget.plan(("a",), ("own",), (15,), (15,), (16,), step) == (15,)
@@ -119,3 +111,23 @@ def test_startup_copy_requires_a_unique_prompt_source():
     assert not lookup.startup_match(history, 7, 1)
     assert not lookup.startup_match(history + history, 7, 15)
     assert not lookup.startup_match(history, 5, 15)
+
+
+def test_mixed_budget_protects_mtp_and_learns_a_copy_prefix():
+    budget = VerificationBudget()
+    args = ("copy", "peer"), ("own", "mtp"), (15, 2)
+    assert budget.plan(*args, (0, 0), (1, 1), 0) == (8, 1)
+    assert budget.plan(*args, (8, 1), (9, 2), 1) == (15, 1)
+    assert budget.plan(*args, (15, 1), (4, 1), 2) == (4, 1)
+
+
+def test_price_an_extra_draft_without_requiring_peer_acceptance():
+    budget = VerificationBudget()
+    args = ("a", "b"), ("mtp", "mtp"), (2, 2)
+    widths = (1, 1)
+    for step in range(12):
+        widths = budget.plan(*args, widths, (2, 1 + step % 2), step)
+    assert widths == (2, 1)
+    # Even perfect acceptance cannot pay for the doubled step time.
+    widths = budget.plan(*args, widths, (3, 2), 13)
+    assert widths == (1, 1)

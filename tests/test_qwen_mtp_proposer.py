@@ -1041,10 +1041,8 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     from vllm_metal.v1.qwen4_mtp_policy import BatchDepth
 
     assert worker.can_overlap(1) and not worker.can_overlap(15)
-    policy = worker._policy = BatchDepth()
-    policy.choose(("reject", "accept"), 15, (0, 0), 2, 1.0)
-    policy.remaining = 8
-    policy.depth = policy.previous = 1
+    policy = worker._policy = BatchDepth(15, scheduled=False, per_row=True)
+    policy.depth = 1
     assert worker.can_overlap(15) and not worker.can_overlap(0)
     ctx = replace(ctx, num_speculative_tokens=15)
     decision = worker.dispatch_pairs(segments, reqs, logits, hidden, None)
@@ -1052,16 +1050,13 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     pending = worker.propose(ctx)
     assert isinstance(pending, PendingDraftIds)
     assert pending.resolve().req_ids == ["accept"]
-    assert policy.remaining == 7
+    assert policy.depth == 1
     for rid, expected in (("reject", 3), ("accept", 4)):
         state = worker._states[rid]
         assert state.next_position == state.cache[0].offset == expected
         assert not state.round_appended
     # A live request at its last output position has no room for a
-    # draft. Keep the accepted KV rows and issue a uniform next step.
-    from vllm_metal.v1.qwen4_mtp_policy import VerificationBudget
-
-    policy.verification = VerificationBudget()
+    # draft. The other peer still owns a usable proposal and accepted KV.
     segments = [
         replace(seg, cache_start_pos=worker._states[seg.req_id].next_position)
         for seg in segments
@@ -1069,9 +1064,9 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     reqs[0][1].sampling_params.max_tokens = 2
     reqs[0][1].generated_tokens = 1
     assert worker.dispatch_pairs(segments, reqs, logits, hidden, None) is not None
-    assert (
-        worker.propose(replace(ctx, decode_segments=segments, draft_caps=None)) is None
-    )
+    pending = worker.propose(replace(ctx, decode_segments=segments, draft_caps=None))
+    assert isinstance(pending, PendingDraftIds)
+    assert pending.resolve().req_ids == ["accept"]
     assert worker._states["accept"].next_position == 6
     assert not worker._states["accept"].round_appended
     worker.clear_cache()
@@ -1087,7 +1082,7 @@ def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
         controller=SpeculativeDecodeController(qwen_mtp_spec_config()),
     )
     worker.cache_budget.limit_bytes = 1
-    policy = worker._policy = BatchDepth()
+    policy = worker._policy = BatchDepth(15, scheduled=True, per_row=True)
     ids = ("a", "b", "c")
     phrase = list(range(12))
     parts = [_verify_ctx(rid, 8, [9], [9, 10], 25, None) for rid in ids]
@@ -1109,9 +1104,6 @@ def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
         cu_seqlens=[0, 2, 4, 6],
         draft_caps={"a": 2, "b": 0, "c": 4},
     )
-    policy.choose(ids, 7, (1, 1, 1), 6, 1.0)
-    policy.remaining = 8
-    policy.depth = policy.previous = 1
     with (
         mx.stream(mx.cpu),
         patch.object(

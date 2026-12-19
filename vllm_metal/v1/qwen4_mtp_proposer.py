@@ -26,7 +26,6 @@ from vllm_metal.v1.qwen4_mtp_policy import (
     BatchDepth,
     OutputCorpus,
     SuffixHistory,
-    VerificationBudget,
 )
 from vllm_metal.v1.qwen_mtp_proposer import (
     QwenMTPProposer,
@@ -60,7 +59,6 @@ class Qwen4MTPProposer(QwenMTPProposer):
 
     _defer_drafts = True
     _policy: BatchDepth | None = None
-    _copy_ceiling: int = 0
     _corpus: OutputCorpus | None = None
     _coarse: tuple[mx.array, ...] | None = None
     _qsa_bytes: tuple[int, int, int, int] | None = None
@@ -93,12 +91,6 @@ class Qwen4MTPProposer(QwenMTPProposer):
         worker = cls(drafter=drafter, controller=runner._spec_decode_controller)
         ceiling = spec.num_speculative_tokens
         scheduled = bool(spec.num_speculative_tokens_per_batch_size)
-        adaptive = (
-            ceiling > 1
-            and not scheduled
-            and worker._controller.draft_sampler is None
-            and envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row"
-        )
         # Upstream supplies nonzero defaults for method=suffix. Do not
         # silently activate a shared corpus for ordinary MTP services.
         from vllm.config import SpeculativeConfig
@@ -120,12 +112,12 @@ class Qwen4MTPProposer(QwenMTPProposer):
                 raise ValueError("Output reuse needs greedy MTP and at least two slots")
             worker._corpus = OutputCorpus(capacity, max_requests=requests)
         if ceiling > 1:
-            worker._copy_ceiling = ceiling if scheduled else 0
             worker._policy = BatchDepth(
-                adaptive=adaptive, depth_limit=ceiling if adaptive or scheduled else 1
+                ceiling,
+                scheduled=scheduled,
+                per_row=worker._controller.draft_sampler is None
+                and envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row",
             )
-            if adaptive:
-                worker._policy.verification = VerificationBudget()
         if (
             worker._shortlist is not None
             and worker._controller.draft_sampler is None
@@ -319,7 +311,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         policy = self._policy
         return (
             policy is not None
-            and policy.adaptive
+            and policy.verification is not None
             and bool(policy.batch)
             and policy.depth == 0
             and not policy.copying
@@ -480,8 +472,9 @@ class Qwen4MTPProposer(QwenMTPProposer):
         packed = proposals if len(active) == len(segments) > 1 else None
         return PendingDraftIds(active, packed)
 
-    def _lookup(self, ctx, histories):
-        ids = tuple(rid for rid, _ in ctx.decode_reqs)
+    def _lookup(self, ctx: ProposeContext, policy: BatchDepth):
+        ids = policy.batch
+        histories = policy.histories
         copies = {}
         from_corpus = set()
         if len(ids) == 1 or envs.VLLM_METAL_QWEN4_MTP_COMMIT == "per_row":
@@ -489,8 +482,8 @@ class Qwen4MTPProposer(QwenMTPProposer):
             # use the separately reserved global window, still clipped by
             # output length and the next hybrid checkpoint. Zero parks both.
             lookup_ctx = (
-                replace(ctx, num_speculative_tokens=self._copy_ceiling)
-                if self._copy_ceiling
+                replace(ctx, num_speculative_tokens=policy.copy_limit)
+                if policy.copy_limit
                 else ctx
             )
             for (rid, request), tokens in zip(
@@ -577,11 +570,11 @@ class Qwen4MTPProposer(QwenMTPProposer):
                 ctx,
                 num_speculative_tokens=min(
                     ctx.num_speculative_tokens,
-                    1
-                    if policy.adaptive
-                    else policy.depth_limit or ctx.num_speculative_tokens,
+                    1 if policy.verification is not None else policy.depth_limit,
                 ),
             )
+            if self._pair_batch is not None and ctx.num_speculative_tokens == 1:
+                return self._resolve_batch(ctx)
             return super()._propose(ctx)
         if self._corpus is not None:
             for (_, req), segment, tokens in zip(
@@ -595,12 +588,8 @@ class Qwen4MTPProposer(QwenMTPProposer):
         ids = tuple(rid for rid, _ in ctx.decode_reqs)
         if ctx.finished_req_ids.intersection(ids):
             policy.interrupt()
-        widths = tuple(len(s.draft_token_ids) for s in ctx.decode_segments)
-        emitted = tuple(map(len, ctx.decode_token_ids))
-        depth = policy.choose(
-            ids, ctx.num_speculative_tokens, widths, sum(emitted), perf_counter()
-        )
-        copies, from_corpus = self._lookup(ctx, policy.histories)
+        depth = policy.begin(ids, ctx.num_speculative_tokens)
+        copies, from_corpus = self._lookup(ctx, policy)
         if policy.verification is not None:
             sources = tuple(
                 "corpus" if rid in from_corpus else "own" if rid in copies else "mtp"
@@ -609,55 +598,37 @@ class Qwen4MTPProposer(QwenMTPProposer):
             limits = tuple(
                 len(copies[rid])
                 if rid in copies
-                else min(self._draft_length(rid, ctx), depth, 2)
+                else min(self._draft_length(rid, ctx), depth)
                 for rid in ids
             )
             chosen = policy.verification.plan(
                 ids,
                 sources,
                 limits,
-                widths,
-                emitted,
+                tuple(len(s.draft_token_ids) for s in ctx.decode_segments),
+                tuple(map(len, ctx.decode_token_ids)),
                 perf_counter(),
             )
-            if (
-                not copies
-                and self._pair_batch is not None
-                and 0 in chosen
-                and 1 in chosen
-                and any(
-                    req.sampling_params.max_tokens is not None
-                    and req.generated_tokens + 1 == req.sampling_params.max_tokens
-                    for _, req in ctx.decode_reqs
-                )
-            ):
-                # A nonuniform 1/2-row window loses all paired kernels.
-                # Issue one ordinary step together and keep the accepted
-                # draft cache positions for the remaining peers.
-                logger.info_once("Qwen4 aligned last MTP step active")
-                policy.depth = 0
-                return self._resolve_batch(replace(ctx, num_speculative_tokens=0))
             if chosen != limits:
                 logger.info_once("Qwen4 verification budget trimmed")
             if len(set(chosen)) > 1:
                 logger.info_once("Qwen4 verification budget variable lengths")
-            if (
-                not copies
-                and self._pair_batch is not None
-                and all(k == 1 for k in chosen)
-            ):
-                policy.depth = 1
-                return self._resolve_batch(replace(ctx, num_speculative_tokens=1))
-            caps = dict(zip(ids, chosen, strict=True))
-            copies = {rid: row[: caps[rid]] for rid, row in copies.items() if caps[rid]}
-            depth = policy.depth = max(
-                (caps[rid] for rid in ids if rid not in copies), default=0
-            )
-            ctx = replace(ctx, draft_caps=caps)
+            # Preserve the original checkpoint caps on a full pair batch.
+            if not copies and all(k == 1 for k in chosen):
+                depth = policy.depth = 1
+            else:
+                caps = dict(zip(ids, chosen, strict=True))
+                copies = {
+                    rid: row[: caps[rid]] for rid, row in copies.items() if caps[rid]
+                }
+                depth = policy.depth = max(
+                    (k for rid, k in caps.items() if rid not in copies), default=0
+                )
+                ctx = replace(ctx, draft_caps=caps)
         if not copies and depth:
             if depth == 1 and self._pair_batch is not None:
                 return self._resolve_batch(replace(ctx, num_speculative_tokens=1))
-            if policy.adaptive:
+            if policy.verification is not None:
                 logger.info_once("Qwen4 adaptive MTP active, K=%d", depth)
             return super()._propose(replace(ctx, num_speculative_tokens=depth))
 
