@@ -71,7 +71,11 @@ from vllm_metal.attention.impls.ple_batch import next_prefill_chunk
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
 from vllm_metal.attention.runtime.protocol import PagedAttentionRuntime
-from vllm_metal.config import INTERLEAVED_NGRAM_SCHEDULER, get_config
+from vllm_metal.config import (
+    ASYNC_MTP_CHUNK_SCHEDULER,
+    INTERLEAVED_NGRAM_SCHEDULER,
+    get_config,
+)
 from vllm_metal.distributed import (
     PipelinedModel,
     PipelineGroup,
@@ -2179,9 +2183,15 @@ class MetalModelRunner:
         prefetchers = getattr(runtime, "ple_prefetchers", ())
         if not prefetchers:
             return
-        # Assume FCFS with the full budget: the first continuing request's
-        # prediction covers smaller chunks; other scheduled work may reduce it.
         budget_left = self.scheduler_config.max_num_batched_tokens
+        share = budget_left
+        if (
+            getattr(self.scheduler_config, "scheduler_cls", None)
+            == ASYNC_MTP_CHUNK_SCHEDULER
+        ):
+            # Mirror the prompt split so one long prefix cannot consume all
+            # staged rows. Predictions are checked by row ID on consumption.
+            share = max(1, budget_left // len(prefill_reqs))
         chunks = []
         for pr in prefill_reqs:
             if budget_left <= 0:
@@ -2195,7 +2205,7 @@ class MetalModelRunner:
                 pr.start_pos,
                 len(pr.token_ids),
                 runtime.ngram_context_len,
-                budget=budget_left,
+                budget=min(share, budget_left),
             )
             if chunk is not None:
                 chunks.append(chunk)

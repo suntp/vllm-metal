@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Share mixed-step prefill work across prompts while plain decodes stream."""
+"""Share mixed-step prefill work across prompts while decodes stream."""
 
 from itertools import chain, islice
 from typing import NamedTuple
@@ -25,6 +25,19 @@ class _MixedStep(NamedTuple):
     share: int
 
 
+def _can_decode(scheduler: Scheduler, request: Request) -> bool:
+    # An async sample can supply the next input, unless it is the last
+    # output in flight. Holding prefills then could leave an empty step.
+    pending = request.num_output_placeholders
+    return (
+        not request.is_prefill_chunk
+        and request.next_decode_eligible_step <= scheduler.current_step + 1
+        and request.num_computed_tokens < request.num_tokens_with_spec + pending
+        and request.num_computed_tokens < scheduler.max_model_len - 1
+        and request.num_output_tokens + pending < request.max_tokens
+    )
+
+
 class AdaptiveChunkScheduler(Scheduler):
     """Budget one token per eligible decode and split the rest between prompts."""
 
@@ -36,18 +49,6 @@ class AdaptiveChunkScheduler(Scheduler):
             envs.VLLM_METAL_ADAPTIVE_PREFILL_INTERLEAVE_MIN_TOKENS
         )
         self._decode_steps_left = 0
-
-    def _can_decode(self, request: Request) -> bool:
-        # An async sample can supply the next input, unless it is the last
-        # output in flight. Holding prefills then could leave an empty step.
-        pending = request.num_output_placeholders
-        return (
-            not request.is_prefill_chunk
-            and request.next_decode_eligible_step <= self.current_step + 1
-            and request.num_computed_tokens < request.num_tokens_with_spec + pending
-            and request.num_computed_tokens < self.max_model_len - 1
-            and request.num_output_tokens + pending < request.max_tokens
-        )
 
     def _mixed_step(self) -> _MixedStep | None:
         config = self.scheduler_config
@@ -61,7 +62,7 @@ class AdaptiveChunkScheduler(Scheduler):
         if len(prompts) == running or (not prompts and candidates <= 0):
             return None
 
-        decode_ids = {r.request_id for r in self.running if self._can_decode(r)}
+        decode_ids = {r.request_id for r in self.running if _can_decode(self, r)}
         decodes = len(decode_ids)
         available = (
             min(self.max_num_scheduled_tokens, config.max_num_batched_tokens) - decodes
@@ -131,3 +132,65 @@ class AdaptiveChunkScheduler(Scheduler):
 
 class AsyncAdaptiveChunkScheduler(AdaptiveChunkScheduler, AsyncScheduler):
     """Apply the same limits with vLLM's async placeholder bookkeeping."""
+
+
+class AsyncMTPChunkScheduler(AsyncScheduler):
+    """Share prompt capacity, then amortize prefill over bounded decode bursts."""
+
+    _decode_rows_left = 0
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        running, waiting = self.get_request_counts()
+        waiting -= self.num_waiting_for_streaming_input
+        occupied = running + self.num_waiting_for_streaming_input
+        admissions = max(0, min(waiting, self.max_num_active_reqs - occupied))
+        if running + admissions <= 1:
+            self._decode_rows_left = 0
+            return super().schedule(throttle_prefills=throttle_prefills)
+
+        budget = self.max_num_scheduled_tokens
+        remaining = [
+            r.num_tokens - r.num_computed_tokens
+            for r in self.running
+            if r.is_prefill_chunk
+        ]
+        pending = len(remaining) + admissions
+        # Re-evaluate after upstream prefix matching. A long prompt can now
+        # be only a short tail, which must join decode without waiting.
+        if not admissions and sum(remaining) <= budget:
+            self._decode_rows_left = 0
+            return super().schedule(throttle_prefills=throttle_prefills)
+
+        # Account for speculative rows even when the previous sample is pending.
+        # Let vLLM own placeholder bookkeeping, prefix matching and state alignment.
+        decode = [r for r in self.running if _can_decode(self, r)]
+        if (
+            decode
+            and not admissions
+            and self._decode_rows_left > 0
+            and min(remaining) > budget
+        ):
+            with temporary_scheduler_limits(
+                self, tokens=budget, slots=occupied, defer_prefill=True
+            ):
+                out = super().schedule(throttle_prefills=True)
+            self._decode_rows_left -= max(1, out.total_num_scheduled_tokens)
+            return out
+
+        reserve = sum(
+            r.num_tokens_with_spec + r.num_output_placeholders - r.num_computed_tokens
+            for r in decode
+        )
+        cap = (budget - reserve) // pending
+        # The upstream cap applies to verification rows too. Never truncate
+        # them to a prompt's share, or split a lone unopposed prefill.
+        if pending > 1 and cap > self.num_spec_tokens:
+            with temporary_scheduler_limits(
+                self, tokens=budget, slots=self.max_num_active_reqs, prefill_tokens=cap
+            ):
+                out = super().schedule(throttle_prefills=throttle_prefills)
+        else:
+            out = super().schedule(throttle_prefills=throttle_prefills)
+        # Bound consecutive decode work by one batch of actual target rows.
+        self._decode_rows_left = budget if out.total_num_scheduled_tokens else 0
+        return out
