@@ -519,6 +519,9 @@ class ModelLifecycle:
                     0.9,
                 ),
                 max_model_len=model_config.max_model_len,
+                kv_cache_memory_bytes=getattr(
+                    self._runner.vllm_config.cache_config, "kv_cache_memory_bytes", None
+                ),
                 moe_expert_cache_bytes=expert_cache_bytes,
             ) as ple_manifest:
                 model = mlx_vlm_load_model(

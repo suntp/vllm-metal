@@ -70,6 +70,29 @@ def test_ple_auto_budget_preserves_request_room(
     assert budget.offload is offload
 
 
+def test_ple_auto_accounts_for_explicit_pool_once():
+    gib = 1 << 30
+    facts = PleCheckpointFacts(
+        kind="quantized",
+        resident_bytes=32 * gib,
+        text_config={
+            "num_hidden_layers": 10,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+        },
+    )
+
+    def plan(pool):
+        return ple_auto_budget(
+            facts, 52 * gib, max_model_len=131072, kv_cache_memory_bytes=pool * gib
+        )
+
+    assert not plan(10).offload
+    assert plan(12).offload
+    assert plan(12).kv_reserve_bytes == 12 * gib + (52 * gib) // 16
+    assert plan(1).kv_reserve_bytes == plan(0).kv_reserve_bytes
+
+
 @pytest.mark.parametrize("layout", ["switch_mlp", "experts.0"])
 def test_ple_expert_accounting_reads_only_headers(tmp_path, layout):
     sizes = {

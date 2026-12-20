@@ -267,6 +267,11 @@ class CommitProbe:
         )
 
 
+def kv_commit_reserve_bytes(working_set_bytes: int) -> int:
+    """Keep the system margin shared by KV admission and PLE placement."""
+    return max(1 << 30, working_set_bytes // 16)
+
+
 def probe_commit(nbytes: int) -> CommitProbe:
     """Force ``nbytes`` resident, measure what that cost, then drop it again.
 
