@@ -3795,7 +3795,7 @@ class MetalModelRunner:
             return None
         ids = tuple(drafts.rows)
         if (
-            len(ids) < 2
+            not ids
             or 2 * len(ids) > PLE_RESIDENT_HOST_MAX_TOKENS
             or drafts.packed.size != len(ids)
             or ids != tuple(nxt.scheduled_cached_reqs.req_ids)

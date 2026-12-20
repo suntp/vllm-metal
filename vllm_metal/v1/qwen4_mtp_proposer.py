@@ -567,7 +567,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
             return None
         # Reuse the vector already submitted by dispatch_pairs. A clipped
         # batch must preserve the individual slices and their request IDs.
-        packed = proposals if len(active) == len(segments) > 1 else None
+        packed = proposals if len(active) == len(segments) else None
         return PendingDraftIds(active, packed)
 
     def _lookup(self, ctx: ProposeContext, policy: BatchDepth):
