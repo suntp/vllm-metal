@@ -51,6 +51,21 @@ def route_fs_tiers_to_metal(extra_config: dict[str, Any]) -> None:
 
 
 class MetalTieringManager(TieringOffloadingManager):
+    metal_config: OffloadingConfig
+
+    @property
+    def page_rows(self):
+        return self.primary_tier._mmap_region.page_rows
+
+    def archive_resident(self, pool, full, boundaries, hashes) -> bool:
+        """Allocate a unique ID without reserving any primary slots."""
+        rows = self.page_rows
+        if rows is None:
+            return False
+        return self.secondary_tiers[0].archive_resident(
+            self._next_job_id(), pool, rows, full, boundaries, hashes
+        )
+
     @override
     def prepare_store(self, keys, req_context):
         # Persisted chunks no longer occupy transient host slots. Don't
@@ -171,6 +186,7 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
             assert isinstance(
                 manager.primary_tier, MetalCPUPrimaryTierOffloadingManager
             )
+            manager.metal_config = self.config
             manager.primary_tier.track_persistence(manager.secondary_tiers)
             if self.stream_pages:
                 tier = manager.secondary_tiers[0]

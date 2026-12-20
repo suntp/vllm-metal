@@ -682,6 +682,33 @@ def test_auto_offload_handshake_keeps_routed_tier_and_budget(
     assert auto_config.kv_transfer_config.kv_connector_extra_config == before
 
 
+def test_auto_hybrid_async_qwen4_mtp(auto_config, monkeypatch):
+    from vllm_metal.patches.qwen4_registry import QWEN4_MTP_DRAFT_TYPE
+
+    auto_config.model_config.is_hybrid = True
+    auto_config.cache_config.mamba_cache_mode = "align"
+    auto_config.scheduler_config.async_scheduling = True
+    auto_config.scheduler_config.scheduler_cls = None
+    auto_config.speculative_config = SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=1,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type=QWEN4_MTP_DRAFT_TYPE)
+        ),
+    )
+    import os
+
+    timeout = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+    monkeypatch.setenv(timeout, "13")
+    configure_kv_offloading(auto_config)
+    assert os.environ[timeout] == "13"
+    transfer = auto_config.kv_transfer_config
+    assert transfer.kv_connector == "MetalOffloadingConnector"
+    assert MetalPlatform._supports_async_qwen4_mtp(auto_config)
+    transfer.kv_connector = "OtherConnector"
+    assert not MetalPlatform._supports_async_qwen4_mtp(auto_config)
+
+
 def test_auto_hybrid_defers_pool_sizing_and_honors_store_override(
     auto_config, monkeypatch, tmp_path
 ):

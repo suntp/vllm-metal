@@ -194,6 +194,13 @@ def _block_hash(path: str) -> bytes:
     return bytes.fromhex(os.path.splitext(os.path.basename(path))[0])
 
 
+class _PageRead(threading.Event):
+    """BlockPool invokes this callback only if the source is reassigned."""
+
+    def __call__(self, _block):
+        self.wait()
+
+
 class MetalFileSystemTierManager(FileSystemTierManager):
     """``FileSystemTierManager`` with a store cap and LRU eviction.
 
@@ -218,6 +225,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         if type(io_tasks_per_job) is not int or io_tasks_per_job < 1:
             raise ValueError("io_tasks_per_job must be a positive integer")
         self._io_tasks_per_job = io_tasks_per_job
+        self._direct_writes: set[int] = set()
         # The factory passes the class name; report "fs" like the CUDA path.
         tier_type = "fs"
         store_dir = prepare_root_dir(root_dir)
@@ -624,7 +632,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         for result in results:
             size, keys = self._job_payloads.pop(result.job_id)
             result.transfer_bytes = size or None
-            if self.persisted_staging_keys is not None:
+            if (
+                result.job_id not in self._direct_writes
+                and self.persisted_staging_keys is not None
+            ):
                 # Only submitted keys count. The cap may trim a store before
                 # submission or revoke a report during eviction below.
                 self.persisted_staging_keys.update(
@@ -654,6 +665,11 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         if results:
             # Reservations may have been blocked by pins or a job larger than the cap.
             self._evict_to(self._max_store_bytes or self._store_bytes)
+        if self._direct_writes:
+            # These writes bypass the primary tier and have no staging pins.
+            forwarded = [r for r in results if r.job_id not in self._direct_writes]
+            self._direct_writes.difference_update(r.job_id for r in results)
+            return forwarded
         return results
 
     def _stored_or_pending(self, path: str) -> bool:
@@ -661,7 +677,54 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             path in job for job in self._store_job_paths.values()
         )
 
+    def archive_resident(self, jid, pool, rows, full, boundaries, hashes) -> bool:
+        """Write immutable cached pages using the regular file format and eviction policy."""
+        import numpy as np
+        from vllm.v1.kv_offload.base import ReqContext, make_offload_key
+        from vllm.v1.kv_offload.tiering.base import TransferJob
+
+        keys, ids = [], []
+        context = ReqContext(req_id=f"metal-evict-{jid}")
+        try:
+            for group in full + boundaries:
+                source = hashes if group in full else hashes[-1:]
+                extending = False
+                for h in source:
+                    key = make_offload_key(h, group)
+                    path = self.file_mapper.get_file_name(key)
+                    if self._stored_or_pending(path):
+                        # Do not link an earlier gap to its own descendant.
+                        if extending or path in self._orphans:
+                            return False
+                        self._last_paths.setdefault(context.req_id, {})[group] = path
+                        continue
+                    hit = pool.get_cached_block(h, [group])
+                    if not hit or hit[0].ref_cnt:
+                        return False
+                    # A completed read may still have a reuse callback.
+                    # Never replace another owner's callback.
+                    watcher = pool._reuse_watchers.get(hit[0].block_id)
+                    if watcher is not None and not (
+                        isinstance(watcher, _PageRead) and watcher.is_set()
+                    ):
+                        return False
+                    extending = True
+                    keys.append(key)
+                    ids.append(hit[0].block_id)
+            if keys:
+                job = TransferJob(
+                    jid, keys, np.asarray(ids, dtype=np.int64), False, context
+                )
+                self._store_pages(job, resident=(pool, rows))
+                logger.info("Resident prefix archive pages=%d", len(keys))
+            return True
+        finally:
+            self._last_paths.pop(context.req_id, None)
+
     def submit_store(self, job_metadata: TransferJob) -> None:
+        self._store_pages(job_metadata)
+
+    def _store_pages(self, job_metadata: TransferJob, *, resident=None) -> None:
         paths = []
         parents = []
         by_path = {}
@@ -699,7 +762,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             if self._store_bytes > target:
                 # Don't evict the prefix to make room for its own extension.
                 self._evict_to(target, protected=self._touch(paths))
-        self._submit_io(job_metadata, paths, parents=parents)
+        self._submit_io(job_metadata, paths, parents=parents, resident=resident)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
         paths = [path for path, _ in self._job_blocks(job_metadata)]
@@ -740,6 +803,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         paths: list[str],
         *,
         parents: list[bytes | None] | None = None,
+        resident=None,
     ) -> None:
         """Mirror upstream's job tracking so it still handles completion and misses.
 
@@ -751,6 +815,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         sizes = [self._payload_size(key) for key in keys]
         view = self._primary_kv_view
         stride = self.block_size_bytes
+        if resident is not None:
+            pool, rows = resident
+            stride = rows.strides[0]
+            view = memoryview(rows)
         offsets = [int(cid) * stride for cid in job.chunk_ids]
 
         def task(start: int, stop: int) -> None:
@@ -774,7 +842,26 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         # Even a fully trimmed store needs one task to publish completion.
         n_tasks = min(self._io_tasks_per_job, max(1, len(keys) // _MIN_BLOCKS_PER_TASK))
         bounds = [i * len(keys) // n_tasks for i in range(n_tasks + 1)]
-        tasks = [partial(task, start, stop) for start, stop in pairwise(bounds)]
+        tasks = []
+        if resident is not None:
+            self._direct_writes.add(job_id)
+            # A page stays readable after unpinning until BlockPool reassigns
+            # it. The file worker only sees immutable bytes, never MLX objects.
+            for start, stop in pairwise(bounds):
+                blocks = [pool.blocks[int(i)] for i in job.chunk_ids[start:stop]]
+                done = _PageRead()
+                pool.touch(blocks)
+                pool.unpin_blocks(blocks, done)
+
+                def write(start=start, stop=stop, done=done):
+                    try:
+                        task(start, stop)
+                    finally:
+                        done.set()
+
+                tasks.append(write)
+        else:
+            tasks = [partial(task, start, stop) for start, stop in pairwise(bounds)]
         self._job_payloads[job_id] = sum(sizes), keys
         if parents is not None:
             self._store_jobs[job_id] = job

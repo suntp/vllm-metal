@@ -15,7 +15,8 @@ flags. Automatic offloading applies when all of the following hold.
 - Prefix caching uses `sha256` or `sha256_cbor`. There are no sliding-window
   groups. Hybrid models also require `mamba_cache_mode=align`.
 - The executor is `uni`, with pipeline, data and tensor parallel sizes all 1.
-  Speculative decoding, including MTP and ngram, is off.
+  Speculative decoding is off or the server uses
+  [asynchronous Qwen4 MTP](#asynchronous-qwen4-mtp).
 - The offloading backend is `native`, `VLLM_USE_SIMPLE_KV_OFFLOAD` is off,
   and neither `--kv-offloading-size` nor `--kv-transfer-config` is set.
 
@@ -71,7 +72,26 @@ vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
 
 ### Asynchronous Qwen4 MTP
 
-For async Qwen4 MTP, configure the local Metal KV connector explicitly.
+Eligible text-only servers use automatic KV offloading by default.
+For the single-page hybrid layout, a completed request leaves a bounded
+list of prefix hashes. On admission the connector examines the allocator's
+free queue for cached pages that the incoming prompt could displace. It
+excludes the shared prefix the request is about to reuse. A continuation
+can retire an earlier recurrent checkpoint while its attention pages stay
+resident, so the connector can save that checkpoint separately.
+
+The disk tier resolves the hashes against live cache pages and writes
+immutable rows directly. The allocator waits if it must reuse a page while
+the writer is still reading it. Existing and pending files are skipped.
+On orderly shutdown, the engine also tries to publish complete resident
+prefixes. This uses vLLM's worker cleanup grace period and respects an
+explicit `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`. This does not change the
+request drain timeout. Stop the API server normally. A forced shutdown,
+an unavailable page or the disk cap can prevent a restart hit.
+
+Explicit offload configurations keep their own store policy. See the
+[quickstart](fork-quickstart.md#ple-context-length-and-memory) for PLE and
+KV placement.
 
 A disk hit requires complete target KV, compressed QSA index pages and
 aligned GDN state at the same boundary. QSA resumes at a compression group

@@ -50,7 +50,7 @@ code to run and listens only on the local machine.
 export MODEL="/absolute/path/to/Qwen4-35B-A3B-oQ4e-mtp"
 test -r "$MODEL/config.json"
 serve_qwen4_metal() {
-  VLLM_METAL_BACKEND=mlx VLLM_METAL_KV_OFFLOAD=0 \
+  VLLM_METAL_BACKEND=mlx \
     python -m vllm.entrypoints.cli.main serve "$MODEL" \
       --host 127.0.0.1 --port 8000 --served-model-name bench \
       --trust-remote-code --generation-config vllm --seed 0 \
@@ -126,7 +126,8 @@ alone does not guarantee lower latency.
 ## PLE, context length and memory
 
 KV offload and per-layer embedding (PLE) placement are independent.
-The function above disables KV offload and keeps PLE placement automatic.
+The helper leaves both on their automatic settings. Set `VLLM_METAL_KV_OFFLOAD=0`
+to keep eligible prefixes in memory only.
 To request SSD-backed PLE explicitly, pass the option once with the other
 server arguments.
 
@@ -134,6 +135,19 @@ server arguments.
 serve_qwen4_metal --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
   --additional-config '{"ple_offload":{"mode":"on"}}'
 ```
+
+Eligible async MTP servers automatically use a private disk tier. To move
+the tier, keep the same directory for later runs with the same model.
+
+```bash
+VLLM_METAL_KV_OFFLOAD_DIR="$HOME/.cache/qwen4-kv" \
+  serve_qwen4_metal --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
+  --additional-config '{"ple_offload":{"mode":"on"}}'
+```
+
+Persistence is best effort. Check for completed writes before expecting
+a restart hit. Disk I/O can affect latency. See [MTP checkpoints](kv_offloading.md#asynchronous-qwen4-mtp)
+for recovery limits and the metrics that distinguish disk from memory hits.
 
 - Check the PLE placement and KV capacity in the startup log. Short sharded
   lookups can use the native parallel reader. Verification can prefetch rows
