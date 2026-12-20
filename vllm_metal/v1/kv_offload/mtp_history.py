@@ -9,6 +9,7 @@ page starts with its first token paired with the preceding target row. The bound
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -79,6 +80,63 @@ class HistoryLayout:
             ):
                 return None
         return layout
+
+
+@cache
+def _restore_kernel():
+    import mlx.core as mx
+
+    return mx.fast.metal_kernel(
+        name="metal_mtp_unpack_pages",
+        input_names=["left", "right", "li", "ri"],
+        output_names=["keys", "values", "raw", "hidden"],
+        ensure_row_contiguous=False,
+        source="""
+        uint lane = thread_position_in_grid.x;
+        uint t = thread_position_in_grid.y;
+        // The first page has one empty position before the next prompt token.
+        uint src = t + uint(t >= B - 1), page = src / B, slot = src % B;
+        const device uchar *a = left + ulong(li[page]) * left_strides[0] + 4;
+        const device uchar *b = right + ulong(ri[page]) * right_strides[0] + 4;
+        auto read16 = [](const device uchar* ptr, uint at) {
+            return ushort(ptr[2*at]) | (ushort(ptr[2*at+1]) << 8);
+        };
+        uint n = li_shape[0] * B - 1;
+        if (lane < K) {
+            ulong dst = (ulong(lane / D) * n + t) * D + (lane % D);
+            keys[dst] = read16(a, slot * K + lane);
+            values[dst] = read16(b, slot * K + lane);
+        }
+        if (lane < R) raw[ulong(t) * R + lane] = read16(a, B * K + slot * R + lane);
+        if (t + 1 == n) {
+            for (uint j = lane; j < H; j += max(uint(K), uint(R)))
+                hidden[j] = read16(a, B * (K+R) + j);
+        }
+        """,
+    )
+
+
+def _unpack(layout, pages, ids):
+    import mlx.core as mx
+
+    n = ids[0].size * layout.block - 1
+    width = layout.heads * layout.dim
+    shape = (1, layout.heads, n, layout.dim)
+    rows = _restore_kernel()(
+        inputs=[pages[0], pages[1], *ids],
+        template=[
+            ("B", layout.block),
+            ("D", layout.dim),
+            ("K", width),
+            ("R", layout.raw),
+            ("H", layout.hidden),
+        ],
+        grid=(max(width, layout.raw), n, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[shape, shape, (1, n, layout.raw), (1, layout.hidden)],
+        output_dtypes=[mx.uint16] * 4,
+    )
+    return tuple(row.view(mx.bfloat16) for row in rows)
 
 
 class DraftHistory:
@@ -240,29 +298,29 @@ class DraftHistory:
             tag = self.pages.gather_rows(i, index, width=4)
             if not mx.all(tag.view(mx.int32).reshape(-1) == expected).item():
                 return
-        left, right = (
-            mx.contiguous(self.pages.gather_rows(i, index)[:, 4:]).view(mx.bfloat16)
-            for i, index in enumerate(ids)
-        )
-        width = layout.heads * layout.dim * layout.block
+        if mx.default_device() == mx.gpu and end > 1:
+            k, v, raw, hidden = _unpack(layout, self.pages, ids)
+        else:
+            left, right = (
+                mx.contiguous(self.pages.gather_rows(i, index)[:, 4:]).view(mx.bfloat16)
+                for i, index in enumerate(ids)
+            )
+            width = layout.heads * layout.dim * layout.block
 
-        def kv(x):
-            rows = x[:, :width].reshape(end, layout.heads, layout.dim)
-            # Only the first physical block has a dummy row at its end.
-            return mx.contiguous(trim(rows).transpose(1, 0, 2)[None])
+            def kv(x):
+                rows = x[:, :width].reshape(end, layout.heads, layout.dim)
+                # Only the first physical block has a dummy row at its end.
+                return mx.contiguous(trim(rows).transpose(1, 0, 2)[None])
 
-        def trim(x):
-            return mx.concatenate([x[: layout.block - 1], x[layout.block :]])
+            def trim(x):
+                return mx.concatenate([x[: layout.block - 1], x[layout.block :]])
 
-        raw = trim(left[:, width : -layout.hidden].reshape(end, layout.raw))[None]
+            raw = trim(left[:, width : -layout.hidden].reshape(end, layout.raw))[None]
+            k, v = kv(left), kv(right)
+            hidden = mx.array(left[-1:, -layout.hidden :])
         cache = state.cache[0]
-        cache.state = (
-            kv(left),
-            kv(right),
-            raw,
-            mx.arange(end - 1, dtype=mx.int32)[None],
-        )
-        state.pending_hidden = mx.array(left[-1:, -layout.hidden :])
+        cache.state = k, v, raw, mx.arange(end - 1, dtype=mx.int32)[None]
+        state.pending_hidden = hidden
         state.next_position = end - 1
         budget.used_bytes += cache.nbytes
         budget.peak_bytes = max(budget.peak_bytes, budget.used_bytes)
