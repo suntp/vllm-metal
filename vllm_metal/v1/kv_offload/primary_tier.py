@@ -103,5 +103,6 @@ class MetalCPUPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
     @override
     def reset_cache(self) -> None:
         super().reset_cache()
+        self._mmap_region.file_slots.clear()
         for persisted in self._persisted:
             persisted.clear()

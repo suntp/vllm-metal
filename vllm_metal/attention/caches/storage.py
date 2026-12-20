@@ -259,6 +259,15 @@ class KVCacheStorage:
     def views(self, tensors: Sequence[torch.Tensor]) -> CacheViews:
         return CacheViews(self, tensors)
 
+    def host_page_rows(self, index: int) -> torch.Tensor:
+        """A stable tensor view whose storage follows the KV allocation across sleep."""
+        region, shape, strides, offset, dtype = self.pages.descriptors[index]
+        if dtype != mx.uint8:
+            raise ValueError("host page transfer requires byte views")
+        return torch.as_strided(
+            self._raw, shape, strides, self.region_offsets[region] + offset
+        )
+
     def state_views(self, names: Sequence[str]) -> list[CacheViews]:
         states = []
         for name in names:

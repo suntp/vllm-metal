@@ -340,22 +340,43 @@ def test_load_reaches_the_storage_allocation() -> None:
     np.testing.assert_array_equal(_backing_bytes(storage), before)
 
 
-def test_load_is_ordered_after_pending_zeroing() -> None:
+@pytest.mark.parametrize("stream_pages", [False, True])
+def test_load_is_ordered_after_pending_zeroing(tmp_path, stream_pages: bool) -> None:
     """Zeroing shipped in an earlier step may still be pending in the graph;
     the load must land after it."""
-    storage = make_storage()
-    worker = make_worker(storage)
+    from vllm_metal.v1.kv_offload import block_io
+
+    storage = make_storage(num_layers=1 if stream_pages else 2)
+    worker = make_worker(storage, stream_pages=stream_pages)
     randomize(storage)
     blocks = [2, 5]
     original = snapshot_blocks(storage, blocks)
     assert worker.submit_store(1, device_ptrs(worker, blocks), CPULoadStoreSpec([0, 1]))
 
+    if stream_pages:
+        # Promote one page from a file and leave its neighbour in staging.
+        host = worker._host[0][0, 0]
+        path = str(tmp_path / "page")
+        block_io.store_blocks([path], memoryview(host), [0], len(host))
+        host.fill(0)
+        worker.region.file_slots[0] = block_io.verify_file(path, len(host))
     storage.zero_blocks(blocks)  # deliberately not evaluated
     assert worker.submit_load(2, CPULoadStoreSpec([0, 1]), device_ptrs(worker, blocks))
     mx.eval(*storage.buffers)
 
     for a, b in zip(original, snapshot_blocks(storage, blocks), strict=True):
         np.testing.assert_array_equal(a, b)
+    if stream_pages:
+        # ModelRunner wakes the host pool before the device allocation.
+        storage.release()
+        worker.release_host_pool()
+        worker.restore_host_pool()
+        assert worker.region.page_rows is None
+        storage.reallocate()
+        assert (
+            worker.region.page_rows.ctypes.data == storage.host_page_rows(0).data_ptr()
+        )
+    worker.shutdown()
 
 
 @pytest.mark.parametrize("kind", ["fp16", "turboquant", "mla"])

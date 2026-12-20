@@ -50,6 +50,17 @@ def route_fs_tiers_to_metal(extra_config: dict[str, Any]) -> None:
             tier["module_path"] = "vllm_metal.v1.kv_offload.fs_tier"
 
 
+class MetalTieringManager(TieringOffloadingManager):
+    @override
+    def prepare_store(self, keys, req_context):
+        # Persisted chunks no longer occupy transient host slots. Don't
+        # gather them from the GPU again on every in-memory prefix hit.
+        # Promotions bypass this method and still allocate real slots.
+        if len(self.secondary_tiers) == 1:
+            keys = self.secondary_tiers[0].missing_store_keys(keys, req_context.req_id)
+        return super().prepare_store(keys, req_context)
+
+
 @contextmanager
 def _metal_tiering(*, staging: bool) -> Iterator[None]:
     """Swap in the Metal region and optional staging primary during get_manager.
@@ -59,16 +70,19 @@ def _metal_tiering(*, staging: bool) -> Iterator[None]:
     """
     from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 
+    original_manager = _tiering_spec_module.TieringOffloadingManager
     original_region = _tiering_spec_module.SharedOffloadRegion
     original_primary = _tiering_spec_module.CPUPrimaryTierOffloadingManager
     _tiering_spec_module.SharedOffloadRegion = MetalSharedOffloadRegion
     if staging:
+        _tiering_spec_module.TieringOffloadingManager = MetalTieringManager
         _tiering_spec_module.CPUPrimaryTierOffloadingManager = (
             MetalCPUPrimaryTierOffloadingManager
         )
     try:
         yield
     finally:
+        _tiering_spec_module.TieringOffloadingManager = original_manager
         _tiering_spec_module.CPUPrimaryTierOffloadingManager = original_primary
         _tiering_spec_module.SharedOffloadRegion = original_region
 
@@ -84,6 +98,17 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
         self._staging = uses_staging(config.extra_config)
         route_fs_tiers_to_metal(config.extra_config)
         super().__init__(config)
+
+    @property
+    def stream_pages(self) -> bool:
+        layout = self.config.extra_config.get(HYBRID_PAGE_BYTES_KEY)
+        return bool(
+            self._staging
+            and len(self.secondary_tier_configs) == 1
+            and layout
+            and len(layout["page_bytes"]) == 1
+            and self.blocks_per_chunk == 1
+        )
 
     def _make_region(self, rank: int | None) -> MetalSharedOffloadRegion:
         from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
@@ -129,6 +154,7 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
                 region=self._make_region(rank=0),
                 kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                 before_gather=self._before_gather,
+                stream_pages=self.stream_pages,
                 page_layout=self.config.extra_config.get(HYBRID_PAGE_BYTES_KEY),
             )
         return self._metal_worker
@@ -141,11 +167,15 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
         with _metal_tiering(staging=self._staging):
             manager = super().get_manager()
         if self._staging:
-            assert isinstance(manager, TieringOffloadingManager)
+            assert isinstance(manager, MetalTieringManager)
             assert isinstance(
                 manager.primary_tier, MetalCPUPrimaryTierOffloadingManager
             )
             manager.primary_tier.track_persistence(manager.secondary_tiers)
+            if self.stream_pages:
+                tier = manager.secondary_tiers[0]
+                tier.file_slots = manager.primary_tier._mmap_region.file_slots
+                logger.info("Streaming verified KV files into shared Metal pages")
             logger.info("KV offloading host pool runs in staging mode")
         elif self.secondary_tier_configs:
             logger.info(

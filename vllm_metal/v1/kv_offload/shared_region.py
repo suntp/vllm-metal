@@ -11,7 +11,7 @@ from __future__ import annotations
 import mmap
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from operator import index
 
 import numpy as np
@@ -29,6 +29,10 @@ class _RegionState:
     num_chunks: int
     row_stride: int
     refs: int
+    page_rows: torch.Tensor | None = None
+    # Slots are reserved and pinned by the primary tier. A promotion holds a
+    # verified file reference instead of dirtying the entire anonymous pool.
+    file_slots: dict[int, str] = field(default_factory=dict)
 
 
 _registry: dict[str, _RegionState] = {}
@@ -119,6 +123,26 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         self.mmap_path = None
         self._creator = False
 
+    @property
+    def page_rows(self) -> np.ndarray | None:
+        rows = self._state.page_rows if self._state is not None else None
+        if rows is None or not rows.untyped_storage().nbytes():
+            return None
+        # .numpy() on the original tensor permanently disables storage
+        # resize. A DLPack alias shares bytes but owns its storage metadata.
+        # Resolve the current address only after the KV cache has woken.
+        return torch.from_dlpack(rows).numpy()
+
+    def bind_rows(self, rows: torch.Tensor | None) -> None:
+        if self._state is not None:
+            self._state.page_rows = rows
+
+    @property
+    def file_slots(self) -> dict[int, str]:
+        if self._state is None:
+            raise RuntimeError("closed offload pool")
+        return self._state.file_slots
+
     def _advise_chunks(self, chunk_ids: Iterable[int], advice: int) -> None:
         state = self._state
         if state is None:
@@ -139,8 +163,16 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
             length = (ids[i - 1] + 1 - start) * stride
             state.mapping.madvise(advice, start * stride, length)
 
+    def _clear_files(self, chunk_ids: Iterable[int]) -> list[int]:
+        chunk_ids = list(chunk_ids)
+        if self._state is not None and self._state.file_slots:
+            for slot in chunk_ids:
+                self._state.file_slots.pop(int(slot), None)
+        return chunk_ids
+
     def release_chunks(self, chunk_ids: Iterable[int]) -> None:
         """Discard complete rows once their last reader has finished."""
+        chunk_ids = self._clear_files(chunk_ids)
         if _can_release_pages():
             try:
                 self._advise_chunks(chunk_ids, mmap.MADV_FREE_REUSABLE)
@@ -149,6 +181,7 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
 
     def reuse_chunks(self, chunk_ids: Iterable[int]) -> None:
         """Reclaim rows before handing them to a writer. Failure is fatal."""
+        chunk_ids = self._clear_files(chunk_ids)
         if _can_release_pages():
             self._advise_chunks(chunk_ids, mmap.MADV_FREE_REUSE)
 

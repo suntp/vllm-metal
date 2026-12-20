@@ -69,6 +69,21 @@ vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
     [{"type":"fs","root_dir":"/path/to/kv-store"}]}}'
 ```
 
+### Streaming restores
+
+For a single-page hybrid layout with one file tier and transient
+staging, the file tier verifies
+frames using per-thread scratch space. It pins file references until the
+last reader finishes. Workers read bounded batches directly into the
+destination pages after pending zeroing and copies. Each frame is checked
+again before the model runs. This trades an extra read for lower peak
+memory. The transfer counters report logical bytes. Other layouts retain
+the staged transfer path.
+
+Before sleep, Metal waits for archive readers to finish. If the device
+cache cannot be released, the host pool stays available. After wake, the
+next transfer uses the new KV address.
+
 ## Options
 
 | Option | Description |
@@ -118,7 +133,8 @@ aligned host chunk, or one prefill step for hybrids.
 - **Staging** (the default with a disk tier) targets one `--max-model-len`
   request across all offloaded groups, rounded up to whole aligned chunks.
   The cap is the final KV budget rounded up to a whole chunk.
-  A full-length restore can briefly hold the entire prefix in host memory.
+  Except for [streaming restores](#streaming-restores), a full-length
+  restore can briefly hold the entire prefix in host memory.
   Metal releases each persisted chunk's pages after its last reader finishes.
 - **RAM cache** (host only or `"keep_host_cache": true`) targets two
   full-length requests. The cap is a quarter of the KV budget or the minimum

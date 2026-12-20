@@ -387,6 +387,27 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             self._parents[path] = parent
             self._children.setdefault(parent, set()).add(path)
 
+    file_slots: dict[int, str] | None = None
+
+    def missing_store_keys(self, keys, req_id: str) -> list[OffloadKey]:
+        """Skip published prefixes before staging, preserving the parent of each suffix."""
+        missing = []
+        touched = []
+        incomplete = set()
+        for key in keys:
+            group = get_offload_group_idx(key)
+            if group not in incomplete:
+                path = self.file_mapper.get_file_name(key)
+                if path in self._store_index and path not in self._orphans:
+                    touched.append(path)
+                    if group in self._prefix_groups:
+                        self._last_paths.setdefault(req_id, {})[group] = path
+                    continue
+                incomplete.add(group)
+            missing.append(key)
+        self._touch(touched)
+        return missing
+
     def _job_blocks(self, job: TransferJob) -> Iterator[tuple[str, OffloadKey]]:
         """Record prefix order at submission, before workers can finish out of order."""
         for key in job.keys:
@@ -445,6 +466,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
 
     def _pinned_paths(self) -> set[str]:
         pinned: set[str] = set()
+        if self.file_slots:
+            pinned.update(self.file_slots.values())
         for paths in self._store_job_paths.values():
             pinned.update(paths)
         for paths in self._load_job_paths.values():
@@ -692,6 +715,21 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             else:
                 self._corrupt_loads.pop(job_id, None)
 
+    def _load_run(self, job, start, paths, offsets, size):
+        """Publish a verified prefix even when one file in the run fails."""
+        try:
+            if self.file_slots is None:
+                block_io.load_blocks(paths, self._primary_kv_view, offsets, size)
+                return
+            for path in paths:
+                slot = int(job.chunk_ids[start])
+                self.file_slots[slot] = block_io.verify_file(path, size)
+                start += 1
+        except Exception as exc:
+            failed = start + getattr(exc, "num_succeeded", 0)
+            self._record_load_failure(job.job_id, failed, exc)
+            raise
+
     def _submit_io(
         self,
         job: TransferJob,
@@ -707,23 +745,26 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         job_id = job.job_id
         keys = list(job.keys)
         sizes = [self._payload_size(key) for key in keys]
-        offsets = [int(cid) * self.block_size_bytes for cid in job.chunk_ids]
+        view = self._primary_kv_view
+        stride = self.block_size_bytes
+        offsets = [int(cid) * stride for cid in job.chunk_ids]
 
         def task(start: int, stop: int) -> None:
             for size, run in groupby(sizes[start:stop]):
                 end = start + len(list(run))
-                args = paths[start:end], self._primary_kv_view, offsets[start:end], size
-                if parents is not None:
-                    block_io.store_blocks(*args, parents=parents[start:end])
+                if parents is None:
+                    self._load_run(
+                        job, start, paths[start:end], offsets[start:end], size
+                    )
                 else:
-                    try:
-                        block_io.load_blocks(*args)
-                    except Exception as exc:
-                        # Bound the prefix for every exception the pool
-                        # treats as a failed task, even without a count.
-                        failed = start + getattr(exc, "num_succeeded", 0)
-                        self._record_load_failure(job_id, failed, exc)
-                        raise
+                    block_io.store_blocks(
+                        paths[start:end],
+                        view,
+                        offsets[start:end],
+                        size,
+                        parents=parents[start:end],
+                        streaming=self.file_slots is not None,
+                    )
                 start = end
 
         # Even a fully trimmed store needs one task to publish completion.

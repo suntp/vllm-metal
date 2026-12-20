@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """OffloadingWorker moving KV chunks between ``KVCacheStorage`` and the host pool.
 
-Transfers run synchronously in ``submit_store``/``submit_load``. Upstream
-resolves their blocks to device pointers; the worker turns those back into
-block ids and moves page rows through MLX. Hybrid groups pack only their valid
-prefixes into the host pool. Loads write with the native scatter, as
-``KVCacheStorage.copy_blocks`` does: an MLX index-assign on a page view never
-reaches the buffer.
+For single-page hybrid staging, verified file reads target the shared
+allocation after zeroing and CoW. Resident stores go directly through the
+filesystem tier. Regular stores retain the upstream worker contract.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import mlx.core as mx
 import numpy as np
@@ -31,6 +29,7 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 from vllm_metal.attention.caches.storage import KVCacheStorage
+from vllm_metal.v1.kv_offload import block_io
 from vllm_metal.v1.kv_offload.fs_tier import HybridPageLayout
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 
@@ -38,6 +37,7 @@ logger = init_logger(__name__)
 
 # Caps the transient one gather or scatter holds.
 _SLICE_BYTES = 256 << 20
+_READ_THREADS = 4
 
 
 def _gather_host_rows(
@@ -68,6 +68,7 @@ class MetalKVOffloadWorker(OffloadingWorker):
         num_cpu_chunks: int,
         region: MetalSharedOffloadRegion,
         kv_bytes_per_chunk: int,
+        stream_pages: bool = False,
         before_gather: Callable[[Sequence[int]], None] | None = None,
         page_layout: HybridPageLayout | None = None,
     ) -> None:
@@ -83,6 +84,15 @@ class MetalKVOffloadWorker(OffloadingWorker):
         self.num_cpu_chunks = num_cpu_chunks
         self.region: MetalSharedOffloadRegion | None = region
         self._finished: list[TransferResult] = []
+        self._reads = (
+            ThreadPoolExecutor(
+                max_workers=_READ_THREADS, thread_name_prefix="metal-kv-read"
+            )
+            if stream_pages
+            else None
+        )
+        if stream_pages:
+            region.bind_rows(storage.host_page_rows(0))
         self._sub_slots = np.arange(blocks_per_chunk)
         self._num_gpu_blocks = int(storage.config.num_blocks)
 
@@ -176,7 +186,17 @@ class MetalKVOffloadWorker(OffloadingWorker):
                 f"unexpected load spec types {type(src_spec).__name__} -> "
                 f"{type(device_ptrs).__name__}"
             )
-        self._submit(job_id, device_ptrs, src_spec, store=False)
+        try:
+            self._submit(job_id, device_ptrs, src_spec, store=False)
+        except OSError:
+            # A file removed or changed externally since promotion must not
+            # kill the engine or let a partial destination reach attention.
+            if expedited or self._reads is None:
+                raise
+            logger.warning(
+                "KV restore failed after promotion (job %d)", job_id, exc_info=True
+            )
+            self._finished.append(TransferResult(job_id=job_id, success=False))
         return True
 
     def _submit(
@@ -189,6 +209,10 @@ class MetalKVOffloadWorker(OffloadingWorker):
     ) -> None:
         start = time.perf_counter()
         num_bytes = 0
+        if not store and self._reads is not None:
+            # Complete pending writes (including scheduler zero/CoW) before
+            # updating the same physical pages through their CPU alias.
+            mx.eval(*self.storage.buffers)
         transfer = self._store if store else self._load
         for batch in self._slices(device_ptrs, cpu_spec, store=store):
             num_bytes += transfer(*batch)
@@ -308,6 +332,32 @@ class MetalKVOffloadWorker(OffloadingWorker):
         """
         if not hosts:
             return 0
+        if self._reads is not None:
+            assert self.region is not None
+            paths = self.region.file_slots
+            pages = self.region.page_rows
+            if pages is None:
+                raise RuntimeError("Cannot restore into a released KV cache")
+            host = hosts[0]
+            width = host.shape[2]
+
+            def read(first):
+                for i in range(first, len(chunks), count):
+                    row = pages[gpu_ids[i]]
+                    chunk = chunks[i]
+                    path = paths.get(int(chunk))
+                    if path is None:
+                        row[:width] = host[chunk, 0]
+                    else:
+                        block_io.read_page(path, memoryview(row[:width]))
+                    row[width:] = 0
+
+            count = min(len(chunks), _READ_THREADS)
+            pending = [self._reads.submit(read, i) for i in range(count)]
+            wait(pending)
+            for task in pending:
+                task.result()
+            return width * len(chunks)
         moved = 0
         rows = []
         for i, host in hosts.items():
@@ -336,8 +386,11 @@ class MetalKVOffloadWorker(OffloadingWorker):
             self.region.reuse_pages()
 
     def shutdown(self) -> None:
+        if self._reads is not None:
+            self._reads.shutdown()
         self._group_hosts.clear()
         self._host.clear()
         if self.region is not None:
+            self.region.bind_rows(None)
             self.region.cleanup()
             self.region = None
