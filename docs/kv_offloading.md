@@ -69,6 +69,29 @@ vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
     [{"type":"fs","root_dir":"/path/to/kv-store"}]}}'
 ```
 
+### Asynchronous Qwen4 MTP
+
+For async Qwen4 MTP, configure the local Metal KV connector explicitly.
+
+A disk hit requires complete target KV, compressed QSA index pages and
+aligned GDN state at the same boundary. QSA resumes at a compression group
+boundary and rebuilds its local raw ring. In-memory matching can still use
+a finer prefix. Replaying a different tail can change floating-point
+rounding and generated text.
+
+When the BF16 geometry fits, two compressed QSA page tails hold committed
+draft keys, values, raw index keys and the boundary hidden row. These bytes
+share the target's page lifetime, checksum, eviction and a versioned file
+namespace. Each request rebuilds private positions and pooled index keys.
+Partial hits, incomplete histories or insufficient draft memory start a
+fresh draft cache at the target hit. Pending proposals and sampler state
+are never restored. A prefix cache does not resume an in-flight request.
+
+Check `vllm:external_prefix_cache_hits_total` and
+`vllm:kv_offload_tiering_read_bytes_total` for a filesystem restore.
+The worker logs `Restored MTP history` separately. A high cached-token
+count alone can mean a memory hit.
+
 ### Streaming restores
 
 For a single-page hybrid layout with one file tier and transient

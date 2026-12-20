@@ -369,6 +369,9 @@ class MetalKVOffloadWorker(OffloadingWorker):
         mx.eval(*(self.storage.pages[i] for i in page_indices))
         return moved
 
+    def has_transfers(self) -> bool:
+        return bool(self._finished)
+
     def get_finished(self) -> list[TransferResult]:
         finished = self._finished
         self._finished = []

@@ -245,6 +245,15 @@ def _validate_offloading(vllm_config: VllmConfig, *, auto: bool) -> None:
         )
 
 
+def supports_async_mtp_transfer(vllm_config: VllmConfig) -> bool:
+    """Only the local offloader shares Metal's before-gather state fence."""
+    transfer = vllm_config.kv_transfer_config
+    return (
+        transfer is None
+        or getattr(transfer, "kv_connector", None) in _OFFLOAD_CONNECTORS
+    )
+
+
 def _auto_offload_skip_reason(vllm_config: VllmConfig) -> str | None:
     """Routine exclusions from automatic offloading, before any disk access."""
     model = vllm_config.model_config

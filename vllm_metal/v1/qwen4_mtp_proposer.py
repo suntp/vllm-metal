@@ -38,6 +38,7 @@ from vllm_metal.v1.sampling_policy import is_greedy_temperature, is_nucleus_only
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from vllm_metal.v1.kv_offload.mtp_history import DraftHistory
     from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
     from vllm_metal.v1.proposer import ProposeContext
     from vllm_metal.v1.spec_decode import (
@@ -57,6 +58,7 @@ _QWEN4_DRAFT_HISTORY = 256
 class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
+    history: DraftHistory | None = None
     _defer_drafts = True
     _policy: BatchDepth | None = None
     _corpus: OutputCorpus | None = None
@@ -768,6 +770,17 @@ class Qwen4MTPProposer(QwenMTPProposer):
         )
 
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
+        if self.history is None:
+            return self._propose_next(ctx)
+        for pr in ctx.prefill_reqs:
+            self.history.restore(pr, self)
+        result = self._propose_next(ctx)
+        self.history.publish(ctx, self._states)
+        return result
+
+    def _propose_next(
+        self, ctx: ProposeContext
+    ) -> DraftTokenIds | PendingDraftIds | None:
         # A peer can join on the very next scheduler tick, even after an
         # isolated prefill. Ingest the prompt but leave the first decode
         # row unexpanded so it cannot change a peer's packed prefill.
