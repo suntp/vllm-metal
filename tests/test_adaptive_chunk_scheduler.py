@@ -208,3 +208,28 @@ def test_failed_schedule_restores_limits(tmp_path, monkeypatch, defer):
     assert scheduler.scheduler_config.long_prefill_token_threshold == 0
     assert scheduler.adaptive_long_prefill_threshold
     assert scheduler.prefill_capacity_bound is defer
+
+
+def test_speculative_prefill_shares_prompt_budget_and_bounds_decode_burst(
+    tmp_path, monkeypatch
+):
+    from vllm_metal.config import ASYNC_MTP_CHUNK_SCHEDULER
+
+    monkeypatch.delenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK")
+    scheduler = make_scheduler(
+        tmp_path,
+        scheduler_cls=ASYNC_MTP_CHUNK_SCHEDULER,
+        async_scheduling=True,
+        max_num_batched_tokens=16,
+    )
+    add_request(scheduler, "long", 64)
+    assert _step(scheduler).num_scheduled_tokens == {"long": 16}
+    add_request(scheduler, "short", 8)
+    assert _step(scheduler).num_scheduled_tokens == {"long": 8, "short": 8}
+    for _ in range(16):
+        assert _step(scheduler).num_scheduled_tokens == {"short": 1}
+    assert _step(scheduler).num_scheduled_tokens["long"] > 0
+    # A prompt with a short uncached tail must not wait for a decode burst.
+    add_request(scheduler, "tail", 9)
+    assert _step(scheduler).num_scheduled_tokens["tail"] > 0
+    assert _step(scheduler).num_scheduled_tokens["tail"] > 0

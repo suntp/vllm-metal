@@ -15,6 +15,7 @@ from vllm_metal import platform_config
 from vllm_metal.config import (
     ADAPTIVE_CHUNK_SCHEDULER,
     ASYNC_ADAPTIVE_CHUNK_SCHEDULER,
+    ASYNC_MTP_CHUNK_SCHEDULER,
     INTERLEAVED_NGRAM_SCHEDULER,
     get_config,
     non_affine_quantization_paths,
@@ -743,6 +744,13 @@ class MetalPlatform(Platform):
         ):
             if cls._supports_async_qwen4_mtp(vllm_config):
                 logger.info("Qwen4 MTP asynchronous scheduling with worker draft slots")
+                if (
+                    scheduler_config.enable_chunked_prefill
+                    and scheduler_config.policy == "fcfs"
+                    and not scheduler_config.long_prefill_token_threshold
+                    and scheduler_config.max_num_seqs > 1
+                ):
+                    scheduler_config.scheduler_cls = ASYNC_MTP_CHUNK_SCHEDULER
             elif not cls._supports_async_ngram(vllm_config):
                 scheduler_config.async_scheduling = False
                 logger.warning(
@@ -999,7 +1007,8 @@ class MetalPlatform(Platform):
             is_qwen4_mtp(spec)
             and (spec.num_speculative_tokens or 0) > 0
             and vllm_config.parallel_config.distributed_executor_backend == "uni"
-            and vllm_config.scheduler_config.scheduler_cls is None
+            and vllm_config.scheduler_config.scheduler_cls
+            in (None, ASYNC_MTP_CHUNK_SCHEDULER)
             and vllm_config.kv_transfer_config is None
         )
 

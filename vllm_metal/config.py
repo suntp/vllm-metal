@@ -14,6 +14,9 @@ ADAPTIVE_CHUNK_SCHEDULER = (
 ASYNC_ADAPTIVE_CHUNK_SCHEDULER = (
     "vllm_metal.v1.adaptive_chunk_scheduler.AsyncAdaptiveChunkScheduler"
 )
+ASYNC_MTP_CHUNK_SCHEDULER = (
+    "vllm_metal.v1.adaptive_chunk_scheduler.AsyncMTPChunkScheduler"
+)
 INTERLEAVED_NGRAM_SCHEDULER = "vllm_metal.v1.ngram_scheduler.InterleavedNgramScheduler"
 
 # Per-runner DSpark weight conversion, selected through additional_config.
