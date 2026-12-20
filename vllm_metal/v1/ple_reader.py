@@ -694,7 +694,10 @@ def __getattr__(name: str) -> Any:
                         ids.size
                         and not self.cache_rows
                         and self._interleaved is None
-                        and state.fits_mmap_read(ids.size)
+                        and (
+                            state.native_reader is not None
+                            or state.fits_mmap_read(ids.size)
+                        )
                     ):
                         columns = state.read_mapped_rows(ids)
                         self._misses += ids.size

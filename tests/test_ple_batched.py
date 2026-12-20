@@ -324,7 +324,15 @@ def test_batched_layer_matches_native_requests(
                 "_read_rows_sync",
                 Mock(side_effect=AssertionError("staged rows reread")),
             )
+        stage_next = storage == "parallel" and committed is None
+        if stage_next:
+            # Staging must follow consumption, before the next layers run.
+            staged = []
+            ctx.ple_after_lookup = lambda: staged.append((len(calls), conv.called))
         actual = wrapper(hidden, inputs, None, mask)
+        if stage_next:
+            assert staged == [(1, False)]
+            assert ctx.ple_after_lookup is None
         conv.assert_called_once()
         assert len(calls) == 1
         ids, rows = calls[0]

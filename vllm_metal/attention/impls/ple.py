@@ -365,6 +365,9 @@ class PLEPagedWrapper(nn.Module):
                 object.__setattr__(self, "_verify_lookup", lookup)
             table = lookup
         embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
+        if ctx.ple_after_lookup is not None:
+            stage, ctx.ple_after_lookup = ctx.ple_after_lookup, None
+            stage()
         if graph is not None:
             # Both singleton projections consume exactly the same rows.
             rows = [
