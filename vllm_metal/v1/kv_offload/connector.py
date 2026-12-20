@@ -74,14 +74,25 @@ class MetalOffloadingConnector(OffloadingConnector):
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
     ):
+        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.v1.kv_offload.mtp_history import HistoryLayout
+
+        self.history_layout = None
         # The worker builds the connector before it allocates the KV cache.
         if role == KVConnectorRole.WORKER:
             validate_metal_support(kv_cache_config)
             if vllm_config.model_config.is_hybrid:
                 # Scheduler specs lose per-layer state dtypes when flattened.
                 extra = vllm_config.kv_transfer_config.kv_connector_extra_config
-                extra[HYBRID_LAYOUT_KEY] = layout_signature(kv_cache_config)
-                extra[HYBRID_PAGE_BYTES_KEY] = hybrid_page_layout(kv_cache_config)
+                layout = HistoryLayout.plan(vllm_config, kv_cache_config)
+                self.history_layout = layout
+                signature = layout_signature(kv_cache_config)
+                if layout is not None:
+                    signature += f"-mtp1-{layout.heads}-{layout.dim}-{layout.raw}-{layout.hidden}"
+                extra[HYBRID_LAYOUT_KEY] = signature
+                extra[HYBRID_PAGE_BYTES_KEY] = hybrid_page_layout(
+                    kv_cache_config, layout.extra if layout else None
+                )
         self._before_gather: Callable[[Sequence[int]], None] | None = None
         super().__init__(vllm_config, role, kv_cache_config)
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -89,6 +100,15 @@ class MetalOffloadingConnector(OffloadingConnector):
         assert kv_transfer_config.engine_id is not None
         self._engine_id = kv_transfer_config.engine_id
         if role == KVConnectorRole.SCHEDULER:
+            if is_qwen4_mtp(vllm_config.speculative_config):
+                # Local CoW may reuse sub-page prefixes. Only a complete
+                # page has a committed draft history and boundary HC. Keep
+                # the scheduler's aligned recurrent hand-offs enabled.
+                scheduler = self.connector_scheduler
+                assert scheduler is not None
+                scheduler.config = scheduler.config._replace(
+                    supports_partial_tail=False
+                )
             self._scheduler_connectors[self._engine_id] = self
 
     def register_kv_caches(self, kv_caches) -> None:
@@ -108,6 +128,28 @@ class MetalOffloadingConnector(OffloadingConnector):
             )
         spec.bind_storage(kv_caches, before_gather=self._before_gather)
         self.connector_worker.register_kv_caches(kv_caches.tensors)
+
+    def idle_step(self, output) -> bool:
+        """A missing job on the current step alone does not imply an idle worker."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+            OffloadingConnectorMetadata,
+        )
+
+        meta = output.kv_connector_metadata
+        if (
+            not isinstance(meta, OffloadingConnectorMetadata)
+            or meta.load_jobs
+            or meta.store_jobs
+            or meta.jobs_to_flush
+            or output.finished_req_ids
+            or output.preempted_req_ids
+        ):
+            return False
+        wrapper = self.connector_worker
+        if wrapper is None or wrapper._unsubmitted_store_jobs or wrapper._load_jobs:
+            return False
+        worker = self._metal_worker()
+        return worker is not None and not worker.has_transfers()
 
     def set_before_gather(self, callback: Callable[[Sequence[int]], None]) -> None:
         self._before_gather = callback

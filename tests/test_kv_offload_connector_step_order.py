@@ -74,6 +74,26 @@ def test_execute_model_handles_preemptions_before_opening_the_step(spy_group):
     assert spy_group.events == ["preempt:1", "open:1"]
 
 
+def test_only_bound_connector_can_retain_mtp_decode_state(monkeypatch):
+    connector = object()
+    monkeypatch.setattr(mr, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(mr, "get_kv_transfer_group", lambda: connector)
+    runtime = Mock(spec=mr.HybridPagedAttentionRuntime)
+    runtime.retain_decode_state.return_value = True
+    runner = make_stub_runner(
+        _drafter=Mock(spec=mr.Qwen4MTPProposer),
+        _spec_decode_controller=SimpleNamespace(async_qwen4=True),
+    )
+    state = SimpleNamespace(
+        prefill_reqs=[], greedy_verification=True, decode_segments=()
+    )
+    runner._archive_connector = object()
+    assert not runner._retain_local_decode_state(runtime, state)
+    runner._archive_connector = connector
+    assert runner._retain_local_decode_state(runtime, state)
+    runtime.retain_decode_state.assert_called_once()
+
+
 def test_zero_token_step_still_handles_preemptions(spy_group):
     """A step with no forward must still let KV transfers progress."""
     runner = make_stub_runner(model=SimpleNamespace())

@@ -268,6 +268,29 @@ class KVCacheStorage:
             self._raw, shape, strides, self.region_offsets[region] + offset
         )
 
+    def padding_views(self, widths: dict[str, int]) -> CacheViews:
+        """Bind auxiliary rows in the tail of each selected physical page."""
+        offsets = {
+            name: (tensor.offset + i * tensor.layer_stride, tensor.block_stride)
+            for tensor in self.config.kv_cache_tensors
+            for i, name in enumerate(tensor.layers)
+        }
+        rows = []
+        for name, width in widths.items():
+            spec = self.specs[name]
+            if width < 1 or width > spec.page_size_bytes - spec.real_page_size_bytes:
+                raise ValueError(f"Invalid auxiliary page width for {name}")
+            offset, stride = offsets[name]
+            rows.append(
+                torch.as_strided(
+                    self._raw,
+                    (self.config.num_blocks, width),
+                    (stride, 1),
+                    offset + spec.real_page_size_bytes,
+                )
+            )
+        return self.views(rows)
+
     def state_views(self, names: Sequence[str]) -> list[CacheViews]:
         states = []
         for name in names:

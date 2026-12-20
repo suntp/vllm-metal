@@ -110,7 +110,9 @@ class HybridPageLayout(TypedDict):
     valid_bytes: dict[str, list[int]]
 
 
-def hybrid_page_layout(config: KVCacheConfig) -> HybridPageLayout:
+def hybrid_page_layout(
+    config: KVCacheConfig, extra_bytes: dict[str, int] | None = None
+) -> HybridPageLayout:
     """Page widths and valid prefixes by KV group, in KVCacheStorage._bind order."""
     from vllm.v1.worker.utils import layer_spec_for_tensor
 
@@ -121,7 +123,9 @@ def hybrid_page_layout(config: KVCacheConfig) -> HybridPageLayout:
         for i in range(len(tensor.layers)):
             offset = tensor.offset + i * tensor.layer_stride
             key = (offset, tensor.block_stride, spec.page_size_bytes)
-            regions.setdefault(key, {})[group_id] = spec.real_page_size_bytes
+            regions.setdefault(key, {})[group_id] = spec.real_page_size_bytes + (
+                extra_bytes or {}
+            ).get(tensor.layers[i], 0)
     return HybridPageLayout(
         page_bytes=[size for _, _, size in regions],
         valid_bytes={

@@ -65,18 +65,18 @@ vllm serve /path/to/Qwen4-35B-A3B-oQ4e-mtp \
 ```
 
 The target can reuse [aligned prefixes](configuration.md#qwen4-prefix-caching).
-On a hit, the draft head starts a fresh request-local cache at the first
-uncached position. It has no draft history for the reused prefix, so acceptance
-can change. Verification still uses the target's full context. Drafts stop at
+With [MTP checkpoints](kv_offloading.md#asynchronous-qwen4-mtp) the
+draft head can restore committed history at a complete page boundary.
+Otherwise it starts a fresh request-local cache at the first uncached
+position, so acceptance can change. Verification still uses the target's full context. Drafts stop at
 recurrent state checkpoints so the next request can reuse committed state.
 During prefill, the head updates its cache without requesting lookahead.
 It starts proposing on the first decode-only step. This keeps a new prompt
 admitted on the next scheduler tick on the same prefill path at either depth.
 
 For local Qwen4 MTP, Metal sets vLLM's `disable_eagle_block_drop` because
-only the target uses the shared pages. Prompts that first differ immediately
-after a complete page can share that page. KV transfer, offloading and KV
-events retain the upstream hash policy. Setting `disable_lookahead_block_hashes`
+the shared prefix excludes draft lookahead. Prompts that first differ immediately
+after a complete page can share that page. Explicit KV transfer and KV events retain the upstream hash policy. Setting `disable_lookahead_block_hashes`
 explicitly to true retains vLLM's trailing-block fallback.
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.

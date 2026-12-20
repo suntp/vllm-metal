@@ -415,6 +415,7 @@ class MetalModelRunner:
     # Class-level defaults so stub runners built via __new__ are safe on
     # paths that check connector state.
     _kv_connector_driver: KVConnector | None = None
+    _archive_connector: "MetalOffloadingConnector | None" = None
     _kv_step_finished_req_ids: set[str] | None = None
     _block_updates_applied_to: SchedulerOutput | None = None
     ple_mapped_bytes: int = 0
@@ -1136,6 +1137,18 @@ class MetalModelRunner:
                     "Hybrid KV offloading requires MetalOffloadingConnector"
                 )
             connector.set_before_gather(runtime.state_manager.apply_pending_states)
+            self._archive_connector = connector
+            if (
+                isinstance(self._drafter, Qwen4MTPProposer)
+                and connector.history_layout is not None
+            ):
+                from vllm_metal.v1.kv_offload.mtp_history import DraftHistory
+
+                self._drafter.history = DraftHistory(
+                    connector.history_layout,
+                    storage,
+                    runtime.kv_scheduler_group_indices(),
+                )
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
         self._kv_connector_driver = ActiveKVConnector(
@@ -1161,6 +1174,9 @@ class MetalModelRunner:
         forward, so sync loads land before attention reads.
         """
         self._close_leaked_kv_connector_step()
+        connector = self._archive_connector
+        if connector is not None and connector.idle_step(scheduler_output):
+            return
         self._kv_connector().pre_forward(scheduler_output)
         self._kv_step_finished_req_ids = scheduler_output.finished_req_ids
 
@@ -3792,7 +3808,15 @@ class MetalModelRunner:
                 not self.use_async_scheduling
                 or self._spec_decode_controller.async_qwen4
             )
-            and not has_kv_transfer_group()
+            # Only the connector bound to this runtime flushes pending
+            # rows before gathering them. Other readers require a fence.
+            and (
+                not has_kv_transfer_group()
+                or (
+                    self._archive_connector is not None
+                    and get_kv_transfer_group() is self._archive_connector
+                )
+            )
             and (self.tp is None or self.tp.size == 1)
             and (self.pp is None or self.pp.size == 1)
             and runtime.retain_decode_state(

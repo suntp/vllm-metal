@@ -1001,6 +1001,7 @@ class MetalPlatform(Platform):
     @staticmethod
     def _supports_async_qwen4_mtp(vllm_config: "VllmConfig") -> bool:
         from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.v1.kv_offload.config import supports_async_mtp_transfer
 
         spec = vllm_config.speculative_config
         return (
@@ -1009,7 +1010,7 @@ class MetalPlatform(Platform):
             and vllm_config.parallel_config.distributed_executor_backend == "uni"
             and vllm_config.scheduler_config.scheduler_cls
             in (None, ASYNC_MTP_CHUNK_SCHEDULER)
-            and vllm_config.kv_transfer_config is None
+            and supports_async_mtp_transfer(vllm_config)
         )
 
     @staticmethod
@@ -1431,6 +1432,8 @@ class MetalPlatform(Platform):
         """Ask vLLM to keep aligned chunk boundaries for new prefix branches."""
         from math import lcm
 
+        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.v1.kv_offload.config import supports_async_mtp_transfer
         from vllm_metal.v1.model_provider import is_qwen4_moe
 
         cache = vllm_config.cache_config
@@ -1441,8 +1444,13 @@ class MetalPlatform(Platform):
             or not cache.enable_prefix_caching
             or cache.mamba_cache_mode != "align"
             or cache.prefix_cache_retention_interval != 0
-            # Connectors can require a different chunk alignment.
-            or vllm_config.kv_transfer_config is not None
+            or (
+                vllm_config.kv_transfer_config is not None
+                and not (
+                    supports_async_mtp_transfer(vllm_config)
+                    and is_qwen4_mtp(getattr(vllm_config, "speculative_config", None))
+                )
+            )
             or cache.kv_offloading_size
         ):
             return
@@ -1473,6 +1481,13 @@ class MetalPlatform(Platform):
                     unit,
                     cache.block_size,
                 )
+
+        # Keep the in-memory checkpoint cadence independent of the disk
+        # horizon. Explicit transfer configurations retain their policy.
+        if vllm_config.kv_transfer_config is not None and not getattr(
+            cache, "_metal_auto_offload", False
+        ):
+            return
 
         # Match the scheduler's chunk budget after hybrid page alignment.
         # Only vLLM decides which materialized states to keep and evict.

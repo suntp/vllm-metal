@@ -626,8 +626,22 @@ class TestConnectorRegistration:
     ) -> None:
         connector, storage, _ = offloading
 
+        meta = OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+        step = SimpleNamespace(
+            kv_connector_metadata=meta, finished_req_ids=set(), preempted_req_ids=set()
+        )
+        assert connector.idle_step(step)
+        wrapper = connector.connector_worker
+        with patch.object(wrapper, "_unsubmitted_store_jobs", [1]):
+            assert not connector.idle_step(step)
         original, restored = _store_then_load(connector, storage, [5, 2, 7], [0, 1, 2])
+        # A worker completion also needs reporting without a pending load.
+        with patch.object(wrapper, "_load_jobs", {}):
+            assert not connector.idle_step(step)
         finished = connector.get_finished(set())
+        assert connector.idle_step(step)
+        meta.jobs_to_flush = {1}
+        assert not connector.idle_step(step)
         worker_meta = connector.build_connector_worker_meta()
 
         for a, b in zip(original, restored, strict=True):
