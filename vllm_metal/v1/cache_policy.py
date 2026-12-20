@@ -1049,6 +1049,7 @@ class WorkerCachePlanner:
             if isinstance(drafter, QwenMTPProposer):
                 # Offload and the residency probe have already sized the
                 # combined KV budget. Only the target share goes to vLLM.
+                planned = budget
                 budget = drafter.reserve_kv_budget(
                     budget,
                     plan.per_block_bytes,
@@ -1056,6 +1057,17 @@ class WorkerCachePlanner:
                     min_target_bytes=minimum,
                     max_total_bytes=plan.kv_budget,
                 )
+                # A target floor can push combined KV past the PLE working-set
+                # limit. Return the excess from reusable buffers, not live KV.
+                if minimum and (combined := drafter.cache_budget.total_bytes):
+                    if combined > planned:
+                        retained = max(0, overhead - (combined - planned))
+                        mx.set_cache_limit(retained)
+                        logger.info(
+                            "PLE working set: reduced MLX buffer cache from %d to %d",
+                            overhead,
+                            retained,
+                        )
             logger.info(
                 "Upstream cache layout: reporting %.2f GB KV budget; "
                 "runtime allocation deferred until vLLM KVCacheConfig",

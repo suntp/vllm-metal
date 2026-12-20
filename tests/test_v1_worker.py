@@ -308,6 +308,19 @@ class TestWorkerRunnerBoundaryDelegation:
         assert config.model_config.max_model_len == 8
         config.model_config.original_max_model_len = -1
         assert MetalWorker.determine_available_memory(worker) == 600_000_100
+        # The draft reservation raises the combined pool above the planned
+        # PLE limit. Charge only that difference against unused MLX buffers.
+        from vllm_metal.v1.qwen_mtp_proposer import QwenMTPProposer
+
+        limit = MagicMock()
+        monkeypatch.setattr("vllm_metal.v1.cache_policy.mx.set_cache_limit", limit)
+        draft = MagicMock(spec=QwenMTPProposer)
+        draft.reserve_kv_budget.return_value = 600_000_100
+        draft.cache_budget = SimpleNamespace(total_bytes=620_000_100)
+        worker.model_runner._drafter = draft
+        assert MetalWorker.determine_available_memory(worker) == 600_000_100
+        limit.assert_called_once_with(80_000_000)
+        worker.model_runner._drafter = None
         worker.cache_config.kv_cache_memory_bytes = 2_800_000_000
         assert MetalWorker.determine_available_memory(worker) == 2_800_000_000
 
