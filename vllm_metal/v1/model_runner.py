@@ -417,6 +417,7 @@ class MetalModelRunner:
     _kv_connector_driver: KVConnector | None = None
     _kv_step_finished_req_ids: set[str] | None = None
     _block_updates_applied_to: SchedulerOutput | None = None
+    ple_mapped_bytes: int = 0
     _expert_store: "ExpertStore | None" = None
     _pending_draft_sample: DeferredSamplingOutput | None = None
     _next_pair_schedule: SchedulerOutput | None = None

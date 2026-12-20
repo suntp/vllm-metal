@@ -426,6 +426,7 @@ class ModelLifecycle:
         provider: GenerationModelProvider | None = None,
     ) -> Any:
         """Load a text or VLM generation model."""
+        self._runner.ple_mapped_bytes = 0
 
         model_config = (
             self._runner.model_config if model_config is None else model_config
@@ -524,7 +525,9 @@ class ModelLifecycle:
                 model = mlx_vlm_load_model(
                     model_path, lazy=lazy_weights or shard_weights
                 )
-                ple_offload.log_ple_offload(model, ple_manifest)
+                self._runner.ple_mapped_bytes = ple_offload.log_ple_offload(
+                    model, ple_manifest
+                )
                 if ple_options.io == "parallel":
                     count = install_parallel_ple_readers(
                         model,

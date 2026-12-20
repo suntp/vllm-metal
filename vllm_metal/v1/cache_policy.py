@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal
@@ -348,6 +349,19 @@ KV_COMMIT_RESERVE_FLOOR_BYTES = 1 << 30
 # noise as pressure.
 KV_COMMIT_SWAP_TOLERANCE_DIVISOR = 8
 KV_COMMIT_SWAP_TOLERANCE_FLOOR_BYTES = 1 << 20
+
+
+def _system_reserve(metal_limit: int) -> int:
+    return max(KV_COMMIT_RESERVE_FLOOR_BYTES, metal_limit // 16)
+
+
+def _ple_working_set_limit(
+    physical: int, metal_limit: int, model_and_workspace: int, mapped: int
+) -> int:
+    """Combined KV room after allowing mapped rows to remain file-backed."""
+    return max(
+        0, physical - _system_reserve(metal_limit) - model_and_workspace - mapped
+    )
 
 
 def kv_swap_tolerance_bytes(probed_bytes: int) -> int:
@@ -955,6 +969,68 @@ class WorkerCachePlanner:
         mx.eval(mx.array([0]))
         return mx.get_active_memory()
 
+    def _ple_target_floor(self) -> int:
+        """One long prefix plus private scheduling windows and a null block."""
+        from vllm.v1.core.kv_cache_planning import (
+            DefaultKVCacheConfigBuilder,
+            _max_memory_usage_bytes_from_groups,
+            _pool_bytes_per_block_from_builder,
+        )
+
+        config = self._worker.vllm_config
+        groups = self._cache_groups()
+        builder = DefaultKVCacheConfigBuilder()
+        sched = config.scheduler_config
+        # vLLM charges the padded groups, including recurrent and circular
+        # states. Sharing the prefix does not share the active tails.
+        peer = copy(config)
+        peer.model_config = copy(config.model_config)
+        peer.model_config.max_model_len = min(
+            config.model_config.max_model_len, sched.max_num_batched_tokens
+        )
+        window = _max_memory_usage_bytes_from_groups(builder, peer, groups)
+        # With --max-model-len auto the engine still needs room to choose
+        # a length. Do not insist on the full checkpoint context.
+        primary = (
+            window
+            if config.model_config.original_max_model_len == -1
+            else _max_memory_usage_bytes_from_groups(builder, config, groups)
+        )
+        null = _pool_bytes_per_block_from_builder(builder, config, groups)
+        return primary + (sched.max_num_seqs - 1) * window + null
+
+    def _ple_kv_budget(self, plan: _PagedAttentionPlan) -> tuple[int, int]:
+        """Apply a soft working-set limit inside the probed allocation."""
+        config = self._worker.vllm_config
+        runner = self._worker.model_runner
+        mapped = getattr(runner, "ple_mapped_bytes", 0)
+        budget = plan.kv_budget
+        if (
+            not mapped
+            or plan.explicit_kv_budget is not None
+            or config.cache_config.num_gpu_blocks_override is not None
+        ):
+            return budget, 0
+        physical = mx.device_info().get("memory_size", 0)
+        if not physical:
+            return budget, 0
+        fixed = plan.model_memory + plan.overhead
+        if not plan.kv_offload_pool_transient:
+            fixed += plan.kv_offload_pool
+        limit = _ple_working_set_limit(physical, plan.metal_limit, fixed, mapped)
+        if limit >= budget:
+            return budget, 0
+        minimum = self._ple_target_floor()
+        logger.info(
+            "PLE working set: file=%d, fixed=%d, probed KV=%d, soft KV=%d, minimum target=%d",
+            mapped,
+            fixed,
+            budget,
+            limit,
+            minimum,
+        )
+        return min(budget, max(minimum, limit)), minimum
+
     def determine_available_memory(self) -> int:
         """Return scheduler-visible available cache memory."""
         mode = self._worker.model_runner.scheduler_memory_reporting_mode()
@@ -968,13 +1044,17 @@ class WorkerCachePlanner:
             plan = self._paged_attention_plan(overhead=overhead)
             if self._worker.vllm_config.cache_config.num_gpu_blocks_override is None:
                 self._validate_paged_attention_plan(plan)
-            budget = plan.kv_budget
+            budget, minimum = self._ple_kv_budget(plan)
             drafter = getattr(self._worker.model_runner, "_drafter", None)
             if isinstance(drafter, QwenMTPProposer):
                 # Offload and the residency probe have already sized the
                 # combined KV budget. Only the target share goes to vLLM.
                 budget = drafter.reserve_kv_budget(
-                    budget, plan.per_block_bytes, self._worker.vllm_config
+                    budget,
+                    plan.per_block_bytes,
+                    self._worker.vllm_config,
+                    min_target_bytes=minimum,
+                    max_total_bytes=plan.kv_budget,
                 )
             logger.info(
                 "Upstream cache layout: reporting %.2f GB KV budget; "
@@ -1173,21 +1253,23 @@ class WorkerCachePlanner:
             target = int(extra.get("cpu_bytes_to_use", 0))
         return _AutoPoolLimits(target, min_pool, request)
 
+    def _cache_groups(self):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        return get_kv_cache_groups(
+            self._worker.vllm_config, self._worker.model_runner.get_kv_cache_spec()
+        )
+
     @cached_property
     def _hybrid_offload_geometry(self):
         """Resolve padded groups without allocating KV tensors."""
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
             build_offloading_config,
         )
-        from vllm.v1.core.kv_cache_planning import (
-            get_kv_cache_config_from_groups,
-            get_kv_cache_groups,
-        )
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 
         config = self._worker.vllm_config
-        groups = get_kv_cache_groups(
-            config, self._worker.model_runner.get_kv_cache_spec()
-        )
+        groups = self._cache_groups()
         layout = get_kv_cache_config_from_groups(
             config,
             groups,
@@ -1292,10 +1374,7 @@ class WorkerCachePlanner:
         future_reserved_bytes += plan.kv_offload_pool
 
         probe = probe_commit(min(plan.kv_budget, KV_COMMIT_SAMPLE_BYTES))
-        reserve_bytes = max(
-            KV_COMMIT_RESERVE_FLOOR_BYTES,
-            plan.metal_limit // 16,
-        )
+        reserve_bytes = _system_reserve(plan.metal_limit)
         logger.info(
             "KV commit probe: %s; holding back %.2f GB for the rest of the machine%s",
             probe.describe(),
