@@ -118,8 +118,9 @@ class DraftHistory:
         cache = state.cache[0]
         # A draft that started after a partial hit does not own the prefix.
         if (
-            cache.offset != state.next_position
-            or cache.offset - state.round_appended < end - 1
+            state.paged_rows + cache.offset != state.next_position
+            or state.next_position - state.round_appended < end - 1
+            or state.paged_rows > max(0, first * self.layout.block - 1)
         ):
             return None
 
@@ -145,8 +146,8 @@ class DraftHistory:
         def part(x):
             # Each input row follows its target hidden row. Preserve the
             # single dummy at the end of the first page for restore().
-            start = first * layout.block - 1
-            data = x[max(0, start) : end - 1]
+            start = first * layout.block - 1 - state.paged_rows
+            data = x[max(0, start) : end - 1 - state.paged_rows]
             if start < 0:
                 i = layout.block - 1
                 data = mx.concatenate([data[:i], mx.zeros_like(x[:1]), data[i:]])
@@ -200,10 +201,31 @@ class DraftHistory:
 
         layout = self.layout
         end = pr.start_pos
-        if not end or end % layout.block or pr.req_id in proposer._states:
+        if not end or end % layout.block:
             return
-        n = end // layout.block
         budget = proposer.cache_budget
+        prior = proposer._states.get(pr.req_id)
+        if prior is not None:
+            if (
+                proposer._can_stream_prompt
+                and prior.pending_hidden is not None
+                and prior.next_position == end - 1
+                and prior.paged_rows + prior.cache[0].offset == prior.next_position
+                and pr.prompt_len is None
+                and len(pr.token_ids) % layout.block == 0
+            ):
+                # Intermediate attention reads only its new projections. The
+                # preceding complete pages are still owned by the target.
+                budget.used_bytes -= prior.cache[0].nbytes
+                prior.cache = proposer._new_request_cache()
+                prior.paged_rows = prior.next_position
+                return
+            if not prior.paged_rows:
+                return
+            # A terminal or partial chunk needs the complete private history.
+            budget.used_bytes -= prior.cache[0].nbytes
+            del proposer._states[pr.req_id]
+        n = end // layout.block
         if not budget.limit_bytes:
             return
         state = proposer._state_at(pr.req_id, end, prefill=True)

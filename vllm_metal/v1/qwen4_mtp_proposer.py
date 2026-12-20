@@ -59,6 +59,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
     """Embedded native MTP using the model's QSA-aware request caches."""
 
     history: DraftHistory | None = None
+    _can_stream_prompt = False
     _defer_drafts = True
     _policy: BatchDepth | None = None
     _corpus: OutputCorpus | None = None
@@ -769,6 +770,12 @@ class Qwen4MTPProposer(QwenMTPProposer):
             req_ids=issued, draft_token_ids=[copies[rid] for rid in issued]
         )
 
+    def bind_history(self, history: DraftHistory) -> None:
+        from vllm_metal.v1.qwen4_mtp import supports_prompt_kv
+
+        self.history = history
+        self._can_stream_prompt = supports_prompt_kv(self._drafter)
+
     def _propose(self, ctx: ProposeContext) -> DraftTokenIds | PendingDraftIds | None:
         if self.history is None:
             return self._propose_next(ctx)
@@ -903,7 +910,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         tokens: Sequence[int] | mx.array,
         hidden: mx.array,
     ) -> mx.array | None:
-        from vllm_metal.v1.qwen4_mtp import forward_qwen4_mtp_head
+        from vllm_metal.v1.qwen4_mtp import append_prompt_kv, forward_qwen4_mtp_head
 
         (cache,) = state.cache
         ids = mx.array(tokens, dtype=mx.int32).reshape(1, -1)
@@ -919,19 +926,29 @@ class Qwen4MTPProposer(QwenMTPProposer):
         try:
             cache.prefix_cache_reserve(end)
             embed = self._drafter._input_embed(ids)
-            mixed, feedback = forward_qwen4_mtp_head(
-                self._drafter,
-                embed,
-                hidden.reshape(1, n, -1),
-                ids,
-                state.cache,
-                state.next_position,
-            )
+            target_hc = hidden.reshape(1, n, -1)
+            cache_only = self._can_stream_prompt and state.pending_hidden is not None
+            if cache_only:
+                append_prompt_kv(
+                    self._drafter, embed, target_hc, cache, state.next_position
+                )
+            else:
+                mixed, feedback = forward_qwen4_mtp_head(
+                    self._drafter,
+                    embed,
+                    target_hc,
+                    ids,
+                    state.cache,
+                    state.next_position,
+                )
         finally:
             budget.used_bytes += cache.nbytes - before
             budget.peak_bytes = max(budget.peak_bytes, budget.used_bytes)
         if cache.nbytes > upper_bytes:
             raise RuntimeError("Qwen4 MTP cache exceeded its profiled reservation")
         state.next_position += n
+        if cache_only:
+            logger.info_once("Intermediate MTP chunk appended to cache")
+            return None
         state.draft_feedback_hc = feedback[0, -1:]
         return mixed[0, -1:]

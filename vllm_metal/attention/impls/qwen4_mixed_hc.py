@@ -375,10 +375,12 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
                 ctx, hidden_states, input_ids, mask, cache, position_ids
             )
         if (
-            self._submit_after
-            and ctx is not None
+            ctx is not None
             and not training
-            and ctx.num_decode_tokens
+            and (
+                (self._submit_after and ctx.num_decode_tokens)
+                or (ctx.has_text_prefill_suffix and envs.VLLM_METAL_QWEN4_STAGED_SUBMIT)
+            )
         ):
             # Same stream and dependencies; only the command-buffer boundary
             # moves, so the GPU starts while later layers are still built.
