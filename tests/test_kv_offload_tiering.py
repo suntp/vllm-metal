@@ -11,6 +11,7 @@ from unittest.mock import call, patch
 import numpy as np
 import psutil
 import pytest
+import torch
 from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
@@ -25,6 +26,7 @@ from vllm_metal.v1.kv_offload.fs_tier import (
     HYBRID_PAGE_BYTES_KEY,
     MetalFileSystemTierManager,
 )
+from vllm_metal.v1.kv_offload.persistence import PrefixPersistence
 from vllm_metal.v1.kv_offload.shared_region import MetalSharedOffloadRegion
 from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
 
@@ -439,6 +441,104 @@ def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path)
         np.testing.assert_array_equal(pool[load.chunk_ids[0]], data)
         manager.complete_load([key], ctx)
         assert _counts(primary) == (1, 0, 0)
+
+
+def test_resident_prefix_only_archived_when_cached_pages_would_be_reused(tmp_path):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        RequestOffloadState,
+    )
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    from vllm_metal.v1.kv_offload import block_io
+
+    with _tiering(tmp_path) as (_, manager):
+        pool = BlockPool(3, True, 16)
+        (block,) = pool.get_new_blocks(1)
+        key = _key(b"resident")
+        digest = key[:-4]
+        pool._insert_block_hash(make_block_hash_with_group_id(digest, 0), block, 16)
+        pool.free_blocks([block])
+        rows = torch.zeros((3, BLOCK_BYTES), dtype=torch.uint8)
+        rows[block.block_id].fill_(17)
+        manager.primary_tier._mmap_region.bind_rows(rows)
+        group = SimpleNamespace(hashes_per_chunk=1, tokens_per_chunk=16)
+        config = SimpleNamespace(kv_group_configs=[group])
+        req = SimpleNamespace(
+            request_id="a",
+            num_tokens=17,
+            num_prompt_tokens=17,
+            num_computed_tokens=17,
+            block_hashes=[digest],
+            resumable=False,
+            kv_transfer_params=None,
+        )
+        status = RequestOffloadState(config, req, _request(manager), None)
+        status.group_states[0].offload_keys.append(key)
+        scheduler = SimpleNamespace(
+            manager=manager,
+            config=config,
+            _acquire_step=lambda: None,
+            _req_status={"a": status},
+            _block_id_to_pending_jobs={1: {1}},
+        )
+        policy = PrefixPersistence(scheduler)
+        policy.pool = pool
+        handoff = SimpleNamespace(boundary_state_offloads={"a": [(0, 1, 16)]})
+        step = SimpleNamespace(
+            num_scheduled_tokens={"a": 1},
+            finished_req_ids={"a"},
+            kv_connector_block_state=handoff,
+        )
+
+        def inspect(view):
+            assert status.max_offload_tokens == 0
+            assert not view.num_scheduled_tokens
+            assert not view.kv_connector_block_state.boundary_state_offloads
+
+        policy.build(step, inspect)
+        # A resident step must still poll the manager. A pending store
+        # must see the real cached-request table for its reuse fence.
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        resident = SchedulerOutput.make_empty()
+        resident.scheduled_cached_reqs.req_ids = ["a"]
+        resident.num_scheduled_tokens = {"a": 2}
+        assert policy.build(resident, lambda v: v.scheduled_cached_reqs.req_ids) == [
+            "a"
+        ]
+        scheduler._block_id_to_pending_jobs.clear()
+        scheduler._current_batch_load_jobs = {}
+        assert policy.build(resident, lambda v: v.scheduled_cached_reqs.req_ids) == []
+        assert resident.scheduled_cached_reqs.req_ids == ["a"]
+        assert status.max_offload_tokens is None
+        assert step.num_scheduled_tokens and handoff.boundary_state_offloads
+        tier = manager.secondary_tiers[0]
+        assert policy.local_only(req, 16)
+        assert status.group_states[0].num_hit_chunks == 1
+        req.num_tokens = 32
+        assert not policy.local_only(req, 16)
+        req.num_tokens = 17
+        status.transfer_jobs.add(1)
+        assert not policy.local_only(req, 16)
+        status.transfer_jobs.clear()
+        # The allocator will touch this shared page ahead of new allocations.
+        policy.before_alloc(
+            SimpleNamespace(num_prompt_tokens=48, block_hashes=[digest]), 16
+        )
+        assert not tier._direct_writes
+        policy.before_alloc(req, 0)
+        assert len(tier._direct_writes) == 1
+        policy.remember(status)
+        policy.before_alloc(req, 0)
+        assert len(tier._direct_writes) == 1
+        pool.get_new_blocks(2)
+        rows.zero_()
+        tier.drain_jobs()
+        assert not list(tier.get_finished_jobs())
+        restored = bytearray(BLOCK_BYTES)
+        block_io.read_page(tier.file_mapper.get_file_name(key), memoryview(restored))
+        assert restored == bytes([17]) * BLOCK_BYTES
 
 
 def test_staging_drops_after_the_last_promoted_reader(tmp_path):

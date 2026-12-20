@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, ClassVar
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
@@ -28,13 +31,18 @@ from vllm.v1.kv_cache_interface import (
     iter_layer_specs,
 )
 
+from vllm_metal.v1.kv_offload.config import AUTO_OFFLOAD_KEY
 from vllm_metal.v1.kv_offload.fs_tier import (
     HYBRID_LAYOUT_KEY,
     HYBRID_PAGE_BYTES_KEY,
     hybrid_page_layout,
     layout_signature,
 )
-from vllm_metal.v1.kv_offload.spec import MetalTieringOffloadingSpec
+from vllm_metal.v1.kv_offload.persistence import PrefixPersistence
+from vllm_metal.v1.kv_offload.spec import (
+    MetalTieringManager,
+    MetalTieringOffloadingSpec,
+)
 
 if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.worker import MetalKVOffloadWorker
@@ -77,6 +85,7 @@ class MetalOffloadingConnector(OffloadingConnector):
         from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
         from vllm_metal.v1.kv_offload.mtp_history import HistoryLayout
 
+        self._persistence: PrefixPersistence | None = None
         self.history_layout = None
         # The worker builds the connector before it allocates the KV cache.
         if role == KVConnectorRole.WORKER:
@@ -109,7 +118,55 @@ class MetalOffloadingConnector(OffloadingConnector):
                 scheduler.config = scheduler.config._replace(
                     supports_partial_tail=False
                 )
+                if (
+                    kv_transfer_config.kv_connector_extra_config.get(AUTO_OFFLOAD_KEY)
+                    and isinstance(scheduler.manager, MetalTieringManager)
+                    and len(scheduler.manager.secondary_tiers) == 1
+                    and scheduler.manager.secondary_tiers[0].file_slots is not None
+                ):
+                    # Only publish complete terminal checkpoints on disk.
+                    scheduler.config = scheduler.config._replace(retention_interval=0)
+                    self._persistence = PrefixPersistence(scheduler)
             self._scheduler_connectors[self._engine_id] = self
+
+    def reset_cache(self):
+        if self._persistence is not None:
+            self._persistence.reset()
+        return super().reset_cache()
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        policy = self._persistence
+        if policy is not None and policy.local_only(request, num_computed_tokens):
+            return 0, False
+        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if policy is not None and result[0] is not None:
+            policy.before_alloc(request, num_computed_tokens)
+        return result
+
+    def drain_archive(self, *, persist: bool = False) -> None:
+        """Fence reads of resident KV before releasing its backing storage."""
+        owner = self._scheduler_connectors.get(self._engine_id)
+        if owner is not None and owner._persistence is not None:
+            scheduler = owner.connector_scheduler
+            with scheduler._manager_locked():
+                if persist:
+                    owner._persistence.persist()
+                scheduler.manager.secondary_tiers[0].drain_jobs()
+
+    def shutdown(self):
+        self.drain_archive(persist=True)
+        super().shutdown()
+
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self._persistence is not None:
+            self._persistence.pool = kv_cache_manager.block_pool
+
+    def build_connector_meta(self, scheduler_output):
+        build = super().build_connector_meta
+        if self._persistence is None:
+            return build(scheduler_output)
+        return self._persistence.build(scheduler_output, build)
 
     def register_kv_caches(self, kv_caches) -> None:
         from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -131,10 +188,6 @@ class MetalOffloadingConnector(OffloadingConnector):
 
     def idle_step(self, output) -> bool:
         """A missing job on the current step alone does not imply an idle worker."""
-        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-            OffloadingConnectorMetadata,
-        )
-
         meta = output.kv_connector_metadata
         if (
             not isinstance(meta, OffloadingConnectorMetadata)

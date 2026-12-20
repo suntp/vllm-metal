@@ -254,6 +254,17 @@ def supports_async_mtp_transfer(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _async_qwen4_offload(vllm_config: VllmConfig) -> bool:
+    if not vllm_config.model_config.is_hybrid:
+        return False
+    from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+
+    return (
+        is_qwen4_mtp(vllm_config.speculative_config)
+        and vllm_config.scheduler_config.async_scheduling
+    )
+
+
 def _auto_offload_skip_reason(vllm_config: VllmConfig) -> str | None:
     """Routine exclusions from automatic offloading, before any disk access."""
     model = vllm_config.model_config
@@ -264,7 +275,9 @@ def _auto_offload_skip_reason(vllm_config: VllmConfig) -> str | None:
         return "Prefix caching is disabled."
     if model is None or model.runner_type != "generate":
         return "Automatic offloading requires a generation model."
-    if vllm_config.speculative_config is not None:
+    if vllm_config.speculative_config is not None and not _async_qwen4_offload(
+        vllm_config
+    ):
         return "Speculative decoding is enabled."
     if vllm_config.parallel_config.tensor_parallel_size != 1:
         return "Automatic offloading requires tensor_parallel_size=1."
@@ -393,6 +406,10 @@ def _try_auto_offloading(vllm_config: VllmConfig) -> None:
             return
         _validate_offloading(vllm_config, auto=True)
         tier = _auto_disk_tier(root_dir)
+        async_mtp = _async_qwen4_offload(vllm_config)
+        if async_mtp:
+            # Limit concurrent reads of resident pages on the shared memory bus.
+            tier["n_write_threads"] = 2
         transfer = KVTransferConfig(
             kv_connector_extra_config={
                 AUTO_OFFLOAD_KEY: True,
@@ -410,6 +427,13 @@ def _try_auto_offloading(vllm_config: VllmConfig) -> None:
         return
     vllm_config.kv_transfer_config = transfer
     vllm_config.cache_config._metal_auto_offload = True
+    if async_mtp:
+        # vLLM only grants the worker teardown window when the setting
+        # is explicit. Keep its own default and any operator override.
+        os.environ.setdefault(
+            "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+            str(vllm_envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS),
+        )
     logger.info(
         "Enabled automatic KV offloading on Metal with root_dir=%s and a %.2f GiB cap. "
         "Disable with VLLM_METAL_KV_OFFLOAD=0 or --kv-offloading-size 0. "
