@@ -172,14 +172,18 @@ class TestTopKTopPMaskParity:
 
     @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
     def test_nucleus_selects_per_row_without_host_fallback(self):
-        from vllm_metal.v1.compact_nucleus import compact_nucleus
+        from vllm_metal.v1.compact_nucleus import compact_nucleus, topk_mask
 
         logits = mx.zeros((3, 2048))
         logits[0:2] = -mx.inf
         logits[0:2, :3] = mx.log(mx.array([0.25, 0.5, 0.25]))
         # Last row exceeds compact scratch. Equal logits use descending
         # vocabulary ID just like the native descending sort.
-        result = compact_nucleus(logits, [0.7, 0.5, 0.25])
+        # Keep both tokens tied for second place, only the highest on
+        # the next row, and every tie when the candidate buffer overflows.
+        masked = topk_mask(logits, [2, 1, 2])
+        assert mx.isfinite(masked).sum(axis=1).tolist() == [3, 1, 2048]
+        result = compact_nucleus(masked, [0.7, 0.5, 0.25])
         kept = mx.isfinite(result)
         assert kept.sum(axis=1).tolist() == [2, 1, 512]
         assert kept[0, :3].tolist() == [False, True, True]

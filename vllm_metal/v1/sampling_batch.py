@@ -525,9 +525,22 @@ class SamplingBatch:
                 else:
                     pos = len(state.token_ids) - state.prompt_len
                     keys.append(native_sampling_key(sp.seed, pos + offset))
-        if mx.default_device() == mx.gpu and all(is_nucleus_only(sp) for sp in params):
-            from vllm_metal.v1.compact_nucleus import draw_nucleus
+        from vllm_metal.v1.compact_nucleus import (
+            draw_nucleus,
+            supports_compact_topk,
+            topk_mask,
+        )
 
+        filter_topk = all(
+            not is_greedy_temperature(sp)
+            and supports_compact_topk(logits.shape[-1], sp.top_k)
+            and sp.top_p < 1
+            and not sp.min_p
+            for sp in params
+        )
+        if mx.default_device() == mx.gpu and (
+            filter_topk or all(is_nucleus_only(sp) for sp in params)
+        ):
             # Each first row owns a lane. Defer unseeded bonuses until
             # the first draw gives their compacted positions.
             lanes = [
@@ -536,6 +549,8 @@ class SamplingBatch:
             ]
             temps = mx.array([sp.temperature for sp in params], mx.float32)
             scaled = logits.astype(mx.float32) / temps[:, None]
+            if filter_topk:
+                scaled = topk_mask(scaled, [sp.top_k for sp in params])
             seeds = mx.stack(keys).view(mx.int64).reshape(-1)
             return draw_nucleus(
                 scaled,

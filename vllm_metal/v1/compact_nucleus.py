@@ -8,12 +8,16 @@ from typing import Literal
 import mlx.core as mx
 
 _CAPACITY = 1024
-_HEADER = """
+_ORDER = """
         // Unsigned order on logits. Treat signed zeros as a single tie.
         inline uint ordered_logit(float x) {
             uint u = as_type<uint>(x == 0.f ? 0.f : x);
             return u ^ ((u >> 31) ? ~0u : 0x80000000u);
         }
+"""
+_HEADER = (
+    _ORDER
+    + """
         inline void consider(float value, long seed, int pos, uint i,
                              thread float& best, thread uint& winner) {
             value -= log(-log1p_neg(uniform32(seed, pos, i)));
@@ -32,6 +36,7 @@ _HEADER = """
             return total;
         }
 """
+)
 _DRAW = """
         // Reuse the same native token-keyed noise as the dense sampler.
         float best = -INFINITY;
@@ -215,16 +220,89 @@ _BONUS = """
 
 
 @lru_cache(maxsize=1)
+def _kth_kernel():
+    return mx.fast.metal_kernel(
+        name="mtp_kth_threshold",
+        input_names=["scaled", "candidates", "ranks"],
+        output_names=["threshold"],
+        header=_ORDER,
+        source="""
+        uint r = threadgroup_position_in_grid.x;
+        uint tid = thread_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        uint simd = simdgroup_index_in_threadgroup;
+        const device uint* c = candidates + r * (CAP + 1);
+        const device float* row = scaled + ulong(r) * V;
+        uint n = c[0], k = ranks[r];
+        bool small = n <= CAP && n >= k;
+        threadgroup uint keys[CAP];
+        threadgroup uint counts[8];
+        if (small) {
+            for (uint j = tid; j < n; j += 256)
+                keys[j] = ordered_logit(row[c[j+1]]);
+        } else n = V;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint cut = 0;
+        for (int bit = 31; bit >= 0; --bit) {
+            uint trial = cut | (1u << bit);
+            uint count = 0;
+            for (uint j = tid; j < n; j += 256) {
+                uint key = small ? keys[j] : ordered_logit(row[j]);
+                count += uint(key >= trial);
+            }
+            uint partial = simd_sum(count);
+            if (!lane) counts[simd] = partial;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_sum(lane < 8 ? counts[lane] : 0u) >= k) cut = trial;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (!tid)
+            threshold[r] = as_type<float>(cut ^ ((cut >> 31) ? 0x80000000u : ~0u));
+        """,
+    )
+
+
+def supports_compact_topk(vocab: int, k: int) -> bool:
+    # A larger rank cannot fit even before including ties. Leave it to
+    # the ordinary sampler instead of always taking the dense radix pass.
+    return 0 < k < vocab and k <= _CAPACITY
+
+
+def topk_mask(scaled: mx.array, ranks: list[int]) -> mx.array:
+    """Keep every logit at the kth value, including ties beyond the rank."""
+    rows, vocab = scaled.shape
+    # Each tile maximum represents a different token. Their kth largest
+    # value is a lower bound even if a trailing partial tile is omitted.
+    # The compact pass still scans all tokens. Overflow selects on the full row.
+    width = min(256, vocab // max(ranks))
+    tiles = vocab // width
+    x = scaled[:, : tiles * width].reshape(rows, tiles, width)
+    k = mx.array(ranks, mx.uint32)
+    maxima = mx.sort(mx.max(x, axis=-1), axis=-1)
+    floor = mx.take_along_axis(maxima, (tiles - k)[:, None], axis=-1)
+    candidates = _collect(scaled, floor)
+    (cut,) = _kth_kernel()(
+        inputs=[scaled, candidates, k],
+        template=[("V", vocab), ("CAP", _CAPACITY)],
+        grid=(256 * rows, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, 1)],
+        output_dtypes=[mx.float32],
+    )
+    return mx.where(scaled < cut, -mx.inf, scaled)
+
+
+@lru_cache(maxsize=1)
 def _compact():
     return mx.fast.metal_kernel(
         name="mtp_nucleus_compact",
-        input_names=["prob"],
+        input_names=["values", "floor_value"],
         output_names=["candidates"],
         atomic_outputs=True,
         source="""
         uint index = thread_position_in_grid.x;
         uint r = thread_position_in_grid.y;
-        if (prob[r * V + index] >= 1.f / (16 * CAP)) {
+        if (values[r * V + index] >= floor_value[r]) {
             uint start = r * (CAP + 1);
             uint j = atomic_fetch_add_explicit(candidates + start, 1u, memory_order_relaxed);
             if (j < CAP)
@@ -232,6 +310,20 @@ def _compact():
         }
         """,
     )
+
+
+def _collect(values: mx.array, floor: mx.array) -> mx.array:
+    rows, vocab = values.shape
+    (candidates,) = _compact()(
+        inputs=[values, floor],
+        template=[("V", vocab), ("CAP", _CAPACITY)],
+        grid=(vocab, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, _CAPACITY + 1)],
+        output_dtypes=[mx.uint32],
+        init_value=0,
+    )
+    return candidates
 
 
 @lru_cache(maxsize=3)
@@ -291,15 +383,7 @@ def draw_nucleus(
         extra = [positions]
     template = [("V", vocab), ("CAP", _CAPACITY)]
     prob = mx.softmax(scaled, axis=-1)
-    (candidates,) = _compact()(
-        inputs=[prob],
-        template=template,
-        grid=(vocab, rows, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(rows, _CAPACITY + 1)],
-        output_dtypes=[mx.uint32],
-        init_value=0,
-    )
+    candidates = _collect(prob, mx.full((rows,), 1.0 / (16 * _CAPACITY), mx.float32))
     cut, last, draws = _kernel("verify" if verification is not None else "select")(
         inputs=[
             scaled,
