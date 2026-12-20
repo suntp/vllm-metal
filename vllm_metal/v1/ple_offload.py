@@ -269,10 +269,10 @@ def ple_offload_config(
             utils.load_config = load_config
 
 
-def log_ple_offload(model: Any, manifest_path: Path | None) -> None:
-    """Report actual quantized mmap layers once, after successful construction."""
+def log_ple_offload(model: Any, manifest_path: Path | None) -> int:
+    """Report active mappings and return their shared logical file size."""
     if manifest_path is None:
-        return
+        return 0
     from mlx_vlm.models.qwen4_exp.ple_storage import QuantizedMMapNGramEmbedding
 
     tables = []
@@ -282,7 +282,7 @@ def log_ple_offload(model: Any, manifest_path: Path | None) -> None:
         if isinstance(table, QuantizedMMapNGramEmbedding):
             tables.append(table)
     if not tables:
-        return
+        return 0
     manifest = json.loads(manifest_path.read_text())
     layout = manifest.get("layout", "safetensors_ranges")
     if layout == "interleaved_q4":
@@ -301,3 +301,4 @@ def log_ple_offload(model: Any, manifest_path: Path | None) -> None:
         tables[0].cache_rows,
         disk_bytes,
     )
+    return disk_bytes

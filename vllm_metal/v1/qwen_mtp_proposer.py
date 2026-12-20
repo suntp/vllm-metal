@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal import envs
@@ -220,15 +221,30 @@ class QwenMTPProposer(NoOwnKVProposer):
         return sum(array.nbytes for cache in caches for array in cache.state)
 
     def reserve_kv_budget(
-        self, total_bytes: int, target_block_bytes: int, vllm_config: VllmConfig
+        self,
+        total_bytes: int,
+        target_block_bytes: int,
+        vllm_config: VllmConfig,
+        *,
+        min_target_bytes: int = 0,
+        max_total_bytes: int | None = None,
     ) -> int:
         spec = vllm_config.speculative_config
         assert spec is not None and spec.num_speculative_tokens is not None
+        draft_bytes = self._kv_bytes_per_token()
+        if min_target_bytes and max_total_bytes is not None and target_block_bytes:
+            # Invert the existing proportional split. Draft chunk rounding
+            # only reduces its share. Never override the hard commit limit.
+            draft_block = vllm_config.cache_config.block_size * draft_bytes
+            reserve = cdiv(min_target_bytes * draft_block, target_block_bytes)
+            total_bytes = min(
+                max_total_bytes, max(total_bytes, min_target_bytes + reserve)
+            )
         return self.cache_budget.plan(
             total_bytes,
             target_block_bytes=target_block_bytes,
             block_size=vllm_config.cache_config.block_size,
-            draft_token_bytes=self._kv_bytes_per_token(),
+            draft_token_bytes=draft_bytes,
             max_model_len=vllm_config.model_config.max_model_len,
             max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
             lookahead=spec.num_speculative_tokens - 1,

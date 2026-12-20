@@ -275,6 +275,42 @@ class TestWorkerRunnerBoundaryDelegation:
         with pytest.raises(ValueError, match="kv-cache-memory-bytes must be positive"):
             MetalWorker.determine_available_memory(worker)
 
+    def test_ple_file_uses_existing_headroom_before_reducing_auto_kv(self, monkeypatch):
+        worker = self._make_layout_budget_worker(
+            monkeypatch, gpu_memory_utilization=0.5
+        )
+        from vllm.v1.core import kv_cache_planning as planning
+
+        config = worker.vllm_config
+        config.model_config = SimpleNamespace(original_max_model_len=8, max_model_len=8)
+        config.scheduler_config = SimpleNamespace(
+            max_num_seqs=3, max_num_batched_tokens=2
+        )
+        monkeypatch.setattr(WorkerCachePlanner, "_cache_groups", lambda self: [])
+        monkeypatch.setattr(
+            planning, "_pool_bytes_per_block_from_builder", lambda *_: 100
+        )
+        monkeypatch.setattr(
+            planning,
+            "_max_memory_usage_bytes_from_groups",
+            lambda _, cfg, groups: cfg.model_config.max_model_len * 100_000_000,
+        )
+        monkeypatch.setattr(
+            "vllm_metal.v1.cache_policy.mx.device_info",
+            lambda: {"memory_size": 6_000_000_000 + (1 << 30)},
+        )
+        worker.model_runner.ple_mapped_bytes = 1_000_000_000
+        assert MetalWorker.determine_available_memory(worker) == 2_900_000_000
+        worker.model_runner.ple_mapped_bytes += 500_000_000
+        assert MetalWorker.determine_available_memory(worker) == 2_400_000_000
+        worker.model_runner.ple_mapped_bytes = 5_000_000_000
+        assert MetalWorker.determine_available_memory(worker) == 1_200_000_100
+        assert config.model_config.max_model_len == 8
+        config.model_config.original_max_model_len = -1
+        assert MetalWorker.determine_available_memory(worker) == 600_000_100
+        worker.cache_config.kv_cache_memory_bytes = 2_800_000_000
+        assert MetalWorker.determine_available_memory(worker) == 2_800_000_000
+
     def test_layout_budget_oom_reports_breakdown_and_mitigations(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

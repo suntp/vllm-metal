@@ -463,6 +463,25 @@ def test_budget_uses_the_loaded_kv_geometry(drafter):
     proposer.propose(_prefill_ctx("r", [2, 5], 0, mx.ones((2, HIDDEN)), 3))
     assert proposer.cache_budget.used_bytes == 256 * row_bytes
 
+    # One draft chunk per two target chunks. Increasing the combined
+    # budget to protect the target must still honor the probed ceiling.
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        model_config=SimpleNamespace(max_model_len=512),
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+    )
+    chunk = 256 * row_bytes
+    target = proposer.reserve_kv_budget(
+        4 * chunk,
+        32 * row_bytes,
+        config,
+        min_target_bytes=4 * chunk,
+        max_total_bytes=5 * chunk,
+    )
+    assert target == 4 * chunk
+    assert proposer.cache_budget.limit_bytes == chunk
+
 
 def test_budget_charges_allocated_buffers_across_growth_and_trim():
     # K and V may have different element sizes or head dimensions.
