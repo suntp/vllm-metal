@@ -41,6 +41,44 @@ def load_qwen4_mtp_head(
     return head
 
 
+def supports_prompt_kv(head) -> bool:
+    """A single non-recurrent attention layer needs no earlier KV to project a chunk."""
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
+
+    from vllm_metal.v1.qwen4_draft_attention import DraftAttention
+
+    if len(head.layers) != 1:
+        return False
+    layer = head.layers[0]
+    return (
+        type(layer) is Qwen4ExpDecoderLayer
+        and "ple" not in layer
+        and not layer.is_linear
+        and type(layer.self_attn) is DraftAttention
+        and layer.self_attn.indexer.kv_heads == 1
+    )
+
+
+def append_prompt_kv(head, embeddings, target_hc, cache, position):
+    """Append only the projections consumed by subsequent draft attention."""
+    layer = head.layers[0]
+    attn = layer.self_attn
+    mixed = layer.attn_hyper_connection(head.fuse_inputs(embeddings, target_hc))[0]
+    positions = (mx.arange(mixed.shape[1], dtype=mx.int32) + position)[None]
+    # The native indexer fills missing pooled rows on the next attention.
+    raw = attn.indexer.index_qk_proj(mixed)[..., -attn.indexer.head_dim :]
+    cache.update_indexer(raw, positions)
+    attn._prepare_projected_qkv(
+        attn.q_proj(mixed),
+        attn.k_proj(mixed),
+        attn.v_proj(mixed),
+        cache,
+        positions,
+        None,
+        None,
+    )
+
+
 def forward_qwen4_mtp_head(
     head: Qwen4ExpMTPDraftModel,
     embeddings: mx.array,

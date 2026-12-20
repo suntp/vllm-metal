@@ -87,6 +87,13 @@ Partial hits, incomplete histories or insufficient draft memory start a
 fresh draft cache at the target hit. Pending proposals and sampler state
 are never restored. A prefix cache does not resume an in-flight request.
 
+For a single attention-only draft layer, complete intermediate prompt
+chunks can append their projections without reading older draft rows.
+After publishing an aligned chunk, the next aligned chunk can reuse its
+private buffer budget. The first partial or final chunk rebuilds the
+private history from the published pages. This can produce a history
+restore log even when all pages are still in memory.
+
 Check `vllm:external_prefix_cache_hits_total` and
 `vllm:kv_offload_tiering_read_bytes_total` for a filesystem restore.
 The worker logs `Restored MTP history` separately. A high cached-token

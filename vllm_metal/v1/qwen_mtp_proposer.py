@@ -140,6 +140,8 @@ class _RequestDraftState:
     # Last row of an intermediate prompt chunk, waiting for the next chunk's
     # first token.
     pending_hidden: mx.array | None = None
+    # Rows already owned by the paged history, outside the local append buffer.
+    paged_rows: int = 0
     # Qwen4 draft feedback is the wider HC state, not its LM-head input.
     draft_feedback_hc: mx.array | None = None
 
@@ -371,10 +373,14 @@ class QwenMTPProposer(NoOwnKVProposer):
             rows = hidden[
                 ctx.cu_seqlens[num_decode + i] : ctx.cu_seqlens[num_decode + i + 1]
             ]
+            previous = state.next_position
             out = self._ingest_prompt_chunk(
                 state, prefill.token_ids, rows, int(sampled_token) if final else None
             )
             if out is None:
+                # A cache-only chunk has state roots but no draft seed.
+                if state.next_position != previous:
+                    touched.append(state)
                 continue
             touched.append(state)
             if width > 0:
@@ -396,8 +402,12 @@ class QwenMTPProposer(NoOwnKVProposer):
         self._stats.num_drafted_request_steps += len(drafts)
         self._stats.num_drafted_tokens += sum(row.size for row in drafts.values())
         if not drafts:
-            if ctx.verify_state_roots:
-                # A stop, pause or budget miss still owns the accepted state.
+            if ctx.verify_state_roots or (
+                roots
+                and self._defer_drafts
+                and not ctx.decode_reqs
+                and all(mode == "intermediate" for mode in ctx.prefill_result_modes)
+            ):
                 mx.async_eval(*roots)
             elif roots:
                 mx.eval(*roots)

@@ -1144,10 +1144,12 @@ class MetalModelRunner:
             ):
                 from vllm_metal.v1.kv_offload.mtp_history import DraftHistory
 
-                self._drafter.history = DraftHistory(
-                    connector.history_layout,
-                    storage,
-                    runtime.kv_scheduler_group_indices(),
+                self._drafter.bind_history(
+                    DraftHistory(
+                        connector.history_layout,
+                        storage,
+                        runtime.kv_scheduler_group_indices(),
+                    )
                 )
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
@@ -2638,7 +2640,18 @@ class MetalModelRunner:
         if self._is_tp_output_rank:
             try:
                 assert logits is not None
-                if target_hidden_states is not None:
+                # An intermediate chunk consumes its hidden rows on the same
+                # stream. The draft projections are the first consumer.
+                defer_prompt = (
+                    not decode_reqs
+                    and prefill_reqs
+                    and not tp_active
+                    and grammar_output is None
+                    and isinstance(self._drafter, Qwen4MTPProposer)
+                    and self._drafter._can_stream_prompt
+                    and all(pr.prompt_len is None for pr in prefill_reqs)
+                )
+                if target_hidden_states is not None and not defer_prompt:
                     decision = paged_state.greedy_verification
                     mx.eval(
                         decision
@@ -3311,8 +3324,9 @@ class MetalModelRunner:
     ) -> list[PrefillRequest]:
         """Reconstruct full prompt context for paged prefill requests.
 
-        Continuation chunks (``start_pos > 0``) need the full prompt so
-        sampling metadata reflects the whole prefix, not just this chunk.
+        Only the last text chunk samples. Qwen4 MTP consumes every
+        intermediate chunk directly, so it needs no history copy. A
+        separate draft model may need a snapshot to catch up.
         Multimodal requests need it at every chunk including the first —
         ``adapter.get_mrope_input_positions`` must see the whole prompt
         to compute correct M-RoPE positions for image placeholders before
@@ -3328,7 +3342,13 @@ class MetalModelRunner:
             full_prompt = None
 
             needs_full_prompt = (
-                prefill.start_pos > 0
+                (
+                    prefill.start_pos > 0
+                    and (
+                        prefill.prompt_len is not None
+                        or not isinstance(self._drafter, Qwen4MTPProposer)
+                    )
+                )
                 or self._is_mm_request(prefill.req_id)
                 or self._prompt_logprobs_tracker.wants(prefill.req_id)
             )
