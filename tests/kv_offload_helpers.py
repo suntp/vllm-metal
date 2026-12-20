@@ -153,6 +153,7 @@ def make_worker(
     region: MetalSharedOffloadRegion | None = None,
     before_gather=None,
     page_layout=None,
+    stream_pages=False,
 ) -> MetalKVOffloadWorker:
     """A worker over a fresh region, sized as the spec would size it."""
     if region is None:
@@ -170,6 +171,7 @@ def make_worker(
         kv_bytes_per_chunk=kv_bytes_per_chunk,
         before_gather=before_gather,
         page_layout=page_layout,
+        stream_pages=stream_pages,
     )
 
 

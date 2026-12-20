@@ -420,6 +420,11 @@ def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path)
             (e.medium, e.removed) for e in manager.take_events() if key in e.keys
         ] == [(Medium.CPU, False), (Medium.CPU, True), (Medium.STORAGE, False)]
 
+        # Reoffering the same prefix must not gather the GPU pages a
+        # second time. A subsequent promotion still needs a real slot.
+        repeat = manager.prepare_store([key], _request(manager))
+        assert not repeat.keys_to_store
+        assert _counts(primary) == (1, 0, 0)
         ctx = _request(manager)
         assert _lookup(tier, key, ctx) is LookupResult.HIT
         with patch.object(region, "reuse_chunks", wraps=region.reuse_chunks) as reuse:
@@ -439,16 +444,26 @@ def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path)
 def test_staging_drops_after_the_last_promoted_reader(tmp_path):
     with _tiering(tmp_path) as (spec, manager):
         key = _key(b"shared")
-        _store(manager, [key])
-        ctx = _promote(manager, [key])
         primary = spec.get_manager().primary_tier
+        region = primary._mmap_region
+        tier = manager.secondary_tiers[0]
+        tier.file_slots = region.file_slots
+        pool = np.asarray(primary.get_kv_memoryview()).view(np.uint8)
+        pool.fill(37)
+        _store(manager, [key])
+        pool.fill(0)
+        ctx = _promote(manager, [key])
+        assert not pool.any()
+        assert list(region.file_slots.values()) == [tier.file_mapper.get_file_name(key)]
         assert _counts(primary) == (1, 1, 0)
         other = _request(manager)
         manager.prepare_load([key], ctx)
         manager.prepare_load([key], other)
         manager.complete_load([key], ctx)
         assert primary.lookup(key, other) is LookupResult.HIT
+        assert region.file_slots
         manager.complete_load([key], other)
+        assert not region.file_slots
         assert primary.lookup(key, other) is LookupResult.MISS
         assert _counts(primary) == (2, 0, 0)
 
@@ -540,12 +555,18 @@ def test_reallocated_key_cannot_reuse_a_previous_report(tmp_path, reset):
         assert primary.lookup(key, ctx) is LookupResult.HIT
 
 
-def test_partial_promotion_releases_verified_prefix_and_repairs_corruption(tmp_path):
+@pytest.mark.parametrize("stream", [False, True])
+def test_partial_promotion_releases_verified_prefix_and_repairs_corruption(
+    tmp_path, stream
+):
     with _tiering(tmp_path) as (_, manager):
+        tier = manager.secondary_tiers[0]
+        if stream:
+            tier.file_slots = manager.primary_tier._mmap_region.file_slots
         keys = _keys(2)
         _store(manager, keys)
         first, last = keys
-        path = Path(manager.secondary_tiers[0].file_mapper.get_file_name(last))
+        path = Path(tier.file_mapper.get_file_name(last))
         data = bytearray(path.read_bytes())
         data[-1] ^= 1
         path.write_bytes(data)

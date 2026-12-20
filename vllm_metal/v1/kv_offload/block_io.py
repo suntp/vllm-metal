@@ -6,6 +6,7 @@ this recomputable cache. The length and CRC32 checks detect data lost in a
 crash so the tier can discard the block and recompute it.
 """
 
+import fcntl
 import os
 import struct
 import threading
@@ -72,6 +73,7 @@ def store_blocks(
     offsets: list[int],
     size: int,
     parents: list[bytes | None] | None = None,
+    streaming: bool = False,
 ) -> None:
     """Publish each block atomically, skipping existing content hashes."""
     if parents is None:
@@ -92,6 +94,8 @@ def store_blocks(
         published = False
         try:
             try:
+                if streaming and hasattr(fcntl, "F_NOCACHE"):
+                    fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
                 _write_frame(fd, payload, parent or b"")
             finally:
                 os.close(fd)
@@ -144,9 +148,11 @@ def read_parent(path: str) -> bytes | None:
         return parent if len(parent) == parent_len else None
 
 
-def _read_frame(path: str, payload: memoryview) -> None:
+def _read_frame(path: str, payload: memoryview, *, streaming: bool = False) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
+        if streaming and hasattr(fcntl, "F_NOCACHE"):
+            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
         size = os.fstat(fd).st_size
         # Infer the header size for a single readv, then verify it below.
         header_len = size - len(payload)
@@ -166,16 +172,32 @@ def _read_frame(path: str, payload: memoryview) -> None:
         raise CorruptBlockError("CRC32 mismatch")
 
 
+def verify_file(path: str, size: int) -> str:
+    """Validate before promotion in bounded scratch, retaining only a file reference."""
+    scratch = getattr(_local, "scratch", None)
+    if scratch is None or len(scratch) < size:
+        scratch = _local.scratch = bytearray(size)
+    read_page(path, memoryview(scratch)[:size])
+    return path
+
+
+def read_page(path: str, payload: memoryview, *, streaming: bool = True) -> None:
+    """Read a frame and discard corrupt files on either restore path."""
+    try:
+        _read_frame(path, payload, streaming=streaming)
+    except CorruptBlockError:
+        with suppress(OSError):
+            os.remove(path)
+        raise
+
+
 def load_blocks(
     paths: list[str], view: memoryview, offsets: list[int], size: int
 ) -> None:
     """Read directly into the pool. On failure, report the verified prefix."""
     for i, (path, payload) in enumerate(_blocks(paths, view, offsets, size)):
         try:
-            _read_frame(path, payload)
+            read_page(path, payload, streaming=False)
         except OSError as exc:
             exc.num_succeeded = i  # type: ignore[attr-defined]
-            if isinstance(exc, CorruptBlockError):
-                with suppress(OSError):
-                    os.remove(path)
             raise
