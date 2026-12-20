@@ -1930,6 +1930,17 @@ class MetalModelRunner:
                     aligned_replay,
                 )
 
+            # A single PLE table can start the next read as soon as it consumes
+            # this batch. Multiple tables must all finish before staging again.
+            stage_early = (
+                prefill_reqs
+                and ctx is not None
+                and isinstance(runtime, HybridPagedAttentionRuntime)
+                and len(getattr(runtime, "ple_prefetchers", ())) == 1
+            )
+            if stage_early:
+                ctx.ple_after_lookup = partial(self._stage_next_ple, prefill_reqs)
+
             # ---- forward (lazy graph + async submit) ----
             offset_caches = [OffsetCache(0, index=i) for i in range(self.num_layers)]
             input_ids, decode_segments, scheduler_output = self._bind_paged_inputs(
@@ -2097,15 +2108,9 @@ class MetalModelRunner:
         finally:
             clear_context()
 
-        try:
-            self._prefetch_ple_chunks(prefill_reqs)
-        except Exception:
-            logger.warning(
-                "PLE gather-ahead failed; using synchronous reads", exc_info=True
-            )
+        if prefill_reqs and (not stage_early or ctx.ple_after_lookup is not None):
+            self._stage_next_ple(prefill_reqs)
 
-        # Submit to GPU; async_eval can block waiting for scheduler capacity.
-        # Start gather-ahead first so its reads overlap that GPU work.
         greedy_verification = None
         if has_pooling_work:
             assert pooling_hidden_states is not None
@@ -2168,6 +2173,14 @@ class MetalModelRunner:
             intermediate_only=intermediate_only,
             greedy_verification=greedy_verification,
         )
+
+    def _stage_next_ple(self, prefill_reqs: list[PrefillRequest]) -> None:
+        try:
+            self._prefetch_ple_chunks(prefill_reqs)
+        except Exception:
+            logger.warning(
+                "PLE gather-ahead failed; using synchronous reads", exc_info=True
+            )
 
     def _prefetch_ple_chunks(self, prefill_reqs: list[PrefillRequest]) -> None:
         """Gather predicted prompt rows before submitting this step to the GPU."""

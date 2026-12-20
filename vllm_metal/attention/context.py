@@ -17,7 +17,7 @@ Usage:
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -227,6 +227,8 @@ class PagedAttentionContext:
     qwen4_verify_policy: VerifyPolicy | None = field(default=None, init=False)
     qwen4_verify_graph: VerifyGraph | None = field(default=None, init=False)
     qwen4_verify_index_ple: bool = field(default=False, init=False)
+    # One-shot prefetch hook, local to this forward.
+    ple_after_lookup: Callable[[], None] | None = field(default=None, init=False)
     # Keep IDs paired with their exact MLX input, never a deferred placeholder.
     qwen4_ple_tokens: tuple[Any, list[int]] | None = field(default=None, init=False)
     # Per-layer hashes belong to this forward and the original token tensor.
