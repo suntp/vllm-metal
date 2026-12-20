@@ -1101,6 +1101,20 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     assert pending.resolve().req_ids == ["accept"]
     assert worker._states["accept"].next_position == 6
     assert not worker._states["accept"].round_appended
+
+    # After the other request finishes, a random pair still carries two
+    # token IDs. A rejected draft must not be interpreted as a length.
+    only = [replace(segments[1], start_row=0, cache_start_pos=6)]
+    live = reqs[1:]
+    decision = worker.dispatch_pairs(
+        only, live, logits[:, :2], hidden[:2], None, sampling_vocab_size=cfg.vocab_size
+    )
+    assert decision is not None
+    state = SimpleNamespace(
+        decode_reqs=live, decode_segments=only, greedy_verification=decision
+    )
+    emitted, _, _ = make_stub_runner()._draw_paged_samples(state, logits[:, :2], None)
+    assert emitted == [[5]]
     worker.clear_cache()
     assert worker.cache_budget.used_bytes == 0
 

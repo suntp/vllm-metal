@@ -354,7 +354,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         if (
             self._pair_batch is not None
             or not segments
-            or (len(segments) == 1 and decision is None)
+            or (len(segments) == 1 and decision is None and sampler is not None)
             or len(segments) != len(reqs)
             or logits.shape[:2] != (1, len(segments) * 2)
             or not envs.VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE
@@ -412,6 +412,10 @@ class Qwen4MTPProposer(QwenMTPProposer):
             self.cache_budget.used_bytes + sum(bounds) - before
             > self.cache_budget.limit_bytes
         ):
+            return None
+        # A singleton greedy decision uses [accepted length, next id].
+        # The native random path consumes two target draws just like a batch.
+        if len(segments) == 1 and decision is None and not random_targets:
             return None
         targets = self._pair_targets(
             logits,

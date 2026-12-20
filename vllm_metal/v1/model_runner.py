@@ -2426,7 +2426,9 @@ class MetalModelRunner:
         decode_reqs = state.decode_reqs
         decode_segments = state.decode_segments
         if state.greedy_verification is not None and grammar_output is None:
-            if len(decode_reqs) > 1:
+            if len(decode_reqs) > 1 or not is_greedy_temperature(
+                decode_reqs[0][1].sampling_params
+            ):
                 values = state.greedy_verification.tolist()
                 if -1 in values:
                     raise RuntimeError(
