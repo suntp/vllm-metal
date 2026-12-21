@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from math import log
 from types import SimpleNamespace
 
@@ -272,6 +272,62 @@ class TestSpecDecodePolicy:
         assert schedule.scheduled_spec_decode_tokens == {"b": [0], "a": [0]}
         with pytest.raises(RuntimeError, match="Invalid resident MTP layout"):
             bind_async_pairs(drafts, segments[::-1], schedule)
+
+    def test_async_window_binds_both_drafts_of_each_request(self):
+        reserved = _scheduler_output(
+            scheduled_spec_decode_tokens={"b": [-1, -1], "a": [-1, -1]}
+        )
+        reserved.scheduled_cached_reqs.req_ids = ["b", "a"]
+        assert can_bind_async_pairs(reserved, ("b", "a"))
+        schedule = resolve_async_drafts(
+            reserved, DraftTokenIds(["b", "a"], [[0, 0], [0, 0]])
+        )
+        segments = SpeculativeDecodeController().build_decode_segments(
+            [("b", _state([8], [2])), ("a", _state([9], [5]))],
+            {"b": [0, 0], "a": [0, 0]},
+            {},
+        )
+        vector = mx.array([17, 18, 0, 1], dtype=mx.uint32)
+        drafts = PendingDraftIds({"b": vector[:2], "a": vector[2:]}, packed=vector)
+        assert drafts.width == 2
+        resolved = drafts.resolve()
+        assert resolved.req_ids == ["b", "a"]
+        assert resolved.draft_token_ids == [[17, 18], [0, 1]]
+        inputs, bound, local = bind_async_pairs(drafts, segments, schedule)
+        assert inputs.tolist() == [[8, 17, 18, 9, 0, 1]]
+        assert [s.input_token_ids for s in bound] == [(8, 17, 18), (9, 0, 1)]
+        assert [s.draft_token_ids for s in bound] == [(17, 18), (0, 1)]
+        assert local.scheduled_spec_decode_tokens == {"b": [17, 18], "a": [0, 1]}
+        # Every request must carry as many rows as the vector holds drafts for it.
+        narrow = replace(
+            segments[1],
+            num_query_tokens=2,
+            draft_token_ids=(0,),
+            input_token_ids=(9, 0),
+        )
+        for mismatch in ((segments[0], narrow), segments[:1]):
+            with pytest.raises(RuntimeError, match="Invalid resident MTP layout"):
+                bind_async_pairs(drafts, mismatch, schedule)
+        # Three drafts per request are more than a greedy window verifies.
+        wide = mx.array([17, 18, 19, 0, 1, 2], dtype=mx.uint32)
+        three = SpeculativeDecodeController().build_decode_segments(
+            [("b", _state([8], [2])), ("a", _state([9], [5]))],
+            {"b": [0, 0, 0], "a": [0, 0, 0]},
+            {},
+        )
+        drafts3 = PendingDraftIds({"b": wide[:3], "a": wide[3:]}, packed=wide)
+        assert drafts3.width == 3
+        with pytest.raises(RuntimeError, match="Invalid resident MTP layout"):
+            bind_async_pairs(drafts3, three, schedule)
+        # A vector that cannot be split evenly over its requests is not a layout.
+        ragged = mx.array([17, 18, 0, 1, 2], dtype=mx.uint32)
+        uneven = PendingDraftIds({"b": ragged[:2], "a": ragged[2:4]}, packed=ragged)
+        assert uneven.width == 2
+        with pytest.raises(RuntimeError, match="Invalid resident MTP layout"):
+            bind_async_pairs(uneven, segments, schedule)
+        unpacked = PendingDraftIds({"b": vector[:2]})
+        assert unpacked.width == 0
+        assert unpacked.resolve().draft_token_ids == [[17, 18]]
 
     def test_async_qwen4_worker_resolves_hybrid_draft(self):
         config = qwen_mtp_spec_config(qwen4=True)

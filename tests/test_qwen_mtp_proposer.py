@@ -1119,6 +1119,267 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     assert worker.cache_budget.used_bytes == 0
 
 
+def _two_draft_window(request, rows, drafts, accepted, correction, vocab_size, start):
+    """A lone request's three-row verify step whose first mismatch is at ``accepted``."""
+    targets = [*drafts[:accepted], correction, correction][:3]
+    sampled = [*drafts[:accepted], correction]
+    ctx = _verify_ctx("r", 8, drafts, sampled, start, rows, request_state=request)
+    logits = mx.zeros((1, 3, vocab_size))
+    for row, token in enumerate(targets):
+        logits[0, row, token] = 1
+    decision = mx.array([accepted, correction], dtype=mx.int32)
+    return replace(ctx, num_speculative_tokens=2), logits, decision
+
+
+def _generic_two_drafts(worker, request, hidden, *, token_ids):
+    """Ingest a prompt and let the generic path draft twice from one decode row."""
+    from vllm_metal.v1.qwen4_mtp_policy import BatchDepth
+
+    request.token_ids = token_ids
+    assert (
+        worker.propose(
+            _prefill_ctx("r", [1, 2], 0, hidden[:2], 3, request_state=request)
+        )
+        is None
+    )
+    worker._policy = BatchDepth(2, scheduled=True, per_row=True)
+    plain = replace(
+        _verify_ctx("r", 3, [], [4], 2, hidden[2:3], request_state=request),
+        num_speculative_tokens=2,
+    )
+    drafts = _drafts(worker.propose(plain).resolve())["r"]
+    assert len(drafts) == 2
+    return drafts
+
+
+@pytest.mark.parametrize(
+    ("accepted", "max_tokens", "width"),
+    [(0, None, 2), (1, None, 2), (2, None, 2), (2, 2, 1)],
+)
+def test_qwen4_greedy_window_handoff_keeps_the_accepted_prefix(
+    make_qwen4_proposer, accepted, max_tokens, width
+):
+    from vllm_metal.v1.qwen4_draft_attention import install_draft_attention
+
+    worker = make_qwen4_proposer()
+    install_draft_attention(worker._drafter)
+    cfg = worker._drafter.args
+    hidden = mx.random.normal((7, cfg.hidden_size * cfg.hc_count))
+    request = _request_state()
+    request.sampling_params = SamplingParams(temperature=0, ignore_eos=True)
+    drafts = _generic_two_drafts(worker, request, hidden, token_ids=[1, 2, 3, 4])
+    # An output limit reached at this step clips the submitted window.
+    request.sampling_params = SamplingParams(
+        temperature=0, ignore_eos=True, max_tokens=max_tokens
+    )
+    policy = worker._policy
+    state = worker._states["r"]
+    # The generic chain leaves the feedback row of its second draft behind.
+    assert state.next_position == state.cache[0].offset == 4
+    assert state.round_appended == 1 and policy.depth == 2
+    # Two drafts in flight overlap as a window; one still belongs to the pair.
+    assert worker.can_overlap(2) and not worker.can_overlap(0)
+    assert not worker.can_overlap(1)
+    policy.depth = 1
+    assert worker.can_overlap(1) and worker.can_overlap(15)
+    policy.depth = 3
+    assert not worker.can_overlap(3)
+    policy.depth, policy.copying = 2, True
+    assert not worker.can_overlap(2)
+    policy.copying = False
+
+    ctx, logits, decision = _two_draft_window(
+        request, hidden[3:6], drafts, accepted, 9, cfg.vocab_size, 3
+    )
+    dispatch = (
+        ctx.decode_segments,
+        ctx.decode_reqs,
+        logits,
+        ctx.target_hidden_states,
+        decision,
+    )
+    assert worker.dispatch_pairs(*dispatch) is decision
+    # Three target rows and one feedback row wait for the acceptance count.
+    assert state.next_position == state.cache[0].offset == 7
+    assert state.round_appended == 4
+    pending = worker.propose(ctx)
+    assert isinstance(pending, PendingDraftIds)
+    assert len(pending.resolve().draft_token_ids[0]) == width
+    # The runner binds a complete window; a clipped one goes through the host.
+    assert (pending.packed is not None) == (width == 2)
+    assert worker._window_batch is None and policy.depth == 2
+    assert state.next_position == state.cache[0].offset == 3 + accepted + 1
+    assert not state.round_appended
+    worker.clear_cache()
+    assert worker.cache_budget.used_bytes == 0
+
+
+@pytest.mark.parametrize("accepted", [0, 1, 2])
+@pytest.mark.parametrize("prefix_len", [0, 6336])
+def test_qwen4_window_drafts_match_committed_history(
+    make_qwen4_proposer, accepted, prefix_len, monkeypatch
+):
+    from vllm_metal.v1.qwen4_draft_attention import install_draft_attention
+    from vllm_metal.v1.qwen4_mtp_policy import BatchDepth
+
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_COMMIT", "per_row")
+    worker, reference = make_qwen4_proposer(), make_qwen4_proposer()
+    install_draft_attention(worker._drafter)
+    cfg = worker._drafter.args
+    policy = worker._policy = BatchDepth(2, scheduled=True, per_row=True)
+    hidden = mx.random.normal((10, cfg.hidden_size * cfg.hc_count))
+    request = _request_state()
+    request.sampling_params = SamplingParams(temperature=0)
+    request.token_ids = list(range(60))
+
+    def propose(proposer, ctx):
+        out = proposer.propose(replace(ctx, num_speculative_tokens=2))
+        assert proposer._states["r"].draft_feedback_hc is None
+        if ctx.prefill_reqs:
+            assert out is None
+            return None
+        assert isinstance(out, PendingDraftIds)
+        runner = make_stub_runner()
+        runner._draft_token_ids = out
+        drafts = _drafts(runner.take_draft_token_ids())["r"]
+        assert runner.take_draft_token_ids() is None and len(drafts) == 2
+        return drafts
+
+    def replay(proposer, tokens, sampled):
+        # Replay all committed rows with a target-only handoff to decode.
+        n = len(tokens) - 1
+        propose(
+            proposer,
+            _prefill_ctx(
+                "r",
+                tokens[:-1],
+                prefix_len,
+                hidden[:n],
+                tokens[-1],
+                request_state=request,
+            ),
+        )
+        return propose(
+            proposer,
+            _verify_ctx(
+                "r",
+                tokens[-1],
+                [],
+                [sampled],
+                prefix_len + n,
+                hidden[n : n + 1],
+                request_state=request,
+            ),
+        )
+
+    prompt = [1, 2, 3, 4, 5, 6, 7]
+    drafts = replay(worker, prompt, 8)
+    last = (drafts[accepted] + 1) % cfg.vocab_size if accepted < 2 else 9
+    ctx, logits, decision = _two_draft_window(
+        request,
+        hidden[7:10],
+        drafts,
+        accepted,
+        last,
+        cfg.vocab_size,
+        prefix_len + len(prompt),
+    )
+    assert policy.depth == 2 and worker.can_overlap(2)
+    assert (
+        worker.dispatch_pairs(
+            ctx.decode_segments,
+            ctx.decode_reqs,
+            logits,
+            ctx.target_hidden_states,
+            decision,
+        )
+        is decision
+    )
+    committed = [*prompt, 8, *drafts[:accepted]]
+    assert propose(worker, ctx) == replay(reference, committed, last)
+    state = worker._states["r"]
+    (cache,) = state.cache
+    assert worker.cache_budget.used_bytes == cache.nbytes
+    # Unlike the generic chain, the window leaves no speculative row behind.
+    assert cache.offset == len(committed) and not state.round_appended
+    assert state.next_position == prefix_len + cache.offset
+    positions = cache.index_position_ids.reshape(-1, cache.offset)
+    assert mx.all(positions == mx.arange(prefix_len, state.next_position)).item()
+    worker.release_requests({"r"})
+    assert worker.cache_budget.used_bytes == 0
+
+
+@pytest.mark.parametrize("fallback", ["joined_prompt", "zero_width"])
+def test_qwen4_window_switch_and_generic_fallback(
+    make_qwen4_proposer, monkeypatch, fallback
+):
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_WINDOW", "0")
+    from vllm_metal.v1.qwen4_draft_attention import install_draft_attention
+
+    worker = make_qwen4_proposer()
+    install_draft_attention(worker._drafter)
+    cfg = worker._drafter.args
+    hidden = mx.random.normal((7, cfg.hidden_size * cfg.hc_count))
+    request = _request_state()
+    request.sampling_params = SamplingParams(temperature=0, ignore_eos=True)
+    drafts = _generic_two_drafts(worker, request, hidden, token_ids=[1, 2, 3, 4])
+    state = worker._states["r"]
+    ctx, logits, decision = _two_draft_window(
+        request, hidden[3:6], drafts, 1, 9, cfg.vocab_size, 3
+    )
+    dispatch = (
+        ctx.decode_segments,
+        ctx.decode_reqs,
+        logits,
+        ctx.target_hidden_states,
+        decision,
+    )
+    # Disabled: nothing is appended and the next draft waits for the host.
+    assert worker.dispatch_pairs(*dispatch) is None
+    assert state.next_position == 4 and state.round_appended == 1
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_WINDOW", "1")
+    # Rows that this step would not commit where the request sits are refused.
+    stale = replace(
+        ctx, decode_segments=[replace(ctx.decode_segments[0], cache_start_pos=2)]
+    )
+    assert (
+        worker.dispatch_pairs(
+            stale.decode_segments,
+            stale.decode_reqs,
+            logits,
+            stale.target_hidden_states,
+            decision,
+        )
+        is None
+    )
+    assert state.next_position == 4 and state.round_appended == 1
+    assert worker.dispatch_pairs(*dispatch) is decision
+    assert state.next_position == state.cache[0].offset == 7
+
+    # A prompt joining the next step, or a step without speculative tokens,
+    # sends the request through the generic path, which must trim all four
+    # rows before ingesting the committed two.
+    if fallback == "joined_prompt":
+        joined = SimpleNamespace(req_id="other", token_ids=[1], start_pos=0)
+        step = replace(
+            ctx,
+            target_hidden_states=hidden[:4],
+            prefill_reqs=[joined],
+            prefill_token_ids=[2],
+            prefill_result_modes=["final"],
+            request_states={"r": request, "other": _request_state()},
+            cu_seqlens=[0, 3, 4],
+        )
+    else:
+        step = replace(ctx, num_speculative_tokens=0)
+    assert worker.propose(step) is None
+    assert worker._window_batch is None
+    assert state.next_position == state.cache[0].offset == 5
+    assert not state.round_appended
+    worker.clear_cache()
+    assert worker.cache_budget.used_bytes == 0
+
+
 def test_qwen4_copy_keeps_independent_windows_and_uncopied_peers(monkeypatch):
     from vllm_metal.v1.qwen4_mtp_policy import BatchDepth
 

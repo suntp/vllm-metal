@@ -3559,9 +3559,10 @@ class MetalModelRunner:
                 else:
                     # Only lengths matter during layout. bind_async_pairs
                     # restores real draft IDs before any forward or sampling.
-                    ids = list(self._device_pairs.rows)
+                    pairs = self._device_pairs
+                    ids = list(pairs.rows)
                     proposals = DraftTokenIds(
-                        req_ids=ids, draft_token_ids=[[0] for _ in ids]
+                        req_ids=ids, draft_token_ids=[[0] * pairs.width for _ in ids]
                     )
                 scheduler_output = resolve_async_drafts(scheduler_output, proposals)
             self._validate_spec_decode_supported(scheduler_output)
@@ -3800,12 +3801,16 @@ class MetalModelRunner:
         ):
             return None
         ids = tuple(drafts.rows)
+        segments = state.decode_segments
+        width = drafts.width
         if (
             not ids
-            or 2 * len(ids) > PLE_RESIDENT_HOST_MAX_TOKENS
-            or drafts.packed.size != len(ids)
+            or width not in (1, 2)
+            # PLE hashes every resident token on the host.
+            or sum(s.num_query_tokens for s in segments) > PLE_RESIDENT_HOST_MAX_TOKENS
+            or any(s.num_query_tokens != width + 1 for s in segments)
             or ids != tuple(nxt.scheduled_cached_reqs.req_ids)
-            or ids != tuple(s.req_id for s in state.decode_segments)
+            or ids != tuple(s.req_id for s in segments)
             or not can_bind_async_pairs(nxt, ids)
             or any(
                 self._request_states[r].mrope_position_delta is not None

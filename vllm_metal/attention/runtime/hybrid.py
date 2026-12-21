@@ -17,6 +17,7 @@ from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 
+from vllm_metal import envs
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.caches.qsa import QSAPagedCache, commit_verify_tails
@@ -324,11 +325,14 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     ) -> bool:
         """Fence compact state inside a block. Always publish checkpoints."""
         stride = self.state_checkpoint_stride
+        # A lone request's two-draft window carries its state the same way.
+        window = envs.VLLM_METAL_QWEN4_MTP_ASYNC_WINDOW and len(segments) == 1
+        widths = (1, 2, 3) if window else (1, 2)
         if (
             not stride
             or not segments
             or any(
-                s.num_query_tokens not in (1, 2)
+                s.num_query_tokens not in widths
                 or s.num_query_tokens != segments[0].num_query_tokens
                 or s.cache_start_pos % stride + s.num_query_tokens >= stride
                 for s in segments

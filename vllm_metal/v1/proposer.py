@@ -110,18 +110,24 @@ class PendingDraftIds:
     """Device-resident draft IDs, resolved at the synchronous scheduler handoff."""
 
     rows: Mapping[str, mx.array]
-    # Set only for a complete, request-ordered vector of one draft per row.
+    # Set only for a complete, request-ordered vector with as many drafts per
+    # request as ``width``; every request then has the same draft count.
     packed: mx.array | None = None
 
+    @property
+    def width(self) -> int:
+        """Drafts per request in the packed vector, or 0 when it is not packed."""
+        if self.packed is None or not self.rows:
+            return 0
+        return self.packed.size // len(self.rows)
+
     def resolve(self) -> DraftTokenIds:
-        return DraftTokenIds(
-            req_ids=list(self.rows),
-            draft_token_ids=(
-                self.packed.reshape(len(self.rows), 1).tolist()
-                if self.packed is not None
-                else [tokens.tolist() for tokens in self.rows.values()]
-            ),
-        )
+        ids = list(self.rows)
+        if self.packed is not None:
+            draft_ids = self.packed.reshape(len(ids), self.width).tolist()
+        else:
+            draft_ids = [tokens.tolist() for tokens in self.rows.values()]
+        return DraftTokenIds(req_ids=ids, draft_token_ids=draft_ids)
 
 
 class MetalProposer(Protocol):
