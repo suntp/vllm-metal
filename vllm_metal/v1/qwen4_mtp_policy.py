@@ -210,6 +210,7 @@ class BatchDepth:
 
 
 _TRIAL_STEPS = 5
+_RATE_SAMPLES = 3
 
 
 class VerificationBudget:
@@ -309,7 +310,19 @@ class VerificationBudget:
                     break
                 accepted += 1
             result.append(min(cap, max(initial, 2 * accepted)))
-        return tuple(result)
+        wide = tuple(result)
+        # An extra copy can move all peers off the packed verification path.
+        # Price a stable expansion against the same batch with one slot per
+        # live request. Keep clipped rows at zero and never extend MTP peers.
+        if len(self.costs.get(wide, ())) < _RATE_SAMPLES:
+            return wide
+        compact = tuple(min(k, 1) for k in wide)
+        if compact == wide or len(self.costs.get(compact, ())) < _RATE_SAMPLES:
+            return compact
+        return max((compact, wide), key=self._measured_rate)
+
+    def _measured_rate(self, shape: tuple[int, ...]) -> float:
+        return sum(self.committed[shape]) / sum(self.costs[shape])
 
     def plan(
         self,
@@ -375,13 +388,13 @@ class VerificationBudget:
             base = self.committed.get(single)
             if probe and base and max(self.alternative) > 1:
                 best_possible = (len(full) + sum(self.alternative)) / median(probe)
-                if best_possible <= sum(base) / sum(self.costs[single]):
+                if best_possible <= self._measured_rate(single):
                     self.last = single
                     return single
             probes = (single, self.alternative)
             full = single if self.alternative == ordinary else self.alternative
         for sample in probes:
-            if len(self.costs.get(sample, ())) < 3:
+            if len(self.costs.get(sample, ())) < _RATE_SAMPLES:
                 self.last = sample
                 return sample
         selected = self._choose_by_rate(full, probes)
@@ -408,8 +421,8 @@ class VerificationBudget:
         def rate(shape, expected, cost):
             counts = self.committed.get(shape)
             times = self.costs.get(shape, ())
-            if len(times) >= 3 and counts and len(counts) == len(times):
-                return sum(counts) / sum(times)
+            if len(times) >= _RATE_SAMPLES and counts and len(counts) == len(times):
+                return self._measured_rate(shape)
             return expected / cost
 
         def endpoint(shape):
@@ -436,7 +449,7 @@ class VerificationBudget:
             if shape in measured:
                 continue
             samples = self.costs.get(shape)
-            if samples and len(samples) >= 3:
+            if samples and len(samples) >= _RATE_SAMPLES:
                 cost = median(samples)
             else:
                 lo, hi = totals[0], totals[-1]

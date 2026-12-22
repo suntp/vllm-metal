@@ -121,6 +121,21 @@ def test_mixed_budget_protects_mtp_and_learns_a_copy_prefix():
     assert budget.plan(*args, (15, 1), (4, 1), 2) == (4, 1)
 
 
+def test_mixed_budget_prices_copy_against_compact_verification():
+    # Both choices accept every draft. An extra token per step only pays
+    # when the wider batch runs fast enough, even with an inactive peer.
+    for cost, expected in ((2.0, (1, 1, 0)), (1.1, (2, 1, 0))):
+        budget = VerificationBudget()
+        args = ("copy", "mtp", "clipped"), ("own", "mtp", "mtp"), (2, 2, 0)
+        widths = (0, 0, 0)
+        now = 0.0
+        for _ in range(10):
+            now += cost if widths[0] == 2 else 1.0
+            emitted = tuple(k + 1 for k in widths)
+            widths = budget.plan(*args, widths, emitted, now)
+        assert widths == expected
+
+
 def test_price_an_extra_draft_without_requiring_peer_acceptance():
     budget = VerificationBudget()
     args = ("a", "b"), ("mtp", "mtp"), (2, 2)

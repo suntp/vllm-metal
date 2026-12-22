@@ -195,7 +195,10 @@ In a mixed batch the first copy window is limited to the mean available
 width across live requests. Ordinary peers keep one draft when eligible.
 An accepted copy prefix allows up to twice its length on the next step,
 subject to the same capacity and checkpoint constraints. A rejection
-limits further attempts at that position. A copy-only batch can use the
+limits further attempts at that position. When a mixed batch sustains a
+wider copy window, the worker also measures one draft per eligible request.
+It keeps the window that commits more tokens per second across the batch.
+A copy-only batch can use the
 full window immediately. The common-prefix fallback retains batch-wide
 selection.
 
