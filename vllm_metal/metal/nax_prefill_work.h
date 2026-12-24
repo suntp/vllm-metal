@@ -19,34 +19,56 @@ inline int nax_partition_tiles(int kv_tiles, int splits) {
   return (kv_tiles + splits - 1) / splits;
 }
 
+struct NaxQueryBlocks {
+  int ordinary = 0;
+  int grouped = 0;
+
+  bool operator==(const NaxQueryBlocks& other) const {
+    return ordinary == other.ordinary && grouped == other.grouped;
+  }
+};
+
 // Compare one long producer scan with parallel shorter scans plus reduction.
 // Like FA3, prefer the smallest candidate reaching a fraction of the best
 // predicted throughput. All inputs are available on the host before launch.
-inline int nax_kv_splits(int prefill_rows, int prefill_seqs,
+inline int nax_kv_splits(int prefill_rows, int prefill_seqs, NaxQueryBlocks q_blocks,
                          int heads, bool ordinary_baseline, int cores,
                          int kv_tiles, int max_splits) {
   constexpr double reduce_cost = 2.;
   constexpr double target_efficiency = .85;
   constexpr double groups_per_core = 5.;
+  constexpr double ragged_overlap_tiles_per_group = 2.;
   const double target_groups = groups_per_core * cores;
-  const double groups = double(std::max((prefill_rows + kNaxGroupedBQ - 1) / kNaxGroupedBQ,
-                                        prefill_seqs)) * (heads / 2);
+  const int grouped_lower_bound =
+      std::max(1 + (prefill_rows - 1) / kNaxGroupedBQ, prefill_seqs);
+  const double lower_groups = double(grouped_lower_bound) * (heads / 2);
+  const double groups = double(std::max(q_blocks.grouped, grouped_lower_bound)) * (heads / 2);
+  const double overlap = ragged_overlap_tiles_per_group * (groups - lower_groups);
   // The ordinary BQ64 threadgroup uses four SIMD groups, twice grouped h2.
-  const double baseline_groups = ordinary_baseline
-      ? 2. * std::max((prefill_rows + kNaxBQ - 1) / kNaxBQ, prefill_seqs) * heads : groups;
+  const int ordinary_blocks =
+      std::max({q_blocks.ordinary, 1 + (prefill_rows - 1) / kNaxBQ, prefill_seqs});
+  const double baseline_groups = ordinary_baseline ? 2. * ordinary_blocks * heads : groups;
   const double reduction = double(prefill_rows) * heads / (kNaxGroupedBQ * double(cores));
+  const double unsplit = kv_tiles * std::max(1., baseline_groups / target_groups);
   std::array<double, kNaxMaxKvSplits + 1> costs;
   costs.fill(std::numeric_limits<double>::infinity());
-  double best = costs[1] = kv_tiles * std::max(1., baseline_groups / target_groups);
+  double best = unsplit;
+  double best_exact = unsplit;
   const int cap = std::min({max_splits, kv_tiles, kNaxMaxKvSplits});
   for (int splits = 2; splits <= cap; ++splits) {
     const int span = nax_partition_tiles(kv_tiles, splits);
     if (nax_partition_tiles(kv_tiles, span) != splits) continue;
-    costs[splits] = span * std::max(1., groups * splits / target_groups)
-        + reduce_cost * (1. + reduction * splits);
+    const double lower = span * std::max(1., lower_groups * splits / target_groups);
+    const double exact = span * std::max(1., groups * splits / target_groups);
+    const double reduce = reduce_cost * (1. + reduction * splits);
+    best_exact = std::min(best_exact, exact + reduce);
+    // Account for overlap only in the extra producer waves from ragged Q.
+    costs[splits] = std::max(lower, exact - overlap) + reduce;
     best = std::min(best, costs[splits]);
   }
-  for (int splits = 1; splits <= cap; ++splits) {
+  // The overlap estimate only ranks split candidates, preserving admission.
+  if (unsplit <= best_exact / target_efficiency + 1e-12) return 1;
+  for (int splits = 2; splits <= cap; ++splits) {
     if (costs[splits] <= best / target_efficiency + 1e-12) return splits;
   }
   return 1;

@@ -22,7 +22,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-_BQ = 64  # Q rows per NAX threadgroup
+_BQ = 64  # Q rows per ordinary NAX threadgroup
+_GROUPED_BQ = 16
 _TILE_KV = 32  # KV tokens per tile
 # Fewer full Q blocks than this leave too little split work to pay for the
 # slower partial blocks (measured: one to three full blocks lose 1-12%).
@@ -31,12 +32,14 @@ MIN_FULL_BLOCKS = 4
 
 @dataclass(frozen=True)
 class NaxTileWork:
-    """KV-tile counts per Q-block kind for one forward's batch."""
+    """Q-block and KV-tile counts for one view of a forward's batch."""
 
     full_blocks: int = 0
     full_tiles: int = 0
     partial_tiles: int = 0
     max_kv_tokens: int = 0
+    query_blocks: int = 0
+    grouped_query_blocks: int = 0
 
 
 def _tiles(kv_end: int) -> int:
@@ -77,11 +80,20 @@ def nax_tile_work_views(
     prefix = None
     max_kv_tokens = 0
     full_blocks = full_tiles = partial_tiles = 0
+    query_blocks = grouped_query_blocks = 0
     for i, kv in enumerate(kv_lens):
         if i == prefill_start:
-            prefix = NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv_tokens)
+            prefix = NaxTileWork(
+                full_blocks,
+                full_tiles,
+                partial_tiles,
+                max_kv_tokens,
+                query_blocks,
+                grouped_query_blocks,
+            )
             full_blocks = full_tiles = partial_tiles = 0
             max_kv_tokens = 0
+            query_blocks = grouped_query_blocks = 0
         q = cu_seqlens[i + 1] - cu_seqlens[i]
         if q <= 0:
             continue
@@ -89,6 +101,8 @@ def nax_tile_work_views(
         max_kv_tokens = max(max_kv_tokens, kv)
         n_full, tail = divmod(q, _BQ)
         full_blocks += n_full
+        query_blocks += n_full + bool(tail)
+        grouped_query_blocks += (q + _GROUPED_BQ - 1) // _GROUPED_BQ
         if windowed:
             for j in range(n_full):
                 start = context + j * _BQ
@@ -104,7 +118,14 @@ def nax_tile_work_views(
                 partial_tiles -= _first_window_tile(
                     context + n_full * _BQ, sliding_window
                 )
-    work = NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv_tokens)
+    work = NaxTileWork(
+        full_blocks,
+        full_tiles,
+        partial_tiles,
+        max_kv_tokens,
+        query_blocks,
+        grouped_query_blocks,
+    )
     if prefix is None:
         return work, None
     whole = NaxTileWork(
@@ -112,6 +133,8 @@ def nax_tile_work_views(
         prefix.full_tiles + full_tiles,
         prefix.partial_tiles + partial_tiles,
         max(prefix.max_kv_tokens, max_kv_tokens),
+        prefix.query_blocks + query_blocks,
+        prefix.grouped_query_blocks + grouped_query_blocks,
     )
     return whole, work
 
@@ -130,16 +153,22 @@ def nax_split_kwargs(
     head_size: int,
     *,
     prefill_work: NaxTileWork | None = None,
-) -> dict[str, int]:
+) -> dict[str, int | tuple[int, int]]:
     """Build NAX hints for the batch and its optional prefill suffix.
 
     Missing lengths keep the guarded loop. Native uses the suffix hint only
     when it separates the leading decode rows.
     """
-    kwargs = {"nax_split_hint": 0 if work is None else nax_split_hint(work, head_size)}
+    kwargs: dict[str, int | tuple[int, int]] = {
+        "nax_split_hint": 0 if work is None else nax_split_hint(work, head_size)
+    }
     if prefill_work is not None:
         kwargs["nax_prefill_split_hint"] = nax_split_hint(prefill_work, head_size)
     suffix = prefill_work if prefill_work is not None else work
     if suffix is not None and head_size == 256:
         kwargs["nax_max_prefill_kv"] = suffix.max_kv_tokens
+        kwargs["nax_prefill_q_blocks"] = (
+            suffix.query_blocks,
+            suffix.grouped_query_blocks,
+        )
     return kwargs

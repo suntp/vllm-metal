@@ -220,7 +220,7 @@ class Arms:
             **kwargs,
         )
 
-    def _nax(self, work, prefill_work=None) -> dict[str, int]:
+    def _nax(self, work, prefill_work=None) -> dict[str, int | tuple[int, int]]:
         return nax_split_kwargs(work, self.shape.head_size, prefill_work=prefill_work)
 
     def unsplit(self) -> list[mx.array]:

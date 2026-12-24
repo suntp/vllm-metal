@@ -64,7 +64,10 @@ def test_tile_work_views_match_causal_block_walk(sliding_window):
 
     def count(seqs):
         full_blocks = full_tiles = partial_tiles = max_kv = 0
+        query_blocks = grouped_query_blocks = 0
         for q, kv in seqs:
+            query_blocks += len(range(0, q, 64))
+            grouped_query_blocks += len(range(0, q, 16))
             if q:
                 max_kv = max(max_kv, kv)
             for start in range(kv - q, kv, 64):
@@ -76,7 +79,14 @@ def test_tile_work_views_match_causal_block_walk(sliding_window):
                     full_tiles += touched
                 else:
                     partial_tiles += touched
-        return NaxTileWork(full_blocks, full_tiles, partial_tiles, max_kv)
+        return NaxTileWork(
+            full_blocks,
+            full_tiles,
+            partial_tiles,
+            max_kv,
+            query_blocks,
+            grouped_query_blocks,
+        )
 
     seqs = list(zip(qs, lengths, strict=True))
     whole, suffix = nax_tile_work_views(cu, lengths, sliding_window, prefill_start=3)
@@ -104,6 +114,7 @@ def test_separated_decode_work_changes_the_prefill_hint():
         "nax_split_hint": 0,
         "nax_prefill_split_hint": 1,
         "nax_max_prefill_kv": 8192,
+        "nax_prefill_q_blocks": (4, 16),
     }
 
 
@@ -114,11 +125,13 @@ def test_grouped_kv_bound_ignores_larger_decode_context():
     assert nax_split_kwargs(whole, 256) == {
         "nax_split_hint": 0,
         "nax_max_prefill_kv": 32768,
+        "nax_prefill_q_blocks": (3, 6),
     }
     assert nax_split_kwargs(whole, 256, prefill_work=prefill) == {
         "nax_split_hint": 0,
         "nax_prefill_split_hint": 0,
         "nax_max_prefill_kv": 4096,
+        "nax_prefill_q_blocks": (2, 5),
     }
 
 
@@ -214,10 +227,10 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc > 1 && std::string(argv[1]) == "kv-splits") {
-    int q, sequences, heads, ordinary, cores, tiles, cap;
-    while (std::cin >> q >> sequences >> heads
+    int q, seqs, bq64, bq16, heads, ordinary, cores, tiles, cap;
+    while (std::cin >> q >> seqs >> bq64 >> bq16 >> heads
                     >> ordinary >> cores >> tiles >> cap)
-      std::cout << nax_kv_splits(q, sequences, heads,
+      std::cout << nax_kv_splits(q, seqs, {bq64, bq16}, heads,
                                  ordinary, cores, tiles, cap) << '\n';
     return 0;
   }
@@ -316,9 +329,9 @@ def _nax_work_loop(q, prefix, heads, bq, split):
 def test_nax_kv_splits_respect_cap_and_keep_the_smallest_efficient_count(
     nax_policy_binary,
 ):
-    short = (16, 1, 24, 0, 20, 1021)
+    short = (16, 1, 1, 1, 24, 0, 20, 1021)
     cases = [(*short, cap) for cap in (1, 2, 3, 4, 8)]
-    cases += [(256, 1, 24, 0, 40, 1024, 8)]
+    cases += [(256, 1, 4, 16, 24, 0, 40, 1024, 8)]
     result = subprocess.run(
         [str(nax_policy_binary), "kv-splits"],
         input="".join(" ".join(map(str, case)) + "\n" for case in cases),
@@ -335,12 +348,60 @@ def test_nax_kv_splits_scale_producer_budget_with_cores(
 ):
     result = subprocess.run(
         [str(nax_policy_binary), "kv-splits"],
-        input=f"64 1 24 0 {cores} 1024 8\n",
+        input=f"64 1 1 4 24 0 {cores} 1024 8\n",
         capture_output=True,
         check=True,
         text=True,
     )
     assert int(result.stdout) == expected
+
+
+@pytest.mark.parametrize(
+    ("cores", "qs", "expected"),
+    [
+        (20, [(16, 18), (17, 17)], [3, 2]),
+        (40, [(16, 18), (17, 17)], [5, 4]),
+        (20, [(1, 81), (33, 49)], [2, 1]),
+    ],
+)
+def test_nax_kv_splits_use_each_sequence_q_blocks(
+    nax_policy_binary, cores, qs, expected
+):
+    # The first two cases vary BQ16 at fixed BQ64. The last varies BQ64 at fixed BQ16.
+    inputs = []
+    for lengths in qs:
+        work, _ = nax_tile_work_views(list(accumulate(lengths, initial=0)), [32768] * 2)
+        inputs.append(
+            f"{sum(lengths)} {len(lengths)} {work.query_blocks} {work.grouped_query_blocks}"
+            f" 24 1 {cores} 1024 8\n"
+        )
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input="".join(inputs),
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert list(map(int, result.stdout.split())) == expected
+
+
+@pytest.mark.parametrize(("cores", "expected"), [(20, [3, 3, 2]), (40, [5, 5, 4])])
+def test_nax_kv_splits_keep_short_ragged_scans_parallel(
+    nax_policy_binary, cores, expected
+):
+    # The exact counts keep the existing 8K route, then save one partition at 32K.
+    cases = [(0, 0, 246), (2, 4, 246), (2, 4, 1006)]
+    result = subprocess.run(
+        [str(nax_policy_binary), "kv-splits"],
+        input="".join(
+            f"34 2 {bq64} {bq16} 24 1 {cores} {tiles} 8\n"
+            for bq64, bq16, tiles in cases
+        ),
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert list(map(int, result.stdout.split())) == expected
 
 
 def test_nax_work_counts_match_independent_causal_loop(nax_policy_binary):
