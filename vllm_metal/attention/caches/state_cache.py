@@ -55,7 +55,13 @@ class PagedStateCache:
         self.conv_states = states[0]
         self.recurrent_states = states[1] if len(states) > 1 else []
         self.num_layers = len(self.conv_states)
-        self.max_seqs = self.conv_states[0].shape[0]
+        from vllm_metal.attention.caches.storage import CacheViews
+
+        self.max_seqs = (
+            self.conv_states.shape(0)[0]
+            if isinstance(self.conv_states, CacheViews)
+            else self.conv_states[0].shape[0]
+        )
         self.conv_dim = self.conv_states[0].shape[2]
         self.dtype = self.conv_states[0].dtype
         self._layer_group_ordinals = group_ordinals or [0] * self.num_layers

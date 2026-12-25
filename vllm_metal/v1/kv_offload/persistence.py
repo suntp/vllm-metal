@@ -77,6 +77,19 @@ class PrefixPersistence:
         while self._retained_pages > self.pool.num_gpu_blocks:
             self._retained_pages -= len(self._retained.popitem(last=False)[1])
 
+    def pending_pages(self, request_ids) -> int:
+        """Estimate the unfinished private prompts on this step, after APC."""
+        config = self.scheduler.manager.metal_config
+        chunks = 0
+        for rid in request_ids:
+            status = self.scheduler._req_status.get(rid)
+            if status is not None:
+                req = status.req
+                remaining = req.num_prompt_tokens - req.num_computed_tokens
+                if remaining > 0:
+                    chunks += request_chunk_count(config, remaining)
+        return chunks * config.cache.blocks_per_chunk
+
     def before_alloc(self, request, local) -> None:
         if not self._retained:
             return

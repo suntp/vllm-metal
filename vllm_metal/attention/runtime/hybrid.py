@@ -64,8 +64,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         # Scheduler-side mamba caching strategy.
         mamba_cache_mode: str = "none",
         qwen4_mtp_max_seqs: int = 0,
+        kv_residency: tuple[int, int] | None = None,
     ) -> None:
         self._hybrid_plan = hybrid_plan
+        self._kv_residency = kv_residency
         self._qwen4_mtp_max_seqs = qwen4_mtp_max_seqs
         self._retained_rows: tuple[tuple[str, int, int], ...] = ()
         self._dtype = dtype
@@ -87,7 +89,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def initialize_from_config(self, config: KVCacheConfig) -> None:
         """Use the upstream allocation for both KV and recurrent state."""
-        self.storage = KVCacheStorage(config)
+        self.storage = KVCacheStorage(config, residency=self._kv_residency)
         layer_plan = self._hybrid_plan.layers
         attention_names = [
             f"layers.{i}.self_attn" for i in layer_plan.attention_indices

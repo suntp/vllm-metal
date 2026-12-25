@@ -305,6 +305,11 @@ class TestWorkerRunnerBoundaryDelegation:
         assert MetalWorker.determine_available_memory(worker) == 2_400_000_000
         worker.model_runner.ple_mapped_bytes = 5_000_000_000
         assert MetalWorker.determine_available_memory(worker) == 1_200_000_100
+        # Private tails share the scheduled batch, not the admission limit.
+        assert WorkerCachePlanner(worker)._ple_target_floor(share_batch=True) == (
+            1_000_000_100,
+            200_000_000,
+        )
         assert config.model_config.max_model_len == 8
         config.model_config.original_max_model_len = -1
         assert MetalWorker.determine_available_memory(worker) == 600_000_100

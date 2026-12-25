@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import mmap
 from bisect import bisect_right
 from collections.abc import Sequence
 from types import SimpleNamespace
@@ -122,6 +123,9 @@ class CacheViews(Sequence[mx.array]):
         from vllm_metal.metal import get_ops
 
         region, shape, strides, offset, dtype = self.descriptors[index]
+        rows = self.storage.buffers[region].shape[0]
+        if rows < shape[0]:
+            shape = (rows, *shape[1:])
         if bounds is not None:
             start, stop = bounds
             if not 0 <= start < stop <= shape[0]:
@@ -157,7 +161,34 @@ class CacheViews(Sequence[mx.array]):
 class KVCacheStorage:
     """Consume vLLM's resolved cache layout and scheduler-owned block IDs."""
 
-    def __init__(self, config: KVCacheConfig):
+    def __init__(
+        self, config: KVCacheConfig, *, residency: tuple[int, int] | None = None
+    ):
+        self.buffers: list[mx.array]
+        self.resident_blocks = config.num_blocks
+        self._mapping = None
+        self.growth_blocks = 0
+        if residency and config.kv_cache_tensors:
+            initial_bytes, growth_bytes = residency
+            stride = config.kv_cache_tensors[0].block_stride
+            if (
+                stride
+                and not stride % mmap.PAGESIZE
+                and all(
+                    t.block_stride == stride
+                    and not t.offset
+                    and t.size == config.num_blocks * stride
+                    and (len(t.layers) == 1 or not t.layer_stride)
+                    for t in config.kv_cache_tensors
+                )
+            ):
+                self.resident_blocks = min(
+                    config.num_blocks, -(-initial_bytes // stride)
+                )
+                self.growth_blocks = max(1, -(-growth_bytes // stride))
+        self.initial_blocks = self.resident_blocks
+        self._high_water = self.initial_blocks
+        self.elastic = self.initial_blocks < config.num_blocks
         self.config = config
         self.specs = {
             name: (
@@ -172,10 +203,15 @@ class KVCacheStorage:
 
     def _bind(self) -> None:
         config = self.config
-        self.tensors = allocate_kv_cache_lazily(
-            config,
-            KVCacheLayout[config.kv_cache_layout],
-        )
+        layout = KVCacheLayout[config.kv_cache_layout]
+        if self.elastic:
+            # Anonymous VM supplies initial zeros. Keep stable host aliases for
+            # SSD transfers and change only the no-copy Metal view.
+            self.tensors = allocate_kv_cache(
+                config, torch.device("cpu"), layout, allocate=self._reserve
+            )
+        else:
+            self.tensors = allocate_kv_cache_lazily(config, layout)
         first = next(iter(self.tensors.values()))
         self._backing = first.untyped_storage()
         self._raw = torch.empty(0, dtype=torch.uint8).set_(self._backing)
@@ -206,12 +242,62 @@ class KVCacheStorage:
                 )
         self.pages = CacheViews(self, list(regions.values()))
 
+    def _reserve(self, size: int) -> torch.Tensor:
+        self._mapping = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+        return torch.frombuffer(self._mapping, dtype=torch.int8)
+
+    def ensure_resident(self, blocks: int, *, pending: int = 0) -> None:
+        if blocks > self.resident_blocks:
+            if blocks > self.config.num_blocks:
+                raise ValueError("KV page outside allocated storage")
+            # Amortize imports across prefill chunks and successive decode steps.
+            self.resize_residency(
+                min(
+                    self.config.num_blocks,
+                    blocks + max(self.growth_blocks, pending),
+                )
+            )
+
+    def resize_residency(self, blocks: int) -> None:
+        if not self.elastic or blocks == self.resident_blocks:
+            return
+        if not self.initial_blocks <= blocks <= self.config.num_blocks:
+            raise ValueError("KV residency outside allocated storage")
+        mx.eval(*self.buffers)
+        mx.synchronize()
+        self.buffers = []
+        self._residency = None
+        self._resize_mapping(blocks)
+        self._wrap_buffers()
+
+    def _resize_mapping(self, blocks: int) -> None:
+        assert self._mapping is not None
+        stride = self.nbytes // self.config.num_blocks
+        old, new = self.resident_blocks * stride, blocks * stride
+        if new < old:
+            self._mapping.madvise(mmap.MADV_FREE_REUSABLE, new, old - new)
+        elif new > old:
+            # FREE_REUSABLE can leave old contents intact. Restore the
+            # zero-filled allocation contract only for recycled ranges.
+            recycled = min(self._high_water * stride, new)
+            if recycled > old:
+                self._mapping.madvise(mmap.MADV_FREE_REUSE, old, recycled - old)
+                if self.config.needs_kv_cache_zeroing:
+                    self._raw[old:recycled].zero_()
+            self._high_water = max(self._high_water, blocks)
+        self.resident_blocks = blocks
+
     def _wrap_buffers(self) -> None:
         from vllm_metal.metal import get_ops
 
-        ends = [*self.region_offsets[1:], self.nbytes]
+        size = (
+            self.nbytes // self.config.num_blocks * self.resident_blocks
+            if self.elastic
+            else self.nbytes
+        )
+        ends = [*self.region_offsets[1:], size]
         buffers = [
-            torch_to_mlx(self._raw[start:end].view(self.config.num_blocks, -1))
+            torch_to_mlx(self._raw[start:end].view(self.resident_blocks, -1))
             for start, end in zip(self.region_offsets, ends, strict=True)
         ]
         self._residency = get_ops().KVCacheResidency(buffers)
@@ -220,7 +306,7 @@ class KVCacheStorage:
             logger.info(
                 "Requested Metal residency for %d KV cache regions (%.2f GiB)",
                 self._residency.allocation_count,
-                self.nbytes / 2**30,
+                size / 2**30,
             )
         else:
             logger.warning(
@@ -243,10 +329,17 @@ class KVCacheStorage:
         self.buffers = []
         mx.synchronize()
         self._residency = None
-        self._backing.resize_(0)
+        if self.elastic:
+            self._resize_mapping(0)
+        else:
+            self._backing.resize_(0)
 
     def reallocate(self) -> None:
         """Bring the backing memory back with the layout vLLM scheduled against."""
+        if self.elastic:
+            self._resize_mapping(self.initial_blocks)
+            self._wrap_buffers()
+            return
         self._backing.resize_(self.nbytes)
         if self.config.needs_kv_cache_zeroing:
             self._raw.zero_()

@@ -20,6 +20,8 @@ Deterministic, no model load.
 
 from __future__ import annotations
 
+import mmap
+
 import mlx.core as mx
 import pytest
 import torch
@@ -65,10 +67,14 @@ def _attention_config(num_blocks: int = 4, layer_names=("k0", "k1")) -> KVCacheC
     )
 
 
-def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
-    """The Mamba-bearing config from test_shared_cache_storage: zeroing required."""
+def _hybrid_config(
+    num_blocks: int = 4, *, single_region: bool = False
+) -> KVCacheConfig:
+    """A Mamba-bearing layout with state aliases and per-block zeroing."""
+    layers = 1 if single_region else 2
+    head_size = mmap.PAGESIZE // (2 * BLOCK_SIZE * 2) if single_region else 32
     attention = FullAttentionSpec(
-        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=32, dtype=torch.float16
+        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=head_size, dtype=torch.float16
     )
     state = MambaSpec(
         block_size=BLOCK_SIZE,
@@ -79,15 +85,15 @@ def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
     )
     page = attention.page_size_bytes
     groups = [
-        KVCacheGroupSpec(layer_names=["a0", "a1"], kv_cache_spec=attention),
-        KVCacheGroupSpec(layer_names=["s0", "s1"], kv_cache_spec=state),
+        KVCacheGroupSpec(layer_names=["a0", "a1"][:layers], kv_cache_spec=attention),
+        KVCacheGroupSpec(layer_names=["s0", "s1"][:layers], kv_cache_spec=state),
     ]
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=2 * num_blocks * page,
+                size=layers * num_blocks * page,
                 layers=group.layer_names,
                 layer_stride=num_blocks * page,
                 block_stride=page,
@@ -96,6 +102,27 @@ def _hybrid_config(num_blocks: int = 4) -> KVCacheConfig:
         ],
         kv_cache_layout="LBNHC",
     )
+
+
+def test_elastic_kv_preserves_aliases_and_releases_only_the_unused_tail():
+    config = _hybrid_config(single_region=True)
+    storage = KVCacheStorage(config, residency=(2 * mmap.PAGESIZE, mmap.PAGESIZE))
+    host = storage.host_page_rows(0)
+    assert host.shape[0] == config.num_blocks
+    assert storage.pages[0].shape[0] == 2
+    host[1].fill_(7)
+    storage.ensure_resident(config.num_blocks)
+    storage.copy_blocks([(1, 3)])
+    mx.eval(*storage.buffers)
+    assert host[3, 0].item() == 7
+    storage.resize_residency(2)
+    with pytest.raises(ValueError, match="outside"):
+        storage.pages.block_range(0, 2, 3)
+    storage.ensure_resident(config.num_blocks)
+    assert host[1, 0].item() == 7 and host[3, 0].item() == 0
+    storage.release()
+    storage.reallocate()
+    assert host[1, 0].item() == 0 and storage.pages[0].shape[0] == 2
 
 
 def test_attention_only_config_is_allocated_uninitialized():

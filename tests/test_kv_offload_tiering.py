@@ -484,6 +484,11 @@ def test_resident_prefix_only_archived_when_cached_pages_would_be_reused(tmp_pat
         )
         policy = PrefixPersistence(scheduler)
         policy.pool = pool
+        # Only the unmatched tail needs private target pages.
+        req.num_computed_tokens = 16
+        assert policy.pending_pages(["a"]) == 1
+        req.num_computed_tokens = 17
+        assert policy.pending_pages(["a"]) == 0
         handoff = SimpleNamespace(boundary_state_offloads={"a": [(0, 1, 16)]})
         step = SimpleNamespace(
             num_scheduled_tokens={"a": 1},

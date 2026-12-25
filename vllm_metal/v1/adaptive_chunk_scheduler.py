@@ -7,7 +7,8 @@ from typing import NamedTuple
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import Request
+from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.request import Request, RequestStatus
 
 import vllm_metal.envs as envs
 from vllm_metal.v1.scheduler_limits import (
@@ -155,7 +156,82 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
 
     _decode_rows_left = 0
 
+    def _prompt_slots(self, count: int) -> int:
+        """Reserve the unallocated part of concurrent chunked prefills.
+
+        Upstream checks each incoming sequence against *current* free pages.
+        Earlier admissions may still own only their first chunk. Count just
+        non-recycling groups here; vLLM retains all per-request checks.
+        """
+        cache = self.kv_cache_manager
+        groups = [
+            (i, m)
+            for i, m in enumerate(cache.coordinator.single_type_managers)
+            if isinstance(m.kv_cache_spec, FullAttentionSpec)
+        ]
+        if not groups:
+            return count
+        free = cache.block_pool.get_num_free_blocks()
+        for req in self.running:
+            if req.is_prefill_chunk:
+                for _, group in groups:
+                    free -= max(
+                        0,
+                        -(-req.num_tokens // group.block_size)
+                        - len(group.req_to_blocks.get(req.request_id, ())),
+                    )
+        queued = list(islice(self.waiting, count))
+        if len(queued) != count or any(
+            r.status != RequestStatus.WAITING for r in queued
+        ):
+            return count
+        costs = [
+            sum(-(-r.num_tokens // m.block_size) for _, m in groups) for r in queued
+        ]
+        if sum(costs) <= free:
+            return count
+        # Only replay a read-only hit lookup under pressure. Pages already
+        # pinned by a running request cost nothing; each shared free page
+        # becomes pinned just once. SSD matches still need destination pages.
+        pinned = set()
+        for index, (req, demand) in enumerate(zip(queued, costs, strict=True)):
+            if cache.prefix_cache_lookup_enabled(req):
+                hits, _, _ = cache.coordinator.find_longest_cache_hit(
+                    req.block_hashes, req.get_max_cache_hit_length()
+                )
+                for group_index, _ in groups:
+                    for block in hits[group_index]:
+                        if block.ref_cnt or block.block_id in pinned:
+                            demand -= 1
+                        pinned.add(block.block_id)
+            free -= demand
+            if free < 0:
+                # Always allow the head of an idle queue to make progress.
+                return max(index, int(not self.running))
+        return count
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if (
+            self.waiting
+            and self.scheduler_reserve_full_isl
+            and len(self.waiting) == self.get_request_counts()[1]
+        ):
+            occupied = len(self.running) + self.num_waiting_for_streaming_input
+            count = min(len(self.waiting), self.max_num_active_reqs - occupied)
+            if count > 0 and (
+                count > 1 or any(r.is_prefill_chunk for r in self.running)
+            ):
+                slots = self._prompt_slots(count)
+                if slots < count:
+                    with temporary_scheduler_limits(
+                        self,
+                        tokens=self.max_num_scheduled_tokens,
+                        slots=occupied + slots,
+                    ):
+                        return self._schedule_chunks(throttle_prefills)
+        return self._schedule_chunks(throttle_prefills)
+
+    def _schedule_chunks(self, throttle_prefills: bool) -> SchedulerOutput:
         running, waiting = self.get_request_counts()
         waiting -= self.num_waiting_for_streaming_input
         occupied = running + self.num_waiting_for_streaming_input
