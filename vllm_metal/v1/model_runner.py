@@ -415,6 +415,7 @@ class MetalModelRunner:
     # Class-level defaults so stub runners built via __new__ are safe on
     # paths that check connector state.
     _kv_connector_driver: KVConnector | None = None
+    kv_residency: tuple[int, int] | None = None
     _archive_connector: "MetalOffloadingConnector | None" = None
     _kv_step_finished_req_ids: set[str] | None = None
     _block_updates_applied_to: SchedulerOutput | None = None
@@ -1186,6 +1187,8 @@ class MetalModelRunner:
         """Apply scheduler zero/CoW operations before loads or state reads."""
         runtime = self._paged_attention_runtime
         if runtime is not None:
+            if self.kv_residency and self._archive_connector is not None:
+                self._archive_connector.prepare_residency(runtime, scheduler_output)
             if scheduler_output.new_block_ids_to_zero:
                 runtime.zero_blocks(scheduler_output.new_block_ids_to_zero)
             if scheduler_output.kv_cache_block_copies:

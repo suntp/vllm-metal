@@ -877,6 +877,7 @@ class ModelCachePolicy:
             dtype=self._require_kv_cache_dtype(),
             mamba_cache_mode=self._runner.cache_config.mamba_cache_mode,
             qwen4_mtp_max_seqs=self._runner._spec_decode_controller.qwen4_mtp_max_seqs,
+            kv_residency=self._runner.kv_residency,
         )
 
     def _build_mla_backend(self) -> MLAPagedAttentionRuntime:
@@ -980,8 +981,8 @@ class WorkerCachePlanner:
         mx.eval(mx.array([0]))
         return mx.get_active_memory()
 
-    def _ple_target_floor(self) -> int:
-        """One long prefix plus private scheduling windows and a null block."""
+    def _ple_target_floor(self, *, share_batch: bool = False) -> tuple[int, int]:
+        """Initial bytes and one batch of private pages for growing the window."""
         from vllm.v1.core.kv_cache_planning import (
             DefaultKVCacheConfigBuilder,
             _max_memory_usage_bytes_from_groups,
@@ -999,6 +1000,12 @@ class WorkerCachePlanner:
         peer.model_config.max_model_len = min(
             config.model_config.max_model_len, sched.max_num_batched_tokens
         )
+        if share_batch and sched.max_num_seqs > 1:
+            # One prefill budget across the private tails. Round each tail
+            # separately to retain its own recurrent and circular pages.
+            peer.model_config.max_model_len = cdiv(
+                peer.model_config.max_model_len, sched.max_num_seqs - 1
+            )
         window = _max_memory_usage_bytes_from_groups(builder, peer, groups)
         # With --max-model-len auto the engine still needs room to choose
         # a length. Do not insist on the full checkpoint context.
@@ -1008,7 +1015,8 @@ class WorkerCachePlanner:
             else _max_memory_usage_bytes_from_groups(builder, config, groups)
         )
         null = _pool_bytes_per_block_from_builder(builder, config, groups)
-        return primary + (sched.max_num_seqs - 1) * window + null
+        peers = sched.max_num_seqs - 1
+        return primary + peers * window + null, max(1, peers) * window
 
     def _ple_kv_budget(self, plan: _PagedAttentionPlan) -> tuple[int, int]:
         """Apply a soft working-set limit inside the probed allocation."""
@@ -1031,7 +1039,7 @@ class WorkerCachePlanner:
         limit = _ple_working_set_limit(physical, plan.metal_limit, fixed, mapped)
         if limit >= budget:
             return budget, 0
-        minimum = self._ple_target_floor()
+        minimum, _ = self._ple_target_floor()
         logger.info(
             "PLE working set: file=%d, fixed=%d, probed KV=%d, soft KV=%d, minimum target=%d",
             mapped,
@@ -1055,7 +1063,19 @@ class WorkerCachePlanner:
             plan = self._paged_attention_plan(overhead=overhead)
             if self._worker.vllm_config.cache_config.num_gpu_blocks_override is None:
                 self._validate_paged_attention_plan(plan)
+            # Leave admission to vLLM: independent prompts can use the whole
+            # probed pool, while a shared prefix consumes the same ids once.
             budget, minimum = self._ple_kv_budget(plan)
+            runner = self._worker.model_runner
+            runner.kv_residency = None
+            if (
+                plan.kv_offload_pool_transient
+                and plan.explicit_kv_budget is None
+                and getattr(runner, "ple_mapped_bytes", 0)
+                and self._worker.vllm_config.cache_config.num_gpu_blocks_override
+                is None
+            ):
+                runner.kv_residency = self._ple_target_floor(share_batch=True)
             drafter = getattr(self._worker.model_runner, "_drafter", None)
             if isinstance(drafter, QwenMTPProposer):
                 # Offload and the residency probe have already sized the
@@ -1396,6 +1416,16 @@ class WorkerCachePlanner:
         other_reserved_bytes = future_reserved_bytes
         future_reserved_bytes += plan.kv_offload_pool
 
+        # Release reusable warmup buffers before probing. They can otherwise
+        # force compression during the sample even on an idle machine. Keep
+        # charging them as future workspace, never as extra KV capacity.
+        if plan.kv_offload_pool_transient and getattr(
+            self._worker.model_runner, "ple_mapped_bytes", 0
+        ):
+            reusable = min(plan.overhead, mx.get_cache_memory())
+            if reusable:
+                mx.clear_cache()
+                future_reserved_bytes += reusable
         probe = probe_commit(min(plan.kv_budget, KV_COMMIT_SAMPLE_BYTES))
         reserve_bytes = _system_reserve(plan.metal_limit)
         logger.info(

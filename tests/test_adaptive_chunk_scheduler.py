@@ -266,3 +266,33 @@ def test_async_copy_slots_do_not_exhaust_decode_burst(tmp_path, monkeypatch):
     for _ in range(3):
         scheduler.schedule()
     assert throttled == [True, True, True]
+
+
+def test_async_mtp_reserves_private_prefill_but_shares_cached_blocks(
+    tmp_path, monkeypatch
+):
+    from vllm.v1.request import RequestStatus
+
+    from vllm_metal.config import ASYNC_MTP_CHUNK_SCHEDULER
+
+    monkeypatch.delenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK")
+    scheduler = make_scheduler(
+        tmp_path,
+        scheduler_cls=ASYNC_MTP_CHUNK_SCHEDULER,
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        num_blocks=7,  # null + six usable pages
+        max_num_batched_tokens=16,
+        block_size=16,
+    )
+    for key in ("first", "second"):
+        add_request(scheduler, key, 64, max_tokens=1)
+    # Two first chunks fit, two complete cold prompts do not.
+    assert _step(scheduler).num_scheduled_tokens == {"first": 16}
+    scheduler.finish_requests("second", RequestStatus.FINISHED_ABORTED)
+    # Prime the rest of the prefix before admitting two cached requests.
+    for _ in range(3):
+        _step(scheduler)
+    for key in ("third", "fourth"):
+        add_request(scheduler, key, 64)
+    assert _step(scheduler).num_scheduled_tokens == {"third": 8, "fourth": 8}

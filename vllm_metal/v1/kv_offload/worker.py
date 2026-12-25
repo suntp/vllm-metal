@@ -332,6 +332,8 @@ class MetalKVOffloadWorker(OffloadingWorker):
         """
         if not hosts:
             return 0
+        if self.storage.elastic and len(gpu_ids):
+            self.storage.ensure_resident(int(max(gpu_ids)) + 1)
         if self._reads is not None:
             assert self.region is not None
             paths = self.region.file_slots

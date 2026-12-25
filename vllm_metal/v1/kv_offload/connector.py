@@ -186,6 +186,60 @@ class MetalOffloadingConnector(OffloadingConnector):
         spec.bind_storage(kv_caches, before_gather=self._before_gather)
         self.connector_worker.register_kv_caches(kv_caches.tensors)
 
+    def prepare_residency(self, runtime, output) -> None:
+        """Apply the scheduler's actual page demand before CoW and zeroing."""
+        storage = runtime.storage
+        if not storage.elastic:
+            return
+        high = max(output.new_block_ids_to_zero or (), default=-1)
+        for src, dst in output.kv_cache_block_copies or ():
+            high = max(high, src, dst)
+        for req in output.scheduled_new_reqs:
+            for ids in req.block_ids:
+                high = max(high, max(ids, default=-1))
+        for groups in output.scheduled_cached_reqs.new_block_ids:
+            for ids in groups or ():
+                high = max(high, max(ids, default=-1))
+        if high >= storage.resident_blocks:
+            # The issued IDs are authoritative. Use the remaining prompt
+            # only as lookahead to amortize imports during long prefills.
+            owner = self._scheduler_connectors.get(self._engine_id)
+            policy = owner._persistence if owner is not None else None
+            pending = policy.pending_pages(output.num_scheduled_tokens) if policy else 0
+            storage.ensure_resident(high + 1, pending=pending)
+        if (
+            not output.finished_req_ids
+            or output.total_num_scheduled_tokens
+            or high >= 0
+            or storage.resident_blocks <= storage.initial_blocks
+        ):
+            return
+        owner = self._scheduler_connectors.get(self._engine_id)
+        if owner is None or owner._persistence is None:
+            return
+        pool = owner._persistence.pool
+        if pool is None or pool.get_usage():
+            return
+        # Preserve all local prefix matches, including partial hash aliases.
+        keep = storage.resident_blocks
+        while keep > 0:
+            block = pool.blocks[keep - 1]
+            if (
+                block.ref_cnt
+                or block.block_hash is not None
+                or block.block_id in pool.cached_block_hashes_by_block
+                or block.block_id in pool._reuse_watchers
+            ):
+                break
+            keep -= 1
+        # Retain one private scheduling window over the last cached page.
+        # Shrinking right to the frontier would re-import and re-zero the
+        # whole suffix on the very next continuation.
+        keep = max(storage.initial_blocks, keep + storage.growth_blocks)
+        if keep < storage.resident_blocks:
+            runtime.materialize_pending_state()
+            storage.resize_residency(keep)
+
     def idle_step(self, output) -> bool:
         """A missing job on the current step alone does not imply an idle worker."""
         meta = output.kv_connector_metadata
