@@ -163,13 +163,65 @@ class QSAIndexerConfig:
         }
 
 
+def pack_index_layers(specs: dict[str, KVCacheSpec], *, reserved: int) -> None:
+    """Use separate heads in a padded MLA page for independent layer keys.
+
+    The owner keeps the original token block, hash and lifetime. Keep the
+    leading history shards intact, including their unused padding.
+    """
+    names = sorted(
+        name for name in specs if name.endswith(".indexer.compressed_key_cache")
+    )
+    pending = names[reserved:]
+    if len(pending) < 2:
+        return
+    spec = specs[pending[0]]
+    if (
+        not isinstance(spec, MLAAttentionSpec)
+        or not spec.page_size_padded
+        or any(specs[name] != spec for name in pending)
+    ):
+        return
+    capacity = spec.page_size_bytes // spec.real_page_size_bytes
+    if capacity < 2:
+        return
+    for start in range(0, len(pending), capacity):
+        group = pending[start : start + capacity]
+        specs[group[0]] = replace(spec, num_kv_heads=len(group))
+        for name in group[1:]:
+            del specs[name]
+
+
+def _index_views(storage: KVCacheStorage, names: list[str], ordinals: dict[str, int]):
+    views = {}
+    ordered = sorted(names)
+    start = 0
+    while start < len(ordered):
+        owner = ordered[start]
+        heads = storage.specs[owner].num_kv_heads
+        for head, name in enumerate(ordered[start : start + heads]):
+            views[name] = QSAPageView(storage, owner, ordinals[owner], head=head)
+        start += heads
+    return views
+
+
 class QSAPageView:
     """Read and write addressed rows of a single upstream cache view."""
 
-    def __init__(self, storage: KVCacheStorage, name: str, group_index: int):
+    def __init__(
+        self, storage: KVCacheStorage, name: str, group_index: int, *, head: int = 0
+    ):
         spec = storage.specs[name]
         tensor = storage.tensors[name].transpose(1, 2)
-        if isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
+        if isinstance(spec, MLAAttentionSpec):
+            # vLLM copies whole blocks. Give each layer consecutive keys
+            # within the block rather than an interleaved index stride.
+            blocks, rows, heads, dim = tensor.shape
+            if heads > 1:
+                tensor = tensor.view(blocks, heads, rows, dim)[:, head]
+            else:
+                tensor = tensor.squeeze(2)
+        elif isinstance(spec, CircularBufferSpec):
             tensor = tensor.squeeze(2)
         self._views = storage.views([tensor])
         self._rows_per_page = tensor.shape[1]
@@ -486,11 +538,12 @@ class QSAPagedCache:
             ordinals[raw_name] for _, raw_name, _ in layer_names
         )
         self.verify_tails: list[QSARawVerifyTail | QSAPairTails] = []
+        index_views = _index_views(storage, [c for _, _, c in layer_names], ordinals)
         self.layers = tuple(
             QSAPagedLayerCache(
                 kv=QSAPageView(storage, kv, ordinals[kv]),
                 raw_keys=QSAPageView(storage, raw, ordinals[raw]),
-                compressed_keys=QSAPageView(storage, compressed, ordinals[compressed]),
+                compressed_keys=index_views[compressed],
                 verify_tails=self.verify_tails,
             )
             for kv, raw, compressed in layer_names
