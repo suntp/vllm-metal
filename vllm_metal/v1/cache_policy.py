@@ -256,8 +256,7 @@ def uses_metal_offloading(vllm_config: VllmConfig) -> bool:
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     return (
-        kv_transfer_config is not None
-        and kv_transfer_config.kv_connector == "MetalOffloadingConnector"
+        getattr(kv_transfer_config, "kv_connector", None) == "MetalOffloadingConnector"
     )
 
 
@@ -577,6 +576,18 @@ class ModelCachePolicy:
                                 name, spec, pack_index=pack_index
                             )
                         )
+            if (
+                hybrid_plan.qsa_indexer is not None
+                and not pack_index
+                and envs.VLLM_METAL_QSA_PACK_INDEX_PAGES
+                and uses_metal_offloading(self._runner.vllm_config)
+            ):
+                from vllm_metal.attention.caches.qsa import pack_index_layers
+                from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+
+                # HistoryLayout uses the first two index page tails.
+                mtp = is_qwen4_mtp(self._runner.vllm_config.speculative_config)
+                pack_index_layers(specs, reserved=2 if mtp else 0)
             for component in hybrid_plan.auxiliary_states:
                 spec = self._state_layer_spec(component)
                 for layer_idx, name in zip(

@@ -1304,6 +1304,46 @@ def _index_pages(raw: torch.Tensor) -> QSAPageView:
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+def test_index_layer_packing_keeps_independent_rows_and_history_pages():
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_metal.attention.caches.qsa import (
+        QSAIndexerConfig,
+        _index_views,
+        pack_index_layers,
+    )
+    from vllm_metal.attention.caches.storage import CacheViews
+    from vllm_metal.tensor_bridge import torch_to_mlx
+
+    kv = FullAttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    index = QSAIndexerConfig(head_dim=8, compress_ratio=4)
+    specs = {}
+    for i in range(4):
+        specs.update(index.cache_specs(str(i), kv, pack_index=False))
+    names = sorted(n for n in specs if n.endswith(".compressed_key_cache"))
+    pack_index_layers(specs, reserved=2)
+    assert [specs[n].num_kv_heads for n in names if n in specs] == [1, 1, 2]
+    # LBNHC presents an interleaved head axis in each [B,H,N,C] view.
+    raw = torch.zeros((4, 2, 2, 8), dtype=torch.bfloat16)
+    storage = SimpleNamespace(
+        specs=specs, region_offsets=[0], buffers=[torch_to_mlx(raw)]
+    )
+    storage.tensors = {
+        n: raw.transpose(1, 2)[:, : specs[n].num_kv_heads] for n in names[:3]
+    }
+    storage.views = lambda tensors: CacheViews(storage, tensors)
+    views = _index_views(storage, names, {n: i for i, n in enumerate(names[:3])})
+    for i, name in enumerate(names[2:]):
+        views[name].write([3, 1], 1, mx.full((2, 8), i + 1, dtype=mx.bfloat16))
+    mx.eval(*storage.buffers)
+    for i in range(2):
+        assert raw[3, i, 1].tolist() == raw[1, i, 0].tolist() == [float(i + 1)] * 8
+    assert not raw[0].any()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
 @pytest.mark.parametrize("single_decode", [False, True])
 def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages(single_decode):
     from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
