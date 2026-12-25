@@ -169,6 +169,40 @@ def _share_verify_scores(indexer: Qwen4ExpQSAIndexer, query: mx.array) -> bool:
     )
 
 
+def _verify_topk(rotated, keys, pages, lengths, width):
+    """Keep each score matrix within scratch capacity without splitting its KV axis."""
+    count = len(lengths)
+    limit = score_window_rows(max(lengths))
+    if not limit:
+        return None
+    if count <= limit:
+        scores = score_verify_index(rotated, keys, pages, lengths, width)
+        picks = try_qsa_radix_topk(
+            scores.reshape(1, count, -1), mx.array([lengths], dtype=mx.int32), topk=512
+        )
+        return None if picks is None else picks[0]
+
+    # Share pages only within a request. A single window can itself exceed
+    # the limit, in which case each slice starts a fresh request-local tile.
+    blocks = []
+    start = 0
+    while start < count:
+        span = limit // width * width or min(limit, width - start % width)
+        stop = min(count, start + span)
+        part = _verify_topk(
+            rotated[start:stop],
+            keys,
+            pages[start:stop],
+            lengths[start:stop],
+            min(width, stop - start),
+        )
+        if part is None:
+            return None
+        blocks.append(part)
+        start = stop
+    return mx.concatenate(blocks)
+
+
 def _verify_score_end(
     past: int, start: int, length: int, ratio: int, *, share: bool
 ) -> int:
@@ -779,7 +813,6 @@ class QSAPagedAttentionWrapper(nn.Module):
             or self._inner.indexer.block_topk != 512
             or self._inner.indexer.compress_ratio != 4
             or min(completes) < 1024
-            or count > score_window_rows(max(completes))
             or vllm_envs.VLLM_BATCH_INVARIANT
             or envs.VLLM_METAL_DISABLE_NAX
             or not mx.config.get("MLX_ENABLE_TF32", 1)
@@ -787,12 +820,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         ):
             return None
         keys, pages, _, _ = bank
-        scores = score_verify_index(rotated, keys, pages, completes, width)
-        selected = try_qsa_radix_topk(
-            scores.reshape(1, count, -1),
-            mx.array([completes], dtype=mx.int32),
-            topk=512,
-        )
+        selected = _verify_topk(rotated, keys, pages, completes, width)
         if selected is None:
             return None
         logger.info_once(
@@ -803,7 +831,7 @@ class QSAPagedAttentionWrapper(nn.Module):
         )
         # The sparse kernel takes the entire matrix. Slice per row only if
         # its layout forces the ordinary attention fallback.
-        return selected[0]
+        return selected
 
     def _verify_index_picks(
         self,
