@@ -254,19 +254,26 @@ def bind_async_pairs(
 ) -> tuple[mx.array, tuple[PagedDecodeSegment, ...], SchedulerOutput]:
     """Join the device vector to its anchors after page and state preparation.
 
-    The target can consume the original vector. Host PLE, stop checks and
+    Every request contributes the same number of drafts, one or two. The
+    target can consume the original vector. Host PLE, stop checks and
     sampling share a single read of the same drafts in request order.
     """
     vector = pending.packed
+    count = len(segments)
+    width = pending.width
     if (
         vector is None
-        or vector.size != len(segments)
+        or width not in (1, 2)
+        or count != len(pending.rows)
+        or vector.size != count * width
         or tuple(pending.rows) != tuple(s.req_id for s in segments)
-        or any(s.num_query_tokens != 2 for s in segments)
+        or any(s.num_query_tokens != width + 1 for s in segments)
     ):
         raise RuntimeError("Invalid resident MTP layout")
     anchors = mx.array([s.input_token_ids[0] for s in segments], mx.int32)
-    inputs = mx.stack([anchors, vector.reshape(-1).astype(mx.int32)], axis=1)
+    inputs = mx.concatenate(
+        [anchors[:, None], vector.reshape(count, width).astype(mx.int32)], axis=1
+    )
     drafts = pending.resolve()
     mapping = dict(zip(drafts.req_ids, drafts.draft_token_ids, strict=True))
     bound = tuple(

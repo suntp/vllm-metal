@@ -311,3 +311,45 @@ def test_compact_decode_state_does_not_cross_a_checkpoint_or_change_width():
     assert cache.compact_input is None
     assert cache.pending_recurrent_states[0] is None
     assert mx.all(cache.recurrent_states[0][3] == 1).item()
+
+
+def test_three_row_window_carries_its_state_only_with_the_switch(monkeypatch):
+    """A lone request's two-draft window keeps its accepted state like a pair."""
+    from vllm_metal.v1.spec_decode import PagedDecodeSegment
+
+    runtime = TestHybridAlignRuntime()._make_runtime()
+    initialize_hybrid_runtime(runtime, 8, block_size=8, mamba_cache_mode="align")
+    stride = runtime.state_checkpoint_stride
+    assert stride is not None
+    cache = runtime.state_cache
+    for i in range(cache.num_layers):
+        cache.set_pending_conv_state(i, [3], mx.ones((1, 1, 4)))
+        cache.set_pending_recurrent_state(i, [3], mx.ones((1, 1, 4, 32)))
+
+    def retain(width, pos=0):
+        step = PagedDecodeSegment(
+            "r", (7,) * width, 0, width, (7,) * (width - 1), pos, ((3,),)
+        )
+        return runtime.retain_decode_state([step], {"r": pos + 1})
+
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_WINDOW", "0")
+    assert not retain(3)
+    monkeypatch.setenv("VLLM_METAL_QWEN4_MTP_ASYNC_WINDOW", "1")
+    # A wider window, or one that reaches a checkpoint, still takes the ordinary path.
+    assert not retain(4)
+    assert not retain(3, stride - 2)
+    # Only a lone request's window is carried; a batch of three-row spans fences.
+    peers = tuple(
+        PagedDecodeSegment(rid, (7, 7, 7), 3 * i, 3, (7, 7), 0, ((3,),))
+        for i, rid in enumerate(("r", "s"))
+    )
+    assert not runtime.retain_decode_state(peers, {"r": 1, "s": 1})
+    assert retain(3)
+    # The next three-row window starts where this one committed, inside the block.
+    ctx = PagedAttentionContext(slot_mapping=[], num_decode_requests=1)
+    runtime.populate_step_context(
+        req_ids=["r"], ctx=ctx, state_block_ids=[[[3]]], step_positions=[(1, 3)]
+    )
+    assert cache.compact_input is not None
+    assert cache.pending_recurrent_states[0] is None
+    assert mx.all(cache.compact_input.recurrent_states[0] == 1).item()

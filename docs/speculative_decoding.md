@@ -276,6 +276,17 @@ request ID and draft length, including checkpoint caps. Set
 `VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE=0` to wait in the worker for any
 batch containing a one-token draft.
 
+A lone greedy request that drafts two tokens gets the same overlap. The
+chain needs the committed prefix, whose length is the acceptance count, so
+the worker submits all three target rows to the draft cache in a fixed shape
+and lets the accepted row seed the chain on the device. The next step trims
+the rows past the accepted prefix, takes both draft IDs from the device for
+its forward, and keeps the step's GDN state local instead of writing it back
+and reading it again. A window clipped by an output limit or a state
+checkpoint takes the ordinary path. Set `VLLM_METAL_QWEN4_MTP_ASYNC_WINDOW=0`
+to draft after the acceptance count is read and to write the state back
+after every step.
+
 With the default `VLLM_METAL_QWEN4_MTP_COMMIT=per_row`, each eligible
 request drafts independently. A request that accepts its draft can emit
 multiple tokens while another rejects its draft or decodes one token without

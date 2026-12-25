@@ -25,10 +25,12 @@ from tests.stub_runner import (
     make_stub_runner,
     qwen_mtp_spec_config,
 )
+from vllm_metal.attention.context import PLE_RESIDENT_HOST_MAX_TOKENS
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.proposer import Gemma4MTPProposer
+from vllm_metal.v1.proposer import Gemma4MTPProposer, PendingDraftIds
 from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.spec_decode import SpeculativeDecodeController
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
 
 
@@ -1498,3 +1500,153 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             runner.sample_tokens(grammar_output=None)
 
         assert req_state.token_ids == [1, 6]
+
+
+class TestResidentWindowBinding:
+    """A lone request's two-draft window reaches its next forward like a pair."""
+
+    @staticmethod
+    def _schedule(slots: dict[str, list[int]]) -> SchedulerOutput:
+        """The scheduler's reservation: every draft slot is still a placeholder."""
+        schedule = SchedulerOutput(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            num_scheduled_tokens={rid: len(row) + 1 for rid, row in slots.items()},
+            total_num_scheduled_tokens=sum(len(row) + 1 for row in slots.values()),
+            scheduled_spec_decode_tokens=slots,
+            scheduled_encoder_inputs={},
+            finished_req_ids=set(),
+            free_encoder_mm_hashes=[],
+            num_invalid_spec_tokens=None,
+            num_spec_tokens_to_schedule=sum(map(len, slots.values())),
+        )
+        schedule.scheduled_cached_reqs.req_ids = list(slots)
+        return schedule
+
+    @staticmethod
+    def _segment(req_id: str, drafts: tuple[int, ...], start_row: int = 0):
+        return mr.PagedDecodeSegment(
+            req_id=req_id,
+            input_token_ids=(8, *drafts),
+            start_row=start_row,
+            num_query_tokens=1 + len(drafts),
+            draft_token_ids=drafts,
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+
+    @staticmethod
+    def _controller() -> SpeculativeDecodeController:
+        config = qwen_mtp_spec_config(qwen4=True)
+        config.num_speculative_tokens = 127
+        controller = SpeculativeDecodeController(
+            config, use_async_scheduling=True, max_num_seqs=1
+        )
+        assert controller.worker_drafts and controller.async_qwen4
+        return controller
+
+    @staticmethod
+    def _runner(slots: dict[str, list[int]], drafts) -> mr.MetalModelRunner:
+        return make_stub_runner(
+            _drafter=Mock(spec=mr.Qwen4MTPProposer),
+            _spec_decode_controller=TestResidentWindowBinding._controller(),
+            _next_pair_schedule=TestResidentWindowBinding._schedule(slots),
+            _draft_token_ids=drafts,
+            _request_states={
+                rid: mr.RequestState(
+                    token_ids=[1, 8],
+                    prompt_len=1,
+                    sampling_params=SamplingParams(temperature=0.0),
+                    generator=None,
+                    generated_tokens=1,
+                )
+                for rid in slots
+            },
+        )
+
+    def test_both_drafts_of_a_lone_request_bind(self):
+        vector = mx.array([17, 18], dtype=mx.uint32)
+        drafts = PendingDraftIds({"r0": vector}, packed=vector)
+        runner = self._runner({"r0": [-1, -1]}, drafts)
+        state = SimpleNamespace(
+            prefill_reqs=[],
+            greedy_verification=mx.array([1, 9]),
+            decode_segments=(self._segment("r0", (0, 0)),),
+        )
+        assert runner._continuing_pairs(state) is drafts
+
+    def test_a_window_the_scheduler_or_segment_does_not_match_stays_on_the_host(self):
+        vector = mx.array([17, 18], dtype=mx.uint32)
+        drafts = PendingDraftIds({"r0": vector}, packed=vector)
+
+        def binds(slots, segment):
+            runner = self._runner(slots, drafts)
+            return runner._continuing_pairs(
+                SimpleNamespace(
+                    prefill_reqs=[],
+                    greedy_verification=mx.array([1, 9]),
+                    decode_segments=(segment,),
+                )
+            )
+
+        # The scheduler reserved a slot for one draft, so the forward carries two rows.
+        assert binds({"r0": [-1]}, self._segment("r0", (0,))) is None
+        assert binds({"r0": [-1, -1]}, self._segment("r0", (0,))) is None
+        # Three drafts per request are more than a greedy window verifies.
+        wide = mx.array([17, 18, 19], dtype=mx.uint32)
+        runner = self._runner(
+            {"r0": [-1, -1, -1]}, PendingDraftIds({"r0": wide}, packed=wide)
+        )
+        assert (
+            runner._continuing_pairs(
+                SimpleNamespace(
+                    prefill_reqs=[],
+                    greedy_verification=mx.array([1, 9]),
+                    decode_segments=(self._segment("r0", (0, 0, 0)),),
+                )
+            )
+            is None
+        )
+        # Two three-row windows fit the host-side PLE budget, three do not.
+        assert PLE_RESIDENT_HOST_MAX_TOKENS == 8
+        ids = ("r0", "r1", "r2")
+        rows = tuple(self._segment(rid, (0, 0), 3 * i) for i, rid in enumerate(ids))
+
+        def binds_many(count):
+            vector = mx.arange(2 * count, dtype=mx.uint32)
+            window = PendingDraftIds(
+                dict(zip(ids[:count], vector.reshape(count, 2), strict=True)),
+                packed=vector,
+            )
+            runner = self._runner({rid: [-1, -1] for rid in ids[:count]}, window)
+            return runner._continuing_pairs(
+                SimpleNamespace(
+                    prefill_reqs=[],
+                    greedy_verification=mx.array([1, 9]),
+                    decode_segments=rows[:count],
+                )
+            )
+
+        assert binds_many(2) is not None
+        assert binds_many(3) is None
+
+    def test_execute_model_holds_every_draft_slot_until_binding(self, monkeypatch):
+        vector = mx.array([17, 18], dtype=mx.uint32)
+        seen = {}
+        resolve = mr.resolve_async_drafts
+
+        def record(scheduler_output, proposals):
+            seen["proposals"] = proposals
+            seen["schedule"] = resolve(scheduler_output, proposals)
+            raise RuntimeError("stop once the draft slots are resolved")
+
+        monkeypatch.setattr(mr, "resolve_async_drafts", record)
+        runner = self._runner({"r0": [-1, -1]}, None)
+        runner._device_pairs = PendingDraftIds({"r0": vector}, packed=vector)
+        with pytest.raises(RuntimeError, match="stop once"):
+            runner.execute_model(self._schedule({"r0": [-1, -1]}))
+        assert seen["proposals"].draft_token_ids == [[0, 0]]
+        assert seen["schedule"].scheduled_spec_decode_tokens == {"r0": [0, 0]}
+        assert seen["schedule"].num_scheduled_tokens == {"r0": 3}
+        # The handoff lasts one step, whether or not that step completes.
+        assert runner._device_pairs is None
