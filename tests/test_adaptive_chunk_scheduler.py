@@ -233,3 +233,36 @@ def test_speculative_prefill_shares_prompt_budget_and_bounds_decode_burst(
     add_request(scheduler, "tail", 9)
     assert _step(scheduler).num_scheduled_tokens["tail"] > 0
     assert _step(scheduler).num_scheduled_tokens["tail"] > 0
+
+
+def test_async_copy_slots_do_not_exhaust_decode_burst(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_metal.config import ASYNC_MTP_CHUNK_SCHEDULER
+
+    monkeypatch.delenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK")
+    scheduler = make_scheduler(
+        tmp_path,
+        scheduler_cls=ASYNC_MTP_CHUNK_SCHEDULER,
+        async_scheduling=True,
+        max_num_batched_tokens=16,
+    )
+    add_request(scheduler, "long", 80)
+    _step(scheduler)
+    add_request(scheduler, "short", 8, max_tokens=8)
+    _step(scheduler)
+    req = scheduler.requests["short"]
+    # One sample and seven unverified copies are still in flight.
+    req.num_output_placeholders = 8
+    req.num_computed_tokens += 8
+    req.spec_token_ids = [-1] * 7
+    throttled = []
+
+    def record(self, throttle_prefills=False):
+        throttled.append(throttle_prefills)
+        return SimpleNamespace(total_num_scheduled_tokens=8)
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", record)
+    for _ in range(3):
+        scheduler.schedule()
+    assert throttled == [True, True, True]

@@ -29,12 +29,24 @@ def _can_decode(scheduler: Scheduler, request: Request) -> bool:
     # An async sample can supply the next input, unless it is the last
     # output in flight. Holding prefills then could leave an empty step.
     pending = request.num_output_placeholders
+    if pending:
+        # Pending slots include unverified drafts. Match vLLM's stop rule
+        # even if the worker rejects the whole window.
+        done = getattr(scheduler, "_needs_no_more_steps", None)
+        if done is not None:
+            if done(request):
+                return False
+        elif (
+            request.num_computed_tokens + 2 - pending
+            >= request.num_prompt_tokens + request.max_tokens
+        ):
+            return False
     return (
         not request.is_prefill_chunk
         and request.next_decode_eligible_step <= scheduler.current_step + 1
         and request.num_computed_tokens < request.num_tokens_with_spec + pending
         and request.num_computed_tokens < scheduler.max_model_len - 1
-        and request.num_output_tokens + pending < request.max_tokens
+        and request.num_output_tokens < request.max_tokens
     )
 
 
@@ -137,6 +149,10 @@ class AsyncAdaptiveChunkScheduler(AdaptiveChunkScheduler, AsyncScheduler):
 class AsyncMTPChunkScheduler(AsyncScheduler):
     """Share prompt capacity, then amortize prefill over bounded decode bursts."""
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._decode_frontier: dict[str, int] = {}
+
     _decode_rows_left = 0
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -145,6 +161,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         occupied = running + self.num_waiting_for_streaming_input
         admissions = max(0, min(waiting, self.max_num_active_reqs - occupied))
         if running + admissions <= 1:
+            self._decode_frontier.clear()
             self._decode_rows_left = 0
             return super().schedule(throttle_prefills=throttle_prefills)
 
@@ -158,6 +175,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # Re-evaluate after upstream prefix matching. A long prompt can now
         # be only a short tail, which must join decode without waiting.
         if not admissions and sum(remaining) <= budget:
+            self._decode_frontier.clear()
             self._decode_rows_left = 0
             return super().schedule(throttle_prefills=throttle_prefills)
 
@@ -174,7 +192,16 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 self, tokens=budget, slots=occupied, defer_prefill=True
             ):
                 out = super().schedule(throttle_prefills=True)
-            self._decode_rows_left -= max(1, out.total_num_scheduled_tokens)
+            # The scheduled width includes the maximum copy reservation
+            # for every lane. Charge actual stream progress across calls,
+            # with a floor of one row per lane to bound prefill deferral.
+            progress = 0
+            for req in decode:
+                count = req.num_output_tokens
+                last = self._decode_frontier.get(req.request_id, count)
+                progress += max(1, count - last)
+                self._decode_frontier[req.request_id] = count
+            self._decode_rows_left -= progress
             return out
 
         reserve = sum(
@@ -191,6 +218,6 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 out = super().schedule(throttle_prefills=throttle_prefills)
         else:
             out = super().schedule(throttle_prefills=throttle_prefills)
-        # Bound consecutive decode work by one batch of actual target rows.
+        self._decode_frontier.clear()
         self._decode_rows_left = budget if out.total_num_scheduled_tokens else 0
         return out
