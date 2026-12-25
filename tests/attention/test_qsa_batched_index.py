@@ -170,7 +170,7 @@ def test_verify_span_keeps_paged_score_reduction(monkeypatch, batch_index, width
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
-def test_verify_index_packs_depths_without_exposing_a_later_group():
+def test_verify_index_packs_depths_without_exposing_a_later_group(monkeypatch):
     from vllm_metal.attention.impls.qsa_paged_scores import (
         score_decode_index,
         score_verify_index,
@@ -194,6 +194,13 @@ def test_verify_index_packs_depths_without_exposing_a_later_group():
         topk=512,
     )
     assert selected is not None
+    from vllm_metal.attention.impls import qsa
+
+    # Force the scratch limit inside a request and before a table change.
+    monkeypatch.setattr(qsa, "score_window_rows", lambda _: 3)
+    actual = qsa._verify_topk(query, keys, pages, lengths, 5)
+    assert actual is not None
+    assert mx.array_equal(actual, selected[0]).item()
     for i, n in enumerate(lengths):
         ref = score_decode_index(query[i : i + 1], keys, pages[i], n, True)
         assert mx.array_equal(scores[i : i + 1, :, :n], ref).item()
