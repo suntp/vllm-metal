@@ -66,6 +66,24 @@ class OutputCorpus:
         return doc[start : start + limit].tolist()
 
 
+def prompt_continuation(prompt: list[int], width: int) -> int:
+    """Find a unique earlier copy of a long prompt tail and a disjoint continuation."""
+    span = max(_MAX_MATCH, 2 * width)
+    if len(prompt) < 2 * span + width:
+        return 0
+    tokens = array("I", prompt)
+    size = tokens.itemsize
+    data = tokens.tobytes()
+    end = (len(prompt) - span) * size
+    suffix = data[end:]
+    first = data.find(suffix)
+    if first % size or first + (span + width) * size > end:
+        return 0
+    if data.find(suffix, first + 1) != end:
+        return 0
+    return first // size + span
+
+
 class SuffixHistory:
     """An incremental index of committed tokens, owned by one request."""
 
@@ -311,15 +329,38 @@ class VerificationBudget:
                 accepted += 1
             result.append(min(cap, max(initial, 2 * accepted)))
         wide = tuple(result)
-        # An extra copy can move all peers off the packed verification path.
-        # Price a stable expansion against the same batch with one slot per
-        # live request. Keep clipped rows at zero and never extend MTP peers.
+        compact = tuple(min(k, 1) for k in wide)
+        if compact == wide:
+            return compact
+        # Price the initial window first. When the mean capacity only
+        # supports one draft, short-lived matches can end before we switch
+        # the batch to a more expensive layout. Keep long copies eager.
+        need_compact = len(self.costs.get(compact, ())) < _RATE_SAMPLES
+        if initial == 1 and need_compact:
+            return compact
         if len(self.costs.get(wide, ())) < _RATE_SAMPLES:
             return wide
-        compact = tuple(min(k, 1) for k in wide)
-        if compact == wide or len(self.costs.get(compact, ())) < _RATE_SAMPLES:
+        if need_compact:
             return compact
-        return max((compact, wide), key=self._measured_rate)
+        # A single slow compact step or unusually fast wide step should
+        # not change the batch layout. Compare the least favorable rates
+        # after removing one observation from each sampled window.
+        if self._trimmed_rate(wide, lower=True) > self._trimmed_rate(
+            compact, lower=False
+        ):
+            return wide
+        return compact
+
+    def _trimmed_rate(self, shape: tuple[int, ...], *, lower: bool) -> float:
+        costs = self.costs[shape]
+        counts = self.committed[shape]
+        elapsed, tokens = sum(costs), sum(counts)
+        rates = (
+            (tokens - n) / (elapsed - dt)
+            for n, dt in zip(counts, costs, strict=True)
+            if elapsed > dt
+        )
+        return min(rates) if lower else max(rates)
 
     def _measured_rate(self, shape: tuple[int, ...]) -> float:
         return sum(self.committed[shape]) / sum(self.costs[shape])
@@ -381,14 +422,14 @@ class VerificationBudget:
             ):
                 self.last = single
                 return single
-            # A serial draft can displace the whole packed verification
-            # path. Stop probing when even accepting every slot at the
-            # measured cost cannot match the ordinary pair rate.
+            # Credit a deeper probe only for its additional slots. The
+            # unchanged slots keep the measured yield of the same batch.
             probe = self.costs.get(self.alternative)
             base = self.committed.get(single)
             if probe and base and max(self.alternative) > 1:
-                best_possible = (len(full) + sum(self.alternative)) / median(probe)
-                if best_possible <= self._measured_rate(single):
+                extra = sum(self.alternative) - len(single)
+                optimistic = (sum(base) / len(base) + extra) / median(probe)
+                if optimistic <= self._measured_rate(single):
                     self.last = single
                     return single
             probes = (single, self.alternative)

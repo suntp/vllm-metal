@@ -126,8 +126,9 @@ def forward_head_rows(head, spans, ids, target, selected):
     layer = head.layers[0]
     # The head owns a single KV cache. Append both causal rows before
     # limiting the stateless expert pass to one chosen row per request.
+    feedback = selected is None and all(n == 1 for _, n in spans)
     if (
-        selected is not None
+        (selected is not None or feedback)
         and type(layer) is Qwen4ExpDecoderLayer
         and not layer.is_linear
         and "ple" not in layer
@@ -140,7 +141,7 @@ def forward_head_rows(head, spans, ids, target, selected):
             residual.shape
         )
         mixed, residual, gate = layer.mlp_hyper_connection(
-            mx.take(post, selected, axis=1)
+            post if feedback else mx.take(post, selected, axis=1)
         )
         branch = _draft_experts(layer.mlp, mixed)
         last = residual + (branch[..., None, :] * gate[..., None]).reshape(

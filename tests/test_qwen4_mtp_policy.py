@@ -103,6 +103,19 @@ def test_adaptive_probe_needs_evidence_and_leaves_good_copies_intact():
     assert budget.alternative is None
 
 
+def test_deeper_probe_only_credits_added_slots():
+    # Two lanes emit three tokens per unit time. Deepening one can add
+    # one token, even if the other lane continues to reject every draft.
+    args = ("hit", "miss"), ("mtp", "mtp"), (2, 2)
+    for elapsed, expected in ((1.5, (1, 1)), (1.1, (2, 1))):
+        budget = VerificationBudget()
+        width = (1, 1)
+        for step in range(12):
+            width = budget.plan(*args, width, (2, 1), step)
+        assert width == (2, 1)
+        assert budget.plan(*args, width, (3, 1), step + elapsed) == expected
+
+
 def test_startup_copy_requires_a_unique_prompt_source():
     history = list(range(32)) + list(range(7))
     lookup = SuffixHistory()
@@ -129,11 +142,23 @@ def test_mixed_budget_prices_copy_against_compact_verification():
         args = ("copy", "mtp", "clipped"), ("own", "mtp", "mtp"), (2, 2, 0)
         widths = (0, 0, 0)
         now = 0.0
-        for _ in range(10):
+        for step in range(10):
             now += cost if widths[0] == 2 else 1.0
             emitted = tuple(k + 1 for k in widths)
             widths = budget.plan(*args, widths, emitted, now)
+            if step < 3:
+                assert widths == (1, 1, 0)
+            elif step == 3:
+                assert widths == (2, 1, 0)
         assert widths == expected
+
+    # One stalled compact step makes the wider window look faster on
+    # average, even though its steady throughput is lower.
+    budget = VerificationBudget()
+    widths = (0, 0, 0)
+    for now in (0.0, 1.0, 2.0, 6.0, 7.5, 9.0, 10.5):
+        widths = budget.plan(*args, widths, tuple(k + 1 for k in widths), now)
+    assert widths == (1, 1, 0)
 
 
 def test_price_an_extra_draft_without_requiring_peer_acceptance():
