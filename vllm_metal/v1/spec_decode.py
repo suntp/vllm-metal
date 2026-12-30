@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -196,6 +197,16 @@ def can_bind_async_pairs(schedule: SchedulerOutput, ids: tuple[str, ...]) -> boo
     )
 
 
+def _worker_schedule(
+    schedule: SchedulerOutput, drafts: dict[str, list[int]]
+) -> SchedulerOutput:
+    # The Metal scheduler attaches extra prompt checkpoint destinations at
+    # runtime. dataclasses.replace would silently drop these non-field attributes.
+    worker = copy(schedule)
+    worker.scheduled_spec_decode_tokens = drafts
+    return worker
+
+
 def resolve_async_drafts(
     scheduler_output: SchedulerOutput,
     proposals: DraftTokenIds | None,
@@ -237,14 +248,11 @@ def resolve_async_drafts(
     # needs the reserved width to roll back computed tokens and placeholders.
     # Unused slots count as rejected for accounting, but were never proposals.
     scheduler_output.num_invalid_spec_tokens = unused_slots or None
-    return replace(
-        scheduler_output,
-        scheduled_spec_decode_tokens=effective_drafts,
-        num_scheduled_tokens=effective_counts,
-        total_num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens
-        - sum(unused_slots.values()),
-        num_invalid_spec_tokens=None,
-    )
+    worker = _worker_schedule(scheduler_output, effective_drafts)
+    worker.num_scheduled_tokens = effective_counts
+    worker.total_num_scheduled_tokens -= sum(unused_slots.values())
+    worker.num_invalid_spec_tokens = None
+    return worker
 
 
 def bind_async_pairs(
@@ -280,7 +288,7 @@ def bind_async_pairs(
     return (
         inputs.reshape(1, -1),
         bound,
-        replace(schedule, scheduled_spec_decode_tokens=mapping),
+        _worker_schedule(schedule, mapping),
     )
 
 
@@ -484,7 +492,16 @@ class SpeculativeDecodeController:
             # Only the anchor is part of this step. Snapshot the input span
             # below without copying the entire prompt on every decode step.
             token_ids = state.token_ids
-            block_ids = tuple(tuple(group) for group in state.block_ids)
+            if self.async_qwen4 and hasattr(state, "page_revisions"):
+                from vllm_metal.attention.context import PageRevision
+
+                if state.page_revisions is None:
+                    state.page_revisions = tuple(
+                        PageRevision(group) for group in state.block_ids
+                    )
+                block_ids = state.page_revisions
+            else:
+                block_ids = tuple(tuple(group) for group in state.block_ids)
             draft_token_ids = tuple(spec_tokens.get(req_id, ()))
             if any(token_id < 0 for token_id in draft_token_ids):
                 raise NotImplementedError(

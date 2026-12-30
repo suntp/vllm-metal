@@ -208,10 +208,13 @@ class TestAsyncNgramDraftSlots:
         scheduler_output = _scheduler_output(scheduled_spec_decode_tokens=slots)
         scheduler_output.scheduled_cached_reqs.req_ids = list(slots)
 
+        checkpoints = {"prompt": (32, (7, 8))}
+        scheduler_output.metal_prompt_checkpoints = checkpoints
         prepared = resolve_async_drafts(
             scheduler_output, DraftTokenIds(["wide", "short"], [[8, 9, 10], [6]])
         )
 
+        assert prepared.metal_prompt_checkpoints is checkpoints
         assert prepared.scheduled_spec_decode_tokens == {"short": [6], "wide": [8, 9]}
         assert prepared.num_scheduled_tokens == {"short": 2, "wide": 3, "miss": 1}
         assert prepared.total_num_scheduled_tokens == 6
