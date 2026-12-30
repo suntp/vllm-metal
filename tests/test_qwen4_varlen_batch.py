@@ -42,6 +42,24 @@ def test_gdn_int8_gate_keeps_independent_activation_groups():
 
 
 @requires_metal
+def test_tree_convolution_uses_current_history_extent():
+    from vllm_metal.v1.mtp_tree.scan import branch_conv
+
+    # History comes before all current nodes. Isolate the last tap.
+    past = mx.zeros((2, 3, 8192), mx.bfloat16)
+    weight = mx.zeros((8192, 4, 1), mx.bfloat16)
+    weight[:, -1, :] = 1
+    mixed = mx.broadcast_to(mx.array([1, 2], mx.bfloat16)[:, None], (1, 2, 8192))
+    paths = mx.array([[0, 1, 2, 6], [3, 4, 5, 7]], mx.int32)
+    batch = branch_conv(mixed, past, weight, paths)
+    alone = branch_conv(
+        mixed[:, 1:], past[1:], weight, mx.array([[0, 1, 2, 3]], mx.int32)
+    )
+    for a, b in zip(batch, alone, strict=True):
+        assert mx.array_equal(a[:, 1:], b).item()
+
+
+@requires_metal
 def test_int8_prefill_preserves_packed_q8_columns_and_tail():
     from vllm_metal.attention.impls.qwen4_int8 import try_int8_prefill
 

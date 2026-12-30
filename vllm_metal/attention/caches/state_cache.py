@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from vllm_metal.attention.impls.gdn_spec import GDNSpecVerifyStep
     from vllm_metal.attention.impls.ple import PLEVerifyLayer
     from vllm_metal.attention.impls.qwen4_gdn_step import PairReplay
+    from vllm_metal.v1.mtp_tree.scan import TreeTape
 
 
 @functools.cache
@@ -78,8 +79,8 @@ class PagedStateCache:
         self.compact_input: _CompactStepInput | None = None
         # The pending state always remains a valid lazy tensor. An interior
         # batch can additionally consume its last accepted update in registers.
-        self.pending_replay: dict[int, PairReplay] = {}
-        self.input_replay: dict[int, PairReplay] | None = None
+        self.pending_replay: dict[int, PairReplay | TreeTape] = {}
+        self.input_replay: dict[int, PairReplay | TreeTape] | None = None
 
     def begin_compact_step(self, mappings: list[list[int]]) -> bool:
         """Use accepted compact slabs as the next decode or verification input."""
@@ -273,7 +274,7 @@ class PagedStateCache:
         slot_ids: list[int],
         state_updates: mx.array,
         *,
-        replay: PairReplay | None = None,
+        replay: PairReplay | TreeTape | None = None,
     ) -> None:
         """Store compact recurrent updates to be consumed by the next decode."""
         self.require_allocated_slots(slot_ids)

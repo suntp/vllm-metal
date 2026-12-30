@@ -332,8 +332,9 @@ class QwenMTPProposer(NoOwnKVProposer):
                 segment.start_row : segment.start_row + segment.num_query_tokens
             ]
             self._rewind_feedback(state)
-            accepted = len(sampled) - 1
-            committed = [*segment.draft_token_ids[:accepted], int(sampled[-1])]
+            # Target draws already contain every accepted token, in path
+            # order. A tree sibling need not be a prefix of the scheduled IDs.
+            committed = list(sampled)
             jobs.append((state, committed, rows[: len(committed)]))
             widths.append(width)
         for (state, _, _), width, out in zip(

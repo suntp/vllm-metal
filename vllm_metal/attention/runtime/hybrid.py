@@ -116,6 +116,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             self.storage.nbytes / (1 << 30),
         )
 
+    @property
+    def cache_binding_limit(self) -> int:
+        """Cover the shared backing and a small amount of per-step metadata.
+
+        MLX counts the full span of each first binding, even for sparse
+        access. Use the pool's byte size as an upper bound on the element
+        count. This is a submission threshold, not an allocation.
+        """
+        return (self.storage.nbytes >> 20) + 64
+
     def _bind_attention_cache(self, names: list[str]) -> None:
         mla_layers = [
             isinstance(self.storage.specs[name], MLAAttentionSpec) for name in names
@@ -159,6 +169,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 [group_ordinals[name] for name in names],
             )
             for names in component_names
+        )
+        self.prefill_checkpoint_alignment = getattr(
+            state_specs[0], "prefill_checkpoint_alignment", None
         )
         self._state_manager = AlignStateManager(
             self._state_caches[0],
@@ -326,12 +339,20 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
     ) -> bool:
         """Fence compact state inside a block. Always publish checkpoints."""
         stride = self.state_checkpoint_stride
+        from vllm_metal.v1.mtp_tree.scan import TreeTape
+
+        tree = isinstance(self.state_cache.pending_replay.get(0), TreeTape)
         if (
             not stride
             or not segments
             or any(
-                s.num_query_tokens not in (1, 2)
-                or s.num_query_tokens != segments[0].num_query_tokens
+                (
+                    not tree
+                    and (
+                        s.num_query_tokens not in (1, 2)
+                        or s.num_query_tokens != segments[0].num_query_tokens
+                    )
+                )
                 or s.cache_start_pos % stride + s.num_query_tokens >= stride
                 for s in segments
             )
@@ -340,7 +361,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         # Only interior steps, never a prefix checkpoint. The next scheduler
         # decision can always force the pending writes via the ordinary path.
         self._retained_rows = tuple(
-            (s.req_id, next_positions[s.req_id], s.num_query_tokens) for s in segments
+            (s.req_id, next_positions[s.req_id], 0 if tree else s.num_query_tokens)
+            for s in segments
         )
         outputs = list(self.storage.buffers)
         self.state_manager.extend_forward_eval_outputs(outputs, include_pools=False)
@@ -374,7 +396,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             or len(state_block_ids) != len(last)
             or any(
                 (req_ids[i], pos, prior_width) != last[i]
-                or n != prior_width
+                or (ctx.draft_tree is None if prior_width == 0 else n != prior_width)
                 or not pos % stride
                 or pos % stride + n >= stride
                 for i, (pos, n) in enumerate(positions)
@@ -483,8 +505,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                     # A scatter binds the entire backing store even though
                     # it writes just the committed tail. Let those writes
                     # share a command buffer. Keep the operator limit intact.
-                    limit = (self.storage.nbytes >> 20) + 64
-                    with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=limit):
+                    with mx.config.scoped_update(
+                        MLX_MAX_MB_PER_BUFFER=self.cache_binding_limit
+                    ):
                         mx.async_eval(*self.storage.buffers)
                     logger.info_once("Qwen4 grouped tail submission active")
                 else:
