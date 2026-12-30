@@ -38,7 +38,7 @@ class NativeLogprobs:
         )
 
 
-def _topk_token_ids(values: mx.array, k: int) -> mx.array:
+def _topk_token_ids(values: mx.array, k: int, *, shortlist=False) -> mx.array:
     """Find k IDs by sorting only promising chunks of a large vocabulary."""
     batch_size, vocab_size = values.shape
     chunk_size = 256
@@ -52,6 +52,10 @@ def _topk_token_ids(values: mx.array, k: int) -> mx.array:
     chunks = values[:, :full_vocab].reshape(batch_size, -1, chunk_size)
     chunk_maxima = mx.max(chunks, axis=-1)
     chunk_ids = mx.argsort(-chunk_maxima, axis=-1)[:, :k].astype(mx.int32)
+    if shortlist and values.dtype == mx.bfloat16 and k < chunk_size:
+        from .draft_topk import shortlist_ids
+
+        return shortlist_ids(values, chunk_ids, chunk_maxima)
     candidate_ids = (
         chunk_ids[:, :, None] * chunk_size
         + mx.arange(chunk_size, dtype=mx.int32)[None, None, :]

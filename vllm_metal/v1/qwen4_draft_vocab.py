@@ -40,6 +40,10 @@ def make_coarse(head):
     return packed
 
 
+def project_coarse(hidden, bank):
+    return mx.quantized_matmul(hidden, *bank, group_size=128, bits=2)
+
+
 def coarse_candidates(
     head,
     hidden: mx.array,
@@ -47,18 +51,18 @@ def coarse_candidates(
     *,
     skip: tuple[int, int] | None = None,
     candidates: int = 64,
+    projector=project_coarse,
 ):
     """Rank locally, then score only the selected rows of the original head.
 
     A skipped vocabulary interval excludes tokens from the proposal only.
     Map indices back before gathering weights or looking up conditional edges.
     """
+    from vllm_metal.attention.impls.affine_q6 import indexed_q6_scores
     from vllm_metal.v1.native_logprobs import _topk_token_ids
 
     def project(span):
-        return mx.quantized_matmul(
-            hidden, *(w[span] for w in bank), group_size=128, bits=2
-        )
+        return projector(hidden, tuple(w[span] for w in bank))
 
     if skip is None:
         logits = project(slice(None))
@@ -71,16 +75,22 @@ def coarse_candidates(
             [project(slice(start)), project(slice(end, None))], axis=-1
         )
     width = logits.shape[-1]
-    ids = _topk_token_ids(logits.reshape(-1, width), min(candidates, width))
+    ids = _topk_token_ids(
+        logits.reshape(-1, width),
+        min(candidates, width),
+        shortlist=mx.metal.is_available() and mx.default_device() == mx.gpu,
+    )
     if skip is not None and skip[1] < bank[0].shape[0]:
         start, end = skip
         ids = mx.where(ids < start, ids, ids + (end - start))
-    scores = mx.quantized_matmul(
-        hidden.reshape(-1, 1, hidden.shape[-1]),
-        *(mx.take(w, ids, axis=0) for w in (head.weight, head.scales, head.biases)),
-        group_size=head.group_size,
-        bits=head.bits,
-        mode=head.mode,
-    )
+    scores = indexed_q6_scores(head, hidden, ids)
+    if scores is None:
+        scores = mx.quantized_matmul(
+            hidden.reshape(-1, 1, hidden.shape[-1]),
+            *(mx.take(w, ids, axis=0) for w in (head.weight, head.scales, head.biases)),
+            group_size=head.group_size,
+            bits=head.bits,
+            mode=head.mode,
+        )
     shape = (*hidden.shape[:-1], ids.shape[-1])
     return ids.reshape(shape), scores.reshape(shape)
