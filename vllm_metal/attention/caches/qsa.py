@@ -227,6 +227,10 @@ class QSAPageView:
         self._rows_per_page = tensor.shape[1]
         self.group_index = group_index
 
+    def resident_bank(self) -> mx.array:
+        """Alias all currently bound pages, preserving global block IDs."""
+        return self._views[0]
+
     def read_bank(self, first: int, stop: int) -> mx.array:
         """Alias physical pages after prior writes to the shared cache."""
         return self._views.block_range(0, first, stop)

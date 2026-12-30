@@ -13,18 +13,52 @@ const uint head = row & 3;
 // group that earlier depths must not include in their own top-k.
 // Each depth occupies four index heads. Keep the final tile of one
 // request separate from the first tile of the next request.
+#if QSA_RAGGED
+// Each tile starts at a request-local offset, even when the preceding
+// request left unused SIMD lanes. Never borrow another request's pages.
+const uint tile = threadgroup_position_in_grid.z;
+const uint base = chunks[2 * tile];
+const uint rows = chunks[2 * tile + 1];
+// A capacity sentinel has no page table or query. This test is SIMD-uniform.
+if (rows == 0) return;
+#else
 constexpr uint chunks = (WINDOW + 3) / 4;
 const uint request = threadgroup_position_in_grid.z / chunks;
 const uint start = (threadgroup_position_in_grid.z % chunks) * 4;
 const uint base = request * WINDOW + start;
-const uint pitch = lengths[0];
 const uint rows = min(4u, uint(WINDOW) - start);
+#endif
+const uint pitch = lengths[0];
+#ifdef QSA_CLOSE
+// The extra groups write only this path's newly closed columns.
+// The ordinary projection below must not overwrite those scores.
+if (first >= pitch) {
+    const uint item = threadgroup_position_in_grid.y - (pitch+QSA_TILE-1)/QSA_TILE;
+    const uint span=paths_shape[1];
+    if(item>=rows*span) return;
+    const uint node=base+item/span;
+    const uint j=item%span;
+    const uint col=lengths[node+1]+j;
+    if (col>=pitch) return;
+    const uint source=paths[node*span+j];
+    const float4 kv=float4(*(device const bfloat4*)(closed+128*source+lane*4));
+    float sum=0.f;
+    #pragma unroll
+    for (uint h=0; h<4; h++){
+        const float4 input=float4(*(device const bfloat4*)(query+128*(node*4+h)+lane*4));
+        sum+=max(0.f,simd_sum(dot(kv,input)));
+    }
+    if (!lane) scores[size_t(node)*pitch+col]=sum*(1.f/sqrt(128.f));
+    return;
+}
+#endif
 const uint length = lengths[base + rows];
 const uint page_base = (base + rows - 1) * pages_shape[1];
 // Two adjacent width-2 windows fill 16 rows only for a tile contained
 // in the same physical page. The odd group then has no separate work.
 // Test the page for every tile: suffixes and ragged padding are private.
 uint query_rows = rows;
+#if !QSA_RAGGED
 if constexpr (WINDOW == 2) {
     const uint other = (request ^ 1u) * WINDOW;
     const uint last = first + QSA_TILE - 1;
@@ -38,6 +72,7 @@ if constexpr (WINDOW == 2) {
         }
     }
 }
+#endif
 const uint depth = row / 4;
 const device bfloat16_t* q = query + (base + min(depth, rows - 1)) * 512 + head * 128;
 #else
@@ -61,10 +96,19 @@ auto acc = op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(rhs)>, float>();
 for (uint i = 0; i < 16; ++i) acc[i] = 0.0f;
 ulong offsets[4];
-for (uint i = 0; i < 4; ++i) {
-    const uint col = min(first + row + 8 * i, length - 1u);
-    offsets[i] = ulong(pages[page_base + col / page_rows]) * keys_strides[0]
-               + (col % page_rows) * keys_strides[1];
+// The physical page may end inside a tile. A complete interior tile
+// needs one table lookup, with a fallback for crossing and padded tiles.
+const uint column = first % page_rows;
+if (first + QSA_TILE <= length && column + QSA_TILE <= page_rows) {
+    const ulong begin = ulong(pages[page_base + first/page_rows])*keys_strides[0]
+                      + (column+row)*keys_strides[1];
+    for (uint i=0;i<4;++i) offsets[i]=begin+8*i*keys_strides[1];
+} else {
+    for (uint i = 0; i < 4; ++i) {
+        const uint col = min(first + row + 8 * i, length - 1u);
+        offsets[i] = ulong(pages[page_base + col / page_rows]) * keys_strides[0]
+                   + (col % page_rows) * keys_strides[1];
+    }
 }
 for (uint k = 0; k < 128; k += 16) {
     for (uint j = 0; j < width; ++j) {
@@ -119,8 +163,14 @@ for (uint half_tile = 0; half_tile < 2; ++half_tile) {
             const uint col = first + 16 * tile + pair * width + j;
             if (head == 0 && token < query_rows && col < pitch) {
                 const uint pos = base + token;
+#ifdef QSA_CLOSE
+                const uint prefix = lengths[1 + pos];
+                if (col < prefix || col >= prefix + paths_shape[1])
+                    scores[size_t(pos) * pitch + col] = col < prefix ? sum / divisor : -INFINITY;
+#else
                 scores[size_t(pos) * pitch + col] =
                     col < lengths[1 + pos] ? sum / divisor : -INFINITY;
+#endif
             }
         }
     }

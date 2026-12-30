@@ -84,7 +84,35 @@ def test_nax_qsa_prefill_matches_reference_and_grouped(offset, length, packed, q
     np.testing.assert_allclose(a, g, atol=2e-3, rtol=8e-3)
 
 
-def test_nax_qsa_prefill_ignores_selection_order():
+def test_qsa_pair_keeps_disjoint_lists_and_a_partly_visible_last_block():
+    from vllm_metal.attention.impls import qsa_nax
+
+    _requires_nax()
+    # The union fills all 1024 slots. Block 1023 is a tail of query 0
+    # and a full selected block of query 1. Zero logits give exact means.
+    q = mx.zeros((1, 16, 2, 256), mx.bfloat16)
+    k = mx.zeros((1, 2, 4096, 256), mx.bfloat16)
+    v = mx.ones_like(k)
+    v[:, :, 2048:] = -1
+    v[:, :, -4:] = 64
+    blocks = mx.arange(1024, dtype=mx.int32).reshape(1, 2, 512)
+    out = try_qsa_nax_prefill(
+        q,
+        *_pages(k, v),
+        blocks,
+        q_offset=4094,
+        scale=_SCALE,
+        block_size=4,
+        indices_in_position_order=True,
+    )
+    assert out is not None and qsa_nax._union_ready
+    expected = mx.array([(2048 + 3 * 64) / 2051, (-2044 + 4 * 64) / 2048], mx.bfloat16)
+    assert mx.all(out == expected[None, None, :, None]).item()
+
+
+def test_nax_qsa_prefill_ignores_selection_order(monkeypatch):
+    from vllm_metal.attention.impls import qsa_nax
+
     _requires_nax()
     q, k, v, blocks, _ = _inputs(2052, 24, 1, packed=True)
     view = _pages(k, v)
@@ -97,6 +125,13 @@ def test_nax_qsa_prefill_ignores_selection_order():
     assert a is not None and b is not None and c is not None
     assert mx.array_equal(a, b).item()
     assert mx.array_equal(a, c).item()
+    # Updating softmax on union boundaries instead of the row's own
+    # 32-token boundaries changes BF16 results even with correct masks.
+    monkeypatch.setattr(qsa_nax, "_union_ready", False)
+    single = try_qsa_nax_prefill(
+        q, *view, ordered, indices_in_position_order=True, **kwargs
+    )
+    assert single is not None and mx.array_equal(c, single).item()
 
 
 @pytest.mark.parametrize("length", [1, 24])

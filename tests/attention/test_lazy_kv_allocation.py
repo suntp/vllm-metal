@@ -107,15 +107,22 @@ def _hybrid_config(
 def test_elastic_kv_preserves_aliases_and_releases_only_the_unused_tail():
     config = _hybrid_config(single_region=True)
     storage = KVCacheStorage(config, residency=(2 * mmap.PAGESIZE, mmap.PAGESIZE))
+    from vllm_metal.attention.caches.qsa import QSAPageView
+
+    bank = QSAPageView(storage, "a0", 0)
     host = storage.host_page_rows(0)
+    assert bank.layout[0][0] == config.num_blocks
+    assert bank.resident_bank().shape[0] == 2
     assert host.shape[0] == config.num_blocks
     assert storage.pages[0].shape[0] == 2
     host[1].fill_(7)
     storage.ensure_resident(config.num_blocks)
+    assert bank.resident_bank().shape[0] == config.num_blocks
     storage.copy_blocks([(1, 3)])
     mx.eval(*storage.buffers)
     assert host[3, 0].item() == 7
     storage.resize_residency(2)
+    assert bank.resident_bank().shape[0] == 2
     with pytest.raises(ValueError, match="outside"):
         storage.pages.block_range(0, 2, 3)
     storage.ensure_resident(config.num_blocks)

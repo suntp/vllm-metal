@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""QSA compression and rotary projections shared by packed verification."""
+"""QSA compression and rotary projections shared by pair and tree verification."""
 
 from functools import cache
 
@@ -25,7 +25,7 @@ _index_check = VerifyFusion("QSA index projection and tail")
 @cache
 def _index_kernel():
     return mx.fast.metal_kernel(
-        name="qwen4_qsa_verify_index",
+        name="qwen4_tree_index",
         input_names=[
             "raw",
             "history",
@@ -38,7 +38,7 @@ def _index_kernel():
             "freq",
         ],
         output_names=["iq", "key", "tails"],
-        source=_read_v2_metal_source("qwen4_qsa_verify_index.metal"),
+        source=_read_v2_metal_source("qwen4_tree_index.metal"),
         compile_options={"math_mode": "safe"},
     )
 

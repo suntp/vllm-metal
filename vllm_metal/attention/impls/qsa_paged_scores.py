@@ -15,16 +15,23 @@ def _decode_tile(nax: bool) -> int:
 
 
 @cache
-def _decode_kernel(nax: bool, verify: bool = False):
+def _decode_kernel(nax: bool, verify: bool = False, ragged: bool = False, close=False):
     header = f"#define QSA_NAX {int(nax)}\n#define QSA_TILE {_decode_tile(nax)}\n"
     header += f"#define QSA_VERIFY {int(verify)}\n"
+    header += f"#define QSA_RAGGED {int(ragged)}\n"
+    if close:
+        header += "#define QSA_CLOSE 1\n"
     if nax:
         header += (
             "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
             "using namespace mpp::tensor_ops;\n"
         )
     return mx.fast.metal_kernel(
-        name="qwen4_qsa_mtp_index_nax"
+        name=("qwen4_qsa_branch_ragged" if ragged else "qwen4_qsa_branch")
+        if close
+        else "qwen4_qsa_tree_index_nax"
+        if ragged
+        else "qwen4_qsa_mtp_index_nax"
         if verify
         else ("qwen4_qsa_decode_index_nax" if nax else "qwen4_qsa_decode_index"),
         input_names=[
@@ -33,7 +40,9 @@ def _decode_kernel(nax: bool, verify: bool = False):
             "pages",
             "lengths" if verify else "padding",
             "divisor",
-        ],
+        ]
+        + (["chunks"] if ragged else [])
+        + (["closed", "paths"] if close else []),
         output_names=["scores"],
         ensure_row_contiguous=False,
         header=header,
@@ -215,20 +224,59 @@ def score_verify_index(query, keys, pages, lengths, width):
     return score_verify_layout(query, keys, pages, layout, width, columns)
 
 
-def score_verify_layout(query, keys, pages, layout, width, columns):
+def verify_chunks(widths):
+    """Assign up to four queries sharing one physical KV table to a tile."""
+    tiles = []
+    base = 0
+    for width in widths:
+        if width <= 0:
+            raise ValueError("Empty verification lane")
+        tiles.extend((base + i, min(4, width - i)) for i in range(0, width, 4))
+        base += width
+    return mx.array(tiles, mx.int32)
+
+
+def score_verify_layout(
+    query, keys, pages, layout, width, columns, chunks=None, closing=None
+):
     """Use a device-resident score pitch and one visible length per row."""
     rows = layout.size - 1
     _, divisor = _score_parameters(32)
-    return _decode_kernel(True, verify=True)(
+    if chunks is None:
+        if rows % width:
+            raise ValueError("Unequal windows require explicit QSA row groups")
+        tiles = (rows // width) * ((width + 3) // 4)
+    else:
+        tiles = chunks.shape[0]
+    extra = 0
+    if closing is not None:
+        closed, paths = closing
+        if (
+            closed.shape != (rows, 128)
+            or closed.dtype != mx.bfloat16
+            or query.shape != (rows, 4, 1, 128)
+            or query.dtype != mx.bfloat16
+            or paths.ndim != 2
+            or paths.shape[0] != rows
+            or paths.dtype != mx.int32
+            or not paths.shape[1]
+        ):
+            raise ValueError("Incompatible QSA tree index layout")
+        extra = min(width, 4) * paths.shape[1]
+    return _decode_kernel(
+        True, verify=True, ragged=chunks is not None, close=closing is not None
+    )(
         inputs=[
             mx.contiguous(query),
             keys,
             mx.contiguous(pages),
             layout,
             divisor,
-        ],
+        ]
+        + ([chunks] if chunks is not None else [])
+        + ([] if closing is None else [mx.contiguous(v) for v in closing]),
         template=[("WINDOW", width)],
-        grid=(32, (columns + 31) // 32, (rows // width) * ((width + 3) // 4)),
+        grid=(32, (columns + 31) // 32 + extra, tiles),
         threadgroup=(32, 1, 1),
         output_shapes=[(rows, 1, columns)],
         output_dtypes=[mx.float32],
