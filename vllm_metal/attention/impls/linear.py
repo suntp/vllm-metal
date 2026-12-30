@@ -192,6 +192,8 @@ class GDNPagedAttentionWrapper(nn.Module):
             # GDN is recurrent — does not use position_ids; drop it.
             return self._inner(x, mask=mask, cache=cache)
 
+        if ctx.draft_tree is not None:
+            return ctx.draft_tree.gdn(self, x, ctx)
         state = self._prepare_gdn_forward_state(x, ctx)
         if state.is_spec_verify and not self._lazy_kernels_enabled():
             raise NotImplementedError(
@@ -293,6 +295,18 @@ class GDNPagedAttentionWrapper(nn.Module):
         )[0]
 
     def _forward_gdn(self, state: _GDNForwardState) -> mx.array:
+        if (
+            not state.is_spec_verify
+            and not state.num_decode_requests
+            and type(self._inner) is Qwen4ExpGatedDeltaNet
+            and state.num_requests == 1
+            and self._should_try_conv_prefill_containing_lazy(state)
+        ):
+            from .qwen4_gdn_prefill import try_wide_prefill
+
+            output = try_wide_prefill(self, state)
+            if output is not None:
+                return output
         mixed_qkv, z, a, b = self._project_inputs(state)
         if state.fused_step:
             step = qwen4_gdn_step(
@@ -326,12 +340,73 @@ class GDNPagedAttentionWrapper(nn.Module):
         else:
             q, k, v = fused_qkv
         g, beta = self._compute_gates(a, b, state)
-        y_flat = self._run_recurrent(q, k, v, g, beta, state)
+        y_flat = None
+        if (ctx := get_context()) is not None and getattr(
+            ctx, "prompt_checkpoints", None
+        ):
+            y_flat = self._save_prefill_state(ctx, state, mixed_qkv, (q, k, v, g, beta))
+        if y_flat is None:
+            y_flat = self._run_recurrent(q, k, v, g, beta, state)
         if state.is_spec_verify:
             self._stash_spec_verify(state, mixed_qkv, q, k, v, g, beta)
         return self._project_output(
             y_flat, z, state, fused_prework=fused_qkv is not None
         )
+
+    def _save_prefill_state(self, ctx, state, raw, inputs):
+        """Return the full scan when it also captured the prompt checkpoints."""
+        cache = self._gdn_state_cache
+        idx = self._gdn_cache_idx
+        group = cache.layer_group_ordinal(idx)
+        checkpoints = [
+            (i, offset, targets[group]) for i, offset, targets in ctx.prompt_checkpoints
+        ]
+        destinations = [dst for _, _, dst in checkpoints]
+        cache.require_allocated_slots(destinations)
+        if len(set(destinations)) != len(destinations) or not set(
+            destinations
+        ).isdisjoint(state.slot_ids):
+            raise RuntimeError(
+                "GDN checkpoint aliases an active slot or another checkpoint"
+            )
+        if (
+            state.varlen_prework
+            and not state.is_spec_verify
+            and self._lazy_kernels_enabled()
+        ):
+            result = self._try_prefill_scan(*inputs, state, checkpoints=checkpoints)
+            if result is not None:
+                ends = [state.cu_seqlens[i] + offset for i, offset, _ in checkpoints]
+                rows = mx.concatenate([raw[:, end - 3 : end] for end in ends])
+                cache.write_conv_rows(
+                    idx,
+                    mx.contiguous(rows),
+                    mx.array(destinations, mx.int32),
+                )
+                return result
+        # Other kernels still need a separate replay into the reserved slot.
+        cache.apply_pending_recurrent_state(idx)
+        for row, offset, dst in checkpoints:
+            start = state.cu_seqlens[row]
+            end = start + offset
+            cache.copy_slots([state.slot_ids[row]], [dst], [idx])
+            ids = mx.array([dst], mx.int32)
+            cache.write_conv_rows(idx, mx.contiguous(raw[:, end - 3 : end]), ids)
+            checkpoint = replace(
+                state,
+                x=state.x[:, start:end],
+                cu_seqlens=[0, offset],
+                num_requests=1,
+                total_tokens=offset,
+                slot_ids=[dst],
+                num_decode_requests=0,
+                is_spec_verify=False,
+                compact_decode=False,
+                fused_verify=False,
+                slim_qwen4=False,
+            )
+            self._run_recurrent(*(a[:, start:end] for a in inputs), checkpoint)
+        return None
 
     def _try_qwen4_packed_prework(
         self, mixed_qkv: mx.array, state: _GDNForwardState
@@ -764,6 +839,33 @@ class GDNPagedAttentionWrapper(nn.Module):
             beta = beta.astype(state.x.dtype)
         return g, beta
 
+    def _try_prefill_scan(self, q, k, v, g, beta, state, *, checkpoints=()):
+        request = GDNRecurrentPrefillRequest(
+            checkpoints=checkpoints,
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            state_cache=self._gdn_state_cache,
+            cache_idx=self._gdn_cache_idx,
+            slot_ids=state.slot_ids,
+            output_dtype=state.x.dtype,
+            cu_seqlens=state.cu_seqlens,
+            compute_dtype=self._recurrent_prefill_compute_dtype(),
+            defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
+            compact_verify=state.fused_verify,
+            verify_bf16=state.varlen_prework
+            and state.is_spec_verify
+            and state.num_decode_requests == state.num_requests,
+            slim_verify=state.slim_qwen4,
+            qwen4_prefill=(
+                type(self._inner) is Qwen4ExpGatedDeltaNet and not state.is_spec_verify
+            ),
+            num_decode_requests=state.num_decode_requests,
+        )
+        return self._gdn_lazy.try_recurrent_prefill(request)
+
     def _run_recurrent(
         self,
         q: mx.array,
@@ -792,31 +894,7 @@ class GDNPagedAttentionWrapper(nn.Module):
             if y_flat is not None:
                 return y_flat
         elif self._should_try_recurrent_prefill_containing_lazy(state):
-            request = GDNRecurrentPrefillRequest(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                state_cache=self._gdn_state_cache,
-                cache_idx=self._gdn_cache_idx,
-                slot_ids=state.slot_ids,
-                output_dtype=state.x.dtype,
-                cu_seqlens=state.cu_seqlens,
-                compute_dtype=self._recurrent_prefill_compute_dtype(),
-                defer_state_scatter=self._should_defer_recurrent_prefill_state(state),
-                compact_verify=state.fused_verify,
-                verify_bf16=state.varlen_prework
-                and state.is_spec_verify
-                and state.num_decode_requests == state.num_requests,
-                slim_verify=state.slim_qwen4,
-                qwen4_prefill=(
-                    type(self._inner) is Qwen4ExpGatedDeltaNet
-                    and not state.is_spec_verify
-                ),
-                num_decode_requests=state.num_decode_requests,
-            )
-            y_flat = self._gdn_lazy.try_recurrent_prefill(request)
+            y_flat = self._try_prefill_scan(q, k, v, g, beta, state)
             if y_flat is not None:
                 return y_flat
             if state.is_spec_verify:

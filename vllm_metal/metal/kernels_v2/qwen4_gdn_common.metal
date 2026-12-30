@@ -24,11 +24,13 @@
 
 // Four channels per lane. Adjacent value heads share Q/K, so only one
 // of the pair writes back each duplicated projection and convolution tail.
-template <typename T, int HK, int HV>
+// MLX binds short paths in the constant address space and longer ones in device memory.
+template <typename T, int HK, int HV, bool Tree=false, uint InputStride=(2*HK+HV)*128,
+          typename Path = const device int*>
 inline void gdn_conv_l2(
     const device T* input, const device T* conv_state_in, const device T* weights,
     device T* conv_state_out, thread T* activation, uint req, uint start,
-    uint length, uint row, uint head, uint lane, int64_t state_base, bool write
+    uint length, uint row, uint head, uint lane, int64_t state_base, bool write, Path path = nullptr, uint history = 0
 ) {
     constexpr uint HEAD_DIM = 128;
     constexpr uint KEEP = 3;
@@ -40,11 +42,11 @@ inline void gdn_conv_l2(
         uint c = channel + i;
         float acc = 0.0f;
         for (uint tap = 0; tap < KEEP + 1; ++tap) {
-            uint pos = row + tap;
-            const uint prefix = KEEP;
+            uint pos = Tree ? uint(path[tap]) : row + tap;
+            const uint prefix = Tree ? history : KEEP;
             T value = pos < prefix
                 ? conv_state_in[state_base + pos * CONV_DIM + c]
-                : input[(start + pos - prefix) * CONV_DIM + c];
+                : input[(start + pos - prefix) * InputStride + c];
             acc += float(value) * float(weights[c * (KEEP + 1) + tap]);
         }
         // Preserve the convolution and sigmoid rounding in nn.silu.
@@ -93,15 +95,15 @@ inline void gdn_conv_l2(
     if (row + KEEP >= length) {
         uint next_offset = out_state_base + (row + KEEP - length) * CONV_DIM;
         for (uint i = 0; i < 4; ++i) {
-            conv_state_out[next_offset + i] = input[token * CONV_DIM + channel + i];
+            conv_state_out[next_offset + i] = input[token * InputStride + channel + i];
         }
     }
 
 }
 
-template <typename T, typename Y>
+template <typename T, typename Y, typename Dest>
 inline void gdn_norm_gate(Y y, const device T* z, const device T* weight,
-                          device T* out, float eps, uint channel) {
+                          Dest out, float eps, uint channel) {
     constexpr uint HEAD_DIM = 128;
     float values[4];
     float square_sum = 0.0f;

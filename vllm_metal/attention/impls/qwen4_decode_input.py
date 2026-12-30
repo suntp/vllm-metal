@@ -41,7 +41,7 @@ class _InputBank(NamedTuple):
         return tuple(mx.split(result, self.cuts, axis=-1))
 
 
-def _pack(linears, widths) -> _InputBank:
+def _pack(linears, widths, *, asynchronous=False) -> _InputBank:
     cuts = list(accumulate(widths[:-1]))
     arrays = tuple(
         mx.concatenate([linear[name] for linear in linears], axis=0)
@@ -51,7 +51,10 @@ def _pack(linears, widths) -> _InputBank:
     # to release the old allocations layer by layer as we rebind the views.
     columns = [mx.split(array, cuts, axis=0) for array in arrays]
     views = tuple(view for row in zip(*columns, strict=True) for view in row)
-    mx.eval(*views)
+    if asynchronous:
+        mx.async_eval(*views)
+    else:
+        mx.eval(*views)
     return _InputBank(arrays, cuts, views)
 
 
@@ -155,22 +158,51 @@ def try_input_bank(inner: nn.Module, x: mx.array) -> tuple[mx.array, ...] | None
 
     outputs = check.run(rows, project, stock)
     if check.ready[rows] and inner.__dict__.get("_decode_input_bank") is None:
-        for i, linear in enumerate(linears):
-            linear.__dict__.pop("_qwen4_verify_binding", None)
-            for j, name in enumerate(_PARAMETERS):
-                linear[name] = bank.views[3 * i + j]
-        if mx.default_device() == mx.gpu and mx.metal.is_available():
-            # Track the projection wrappers too. An adapter may replace the
-            # child without replacing the wrapper in the attention module.
-            children = [*linears]
-            children.extend(
-                p
-                for p, linear in zip(projections, linears, strict=True)
-                if p is not linear
-            )
-            if check is _qsa:
-                children.append(inner.indexer)
-            bank = bank._replace(bindings=get_ops().ModuleBindings(inner, children))
-        # Do not register the full arrays a second time in Module.parameters().
-        object.__setattr__(inner, "_decode_input_bank", bank)
+        _bind_bank(inner, projections, linears, bank, check is _qsa)
     return outputs
+
+
+def _bind_bank(inner, projections, linears, bank, indexer):
+    for i, linear in enumerate(linears):
+        linear.__dict__.pop("_qwen4_verify_binding", None)
+        for j, name in enumerate(_PARAMETERS):
+            linear[name] = bank.views[3 * i + j]
+    if mx.default_device() == mx.gpu and mx.metal.is_available():
+        # Track the projection wrappers too. An adapter may replace the
+        # child without replacing the wrapper in the attention module.
+        children = [*linears]
+        children.extend(
+            p for p, linear in zip(projections, linears, strict=True) if p is not linear
+        )
+        if indexer:
+            children.append(inner.indexer)
+        bank = bank._replace(bindings=get_ops().ModuleBindings(inner, children))
+    # Do not register the full arrays a second time in Module.parameters().
+    object.__setattr__(inner, "_decode_input_bank", bank)
+    return bank
+
+
+def gdn_prefill_bank(inner):
+    """Share the decode layout. Keep its validation and stale-weight checks."""
+    bank = inner.__dict__.get("_decode_input_bank")
+    if bank is not None and bank.bindings is not None and bank.bindings.matches(inner):
+        return bank
+    projections = (inner.in_proj_qkv, inner.in_proj_z, inner.in_proj_a, inner.in_proj_b)
+    widths = (8192, 4096, 32, 32)
+    linears = tuple(_unwrap_projection(p) for p in projections)
+    if bank is not None:
+        # Verification caches metadata on the projections. As in decode,
+        # check the live operands before discarding an unchanged packed bank.
+        return (
+            bank
+            if all(_unchanged(p, bank.views, i * 3) for i, p in enumerate(linears))
+            else None
+        )
+    if not all(
+        has_hc_weights(p, width, 2048) and not p.training
+        for p, width in zip(linears, widths, strict=True)
+    ):
+        return None
+    return _bind_bank(
+        inner, projections, linears, _pack(linears, widths, asynchronous=True), False
+    )

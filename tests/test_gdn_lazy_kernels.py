@@ -1192,7 +1192,7 @@ class TestLazyRecurrentPrefill:
             grids.append(kwargs["grid"])
             return original(**kwargs)
 
-        def run(pipeline):
+        def run(pipeline, *, end=n, checkpoints=()):
             cache = _make_state_cache(
                 max_seqs=5, num_v_heads=32, value_head_dim=128, key_head_dim=128
             )
@@ -1200,15 +1200,16 @@ class TestLazyRecurrentPrefill:
             monkeypatch.setattr(kernels, "_qwen4_pipelined_kernel", lambda: pipeline)
             out = kernels.try_recurrent_prefill(
                 GDNRecurrentPrefillRequest(
-                    q=q,
-                    k=k,
-                    v=v,
-                    g=g,
-                    beta=beta,
+                    q=q[:, :end],
+                    k=k[:, :end],
+                    v=v[:, :end],
+                    g=g[:, :end],
+                    beta=beta[:, :end],
                     state_cache=cache,
                     cache_idx=0,
                     slot_ids=slots,
-                    cu_seqlens=cu,
+                    cu_seqlens=[*cu[:-1], end],
+                    checkpoints=checkpoints,
                     output_dtype=mx.bfloat16,
                     compute_dtype=mx.float32,
                     defer_state_scatter=defer,
@@ -1228,6 +1229,16 @@ class TestLazyRecurrentPrefill:
         for actual, reference in zip(candidate, expected, strict=True):
             np.testing.assert_array_equal(actual, reference)
         np.testing.assert_array_equal(candidate[1][2], state[2].view(mx.uint32))
+
+        # Stop inside the last lane's 12-row tile, then finish it as usual.
+        # The saved slot must equal a standalone truncated scan, including
+        # every bit of the FP32 state.
+        end = cu[-2] + 8
+        _, truncated = run(None, end=end)
+        output, saved = run(launch, checkpoints=((3, 8, 2),))
+        np.testing.assert_array_equal(output, expected[0])
+        np.testing.assert_array_equal(saved[slots], expected[1][slots])
+        np.testing.assert_array_equal(saved[2], truncated[slots[-1]])
 
     def test_updates_only_active_prefill_slots(self) -> None:
         # Arrange

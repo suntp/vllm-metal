@@ -25,6 +25,15 @@
 using namespace metal;
 
 // The MLX NAX 64x64 quantized matmul uses 64-wide K groups.
+// Q8 bytes fit exactly in the low mantissa bits of a binary16 subnormal.
+// Expand two bytes per conversion and undo the power-of-two shift in FP32.
+inline float4 qwen4_unpack_q8(uint packed) {
+  float4 code;
+  code.xz = float2(as_type<half2>(packed & 0x00ff00ffu));
+  code.yw = float2(as_type<half2>((packed >> 8) & 0x00ff00ffu));
+  return code * 0x1p24f;
+}
+
 // ---- MLX steel/gemm/nax.h: 16x16 fragments and the 16x32x16 matmul ------
 inline short2 nax_gemm_coord(ushort lane) {
   const short qid = short(lane >> 2);

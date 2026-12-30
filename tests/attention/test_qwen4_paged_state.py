@@ -179,7 +179,13 @@ def test_decode_input_bank_preserves_linears_and_shares_each_row(monkeypatch, ki
                         actual.view(mx.uint16), reference.view(mx.uint16)
                     )
         assert inner._decode_input_bank is packed
+    if kind == "GDN":
+        # Verification metadata changes module attributes, not the weights.
+        object.__setattr__(linears[0], "_qwen4_verify_binding", object())
+        assert bank.gdn_prefill_bank(inner) is packed
     linears[-1].scales = mx.zeros_like(linears[-1].scales)
+    if kind == "GDN":
+        assert bank.gdn_prefill_bank(inner) is None
     assert bank.try_input_bank(inner, x) is None
 
 
@@ -2675,6 +2681,30 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(
         if committed == width:
             for got, ref in zip(actual, run(past, width, serial=True), strict=True):
                 np.testing.assert_array_equal(got, ref)
+
+
+def test_gdn_prompt_checkpoint_matches_standalone_prefix():
+    """Stop inside a scan without changing the live rows or checkpoint decay."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_nax_available():
+        pytest.skip("Requires Metal tensor units")
+    from vllm_metal.attention.impls.qwen4_gdn_prefill import _run_blocks
+
+    def sample(shape, key):
+        return mx.random.normal(shape, key=mx.random.key(key))
+
+    # Three 16-row tiles give two distinct interior checkpoints.
+    qk = (sample((3, 16, 32, 128), 0) / 16).astype(mx.bfloat16)
+    v = sample((1, 48, 32, 128), 1).astype(mx.bfloat16)
+    g = mx.sigmoid(sample((1, 48, 32), 2))
+    beta = mx.sigmoid(sample((1, 48, 32), 3)).astype(mx.bfloat16)
+    state = sample((1, 32, 128, 128), 4)
+    out, states = _run_blocks(qk, v, g, beta, state, 48, (16, 32))
+    for index, end in enumerate((48, 16, 32)):
+        prefix, stop = _run_blocks(
+            qk[: end // 16], v[:, :end], g[:, :end], beta[:, :end], state, end
+        )
+        assert mx.array_equal(out[:, :end], prefix).item()
+        assert mx.array_equal(states[index : index + 1], stop).item()
 
 
 def test_ple_prompt_preserves_dilated_history_and_silu_rounding():

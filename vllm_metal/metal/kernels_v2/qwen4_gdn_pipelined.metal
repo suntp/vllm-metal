@@ -138,8 +138,12 @@ DEST = (aq[0] + aq[1]) + (aq[2] + aq[3]); \
     float g_next = 0.0f, b_next = 0.0f, v_next = 0.0f;
     float pq_prev = 0.0f;
     float pq4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int t0 = 0; t0 < steps; t0 += TB) {
-        const int tt = min(TB, steps - t0);
+    // End a tile at the checkpoint so the already computed FP32 state
+    // can be published without replaying any earlier timesteps.
+    int meta = Checkpoint ? cu_seqlens[num_requests + 1 + b] : 0;
+    int stop = Checkpoint ? cu_seqlens[meta] : 0;
+    for (int t0 = 0, tt; t0 < steps; t0 += tt) {
+        tt = min(TB, (t0 < stop ? stop : steps) - t0);
         for (int j = 0; j < NKQ; ++j) {
             const int p = tid + j * NT;
             if (p < tt * (Dk / 4)) {
@@ -160,7 +164,7 @@ DEST = (aq[0] + aq[1]) + (aq[2] + aq[3]); \
             b_s[tid] = pb;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (t0 + TB < steps) GDN_PIPE_FETCH(t0 + TB)
+        if (t0 + tt < steps) GDN_PIPE_FETCH(t0 + tt)
         LOAD_GDN_OPERANDS(0)
         if (tt == TB) {
             GDN_STEP(0, LOAD_GDN_OPERANDS((0) + 1), GDN_NONE, pq4[0])
@@ -182,6 +186,14 @@ DEST = (aq[0] + aq[1]) + (aq[2] + aq[3]); \
                          if (t > 0) REDUCE_GDN_ONE((t) - 1), pq_prev)
             }
             REDUCE_GDN_ONE(tt - 1)
+        }
+        if (Checkpoint && t0 + tt == stop) {
+            const int dst = cu_seqlens[meta + 1];
+            meta += 2;
+            stop = cu_seqlens[meta];
+            device float4* snapshot = (device float4*)(
+                state_out + (((size_t)dst * Hv + hv) * Dv + dv0 + rg) * Dk);
+            for (int i = 0; i < 4; ++i) snapshot[4 * dk_seg + i] = st[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int p = tid; p < tt * (DB / 4); p += NT) {
