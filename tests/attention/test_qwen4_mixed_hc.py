@@ -264,7 +264,7 @@ def test_staged_submit_keeps_layer_output_exact(monkeypatch):
     object.__setattr__(layer, "_training", False)
     object.__setattr__(layer, "_submit_after", True)
     out = mx.ones((1, 1, 8))
-    ctx = SimpleNamespace(qwen4_mixed_hc_transition=None, num_decode_tokens=1)
+    ctx = hc.PagedAttentionContext(slot_mapping=[], num_decode_tokens=1)
     monkeypatch.setattr(hc, "get_context", lambda: ctx)
     monkeypatch.setattr(hc, "_packed_hc_eligible", lambda *a: False)
     monkeypatch.setattr(
@@ -292,7 +292,9 @@ def test_hc_and_expert_prefill_use_the_same_packed_spans(suffix, monkeypatch):
     monkeypatch.setenv("VLLM_METAL_QWEN4_MIXED_HC", "1")
     monkeypatch.setenv("VLLM_METAL_QWEN4_MOE_PREFILL", "1")
     monkeypatch.setattr(qwen4_moe, "_ready", True)
-    monkeypatch.setattr(qwen4_moe, "has_affine4_experts", lambda experts: True)
+    monkeypatch.setattr(
+        qwen4_moe, "_supported_experts", lambda experts, *, int8: not int8
+    )
     rows = suffix + 1
     hidden = mx.zeros((1, rows, 8192), mx.bfloat16)
     ctx = PagedAttentionContext(

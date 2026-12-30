@@ -39,6 +39,8 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/vector.h>
 
+#include <atomic>
+#include "mlx/backend/metal/device.h"
 #include "mlx/mlx.h"
 #include "mlx/primitives.h"
 
@@ -83,7 +85,59 @@ class CacheViewPrimitive : public Primitive {
   size_t offset_;
 };
 
+// Read only completed Metal timestamps. A primitive at either end of the
+// target graph aliases its input and queues no extra GPU work.
+struct VerificationTimes {
+  std::atomic<double> start{0.0}, end{0.0};
+};
+
+class VerificationMarker final : public Primitive {
+ public:
+  VerificationMarker(Stream s, std::shared_ptr<VerificationTimes> times, bool first)
+      : Primitive(s), times_(std::move(times)), first_(first) {}
+
+  const char* name() const override { return "VerificationMarker"; }
+  bool is_equivalent(const Primitive&) const override { return false; }
+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    outputs[0].copy_shared_buffer(inputs[0]);
+  }
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
+    outputs[0].copy_shared_buffer(inputs[0]);
+    auto* buffer = metal::get_command_encoder(stream()).get_command_buffer();
+    if (!buffer) return;
+    buffer->addCompletedHandler([times = times_, first = first_](MTL::CommandBuffer* cb) {
+      if (cb->status() != MTL::CommandBufferStatusCompleted) return;
+      if (first) times->start.store(cb->GPUStartTime());
+      else times->end.store(cb->GPUEndTime());
+    });
+  }
+
+ private:
+  std::shared_ptr<VerificationTimes> times_;
+  bool first_;
+};
+
+struct VerificationClock {
+  std::shared_ptr<VerificationTimes> times = std::make_shared<VerificationTimes>();
+
+  array mark(const array& input, bool first) {
+    return array::make_arrays(
+        {input.shape()}, {input.dtype()},
+        std::make_shared<VerificationMarker>(default_stream(Device::gpu), times, first),
+        {input})[0];
+  }
+  double seconds() const {
+    double start = times->start.load(), end = times->end.load();
+    return start > 0 && end > start ? end - start : 0.0;
+  }
+};
+
 void register_mlx_patch(nb::module_& m) {
+  nb::class_<VerificationClock>(m, "VerificationClock")
+      .def(nb::init<>())
+      .def("mark", &VerificationClock::mark)
+      .def("seconds", &VerificationClock::seconds);
+
   m.def("as_strided", [](const array& buffer, const std::vector<int>& shape,
                           const std::vector<size_t>& strides, size_t offset) {
     if (shape.size() != strides.size()) {

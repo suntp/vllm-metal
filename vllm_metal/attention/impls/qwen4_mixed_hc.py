@@ -41,6 +41,7 @@ from vllm_metal.attention.impls.qwen4_hc_up_mix import (
 )
 from vllm_metal.attention.impls.qwen4_verify import (
     MIN_MATRIX_ROWS,
+    Q8_FRAGMENT_ROWS,
     Q8_TILE_ROWS,
     VerifyFusion,
 )
@@ -58,9 +59,9 @@ def _submits_after(index: int, count: int) -> bool:
 
 
 @cache
-def _kernel():
+def _kernel(merge=False):
     return mx.fast.metal_kernel(
-        name="qwen4_hc_affine8_write_norm_inject",
+        name="qwen4_hc_affine8_write_norm_inject" + ("_experts" if merge else ""),
         input_names=[
             "residual",
             "branch",
@@ -70,9 +71,11 @@ def _kernel():
             "weights",
             "scales",
             "biases",
-        ],
+        ]
+        + (["ordered", "scores", "inverse", "coeff"] if merge else []),
         output_names=["written", "normed", "injection"],
-        header=_read_v2_metal_source("qwen4_hc_qmv.metal"),
+        header=("#define HC_MERGE_EXPERTS\n" if merge else "")
+        + _read_v2_metal_source("qwen4_hc_qmv.metal"),
         source=_read_v2_metal_source("qwen4_hc_norm_inject.metal"),
         compile_options={"math_mode": "safe"},
     )
@@ -115,7 +118,9 @@ def _norm_inputs(hc, fast_host):
     return inputs
 
 
-def _try_hc_norm_inject(hc, residual, branch, gate, *, fast_host=False, decode=True):
+def _try_hc_norm_inject(
+    hc, residual, branch, gate, *, fast_host=False, decode=True, experts=None
+):
     if residual.ndim != 3:
         return None
     rows = residual.shape[1]
@@ -137,8 +142,11 @@ def _try_hc_norm_inject(hc, residual, branch, gate, *, fast_host=False, decode=T
     if operands is None:
         return None
     try:
-        raw, normed, injection = _kernel()(
-            inputs=[residual, branch, gate, *operands],
+        extra = ()
+        if experts is not None and experts[0] is branch and not decode:
+            _, branch, *extra = experts
+        raw, normed, injection = _kernel(bool(extra))(
+            inputs=[residual, branch, gate, *operands, *extra],
             template=[("T", residual.dtype), ("GATHER_INJECT", rows > 1)],
             grid=(512, 1, rows),
             threadgroup=(512, 1, 1),
@@ -229,15 +237,6 @@ def _batch_low():
     )
 
 
-def _paired_low(rows: int) -> bool:
-    # From six rows the packed projection can use a whole matrix. Match
-    # the reduction of one full MLX affine vector tile, avoiding QMM.
-    return MIN_MATRIX_ROWS <= rows <= Q8_TILE_ROWS and rows % 2 == 0
-
-
-_expert_check = VerifyFusion("direct expert outputs to HC")
-
-
 @cache
 def _matrix_low_kernels():
     header = _read_v2_metal_source("qwen4_hc_qmv.metal")
@@ -299,7 +298,84 @@ def q8_stripes(x, weight, scales, biases, parts):
     )[0]
 
 
-def _stream_transition(hc, plan, residual, branch, gate, *, batch, experts=None):
+def _matrix_low(x, plan, parts):
+    # Match the planned contiguous K slices before rounding the activation.
+    _, finish, fused = _matrix_low_kernels()
+    rows = x.shape[1]
+    rank = plan.operands[0].shape[0]
+    spec = [("Parts", parts)]
+    teams = 8
+    assert rank % (teams * 32) == 0
+    partial, gate = fused(
+        inputs=[x, *plan.operands],
+        template=[
+            *spec,
+            ("K", x.shape[2]),
+            ("N", rank),
+            ("Result", mx.float32),
+            ("Teams", teams),
+        ],
+        grid=(
+            rank * parts + 32 * teams * min(16, rows) * _STREAMS,
+            (rows + 15) // 16,
+            1,
+        ),
+        threadgroup=(32 * teams, 1, 1),
+        output_shapes=[(parts, rows * rank), (1, rows, _STREAMS)],
+        output_dtypes=[mx.float32, x.dtype],
+    )
+    low = finish(
+        inputs=[partial],
+        template=spec,
+        grid=(rows * rank, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, rows, rank)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return low, gate
+
+
+class _TreeProjectionCheck(VerifyFusion):
+    """Check residual, norm and injection exactly, then bound projection error."""
+
+    def _consistent(self, outputs, refs):
+        if refs[-1].shape[1] > Q8_FRAGMENT_ROWS:
+            # Wider QMM must keep the original reduction and output bits.
+            return super()._consistent(outputs, refs)
+        exact = super()._consistent(outputs[:-1], refs[:-1])
+        actual, expected = outputs[-1], refs[-1]
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            return mx.array(False)
+        # Reordering FP32 partial sums and dequantizing to BF16 inside NAX
+        # both change the last rounding. Bound every row, including zero rows,
+        # by one BF16 epsilon relative to its reference norm.
+        y = expected.astype(mx.float32)
+        delta = actual.astype(mx.float32) - y
+        error = mx.sum(delta * delta, axis=-1)
+        energy = mx.sum(y * y, axis=-1)
+        return exact & mx.all(
+            mx.isfinite(error)
+            & mx.isfinite(energy)
+            & (error <= mx.finfo(mx.bfloat16).eps ** 2 * energy)
+        )
+
+
+_matrix_check = _TreeProjectionCheck("HC matrix low")
+_matrix_expert_check = _TreeProjectionCheck("expert HC matrix low")
+
+
+def _paired_low(rows: int) -> bool:
+    # From six rows the packed projection can use a whole matrix. Match
+    # the reduction of one full MLX affine vector tile, avoiding QMM.
+    return MIN_MATRIX_ROWS <= rows <= Q8_TILE_ROWS and rows % 2 == 0
+
+
+_expert_check = VerifyFusion("direct expert outputs to HC")
+
+
+def _stream_transition(
+    hc, plan, residual, branch, gate, *, batch, experts=None, matrix_parts=0
+):
     rows = residual.shape[1]
     dtype = residual.dtype
     norm = hc["hc_norm"]
@@ -315,10 +391,13 @@ def _stream_transition(hc, plan, residual, branch, gate, *, batch, experts=None)
         output_shapes=[residual.shape] * 2,
         output_dtypes=[dtype] * 2,
     )
+    if matrix_parts:
+        low, injection = _matrix_low(normed, plan, matrix_parts)
+        return raw, normed, injection, low
     if batch and _paired_low(rows):
-        # Split the batch into two tiles when each can use vector loads.
-        # Six rows still use pairs without padding.
-        tile = rows // 2 if rows % 8 == 0 else 2
+        # Share one set of dequantized weights across the entire vector
+        # tile. Other even widths still use pairs without padding.
+        tile = rows if rows == Q8_TILE_ROWS else 2
         low, injection = _batch_low()(
             inputs=[normed, *plan.operands],
             template=[("Rows", tile)],
@@ -342,7 +421,7 @@ def _stream_transition(hc, plan, residual, branch, gate, *, batch, experts=None)
 
 
 def _prepare_transition(ctx, hc, residual, branch, gate):
-    batch = ctx.is_qwen4_verify_batch
+    batch = ctx.is_qwen4_hc_batch
     if (
         (
             (batch and residual.shape == (1, ctx.num_decode_tokens, _WIDTH))
@@ -363,7 +442,7 @@ def _prepare_transition(ctx, hc, residual, branch, gate):
             raw = write_residual(residual, branch, gate)
             normed = hc["hc_norm"](raw)
             injection = stock_injection_gate(hc, normed)
-            if batch and not _paired_low(residual.shape[1]):
+            if batch and not matrix and not _paired_low(residual.shape[1]):
                 return raw, normed, injection
             activate, _, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
             low = activate(plan.wrapper(normed))
@@ -381,10 +460,43 @@ def _prepare_transition(ctx, hc, residual, branch, gate):
             ):
                 experts = previous[1:]
         check = _expert_check if experts is not None else _stream_check
+        rows = residual.shape[1]
+        matrix_check = _matrix_expert_check if experts is not None else _matrix_check
+        matrix = (
+            batch
+            and ctx.draft_tree is not None
+            and matrix_check.ready.get(rows) is not False
+            and (
+                ctx.qwen4_matrix_plan is not None
+                or (
+                    MIN_MATRIX_ROWS <= rows <= Q8_FRAGMENT_ROWS
+                    and not envs.VLLM_METAL_DISABLE_NAX
+                    and get_ops().nax_supported()
+                )
+            )
+        )
+        matrix_parts = 0
+        if matrix:
+            # The finish pass consumes FP32 partials. An unsplit projection
+            # returns BF16 directly and therefore uses the ordinary path.
+            selected = ctx.qwen4_matrix_plan
+            matrix_parts = selected.hc_parts if selected is not None else _WIDTH // 512
+            if matrix_parts == 1:
+                matrix = False
+                matrix_parts = 0
+            else:
+                check = matrix_check
         result = check.run(
             residual.shape[1],
             lambda: _stream_transition(
-                hc, plan, residual, branch, gate, batch=batch, experts=experts
+                hc,
+                plan,
+                residual,
+                branch,
+                gate,
+                batch=batch,
+                experts=experts,
+                matrix_parts=matrix_parts,
             ),
             reference,
             phase="verify",
@@ -395,6 +507,8 @@ def _prepare_transition(ctx, hc, residual, branch, gate):
         prepared = try_decode_down(hc, ctx, residual, branch, gate)
         if prepared is not None:
             return prepared
+    previous = ctx.qwen4_prefill_experts
+    ctx.qwen4_prefill_experts = None
     base = _try_hc_norm_inject(
         hc,
         residual,
@@ -402,6 +516,7 @@ def _prepare_transition(ctx, hc, residual, branch, gate):
         gate,
         fast_host=ctx.qwen4_decode is not None,
         decode=ctx.num_decode_requests == len(ctx.offsets),
+        experts=previous,
     )
     return (*base, None) if base is not None else None
 
@@ -432,6 +547,14 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
             out = super().__call__(hidden_states, input_ids, mask, cache, position_ids)
         else:
             assert ctx is not None
+            tree = ctx.draft_tree
+            prefix = getattr(tree, "prefix", None)
+            if prefix is not None:
+                early = prefix.run(
+                    self, ctx, hidden_states, input_ids, mask, cache, position_ids
+                )
+                if early is not None:
+                    return early
             out = self._forward(
                 ctx, hidden_states, input_ids, mask, cache, position_ids
             )
@@ -450,6 +573,16 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
                 mx.async_eval(out, *(x for x in pending[2:] if x is not None))
             else:
                 mx.async_eval(out)
+        # Stage the next table after the first attention submission,
+        # so mapped reads do not contend with the initial CPU encoding.
+        if (
+            ctx is not None
+            and getattr(ctx, "ple_after_lookup", None) is not None
+            and not self.is_linear
+            and not ctx.num_decode_requests
+        ):
+            launch, ctx.ple_after_lookup = ctx.ple_after_lookup, None
+            launch()
         return out
 
     def _forward(self, ctx, hidden_states, input_ids, mask, cache, position_ids):
@@ -472,6 +605,20 @@ class _MixedHCDecoderLayer(Qwen4ExpDecoderLayer):
                 mixed, mask=mask, cache=cache, position_ids=position_ids
             )
 
+        tail = ctx.qwen4_final_tail_rows
+        if (
+            tail
+            and not self.is_linear
+            and not self.training
+            and getattr(self.self_attn, "_sampled_prefill_tail", False)
+            and residual.shape[1] > tail
+            and ctx.cu_seqlens == [0, residual.shape[1]]
+            and not ctx.num_decode_tokens
+        ):
+            result = self._feed_forward(
+                ctx, residual[:, -tail:], branch[:, -tail:], gate[:, -tail:]
+            )[0]
+            return mx.pad(result, [(0, 0), (residual.shape[1] - tail, 0), (0, 0)])
         outputs = self._feed_forward(ctx, residual, branch, gate)
         if len(outputs) > 1:
             ctx.qwen4_mixed_hc_transition = (self._next_mixed_hc, *outputs)

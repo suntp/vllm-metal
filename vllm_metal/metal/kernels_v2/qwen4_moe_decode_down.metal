@@ -16,7 +16,7 @@ if (WITH_SHARED && slot == TOPK) {
     moe_qmv<I, 8, 128, ROWS>(x, bank, row, lane, result);
 } else {
     const AffineBank bank[] = {{down_w, down_s, down_b}};
-    moe_qmv<I, 4, 64, ROWS>(x, bank, indices[token * TOPK + slot] * H + row, lane, result);
+    moe_qmv<I, 4, 64, ROWS, LANE_Q4>(x, bank, indices[token * TOPK + slot] * H + row, lane, result);
 }
 if (lane == 0) {
     #pragma clang loop unroll(full)

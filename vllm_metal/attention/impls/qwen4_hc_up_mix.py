@@ -36,6 +36,8 @@ from vllm_metal.attention.impls.qwen4_hc_projection import (
     try_hc_projection,
 )
 from vllm_metal.attention.impls.qwen4_verify import (
+    Q8_FRAGMENT_ROWS,
+    Q8_TILE_ROWS,
     VerifyFusion,
     is_matrix_verify,
     is_verify_window,
@@ -44,6 +46,7 @@ from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 _TILE_ROWS = 4
 _packed_mix = VerifyFusion("HC up projection and mix")
+_decode_nax_mix = VerifyFusion("HC NAX up projection and mix")
 _matrix_mix = VerifyFusion("HC matrix up projection and mix")
 _prefill_mix = VerifyFusion("HC up projection and gated stream mix")
 _tiled_prefill_mix = VerifyFusion("HC padded matrix and gated stream mix")
@@ -217,7 +220,7 @@ def _verify_hc(ctx, x):
         ctx is not None
         and x.shape == (1, ctx.num_decode_tokens, _WIDTH)
         and x.dtype == mx.bfloat16
-        and (is_verify_window(ctx, x) or ctx.is_qwen4_verify_batch)
+        and (is_verify_window(ctx, x) or ctx.is_qwen4_hc_batch)
         and envs.VLLM_METAL_QWEN4_VERIFY_HC_FUSED
         and mx.default_device() == mx.gpu
     )
@@ -244,12 +247,12 @@ def _interleaved_mix_kernel():
 def _interleaved_up_mix(linear, low, normed):
     # One 16 x 32 fragment covers eight channels across four streams.
     # The last eight rows are predicated for partially occupied tiles.
-    assert 8 <= low.shape[1] <= 16
+    assert low.shape[1] >= Q8_TILE_ROWS
     return _interleaved_mix_kernel()(
         inputs=[low, linear.weight, linear.scales, linear.biases, normed],
-        template=[("Rows", low.shape[1])],
-        grid=(_WIDTH, 1, 1),
-        threadgroup=(32, 1, 1),
+        template=[("Full", low.shape[1] % 16 == 0)],
+        grid=(_WIDTH, (low.shape[1] + 15) // 16, 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(1, low.shape[1], _HIDDEN)],
         output_dtypes=[mx.bfloat16],
     )[0]
@@ -270,11 +273,19 @@ def _wide_up_mix(linear, low, normed):
     )[0]
 
 
+def _matrix_up(projected_rows: int) -> bool:
+    return (
+        projected_rows >= Q8_TILE_ROWS
+        and not envs.VLLM_METAL_DISABLE_NAX
+        and get_ops().nax_supported()
+    )
+
+
 @cache
-def _batch_mix(width: int) -> VerifyFusion:
+def _batch_mix(width: int, nax: bool) -> VerifyFusion:
     # The reference projects one depth at a time. Equal packed row counts
     # can have different reductions when the window widths differ.
-    return VerifyFusion(f"HC packed up projection and mix (depths={width})")
+    return VerifyFusion(f"HC packed up projection and mix (depths={width}, nax={nax})")
 
 
 def try_hc_up_mix(
@@ -295,15 +306,21 @@ def try_hc_up_mix(
     ):
         return None
     rows = low.shape[1]
-    if _packed_mix.ready.get(rows) is False:
+    # For the aligned affine8 HC projection MLX switches from qmv_wide
+    # to a matrix reduction at half a fragment. Never reuse a vector
+    # qualification for NAX, or a verification result for plain decode.
+    use_nax = _matrix_up(rows)
+    check = _decode_nax_mix if use_nax else _packed_mix
+    if check.ready.get(rows) is False:
         return None
+    project = _interleaved_up_mix if use_nax else _wide_up_mix
 
     def reference():
         _, mix, _ = _qwen4_hyper_pointwise(_STREAMS, _HIDDEN)
         return mix(linear(low), normed)
 
-    return _packed_mix.run(
-        rows, lambda: _wide_up_mix(linear, low, normed), reference, phase="decode"
+    return check.run(
+        rows, lambda: project(linear, low, normed), reference, phase="decode"
     )
 
 
@@ -353,11 +370,10 @@ def hc_rows_eligible(
         and (ctx.qwen4_mtp_max_seqs > 0 or decode_rows == 1)
         and single_hc_step(ctx)
     )
-    # Share residual work but keep projections grouped by verification depth.
-    verify_pairs = allow_decode and ctx.is_qwen4_verify_batch
+    verify_batch = allow_decode and ctx.is_qwen4_hc_batch
     return (
         enabled
-        and (single or verify_pairs or ctx.has_text_prefill_suffix)
+        and (single or verify_batch or ctx.has_text_prefill_suffix)
         and not envs.VLLM_METAL_DISABLE_NAX
         and not ctx.all_rows_consumed
         and ctx.segment_positions is None
@@ -370,13 +386,25 @@ def hc_rows_eligible(
 @cache
 def _prefill_kernel():
     return mx.fast.metal_kernel(
-        name="qwen4_hc_affine8_up_mix",
-        input_names=["act", "w", "scales", "biases", "xn"],
+        name="qwen4_hc_stream_rows",
+        input_names=["low", "w", "s", "b", "x"],
         output_names=["mixed"],
-        header=_read_v2_metal_source("qwen4_nax_gemm.metal")
-        + _read_v2_metal_source("qwen4_hc_prefill_header.metal"),
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal"),
         source=_read_v2_metal_source("qwen4_hc_prefill.metal"),
     )
+
+
+def _prefill_up_mix(linear, low, normed):
+    rows = normed.shape[1]
+    (mixed,) = _prefill_kernel()(
+        inputs=[low, linear.weight, linear.scales, linear.biases, normed],
+        template=[("MT", 1)],
+        grid=(32 * (_HIDDEN // 16), (rows + 15) // 16, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, rows, _HIDDEN)],
+        output_dtypes=[normed.dtype],
+    )
+    return mixed
 
 
 def _try_prefill_up_mix(
@@ -413,21 +441,7 @@ def _try_prefill_up_mix(
         return None
 
     def launch():
-        (mixed,) = _prefill_kernel()(
-            inputs=[
-                low.reshape(rows, _RANK),
-                linear.weight,
-                linear.scales,
-                linear.biases,
-                normed.reshape(rows, _WIDTH),
-            ],
-            template=[("T", normed.dtype), ("R", _RANK), ("H", _HIDDEN), ("HC", 4)],
-            grid=(128 * (_HIDDEN // 16), (rows + 63) // 64, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(1, rows, _HIDDEN)],
-            output_dtypes=[normed.dtype],
-        )
-        return mixed
+        return _prefill_up_mix(linear, low, normed)
 
     # Smaller matrix products can select a different K reduction in MLX.
     # Only replace this suffix when the first result has identical BF16 bits.
@@ -489,12 +503,13 @@ def mix_normalized(
                 # The complete affine projection rounds decoded weights to
                 # BF16, unlike applying a separate vector kernel per depth.
                 if (
-                    8 <= decode_rows <= 16
-                    and ctx.qwen4_matrix_rows == decode_rows
-                    and (
-                        ctx.verify_window_q > 3
-                        or (ctx.verify_window_q == 2 and ctx.is_qwen4_verify_batch)
+                    (
+                        ctx.qwen4_matrix_plan.interleave_hc
+                        if ctx.qwen4_matrix_plan is not None
+                        else Q8_TILE_ROWS <= decode_rows <= Q8_FRAGMENT_ROWS
                     )
+                    and ctx.qwen4_matrix_rows == decode_rows
+                    and (ctx.verify_window_q != 3 or not ctx.is_qwen4_verify_batch)
                     and not envs.VLLM_METAL_DISABLE_NAX
                     and (
                         _interleaved_mix.ready.get(decode_rows) is not None
@@ -514,9 +529,18 @@ def mix_normalized(
                     if mixed is not None:
                         return mixed
                     return mix_streams(wrapped(low), normed)
+                if ctx.qwen4_matrix_rows and not ctx.is_qwen4_verify_batch:
+                    # Use the flat projection reference, never an equal-depth
+                    # check cached for a different partition of the same rows.
+                    mixed = try_hc_up_mix(up, low, normed)
+                    return mixed if mixed is not None else mix_streams(up(low), normed)
                 check, project = _verify_mix, _verify_up_mix
                 if ctx.is_qwen4_verify_batch:
-                    check, project = _batch_mix(ctx.verify_window_q), _wide_up_mix
+                    # The wrapped reference projects each depth separately.
+                    # Its reduction depends on the number of rows per depth.
+                    nax = _matrix_up(ctx.num_decode_requests)
+                    check = _batch_mix(ctx.verify_window_q, nax)
+                    project = _interleaved_up_mix if nax else _wide_up_mix
                 return check.run(
                     decode_rows,
                     lambda: project(up, low, normed),
@@ -642,7 +666,11 @@ class FusedHCUpMix(Qwen4ExpGatedResidual):
                 )
             )
         ):
-            normed = self.hc_norm(hyper_input)
+            normed = (
+                prefill_group_norm(self.hc_norm, hyper_input)
+                if not ctx.num_decode_requests
+                else self.hc_norm(hyper_input)
+            )
         else:
             return super().__call__(hyper_input)
         low, gate = try_hc_projection(self, normed, ctx) or (None, None)

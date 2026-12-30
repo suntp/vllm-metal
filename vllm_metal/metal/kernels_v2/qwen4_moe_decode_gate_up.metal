@@ -43,7 +43,7 @@ if (WITH_SHARED && block <= BLOCKS) {
     slot = WITH_SHARED ? (block - 1) / BLOCKS - 1 : (block - 1) % TOPK;
     const uint expert = moe_select<false>(routing, lane, slot, ids, probs);
     const AffineBank banks[] = {{gate_w, gate_s, gate_b}, {up_w, up_s, up_b}};
-    moe_qmv<H, 4, 64, ROWS>(hidden, banks, expert * I + row, lane, result);
+    moe_qmv<H, 4, 64, ROWS, LANE_Q4>(hidden, banks, expert * I + row, lane, result);
 }
 
 if (lane == 0) moe_store_swiglu<ROWS>(act + slot * I + row, result);

@@ -475,6 +475,66 @@ def test_verify_pair_mismatch_disables_only_that_width(
     assert decode._batch_verify(2).ready == {8: False}
 
 
+def test_shared_projection_matches_mlx_across_split_k_boundary(moe):
+    if not mx.metal.is_nax_available():
+        pytest.skip("Requires Metal tensor units")
+    plan = decode._build_plan(moe, _unwrap_projection)
+    assert plan is not None
+    expert = moe.shared_expert
+    # A partial second tile still uses the vector projection. At 32 rows
+    # MLX dispatches split-K QMM, with consecutive 16-channel fragments.
+    x = mx.random.normal((1, 33, 2048), key=mx.random.key(913)).astype(mx.bfloat16)
+    for rows in (31, 32, 33):
+        part = x[:, :rows]
+        expected = decode.swiglu(expert.gate_proj(part), expert.up_proj(part))
+        actual = decode._shared_activation(plan, part, expert)
+        np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
+def test_clipped_tree_writes_every_shared_down_channel(moe):
+    if not mx.metal.is_nax_available():
+        pytest.skip("Requires Metal tensor units")
+    from vllm_metal.attention.impls.qwen4_verify import verification_plan
+    from vllm_metal.metal import get_ops
+
+    plan = decode._build_plan(moe, _unwrap_projection)
+    assert plan is not None
+    # A clipped tree can leave one anchor and a single child. Its routed
+    # grid has fewer groups than one complete shared output stripe.
+    matrix = verification_plan(2, get_ops().detected_gpu_core_count(), True)
+    x = mx.random.normal((1, 2, 2048), key=mx.random.key(291)).astype(mx.bfloat16)
+    indices = mx.arange(16, dtype=mx.uint32).reshape(1, 2, 8)
+    scores = mx.full(indices.shape, 0.125, mx.bfloat16)
+    activation = mx.contiguous(x[:, :, :512])
+    _, shared = decode._route_passes(
+        plan, x, indices, scores, activation, replace(matrix, joint_down=True), None
+    )
+    # Repeat complete input rows to use the full NAX projection as reference.
+    padded = mx.tile(activation, (1, 8, 1))
+    expected = mx.quantized_matmul(padded, *plan.down[3:], group_size=128, bits=8)
+    np.testing.assert_array_equal(
+        shared.view(mx.uint16), expected[:, :2].view(mx.uint16)
+    )
+
+
+def test_grouped_and_chained_experts_keep_route_order(moe):
+    from vllm_metal.attention.impls.qwen4_route_tiles import grouped
+
+    plan = decode._build_plan(moe, _unwrap_projection)
+    assert plan is not None
+    # Odd multiplicity requires a pair and a singleton. Rotate the slots
+    # so treating sorted output as router order cannot pass by accident.
+    ids = mx.arange(24, dtype=mx.uint32).reshape(1, 3, 8) % 8
+    ids = (ids + mx.arange(3, dtype=mx.uint32)[None, :, None]) % 8
+    x = mx.random.normal((1, 3, 2048), dtype=mx.bfloat16)
+    scores = mx.softmax(mx.random.normal(ids.shape, dtype=mx.bfloat16), axis=-1)
+    mid = decode._selected_activation(plan, x, ids, 8)
+    expected = decode._project_down(plan, x, mid, ids, scores, 8, 16, paired=True)
+    for chain in (False, True):
+        out = grouped(plan, x, ids, scores, chain=chain)
+        assert mx.array_equal(out, expected).item()
+
+
 def test_affine4_nax_layout_preserves_all_codes_and_metadata():
     from vllm_metal.attention.impls.qwen4_moe_layout import Bank, Layout, reorder
 
@@ -509,3 +569,31 @@ def test_affine4_nax_layout_preserves_all_codes_and_metadata():
                 np.testing.assert_array_equal(
                     np.asarray(x.view(mx.uint16)).ravel()[group], expected
                 )
+
+
+def test_wide_verify_before_sorted_gather(verify_moe, paired_window, monkeypatch):
+    if not mx.metal.is_nax_available():
+        pytest.skip("Requires Metal tensor units")
+    # The first row in the next tile can change Down's split-K reduction
+    # while the routed projection is still below the sorted gather threshold.
+    window = replace(
+        paired_window,
+        offsets=list(range(5)),
+        slot_mapping=list(range(65)),
+        num_decode_requests=5,
+        num_decode_tokens=65,
+        verify_window_q=13,
+        cu_seqlens=list(range(0, 66, 13)),
+        qwen4_mtp_max_seqs=5,
+    )
+    set_context(window)
+    prepare_verify_window(window)
+    check = decode._batch_verify(window.verify_window_q)
+    monkeypatch.setattr(check, "ready", {})
+    x = mx.random.normal((1, 65, 2048), key=mx.random.key(802)).astype(mx.bfloat16)
+    with monkeypatch.context() as env:
+        env.setenv("VLLM_METAL_QWEN4_VERIFY_MOE_FUSED", "0")
+        expected = verify_moe(x)
+    actual = verify_moe(x)
+    assert check.ready.get(65) is True
+    np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))

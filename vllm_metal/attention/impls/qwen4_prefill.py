@@ -36,6 +36,7 @@ from vllm_metal.attention.impls.qwen4_mixed_hc import (
 from vllm_metal.attention.impls.qwen4_moe import (
     can_fuse_experts,
     has_affine_weights,
+    install_lane_experts,
     int8_experts,
     sorted_route_threshold,
     try_fused_experts,
@@ -539,6 +540,13 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         shared = self.shared_expert(x)
         scale = self._shared_expert_scale(x)
         result = routed + scale * shared
+        if (
+            parts
+            and scale.shape == (*x.shape[:2], 1)
+            and shared.shape == x.shape
+            and shared.dtype == scale.dtype == x.dtype
+        ):
+            ctx.qwen4_prefill_experts = (result, shared, *parts, scale)
         return result
 
 
@@ -734,6 +742,38 @@ def install_qwen4_prefill(model: nn.Module, *, mtp: bool = False) -> None:
             for _, wrapper in replacements:
                 object.__setattr__(wrapper, "_sparse_budget", budget)
         body.update_modules(tree_unflatten(replacements))
+        if (
+            envs.VLLM_METAL_INT8_PREFILL
+            and envs.VLLM_METAL_QWEN4_MOE_PREFILL
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_nax_available()
+        ):
+            count = 0
+            for layer in body.layers:
+                block = layer.mlp
+                if (
+                    type(block) is Qwen4ExpSparseMoeBlock
+                    and block.top_k == 8
+                    and type(block.switch_mlp) is _PrefillExperts
+                    and install_lane_experts(block.switch_mlp.inner)
+                ):
+                    count += 1
+            if count:
+                logger.info(
+                    "Qwen4 shared Lane Q4 layout active on %d MoE layers", count
+                )
+    if (
+        last is not None
+        and not last.is_linear
+        and type(last.self_attn) is Qwen4ExpAttention
+        and type(last.mlp) is Qwen4ExpSparseMoeBlock
+        and last.mlp.num_experts == 256
+        and last.mlp.top_k == 8
+        and last.attn_hyper_connection.hidden_size == 2048
+    ):
+        object.__setattr__(last.self_attn, "_sampled_prefill_tail", True)
+        last.mlp.__class__ = _FinalPrefillMoE
     for layer in body.layers:
         mlp = layer.mlp
         if type(mlp) is not Qwen4ExpSparseMoeBlock:

@@ -796,8 +796,16 @@ class QSAPagedAttentionWrapper(nn.Module):
         first, stop, pages, endpoints = address
         bank = kv.read_bank(first, stop)
         queries = q.swapaxes(0, 2)
+        ctx = get_context()
         output = try_qsa_nax_verify(
-            queries, bank, blocks, endpoints, pages, self._inner.scale, gate=gate
+            queries,
+            bank,
+            blocks,
+            endpoints,
+            pages,
+            self._inner.scale,
+            gate=gate,
+            plan=ctx.qwen4_matrix_plan if ctx is not None else None,
         )
         if output is None:
             return None

@@ -26,8 +26,23 @@ threadgroup float partials[STREAMS][SIMD_GROUPS];
 threadgroup vec<T, 4> normalized[WIDTH / 4];
 float4 values[STREAMS];
 #ifndef HC_NO_WRITE
+#ifdef HC_MERGE_EXPERTS
+const uint offset = token * 8;
+vec<T,4> partial(0);
+#pragma clang loop unroll(full)
+for (uint r = 0; r < 8; ++r) {
+    const uint slot = inverse[offset+r];
+    const auto vecx = *reinterpret_cast<const device vec<T,4>*>(ordered+slot * HIDDEN + col);
+    const vec<T,4> product=vec<T,4>(float4(vecx)*float(scores[offset+r]));
+    partial=vec<T,4>(float4(partial)+float4(product));
+}
+const auto shared_x = *reinterpret_cast<const device vec<T,4>*>(branch + size_t(token) * HIDDEN + col);
+const vec<T,4> product=vec<T,4>(float4(shared_x)*float(coeff[token]));
+const float4 addend = float4(vec<T,4>(float4(partial)+float4(product)));
+#else
 const device T* branch_row = branch + size_t(token) * HIDDEN + col;
 const float4 addend = float4(*reinterpret_cast<const device vec<T, 4>*>(branch_row));
+#endif
 #endif
 
 // Match MLX's row reduction: four consecutive squares per thread,

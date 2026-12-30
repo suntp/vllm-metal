@@ -29,7 +29,11 @@ if TYPE_CHECKING:
     import numpy as np
 
     from vllm_metal.attention.impls.mla import MLAForwardMetadata
-    from vllm_metal.attention.impls.qwen4_verify import VerifyGraph, VerifyPolicy
+    from vllm_metal.attention.impls.qwen4_verify import (
+        VerificationPlan,
+        VerifyGraph,
+        VerifyPolicy,
+    )
     from vllm_metal.attention.nax_split import NaxTileWork
     from vllm_metal.v1.decode_pipeline import PreparedDecodeInput
 
@@ -304,6 +308,7 @@ class PagedAttentionContext:
     qwen4_ple_hashes: dict[int, tuple[Any, Any, np.ndarray]] | None = field(
         default=None, init=False
     )
+    qwen4_matrix_plan: VerificationPlan | None = field(default=None, init=False)
     qwen4_matrix_rows: int = field(default=0, init=False)
     qwen4_decode: Qwen4Decode | None = field(default=None, init=False)
     qwen4_input: PreparedDecodeInput | None = field(default=None, init=False)
@@ -366,6 +371,14 @@ class PagedAttentionContext:
             and not self.qwen4_final_tail_rows
             and not self.all_rows_consumed
             and self.segment_positions is None
+        )
+
+    @property
+    def is_qwen4_hc_batch(self) -> bool:
+        """HC can process unequal short windows without assuming a row stride."""
+        return self.is_qwen4_verify_batch or (
+            self.qwen4_matrix_rows > 0
+            and (self.draft_tree is not None or self.verify_window_q <= 3)
         )
 
     @property

@@ -49,6 +49,7 @@ from vllm_metal.attention.impls.qwen4_verify import (
 )
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
+    tree_output_projection,
 )
 from vllm_metal.metal import get_ops
 
@@ -1049,7 +1050,14 @@ class GDNPagedAttentionWrapper(nn.Module):
             )
         else:
             out = inner.norm(out, z).reshape(1, state.total_tokens, -1)
-        out = self._project(inner.out_proj, out, state)
+        projected = (
+            tree_output_projection(inner.out_proj, out) if fused_prework else None
+        )
+        out = (
+            self._project(inner.out_proj, out, state)
+            if projected is None
+            else projected
+        )
         # mlx-lm shards out_proj in place; its __call__ owns the reduction
         # that the paged path bypasses (unlike SDPA's ShardedToAllLinear).
         group = getattr(inner, "sharding_group", None)
