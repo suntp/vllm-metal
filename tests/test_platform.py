@@ -2876,6 +2876,35 @@ print("admission_without_mlx_core")
         MetalPlatform.synchronize()
         assert called is True
 
+    def test_dflash_residency_refresh_respects_worker_scope_and_user_override(
+        self, monkeypatch
+    ) -> None:
+        name = "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"
+        monkeypatch.setattr(MetalPlatform, "_refresh_installed", None)
+        monkeypatch.delenv(name, raising=False)
+        spec = SimpleNamespace(
+            method="dflash",
+            target_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen4_moe")
+            ),
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+            ),
+        )
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+            speculative_config=spec,
+        )
+        MetalPlatform._default_residency_refresh(config)
+        assert int(os.environ[name]) > 0
+        config.speculative_config = None
+        MetalPlatform._default_residency_refresh(config)
+        assert name not in os.environ
+        monkeypatch.setenv(name, "0")
+        config.speculative_config = spec
+        MetalPlatform._default_residency_refresh(config)
+        assert os.environ[name] == "0"
+
     def test_check_and_update_config_installs_mb_default_after_resolution(
         self, monkeypatch
     ) -> None:

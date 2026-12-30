@@ -124,7 +124,7 @@ class MetalOffloadingConnector(OffloadingConnector):
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
     ):
-        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
         from vllm_metal.v1.kv_offload.mtp_history import HistoryLayout
 
         self._persistence: PrefixPersistence | None = None
@@ -152,7 +152,7 @@ class MetalOffloadingConnector(OffloadingConnector):
         assert kv_transfer_config.engine_id is not None
         self._engine_id = kv_transfer_config.engine_id
         if role == KVConnectorRole.SCHEDULER:
-            if is_qwen4_mtp(vllm_config.speculative_config):
+            if uses_qwen4_verifier(vllm_config.speculative_config):
                 # Local CoW may reuse sub-page prefixes. Only a complete
                 # page has a committed draft history and boundary HC. Keep
                 # the scheduler's aligned recurrent hand-offs enabled.

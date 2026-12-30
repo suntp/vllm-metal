@@ -107,7 +107,7 @@ def configure_metal_options(vllm_config: VllmConfig, config: MetalConfig) -> Non
             )
 
     if isinstance(add, dict) and QWEN_MTP_DRAFTER_KEY in add:
-        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
         from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 
         drafter = add[QWEN_MTP_DRAFTER_KEY]
@@ -115,7 +115,7 @@ def configure_metal_options(vllm_config: VllmConfig, config: MetalConfig) -> Non
             raise ValueError(
                 f"{QWEN_MTP_DRAFTER_KEY} must be a repo id or path, got {drafter!r}"
             )
-        if not is_qwen_mtp(vllm_config.speculative_config) or is_qwen4_mtp(
+        if not is_qwen_mtp(vllm_config.speculative_config) or uses_qwen4_verifier(
             vllm_config.speculative_config
         ):
             raise ValueError(
@@ -126,9 +126,9 @@ def configure_metal_options(vllm_config: VllmConfig, config: MetalConfig) -> Non
     # Apply TurboQuant config from --additional-config
     # Example: --additional-config '{"turboquant": true, "k_quant": "q4_0"}'
     if isinstance(add, dict) and add.get("turboquant"):
-        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
 
-        if is_qwen4_mtp(vllm_config.speculative_config):
+        if uses_qwen4_verifier(vllm_config.speculative_config):
             raise NotImplementedError("Qwen4 MTP requires floating-point KV.")
         config.turboquant = True
         config.k_quant = add.get("k_quant", "q8_0")

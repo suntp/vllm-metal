@@ -85,7 +85,7 @@ from vllm_metal.distributed import (
 from vllm_metal.metal import get_ops
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.multimodal.feature_spec import MultiModalFeatureSpec
-from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+from vllm_metal.patches.qwen4_registry import is_qwen4_dflash, is_qwen4_mtp
 from vllm_metal.v1.cache_policy import ModelCachePolicy
 from vllm_metal.v1.decode_pipeline import (
     PENDING_TOKEN_PLACEHOLDER,
@@ -406,6 +406,28 @@ class _PagedForwardState(NamedTuple):
     # Singleton [accepted count, correction or bonus], or packed pairs
     # of native target decisions (greedy or position-keyed sampling).
     greedy_verification: mx.array | None = None
+
+    def with_prompt_suffix(self, prompt: "_PagedForwardState") -> "_PagedForwardState":
+        """Restore packed ordering after independent prompt and tree forwards."""
+        assert self.logits is not None and prompt.logits is not None
+        assert (
+            self.target_hidden_states is not None
+            and prompt.target_hidden_states is not None
+        )
+        assert not self.target_aux_hidden_states and not prompt.target_aux_hidden_states
+
+        def append(left: list[int], right: list[int]) -> list[int]:
+            return left + [left[-1] + n for n in right[1:]]
+
+        return self._replace(
+            prefill_reqs=prompt.prefill_reqs,
+            logits=mx.concatenate([self.logits, prompt.logits], axis=-2),
+            target_hidden_states=mx.concatenate(
+                [self.target_hidden_states, prompt.target_hidden_states], axis=-2
+            ),
+            cu_seqlens=append(self.cu_seqlens, prompt.cu_seqlens),
+            logits_cu_seqlens=append(self.logits_cu_seqlens, prompt.logits_cu_seqlens),
+        )
 
 
 class MetalModelRunner:
@@ -793,7 +815,11 @@ class MetalModelRunner:
             self._model_lifecycle.install_pooling_backend()
 
         spec = self.vllm_config.speculative_config
-        if is_qwen4_mtp(spec):
+        if is_qwen4_dflash(spec):
+            from vllm_metal.v1.qwen4_dflash import Qwen4DFlashProposer
+
+            self._drafter = Qwen4DFlashProposer.build(self)
+        elif is_qwen4_mtp(spec):
             self._drafter = Qwen4MTPProposer.build(self)
         elif is_qwen_mtp(spec):
             self._drafter = QwenMTPProposer.build(self)
@@ -1076,7 +1102,14 @@ class MetalModelRunner:
         draft_token_ids = self._draft_token_ids
         self._draft_token_ids = None
         if isinstance(draft_token_ids, PendingDraftIds):
-            return draft_token_ids.resolve()
+            result = draft_token_ids.resolve()
+            from .mtp_tree.forest import PendingForest
+
+            if isinstance(draft_token_ids, PendingForest):
+                draft_token_ids.stage_embeddings(
+                    self._paged_attention_runtime, self._request_states
+                )
+            return result
         return draft_token_ids
 
     @property
@@ -1507,7 +1540,7 @@ class MetalModelRunner:
             return
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
-        elif is_qwen_mtp(spec):
+        elif is_qwen_mtp(spec) or is_qwen4_dflash(spec):
             if not isinstance(self._drafter, QwenMTPProposer):
                 raise RuntimeError(
                     "Qwen MTP drafter was not loaded before KV profiling"
@@ -1578,6 +1611,25 @@ class MetalModelRunner:
 
         if self._paged_attention_runtime is not None:
             self._paged_attention_runtime.warm_up()
+            if is_qwen4_dflash(self.vllm_config.speculative_config):
+                from .mtp_tree.warmup import warm_forest
+
+                warm_forest(
+                    self._drafter,
+                    self._vocab_size,
+                    self.scheduler_config.max_num_batched_tokens,
+                    self.model_config.max_model_len,
+                    self._paged_block_size,
+                    list(self._forward_model.modules()),
+                )
+            elif is_qwen4_mtp(self.vllm_config.speculative_config):
+                from .mtp_tree.warmup import warm_mtp_projections
+
+                warm_mtp_projections(
+                    self._drafter,
+                    self.scheduler_config,
+                    self.vllm_config.speculative_config,
+                )
             if getattr(self._multimodal_adapter, "bidirectional_layer_kinds", None):
                 self._log_image_block_path()
 
@@ -1663,6 +1715,49 @@ class MetalModelRunner:
                 buffers = mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=limit)
                 logger.info_once("Qwen4 scoped command buffer limit %d", limit)
         with buffers:
+            if (
+                prefill_reqs
+                and decode_reqs
+                and getattr(self._drafter, "forest", None)
+                and is_qwen4_dflash(self.vllm_config.speculative_config)
+                and self._native_sampling_enabled
+                and self.merge_verify_windows
+                and not scheduler_output.has_structured_output_requests
+                and not self._is_pooling
+                and not self._lora.step_uses_adapter
+                and self._aux_capture is None
+                and (self.pp is None or self.pp.size == 1)
+                and (self.tp is None or self.tp.size == 1)
+                and all(
+                    not self._is_mm_request(p.req_id)
+                    and not self._prompt_logprobs_tracker.wants(p.req_id)
+                    for p in prefill_reqs
+                )
+                and all(state.mrope_position_delta is None for _, state in decode_reqs)
+                and any(
+                    scheduler_output.scheduled_spec_decode_tokens.get(rid)
+                    for rid, _ in decode_reqs
+                )
+            ):
+                # The two groups own distinct writable pages after CoW.
+                # Submit the suffix first: only the last forward may leave
+                # verification state pending until the target is sampled.
+                prompt = self._forward_paged(
+                    batch, prefill_reqs, [], scheduler_output, split_mixed=True
+                )
+                verify = self._forward_paged(
+                    batch,
+                    [],
+                    decode_reqs,
+                    scheduler_output,
+                    split_mixed=True,
+                    apply_block_updates=False,
+                )
+                self._execute_model_state = verify.with_prompt_suffix(prompt)
+                logger.info_once(
+                    "Qwen4 independent prompt and tree verification active"
+                )
+                return
             self._execute_model_state = self._forward_paged(
                 batch, prefill_reqs, decode_reqs, scheduler_output
             )
@@ -1707,6 +1802,40 @@ class MetalModelRunner:
                     ctx.ngram_context = self._prepare_ngram_context(
                         step_req_ids, step_positions, context_len
                     )
+        if (
+            prefill_reqs
+            and step_state_ids
+            and (alignment := getattr(runtime, "prefill_checkpoint_alignment", None))
+        ):
+            from vllm.model_executor.layers.mamba.checkpoint import (
+                compute_mamba_prefill_checkpoints,
+            )
+
+            lengths = [len(pr.token_ids) for pr in prefill_reqs]
+            ends = [
+                pr.start_pos + n for pr, n in zip(prefill_reqs, lengths, strict=True)
+            ]
+            unit = self.cache_config.prefix_match_unit
+            offsets, columns = compute_mamba_prefill_checkpoints(
+                ends,
+                lengths,
+                unit,
+                self.cache_config.mamba_block_size,
+                alignment,
+                False,
+                unit,
+            )
+            for j, (offset, column) in enumerate(
+                zip(offsets, columns, strict=True), start=len(decode_reqs)
+            ):
+                if offset:
+                    targets = tuple(group[column] for group in step_state_ids[j])
+                    if all(targets):
+                        ctx.prompt_checkpoints.append((j, offset, targets))
+                    elif any(targets):
+                        raise RuntimeError(
+                            "Inconsistent state groups for a prompt checkpoint"
+                        )
         if aligned_replay is None:
             runtime.populate_step_context(
                 req_ids=step_req_ids,
@@ -2037,6 +2166,17 @@ class MetalModelRunner:
                 has_pooling_work=has_pooling_work,
                 use_mm_forward=use_mm_forward,
             )
+            # The async pair planner can replace placeholder segments with
+            # device-resident draft IDs. Bind the sampler after that handoff.
+            if (
+                isinstance(self._drafter, Qwen4MTPProposer)
+                and not prefill_reqs
+                and self._native_sampling_enabled
+                and aligned_replay is None
+                and not scheduler_output.has_structured_output_requests
+                and is_qwen4_dflash(self.vllm_config.speculative_config)
+            ):
+                self._drafter.bind_pair(decode_segments, decode_reqs)
             if has_pooling_work:
                 assert self._pooling_backend is not None
                 decoder_pooling_backend = cast(
@@ -2179,6 +2319,23 @@ class MetalModelRunner:
                     ):
                         ctx.prepare_qwen4_decode()
                         ctx.qwen4_input = self._decode_pipeline.prepared_input
+                    if (
+                        ctx is not None
+                        and logits_layout.indices is not None
+                        and not ctx.all_rows_consumed
+                        and not decode_reqs
+                        and len(prefill_reqs) == 1
+                        and ctx.segment_positions is None
+                        and is_qwen4_dflash(self.vllm_config.speculative_config)
+                        and getattr(self._model_adapter, "dflash_layers", ())
+                        and max(self._model_adapter.dflash_layers) < self.num_layers - 1
+                        and self.hybrid_runtime_plan is not None
+                        and self.hybrid_runtime_plan.qsa_indexer is not None
+                        and not self._is_mm_request(prefill_reqs[0].req_id)
+                        and not self._lora.step_uses_adapter
+                        and ctx.cu_seqlens[-1] > 256
+                    ):
+                        ctx.qwen4_final_tail_rows = 256
                     target_output = self._target_forward(
                         input_ids,
                         cache=offset_caches,
@@ -3263,6 +3420,7 @@ class MetalModelRunner:
             block_ids=self._copy_paged_block_ids(new_req.block_ids),
             lora_id=_lora_id_from_request_data(new_req),
             mrope_position_delta=mrope_position_delta,
+            draft_prefix_hashes=getattr(new_req, "metal_prefix_hashes", None),
             num_computed_tokens=new_req.num_computed_tokens,
         )
         # generated_tokens stays zero until prefill completes, including when
