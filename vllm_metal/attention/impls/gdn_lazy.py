@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
 from threading import Lock
@@ -203,6 +204,8 @@ class GDNRecurrentPrefillRequest(GDNRecurrentRequest):
     compact_verify: bool = False
     slim_verify: bool = False
     verify_bf16: bool = False
+    # Batch row, request-local boundary and destination slot.
+    checkpoints: Sequence[tuple[int, int, int]] = ()
 
 
 class GDNLazyKernels:
@@ -784,8 +787,29 @@ class GDNLazyKernels:
         else:
             if direct:
                 state_in = pool[request.cache_idx]
-            slot_ids_arr = mx.array(request.slot_ids, dtype=mx.int32)
-            cu_seqlens_arr = mx.array(request.cu_seqlens, dtype=mx.int32)
+            cu = request.cu_seqlens
+            slots = request.slot_ids
+            if request.checkpoints:
+                # Point each row to its ordered (stop, output) pairs.
+                # Slots remain in caller order for the scatter below.
+                meta = [[] for _ in range(num_requests)]
+                slots = slots.copy()
+                for row, stop, dst in request.checkpoints:
+                    if not 0 <= row < num_requests:
+                        raise ValueError("Invalid GDN checkpoint row")
+                    if not 0 < stop < cu[row + 1] - cu[row] or (
+                        meta[row] and stop <= meta[row][-2]
+                    ):
+                        raise ValueError("Invalid GDN checkpoint offset")
+                    meta[row].extend((stop, len(slots)))
+                    slots.append(dst)
+                cu = cu + [0] * num_requests
+                for row, pairs in enumerate(meta):
+                    cu[num_requests + 1 + row] = len(cu)
+                    cu.extend(pairs)
+                    cu.append(0)
+            slot_ids_arr = mx.array(slots, dtype=mx.int32)
+            cu_seqlens_arr = mx.array(cu, dtype=mx.int32)
 
         pipeline = None
         if (
@@ -799,6 +823,9 @@ class GDNLazyKernels:
             pipeline = self._qwen4_pipelined_kernel()
             if pipeline is not None:
                 kernel_dtype = request.output_dtype
+
+        if request.checkpoints and pipeline is None:
+            return None
 
         if request.verify_bf16 and bf16_scan:
             kernel_dtype = request.output_dtype
@@ -828,6 +855,7 @@ class GDNLazyKernels:
         kernel = self._recurrent_prefill_kernel
         if pipeline is not None:
             kernel = pipeline
+            template.append(("Checkpoint", bool(request.checkpoints)))
             grid = (128 * (d_v // 16), n_hv, num_requests)
             threadgroup = (128, 1, 1)
         elif use_packed_prefill:
@@ -854,10 +882,20 @@ class GDNLazyKernels:
             template=template,
             grid=grid,
             threadgroup=threadgroup,
-            output_shapes=[(total_tokens, n_hv, d_v), (num_requests, n_hv, d_v, d_k)],
+            output_shapes=[
+                (total_tokens, n_hv, d_v),
+                (num_requests + len(request.checkpoints), n_hv, d_v, d_k),
+            ],
             output_dtypes=[kernel_dtype, state_dtype],
         )
         if request.defer_state_scatter:
+            if request.checkpoints:
+                request.state_cache.write_recurrent_rows(
+                    request.cache_idx,
+                    state_updates[num_requests:],
+                    slot_ids_arr[num_requests:],
+                )
+                state_updates = state_updates[:num_requests]
             request.state_cache.set_pending_recurrent_state(
                 request.cache_idx, request.slot_ids, state_updates
             )
