@@ -43,6 +43,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 
+from vllm_metal import envs
 from vllm_metal.config import get_config
 from vllm_metal.v1.kv_offload import block_io
 
@@ -173,9 +174,12 @@ def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
             payload = json.dumps(layout, sort_keys=True, default=str).encode()
             return "hybrid-" + hashlib.sha256(payload).hexdigest()
     cfg = get_config()
-    if not cfg.turboquant:
-        return ""
-    return f"tq-{cfg.k_quant}-{cfg.v_quant}"
+    signature = f"tq-{cfg.k_quant}-{cfg.v_quant}" if cfg.turboquant else ""
+    # Low-precision prompt projections change the cached model state even
+    # when the storage format and the input tokens are unchanged.
+    if envs.VLLM_METAL_INT8_PREFILL and not envs.VLLM_METAL_DISABLE_NAX:
+        return f"{signature}-a8g64-moe-v2" if signature else "a8g64-moe-v2"
+    return signature
 
 
 def _weights_namespace(gguf_weights_path: str | None) -> str:

@@ -13,6 +13,9 @@ from vllm_metal.attention.context import get_context
 from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 from .qwen4_decode_input import gdn_prefill_bank
+from .qwen4_int8 import project_encoded, try_int8_prefill
+from .qwen4_moe import has_affine_weights
+from .qwen4_prefill import _PrefillLinear
 
 logger = init_logger(__name__)
 
@@ -75,6 +78,46 @@ def _gate():
             weight,out+row*4096+column,float(eps),channel);
         """,
     )
+
+
+@cache
+def _gate_int8():
+    return mx.fast.metal_kernel(
+        name="qwen4_gdn_int8_gate",
+        input_names=["y", "packed", "weight", "eps"],
+        output_names=["codes", "stats"],
+        header=_read_v2_metal_source("qwen4_gdn_common.metal"),
+        source=_read_v2_metal_source("qwen4_gdn_gate_int8.metal"),
+    )
+
+
+def _encode_gated(y, packed, weight, eps):
+    n = y.shape[1]
+    codes, stats = _gate_int8()(
+        inputs=[y, packed, weight, mx.array(eps, mx.float32)],
+        grid=(1024, n, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n, 4096), (n, 64, 2)],
+        output_dtypes=[mx.int8, mx.float32],
+    )
+    return codes, stats
+
+
+def _project_gated(inner, y, packed, int8):
+    proj = inner.out_proj
+    if (
+        int8
+        and type(proj) is _PrefillLinear
+        and type(linear := proj.inner) is nn.QuantizedLinear
+        and not linear.training
+        and has_affine_weights(linear, (2048, 4096), bits=8, group_size=64)
+    ):
+        encoded = _encode_gated(y, packed, inner.norm.weight, inner.norm.eps)
+        logger.info_once("Qwen4 fused GDN gate and INT8 prefill active")
+        return project_encoded(
+            encoded, linear.weight, linear.scales, linear.biases, bits=8, group_size=64
+        )
+    return proj(_normalize(y, packed, inner.norm.weight, inner.norm.eps))
 
 
 def try_wide_prefill(wrapper, state):
@@ -142,7 +185,12 @@ def try_wide_prefill(wrapper, state):
             raise RuntimeError("Invalid GDN checkpoint location")
         stops.append(boundary)
         slots.append(dst)
-    packed = mx.quantized_matmul(x, *bank.arrays, group_size=64, bits=8)
+    packed = None
+    if envs.VLLM_METAL_INT8_PREFILL:
+        packed = try_int8_prefill(ctx, x, *bank.arrays, group_size=64, bits=8)
+    int8 = packed is not None
+    if packed is None:
+        packed = mx.quantized_matmul(x, *bank.arrays, group_size=64, bits=8)
     owner.apply_pending_conv_state(idx)
     history = owner.conv_states[idx][slot : slot + 1]
     blocks, v, carry, g, beta = _prework(
@@ -165,7 +213,7 @@ def try_wide_prefill(wrapper, state):
         owner.write_recurrent_rows(idx, states[1:], ids)
     owner.write_recurrent_rows(idx, update, mx.array(state.slot_ids, mx.int32))
     logger.info_once("Qwen4 GDN block prefill active")
-    out = inner.out_proj(_normalize(y, packed, inner.norm.weight, inner.norm.eps))
+    out = _project_gated(inner, y, packed, int8)
     if envs.VLLM_METAL_QWEN4_STAGED_SUBMIT:
         mx.async_eval(out, carry, update)
     return out

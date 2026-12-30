@@ -25,6 +25,130 @@ _DECODE_CASES = [([1] * batch, batch) for batch in (1, 2, 4, 8)]
 
 
 @requires_metal
+def test_gdn_int8_gate_keeps_independent_activation_groups():
+    from vllm_metal.attention.impls import qwen4_gdn_prefill as gdn
+    from vllm_metal.attention.impls.qwen4_int8 import quantize_rows
+
+    # One 128-channel head contains two independently scaled groups.
+    values = mx.arange(128).astype(mx.bfloat16)
+    y = mx.broadcast_to(values, (1, 1, 32, 128))
+    packed = mx.zeros((1, 1, 12352), mx.bfloat16)
+    packed[0, 0, 8192] = float("nan")
+    weight = mx.ones((128,), mx.bfloat16)
+    expected = quantize_rows(gdn._normalize(y, packed, weight, 1e-6))
+    actual = gdn._encode_gated(y, packed, weight, 1e-6)
+    for a, b in zip(actual, expected, strict=True):
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+
+
+@requires_metal
+def test_int8_prefill_preserves_packed_q8_columns_and_tail():
+    from vllm_metal.attention.impls.qwen4_int8 import try_int8_prefill
+
+    if not mx.metal.is_nax_available():
+        pytest.skip("requires NAX")
+
+    # One 127 per row gives an exact unit activation scale. Check each
+    # dequantized column, including all groups and a partial final tile.
+    ctx = SimpleNamespace(
+        num_decode_requests=0, all_rows_consumed=False, qwen4_int8_input=None
+    )
+    cols = mx.arange(1025) % 512
+    x = mx.eye(512, dtype=mx.bfloat16)[cols][None] * 127
+    values = mx.arange(512 * 512).reshape(512, 512)
+    codes = ((values * 37 + values // 512) % 256).astype(mx.uint8)
+    scales = (1 + mx.arange(8) % 2).astype(mx.bfloat16)
+    scales = mx.broadcast_to(scales, (512, 8))
+    offsets = -mx.broadcast_to(mx.arange(512)[:, None] % 31, (512, 8)).astype(
+        mx.bfloat16
+    )
+    y = try_int8_prefill(
+        ctx, x, codes.view(mx.uint32), scales, offsets, bits=8, group_size=64
+    )
+    expected = codes.astype(mx.float32) * mx.repeat(scales, 64, axis=1) + offsets[:, :1]
+    assert y is not None
+    assert mx.array_equal(y[0], (expected.T[cols] * 127).astype(mx.bfloat16)).item()
+
+
+@requires_metal
+def test_int8_routed_prefill_preserves_experts_and_partial_tiles():
+    from vllm_metal.attention.impls.qwen4_int8 import project_experts, quantize_rows
+
+    if not mx.metal.is_nax_available():
+        pytest.skip("requires NAX")
+
+    def bank(a, b):
+        # Each expert projects the mean of the input times its own factor.
+        return SimpleNamespace(
+            bits=4,
+            group_size=64,
+            weight=mx.full((2, 64, 8), 0x11111111, mx.uint32),
+            scales=mx.ones((2, 64, 1), mx.bfloat16),
+            biases=mx.broadcast_to(
+                mx.array([a / 64 - 1, b / 64 - 1], mx.bfloat16)[:, None, None],
+                (2, 64, 1),
+            ),
+        )
+
+    rows = mx.array([1, 0, 1], mx.uint32)
+    tiles = (
+        mx.array([0, 1, 2, 0, 2, 0, 1, 0], mx.uint32),
+        mx.array([2], mx.uint32),
+    )
+    x = mx.broadcast_to(mx.array([[1], [2]], mx.bfloat16), (2, 64))
+    # Both gates saturate in BF16. Expert 1 has a negative up projection.
+    # Double the odd channels and clear the even ones. Only the high
+    # nibble should contribute, so a swapped K permutation is observable.
+    up = bank(2, -2)
+    odd = (mx.arange(64) % 2 == 1)[None, :, None]
+    up.biases = mx.where(odd, up.biases, -mx.ones_like(up.biases))
+    down = bank(2, 4)
+    # Distinguish all adjacent output columns when lanes exchange BF16 pairs.
+    columns = mx.arange(1, 65, dtype=mx.float32)
+    down.biases = ((down.biases + 1) * columns[None, :, None] - 1).astype(mx.bfloat16)
+    down.weight = mx.full(down.weight.shape, 0x12121212, mx.uint32)
+    mid = project_experts(quantize_rows(x), bank(16, 32), rows, tiles, up=up)
+    (out,) = project_experts(mid, down, rows, tiles, tiled=True)
+    expected = mx.array([-512, -128, 128], mx.bfloat16)
+    assert mx.all(out == expected[:, None, None] * columns).item()
+
+
+@requires_metal
+def test_int8_prefill_affine_signed_correction(monkeypatch):
+    import mlx.nn as nn
+
+    from vllm_metal.attention.context import PagedAttentionContext
+    from vllm_metal.attention.impls import qwen4_prefill
+
+    if not mx.metal.is_nax_available():
+        pytest.skip("requires NAX")
+    monkeypatch.setenv("VLLM_METAL_INT8_PREFILL", "1")
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    ctx = PagedAttentionContext(slot_mapping=list(range(65)), cu_seqlens=[0, 65])
+    layer = nn.QuantizedLinear(512, 512, bias=False, group_size=128, bits=8)
+    # Unsigned 200 represents a weight of 200 * 0.5 - 99 = 1.
+    layer.weight = mx.full((512, 128), 0xC8C8C8C8, mx.uint32)
+    layer.scales = mx.full((512, 4), 0.5, mx.bfloat16)
+    layer.biases = mx.full((512, 4), -99, mx.bfloat16)
+    layer.eval()
+    # The two activation groups share one weight scale. Round-to-even
+    # discards 0.5 in the first group and preserves it in the second.
+    data = np.zeros((1, 65, 512), np.float32)
+    data[..., 0], data[..., 1:5] = 127, 0.5
+    data[..., 64], data[..., 65:68] = 63.5, 0.5
+    data[:, -1] *= -1
+    x = mx.array(data, mx.bfloat16)
+    with patch.object(qwen4_prefill, "get_context", return_value=ctx):
+        y = qwen4_prefill._project_matrix(layer, x)
+        cached = ctx.qwen4_int8_input
+        assert cached is not None
+        qwen4_prefill._project_matrix(layer, x)
+        assert ctx.qwen4_int8_input is cached
+    assert mx.all(y[:, :-1] == 192).item()
+    assert mx.all(y[:, -1] == -192).item()
+
+
+@requires_metal
 @pytest.mark.parametrize("bits", [None, 8, 4])
 def test_packed_projection_keeps_singleton_reduction(bits):
     import mlx.nn as nn

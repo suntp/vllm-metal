@@ -376,7 +376,18 @@ def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
     # One route short of both the 64-route sort and four routes per expert.
     x = mx.ones((1, 63, 32))
     choices = (mx.arange(63) % 16).reshape(1, 63, 1)
-    expected = mlp.switch_mlp(x, choices)
+
+    # The stock 63-route call selects a vector reduction. Use a full
+    # sorted matrix as the independent reference for prompt rows only.
+    def reference(first):
+        inputs = mx.concatenate([x[:, first:], x[:, : first + 1]], axis=1)
+        routes = mx.concatenate([choices[:, first:], choices[:, : first + 1]], axis=1)
+        return mlp.switch_mlp(inputs, routes)[:, : 63 - first]
+
+    expected = reference(0)
+    mixed_expected = mx.concatenate(
+        [mlp.switch_mlp(x[:, :1], choices[:, :1]), reference(1)], axis=1
+    )
     install_qwen4_prefill(model)
     gate = mlp.gate
     install_qwen4_prefill(model)
@@ -400,7 +411,7 @@ def test_qwen4_prefill_keeps_tail_rows_on_matrix_kernels() -> None:
             mixed = mlp.switch_mlp(x, choices)
             mlp.gate(x)
             assert mm.call_args.args[0].shape[1] == 62
-            np.testing.assert_allclose(mixed, expected, atol=1e-4, rtol=1e-4)
+            np.testing.assert_allclose(mixed, mixed_expected, atol=1e-4, rtol=1e-4)
 
             ctx.offsets = [63, 63]
             ctx.cu_seqlens = [0, 1, 2]
@@ -428,6 +439,8 @@ def test_qwen4_segmented_experts_preserve_quantized_topk_sum(monkeypatch) -> Non
     experts.set_dtype(mx.bfloat16)
     nn.quantize(experts, group_size=64, bits=4)
     experts.eval()
+    # Force the segmented path without growing the test to a full prompt.
+    monkeypatch.setattr(moe, "REGISTER_TOKEN_LIMIT", 0)
     # Experts 1–7 cross both the 96- and 128-row tile boundaries. Expert 9
     # is empty. Reverse the top-k order to exercise the inverse permutation.
     x = mx.random.normal((1, 129, 2048), dtype=mx.bfloat16)

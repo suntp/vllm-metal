@@ -39,6 +39,7 @@ vllm-metal validates its `VLLM_METAL_*` and `VLLM_MLX_*` variables when the engi
 | `VLLM_METAL_QWEN4_SUBMIT_INTERVAL` | `3` | After warmup submit when the zero-based layer index is a multiple of this positive integer. With zero warmup, layer 0 still qualifies. |
 | `VLLM_METAL_QWEN4_HC_HYBRID_PROJECTION` | `1` | Project Qwen4-35B BF16 inputs through the affine8 HC down and injection weights in one dispatch for one-request decode and two- or three-row verification. During single-request MTP verification, normalize the four residual streams independently and compute the injection gates alongside the activated down projection when both fusions are enabled. Check bitwise equality on first use. Set to `0` to disable this path when the fused decode kernel does not handle the projection. |
 | `VLLM_METAL_QWEN4_MIXED_HC` | `1` | Fuse residual writeback, grouped RMSNorm and injection in eligible mixed batches and Qwen4 text decode. Batched MTP shares the residual kernel across complete verification windows while preserving independent request state. Check the residual, normalization and injection bitwise on first use per decode or verification width. The fused single-request projection also checks the activated low-rank output. Set to `0` to disable this fusion independently of the hybrid projection. |
+| `VLLM_METAL_INT8_PREFILL` | `0` | Experimental Qwen4 pure prefill on NAX. Quantize each group of 64 input features to signed INT8 for eligible MLX affine projections (4/5/8-bit, group size 64 or 128). Routed experts reuse the input codes and requantize the SwiGLU output for Down when the batch averages at least six routes per expert. Only pure prefill changes activation precision. This can change model outputs. Uses a separate SSD cache namespace. |
 | `VLLM_METAL_QWEN4_PREFILL_HC` | `1` | Fuse Qwen4 hyper-connection residual writeback, grouped normalization and injection on eligible pure text prefills. |
 | `VLLM_METAL_QWEN4_MTP_BATCH_RESCAN` | `1` | Collect GDN corrections across layers. Eligible paired steps combine row selection, rejection replay and convolution tails for each layer using its own block mapping. Set to `0` for blocking per-layer corrections. |
 | `VLLM_METAL_QWEN4_MTP_ASYNC_SINGLE` | `1` | Submit one-token proposals asynchronously. Eligible greedy pairs can start drafting before the host reads the acceptance counts. Set to `0` to read a batch immediately when any draft has width one, including a clipped pair. |
@@ -150,8 +151,14 @@ unset below that, on Ray executors, or when `max_num_batched_tokens` exceeds
 4096 (the #585 startup-failure shape). A value you export yourself always
 wins. When the variable is unset, Qwen4 MTP can use a thread-local limit
 of `2000` for a forward with one scheduled draft per request and no
-prefill work. The previous limit is restored on leaving the forward.
-Only command-buffer boundaries change.
+prefill work. For pure verification with a pending Qwen4 MTP or DFlash2 tree, the
+runner also accounts for the shared cache backing. A lane with only its
+root can participate. When the tree budget is active, small continuation
+batches can use the cache-based limit too, including alongside decode.
+All prompts must have an existing prefix and their routed projections must
+fit the sparse dispatch range. A fresh prompt keeps the ordinary limit.
+This changes command-buffer boundaries without reserving more memory.
+The previous limit is restored on leaving the forward.
 
 ## PyTorch MPS Allocator Watermark
 

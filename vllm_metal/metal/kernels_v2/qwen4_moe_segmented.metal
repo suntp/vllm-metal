@@ -6,13 +6,11 @@ constexpr int N = GATE_UP ? 512 : 2048;
 constexpr int COLS = GATE_UP ? 32 : 64;
 constexpr int BK = 128;
 constexpr int LD = BK + 16 / sizeof(T);
-constexpr int VALUES = GATE_UP ? 32 : 64;
+constexpr int VALUES = 64;
 constexpr int THREADS_PER_ROW = BK / VALUES;
 
-// Interleave the column tiles of 32 row tiles. The scan writes the actual
-// tile count on device, so an empty expert needs no CPU-side synchronization.
-const uint tile = threadgroup_position_in_grid.y / (N / COLS) * 32
-                + threadgroup_position_in_grid.x;
+// Sweep contiguous column tiles of the same expert before moving on.
+const uint tile = threadgroup_position_in_grid.y / (N / COLS);
 if (tile >= tile_count[0]) return;
 const uint4 desc = ((const device uint4*)tiles)[tile];
 const uint start = desc.x;
@@ -28,7 +26,7 @@ const int tn = (sg % 2) * 32;
 const int live = clamp(rows - tm, 0, 32);
 
 // A 32-column SIMD group holds adjacent 16-column gate and up fragments.
-// For down, 128 of the 192 threads dequantize the shared 64 x 128 tile.
+// For both projections 128 threads dequantize the shared 64 x 128 tile.
 const int wr = tid / THREADS_PER_ROW;
 const int wc = (tid % THREADS_PER_ROW) * VALUES;
 const bool load_up = GATE_UP && ((wr / 16) & 1);
@@ -37,10 +35,7 @@ const size_t weight_row = size_t(expert) * N + col + channel;
 const device uint* bank = load_up ? up_w : w;
 const device T* scale = load_up ? up_s : scales;
 const device T* bias = load_up ? up_b : biases;
-// Match the integrated gate/up schedule. An extra 8 KiB limits the number
-// of resident threadgroups competing for scattered activation reads.
-constexpr int PAD = GATE_UP ? 8192 / sizeof(T) : 0;
-threadgroup T weights[64 * LD + PAD];
+threadgroup T weights[64 * LD];
 
 // The final partial tile can reuse a valid row for inactive lanes: each
 // matrix row is independent and only the live rows are stored.
@@ -58,22 +53,52 @@ nax_gemm_acc acc[2][2] = {};
 for (int k = 0; k < K; k += BK) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wr < 64) {
+#ifdef LANE_Q4
+        const size_t group = lane_meta<K>(weight_row, k+wc);
+#elif defined(TILED_Q4)
+        // A 32-column by 128-input stripe carries two whole affine groups
+        // per channel, adjacent in the order the threadgroup reads them.
+        const size_t group = (weight_row / 32 * (K / 128) + k / 128) * 64
+                           + (weight_row % 32) * 2 + wc / 64;
+#else
         const size_t group = weight_row * (K / 64) + (k + wc) / 64;
-        const float s = float(scale[group]);
+#endif
+        // Fold the binary16 subnormal expansion into one scale per
+        // quantization group. The power of two is exact for the Q4 scale.
+        const float s = float(scale[group]) * 0x1p24f;
         const float b = float(bias[group]);
-        // Issue all the packed loads before unpacking any of the nibbles.
-        uint words[VALUES / 8];
+        // Each lane reads one or two aligned runs of 32 affine4 codes.
+#ifndef LANE_Q4
+        const device uint4* src = (const device uint4*)(
+            bank + group * 8);
+        uint4 packed[VALUES / 32];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < VALUES / 32; ++i) packed[i] = src[i];
+#endif
+
         #pragma clang loop unroll(full)
         for (int i = 0; i < VALUES / 8; ++i) {
-            words[i] = bank[weight_row * (K / 8) + (k + wc) / 8 + i];
-        }
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < VALUES / 8; ++i) {
-            const uint word = words[i];
+#ifdef LANE_Q4
+            uint base = k+wc+i*8;
+            const uint word = uint(lane_run<K>(bank,weight_row,base))
+                            | (uint(lane_run<K>(bank,weight_row,base+4)) << 16);
+#else
+            const uint word = packed[i / 4][i % 4];
+#endif
             vec<T, 8> v;
+            // Same binary16 subnormal expansion as qwen4_unpack_q8.
+            // Keep alternating nibbles paired, then restore the original
+            // K order before the shared BF16 tile is consumed by NAX.
             #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; ++j) {
-                v[j] = T(s * float((word >> (4 * j)) & 15u) + b);
+            for (int j = 0; j < 2; ++j) {
+                const uint p = word >> (4 * j);
+                const float2 a = float2(as_type<half2>(p & 0x000f000fu));
+                const float2 c = float2(as_type<half2>((p >> 8) & 0x000f000fu));
+                const float4 q = float4(a, c) * s + b;
+                v[j] = T(q.x);
+                v[j + 4] = T(q.y);
+                v[j + 2] = T(q.z);
+                v[j + 6] = T(q.w);
             }
             *(threadgroup vec<T, 8>*)(weights + wr * LD + wc + i * 8) = v;
         }

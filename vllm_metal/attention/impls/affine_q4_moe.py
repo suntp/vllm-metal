@@ -67,16 +67,25 @@ _SOURCE = r"""
     #endif
             for (int c = 0; c < columns_per_simd; ++c) {
                 const int col = out_col + c;
+#ifdef LANE_Q4
+                const uint row = expert*N+col;
+                const uint qgroup = lane_meta<K>(row,input_col);
+#else
                 const device uchar* packed = (const device uchar*)weights
                     + (expert * bytes_per_expert + (col * K + input_col) / 2);
                 const device ushort* groups = (const device ushort*)packed;
                 const size_t qgroup = expert * scales_per_expert
                     + (col * K + input_col) / 64;
+#endif
                 const float s = scales[qgroup];
                 const float b = biases[qgroup];
                 float dot = 0.0f;
                 for (int j = 0; j < 4; ++j) {
+#ifdef LANE_Q4
+                    const ushort v = lane_run<K>(weights,row,input_col+j*4);
+#else
                     const ushort v = groups[j];
+#endif
                     dot += (values[4 * j] * (v & 0x000f)
                           + values[4 * j + 1] * (v & 0x00f0)
                           + values[4 * j + 2] * (v & 0x0f00)
@@ -99,15 +108,22 @@ _SOURCE = r"""
 
 
 @cache
-def _kernel(fuse_up: bool):
+def _kernel(fuse_up: bool, lane: bool):
+    from vllm_metal.metal import _read_v2_metal_source
+
     inputs = ["hidden", "experts", "weight", "scale", "bias"]
     if fuse_up:
         inputs.extend(["up_weight", "up_scale", "up_bias"])
     return mx.fast.metal_kernel(
-        name=f"vllm_metal_affine_q4_experts_{int(fuse_up)}",
+        name=f"vllm_metal_affine_q4_experts_{int(fuse_up)}_{int(lane)}",
         input_names=inputs,
         output_names=["out"],
-        header=f"#define FUSE_GATE_UP {int(fuse_up)}\n",
+        header=f"#define FUSE_GATE_UP {int(fuse_up)}\n"
+        + (
+            "#define LANE_Q4 1\n" + _read_v2_metal_source("qwen4_moe_lane.metal")
+            if lane
+            else ""
+        ),
         source=_SOURCE,
     )
 
@@ -129,13 +145,13 @@ def _supported(linear, dtype: mx.Dtype) -> bool:
     )
 
 
-def _project(x, experts, pairs_per_row, projections):
+def _project(x, experts, pairs_per_row, projections, lane):
     first = projections[0]
     k, n = first.input_dims, first.output_dims
     inputs = [x, experts]
     for linear in projections:
         inputs.extend([linear.weight, linear.scales, linear.biases])
-    return _kernel(len(projections) == 2)(
+    return _kernel(len(projections) == 2, lane)(
         inputs=inputs,
         template=[("T", x.dtype), ("K", k), ("N", n), ("PAIRS_PER_ROW", pairs_per_row)],
         grid=(32, 2 * experts.size, n // 8),
@@ -172,12 +188,18 @@ def affine_q4_switch_glu(switch, x: mx.array, indices: mx.array) -> mx.array | N
     ):
         return None
 
+    return project_affine_q4(switch, x, indices, lane=False)
+
+
+def project_affine_q4(switch, x, indices, *, lane):
+    """Apply validated projections in top-k order, without a reduction."""
+    gate, up, down = switch.gate_proj, switch.up_proj, switch.down_proj
     experts = indices.reshape(-1)
     gate_out, up_out = mx.split(
-        _project(x, experts, indices.shape[-1], (gate, up)), 2, axis=-1
+        _project(x, experts, indices.shape[-1], (gate, up), lane), 2, axis=-1
     )
     activated = switch.activation(up_out, gate_out)
     if activated.dtype != x.dtype or activated.shape != up_out.shape:
         return None
-    output = _project(activated, experts, 1, (down,))
+    output = _project(activated, experts, 1, (down,), lane)
     return output.reshape(*indices.shape, down.output_dims)

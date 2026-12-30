@@ -6,7 +6,7 @@ from __future__ import annotations
 from functools import cache
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen4_exp.language import (
     Qwen4ExpAttention,
@@ -28,10 +28,16 @@ from vllm_metal.attention.impls.qwen4_hc_up_mix import (
     FusedHCUpMix,
     supports_hc_up_mix,
 )
-from vllm_metal.attention.impls.qwen4_mixed_hc import install_qwen4_mixed_hc
+from vllm_metal.attention.impls.qwen4_int8 import try_int8_prefill
+from vllm_metal.attention.impls.qwen4_mixed_hc import (
+    install_qwen4_mixed_hc,
+    q8_stripes,
+)
 from vllm_metal.attention.impls.qwen4_moe import (
     can_fuse_experts,
     has_affine_weights,
+    int8_experts,
+    sorted_route_threshold,
     try_fused_experts,
 )
 from vllm_metal.attention.impls.qwen4_moe_decode import try_fused_moe_decode
@@ -49,29 +55,11 @@ _vector_experts = VerifyFusion("segmented expert vector")
 _narrow_check = VerifyFusion("two-part narrow HC projection")
 
 
-@cache
-def _narrow_kernel():
-    from vllm_metal.metal import _read_v2_metal_source
-
-    return mx.fast.metal_kernel(
-        name="qwen4_hc_narrow",
-        input_names=["x", "weights", "scales", "biases"],
-        output_names=["out"],
-        source=_read_v2_metal_source("qwen4_hc_narrow.metal"),
-        header=_read_v2_metal_source("qwen4_nax_gemm.metal"),
-    )
-
-
 def _narrow(linear, x):
-    rows = x.shape[1]
-    return _narrow_kernel()(
-        inputs=[x, linear.weight, linear.scales, linear.biases],
-        template=[("Rows", rows)],
-        grid=(256, (rows + 15) // 16, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(1, rows, 256)],
-        output_dtypes=[x.dtype],
-    )[0]
+    # Match the two contiguous K partitions of the long prefill reference.
+    # Their independent dot products no longer serialize on one SIMD group.
+    halves = q8_stripes(x, linear.weight, linear.scales, linear.biases, 2)
+    return (halves[0] + halves[1]).astype(x.dtype).reshape(1, x.shape[1], -1)
 
 
 def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
@@ -82,6 +70,45 @@ def _project_narrow_prefill(linear: nn.Module, x: mx.array) -> mx.array:
     rows = x.shape[1]
     lower = 16 * PREFILL_TILE_ROWS + 1
     upper = 32 * PREFILL_TILE_ROWS
+    if (
+        rows > PREFILL_TILE_ROWS
+        and type(linear) is nn.QuantizedLinear
+        and not linear.training
+        and x.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+        and not envs.VLLM_METAL_DISABLE_NAX
+        and mx.metal.is_nax_available()
+        and has_affine_weights(linear, (256, 8192), bits=8, group_size=64)
+        and (ctx := get_context()) is not None
+        and not ctx.num_decode_requests
+        and not ctx.all_rows_consumed
+    ):
+        # A split into two K stripes rounds away low bits when full
+        # prefill tiles become separate batches. Match the long unsplit
+        # reduction there. Keep MLX's wider splits on small matrices.
+        if lower <= rows <= upper:
+            # At most one span can reach the two-way split range. Keep
+            # adjacent short prompts on their existing two-part reduction.
+            lo, hi = 0, rows
+            cu = ctx.cu_seqlens
+            if cu and cu[-1] == rows and len(cu) > 2:
+                for lo, hi in zip(cu, cu[1:], strict=False):
+                    if hi - lo >= lower:
+                        break
+                else:
+                    return linear(x)
+            main = q8_stripes(
+                x[:, lo:hi], linear.weight, linear.scales, linear.biases, 1
+            ).reshape(1, hi - lo, -1)
+            if hi - lo == rows:
+                return main
+            parts = [main]
+            if lo:
+                parts.insert(0, _narrow(linear, x[:, :lo]))
+            if hi < rows:
+                parts.append(_narrow(linear, x[:, hi:]))
+            return mx.concatenate(parts, axis=1)
+        return linear(x)
     if lower <= rows <= upper:
         return linear(x)
     if rows > upper:
@@ -226,6 +253,26 @@ def _project_matrix(linear: nn.Module, x: mx.array) -> mx.array:
     if type(linear) is nn.QuantizedLinear and x.dtype == mx.bfloat16:
         rows, width = x.shape[1:]
         outputs = linear.weight.shape[0]
+        if (
+            envs.VLLM_METAL_INT8_PREFILL
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and not linear.training
+            and linear.mode == "affine"
+            and "bias" not in linear
+            and "global_scale" not in linear
+            and linear.get("biases") is not None
+        ):
+            result = try_int8_prefill(
+                get_context(),
+                x,
+                linear.weight,
+                linear.scales,
+                linear.biases,
+                bits=linear.bits,
+                group_size=linear.group_size,
+            )
+            if result is not None:
+                return result
         tiles = ((rows + 63) // 64) * (outputs // 64)
         if (
             rows > 64
@@ -233,7 +280,10 @@ def _project_matrix(linear: nn.Module, x: mx.array) -> mx.array:
             and width % 64 == 0
             and 2 * tiles > 256
             and not linear.training
-            and has_affine_weights(linear, (outputs, width), bits=8, group_size=64)
+            and linear.group_size in (64, 128)
+            and has_affine_weights(
+                linear, (outputs, width), bits=8, group_size=linear.group_size
+            )
             and not envs.VLLM_METAL_DISABLE_NAX
             and mx.default_device() == mx.gpu
             and mx.metal.is_nax_available()
@@ -245,6 +295,21 @@ def _project_matrix(linear: nn.Module, x: mx.array) -> mx.array:
     # matmul, the gathered matrix kernels don't repartition K as M changes.
     rhs = mx.zeros((1,), dtype=mx.uint32)
     if isinstance(linear, nn.Linear):
+        # There is just one router matrix for the whole prompt. A gathered
+        # RHS selects MLX's non-NAX Steel kernel even for a single index.
+        if (
+            type(linear) is nn.Linear
+            and not linear.training
+            and x.dtype == linear.weight.dtype == mx.bfloat16
+            and x.shape[1] > PREFILL_TILE_ROWS
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_nax_available()
+            and (ctx := get_context()) is not None
+            and not ctx.num_decode_requests
+            and not ctx.all_rows_consumed
+        ):
+            return linear(x)
         return mx.gather_mm(x, linear.weight.T[None], rhs_indices=rhs)
     return mx.gather_qmm(
         x,
@@ -286,28 +351,62 @@ def supports_qsa_tail(attn: Qwen4ExpAttention) -> bool:
     return True
 
 
+@cache
+def _tail_check(k, n):
+    return VerifyFusion(f"short Q8 projection {k} to {n}")
+
+
 def project_prefill_tile(x: mx.array, *linears: nn.Module) -> tuple[mx.array, ...]:
-    """Use one matrix tile for a short, already isolated prefill segment."""
+    """Preserve the padded reference order without projecting the empty rows."""
     rows = x.shape[1]
-    tile = mx.pad(x, [(0, 0), (0, PREFILL_TILE_ROWS - rows), (0, 0)])
-    # The tile may be as long as the whole packed step. Never split its
-    # leading rows off as decode tokens, even on a one-row continuation.
-    outputs = []
-    for linear in linears:
-        inner = linear.inner if isinstance(linear, _PackedProjection) else linear
-        # The shared expert's 512 -> 2048 projection can still split the
-        # reduction at 64 rows. Gathered QMM keeps its long-prompt order.
+    tile = None
+
+    def padded(inner):
+        nonlocal tile
+        if tile is None:
+            tile = mx.pad(x, [(0, 0), (0, PREFILL_TILE_ROWS - rows), (0, 0)])
         if type(inner) in (nn.Linear, nn.QuantizedLinear):
             y = _project_matrix(inner, tile)
         else:
             y = inner(tile)
-        outputs.append(y[:, :rows])
-    return tuple(outputs)
+        return y[:, :rows]
 
+    def project(inner):
+        if not (
+            type(inner) is nn.QuantizedLinear
+            and not inner.training
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and 0 < rows <= PREFILL_TILE_ROWS
+            and x.dtype == mx.bfloat16
+            and x.shape[-1] % 64 == 0
+            and inner.weight.shape[0] % 32 == 0
+            and has_affine_weights(
+                inner, (inner.weight.shape[0], x.shape[-1]), bits=8, group_size=64
+            )
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_nax_available()
+        ):
+            return padded(inner)
+        n, k = inner.weight.shape[0], x.shape[-1]
 
-def _sorted_route_threshold(num_experts: int) -> int:
-    # MLX switches to sorted gather-QMM at four routes per expert.
-    return 4 * num_experts
+        def exact():
+            # Match _project_matrix's two-stripe reference for HC. Other
+            # gathered projections sweep the input channels in one pass.
+            if (n, k) == (256, 8192):
+                return _narrow(inner, x)
+            y = q8_stripes(x, inner.weight, inner.scales, inner.biases, 1)
+            return y.reshape(1, rows, n)
+
+        return _tail_check(k, n).run(
+            rows, exact, lambda: padded(inner), phase="prefill"
+        )
+
+    return tuple(
+        project(layer.inner if isinstance(layer, _PackedProjection) else layer)
+        for layer in linears
+    )
 
 
 class _PrefillExperts(_PackedProjection):
@@ -316,7 +415,7 @@ class _PrefillExperts(_PackedProjection):
     def _project_prefill(self, x: mx.array, indices: mx.array) -> mx.array:
         # MLX selects sorted gather-QMM at four routes per expert. For Qwen4
         # the 127/128 token boundary otherwise changes the experts' rounding.
-        min_routes = _sorted_route_threshold(self.inner.num_experts)
+        min_routes = sorted_route_threshold(self.inner.num_experts)
         if indices.size >= min_routes:
             return self.inner(x, indices)
         rows = x.shape[1]
@@ -341,7 +440,7 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         verify = ctx is not None and is_matrix_verify(ctx, x, PREFILL_TILE_ROWS)
         if verify and (
             not envs.VLLM_METAL_QWEN4_VERIFY_MOE_FUSED
-            or x.shape[1] * self.top_k < _sorted_route_threshold(self.num_experts)
+            or x.shape[1] * self.top_k < sorted_route_threshold(self.num_experts)
         ):
             # Below the sorted gather threshold the unpadded reference uses
             # a different reduction. Skip both incompatible fused attempts.
@@ -356,8 +455,20 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
             or self.num_experts != 256
             or self.top_k != 8
             or type(self.switch_mlp) is not _PrefillExperts
-            or not can_fuse_experts(self.switch_mlp.inner, x, ctx, verify=verify)
         ):
+            return super().__call__(x)
+
+        experts = self.switch_mlp.inner
+        # As in Splash's two-pass plan, pay for the activation conversion
+        # only when the mean expert occupancy reaches six routes.
+        int8 = (
+            envs.VLLM_METAL_INT8_PREFILL
+            and not verify
+            and not ctx.num_decode_requests
+            and x.shape[1] * self.top_k >= 6 * self.num_experts
+            and can_fuse_experts(experts, x, ctx, int8=True)
+        )
+        if not int8 and not can_fuse_experts(experts, x, ctx, verify=verify):
             return super().__call__(x)
 
         n = 0 if verify else ctx.num_decode_tokens
@@ -370,7 +481,7 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         if verify:
             check, key = _verify_experts, rows
         ready = check.ready.get(key)
-        if ready is False:
+        if ready is False and not int8:
             return super().__call__(x)
 
         # Keep mlx-vlm's precise softmax and unsorted top-k selection. Compute
@@ -385,33 +496,50 @@ class _PrefillMoE(Qwen4ExpSparseMoeBlock):
         if self.norm_topk_prob:
             scores = scores / scores.sum(axis=-1, keepdims=True)
 
-        experts = self.switch_mlp.inner
-        routed = try_fused_experts(experts, x[:, n:], indices[:, n:], scores[:, n:])
-        if routed is None:
-            return super().__call__(x)
-        if ready is None:
-            # Verification uses the unpadded stock expert matrix, including
-            # below the MLX sorted gather threshold.
-            def reference():
-                project = (
-                    experts if vector or verify else self.switch_mlp._project_prefill
-                )
-                values = project(x[:, n:], indices[:, n:])
-                return (values * scores[:, n:, :, None]).sum(axis=-2)
-
-            candidate = routed
-            routed = check.run(
-                key,
-                lambda: candidate,
-                reference,
-                phase="verify" if verify else "prefill",
+        if int8:
+            if scores.dtype != mx.bfloat16:
+                return super().__call__(x)
+            parts = []
+            routed = int8_experts(ctx, experts, x, indices, scores, parts)
+            logger.info_once("Qwen4 INT8 routed expert Gate/Up and Down active")
+        else:
+            parts = (
+                []
+                if ready and not n and not verify and not ctx.num_decode_requests
+                else None
             )
+            routed = try_fused_experts(
+                experts, x[:, n:], indices[:, n:], scores[:, n:], parts=parts
+            )
+            if routed is None:
+                return super().__call__(x)
+            if ready is None:
+                # Verification uses the unpadded stock expert matrix, including
+                # below the MLX sorted gather threshold.
+                def reference():
+                    project = (
+                        experts
+                        if vector or verify
+                        else self.switch_mlp._project_prefill
+                    )
+                    values = project(x[:, n:], indices[:, n:])
+                    return (values * scores[:, n:, :, None]).sum(axis=-2)
+
+                candidate = routed
+                routed = check.run(
+                    key,
+                    lambda: candidate,
+                    reference,
+                    phase="verify" if verify else "prefill",
+                )
         if n:
             decode = experts(x[:, :n], indices[:, :n])
             decode = (decode * scores[:, :n, :, None]).sum(axis=-2)
             routed = mx.concatenate([decode, routed], axis=1)
         shared = self.shared_expert(x)
-        return routed + self._shared_expert_scale(x) * shared
+        scale = self._shared_expert_scale(x)
+        result = routed + scale * shared
+        return result
 
 
 class _VerifyMoe(_PrefillMoE):
@@ -432,7 +560,11 @@ class _VerifyMoe(_PrefillMoE):
             )
         ):
             return call(x)
-        if is_matrix_verify(ctx, x, PREFILL_TILE_ROWS):
+        if (
+            is_matrix_verify(ctx, x, PREFILL_TILE_ROWS)
+            # Below the sorted gather threshold, keep packed verification.
+            and x.shape[1] * self.top_k >= sorted_route_threshold(self.num_experts)
+        ):
             # Use the same router and whole-matrix projection as reference().
             return call(x)
         single = ctx.num_decode_requests == 1 and x.shape[1] in (2, 3)
@@ -602,17 +734,6 @@ def install_qwen4_prefill(model: nn.Module, *, mtp: bool = False) -> None:
             for _, wrapper in replacements:
                 object.__setattr__(wrapper, "_sparse_budget", budget)
         body.update_modules(tree_unflatten(replacements))
-    if (
-        last is not None
-        and not last.is_linear
-        and type(last.self_attn) is Qwen4ExpAttention
-        and type(last.mlp) is Qwen4ExpSparseMoeBlock
-        and last.mlp.num_experts == 256
-        and last.mlp.top_k == 8
-        and last.attn_hyper_connection.hidden_size == 2048
-    ):
-        object.__setattr__(last.self_attn, "_sampled_prefill_tail", True)
-        last.mlp.__class__ = _FinalPrefillMoE
     for layer in body.layers:
         mlp = layer.mlp
         if type(mlp) is not Qwen4ExpSparseMoeBlock:
@@ -630,6 +751,20 @@ def install_qwen4_prefill(model: nn.Module, *, mtp: bool = False) -> None:
         ):
             mlp.__class__ = _PrefillMoE
     install_qwen4_mixed_hc(body, mtp=mtp)
+    if (
+        envs.VLLM_METAL_QWEN4_GDN_DECODE_INPUT_BANK
+        and not envs.VLLM_METAL_DISABLE_NAX
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_nax_available()
+    ):
+        from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedDeltaNet
+
+        from .qwen4_decode_input import gdn_prefill_bank
+
+        for obj in body.modules():
+            if type(obj) is Qwen4ExpGatedDeltaNet and not obj.training:
+                gdn_prefill_bank(obj)
+
     # The single-row kernels bind immutable operands at model setup. Keep
     # their switches and the MTP exclusion off the per-layer hot path.
     decode = not mtp

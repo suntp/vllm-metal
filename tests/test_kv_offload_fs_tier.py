@@ -229,6 +229,16 @@ def test_layout_signature_discriminates_turboquant(
     assert fs_tier.layout_signature() == tq
 
 
+def test_hybrid_signature_separates_int8_prefill(monkeypatch, hybrid_kv_config):
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+    monkeypatch.setenv("VLLM_METAL_INT8_PREFILL", "0")
+    original = fs_tier.layout_signature(hybrid_kv_config)
+    monkeypatch.setenv("VLLM_METAL_INT8_PREFILL", "1")
+    assert fs_tier.layout_signature(hybrid_kv_config) != original
+    monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "1")
+    assert fs_tier.layout_signature(hybrid_kv_config) == original
+
+
 def test_hybrid_signature_tracks_state_dtype(hybrid_kv_config):
     original = fs_tier.layout_signature(hybrid_kv_config)
     group = hybrid_kv_config.kv_cache_groups[1]

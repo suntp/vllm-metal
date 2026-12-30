@@ -238,6 +238,67 @@ def _paired_low(rows: int) -> bool:
 _expert_check = VerifyFusion("direct expert outputs to HC")
 
 
+@cache
+def _matrix_low_kernels():
+    header = _read_v2_metal_source("qwen4_hc_qmv.metal")
+    project = mx.fast.metal_kernel(
+        name="qwen4_hc_matrix_low",
+        input_names=["x", "w", "s", "b"],
+        output_names=["parts"],
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal") + header,
+        source=_read_v2_metal_source("qwen4_hc_matrix_low.metal"),
+        compile_options={"math_mode": "safe"},
+    )
+    finish = mx.fast.metal_kernel(
+        name="qwen4_hc_matrix_finish",
+        input_names=["parts"],
+        output_names=["low"],
+        header=header,
+        source="""
+        const uint i = thread_position_in_grid.x;
+        float total = 0.f;
+        for (uint j = 0; j < Parts; ++j)
+            total += parts[j * parts_shape[1] + i];
+        const bfloat v = bfloat(total) / bfloat(4);
+        low[i] = v * hc_sigmoid(v);
+        """,
+        compile_options={"math_mode": "safe"},
+    )
+    # Share one launch across independent NAX stripes and gate dots.
+    # The gate uses several SIMD groups per row, the projection one per stripe.
+    fused = mx.fast.metal_kernel(
+        name="qwen4_hc_inject_stripes",
+        input_names=["x", "w", "s", "b", "iw", "isc", "ib"],
+        output_names=["parts", "gate"],
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal") + header,
+        source=(
+            "#define HC_INJECT 1\n"
+            "if (threadgroup_position_in_grid.x >= N * Parts / (32 * Teams)) {\n"
+            + _read_v2_metal_source("qwen4_hc_parallel_inject.metal")
+            + "\nreturn;\n}\n"
+            + _read_v2_metal_source("qwen4_hc_matrix_low.metal")
+        ),
+        compile_options={"math_mode": "safe"},
+    )
+    return project, finish, fused
+
+
+def q8_stripes(x, weight, scales, biases, parts):
+    """Run one NAX tile per input stripe and group of up to 16 rows."""
+    rows = x.shape[1]
+    rank = weight.shape[0]
+    dtype = mx.float32 if parts > 1 else x.dtype
+    project = _matrix_low_kernels()[0]
+    return project(
+        inputs=[x, weight, scales, biases],
+        template=[("Parts", parts), ("K", x.shape[2]), ("N", rank), ("Result", dtype)],
+        grid=(rank * parts, (rows + 15) // 16, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(parts, rows * rank)],
+        output_dtypes=[dtype],
+    )[0]
+
+
 def _stream_transition(hc, plan, residual, branch, gate, *, batch, experts=None):
     rows = residual.shape[1]
     dtype = residual.dtype
