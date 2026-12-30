@@ -3,9 +3,12 @@
 
 from itertools import chain, islice
 from typing import NamedTuple
+from weakref import WeakSet
 
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.request import Request, RequestStatus
@@ -150,9 +153,255 @@ class AsyncAdaptiveChunkScheduler(AdaptiveChunkScheduler, AsyncScheduler):
 class AsyncMTPChunkScheduler(AsyncScheduler):
     """Share prompt capacity, then amortize prefill over bounded decode bursts."""
 
-    def __init__(self, *args, **kwargs) -> None:
+    _deferred_chunks: frozenset[str] = frozenset()
+    _finish_budget: int | None = None
+    _neighbor_alignment: int | None = None
+
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+        )
+
         self._decode_frontier: dict[str, int] = {}
+        self._shared_prefills: WeakSet[Request] = WeakSet()
+        self._prefix_groups = ()
+        manager = self.kv_cache_manager
+        co = manager.coordinator
+        if (
+            not self.mamba_partial_cache_hit
+            or self.num_hash_lookahead_tokens
+            or co.num_reprefillable_tokens
+            or self.use_eagle_block_drop
+            or manager.block_pool.enable_kv_cache_events
+        ):
+            return
+        groups = tuple(
+            m
+            for m in co.single_type_managers
+            if isinstance(m, FullAttentionManager)
+            and m.enable_caching
+            and m.supports_fine_grained_hash_lookup
+        )
+        if not groups or any(m.block_size != self.block_size for m in groups):
+            return
+        # Local Metal drafts are private. There is no draft KV group to
+        # mark as EAGLE, but target groups can still retain observed forks.
+        self._prefix_groups = groups
+        self._checkpoint_groups = tuple(
+            m for m in co.single_type_managers if isinstance(m, MambaManager)
+        )
+        self._junction_groups = [
+            g.kv_cache_group_id
+            for g in co.single_type_managers
+            if g in groups or isinstance(g, MambaManager)
+        ]
+        self._last_junction = None
+        self.mamba_shared_prefix_checkpoint = True
+        manager.mamba_shared_prefix_checkpoint = True
+        for group in co.single_type_managers:
+            if isinstance(group, MambaManager):
+                group.shared_prefix_checkpoint = True
+
+    def _mamba_block_aligned_split(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_local_computed_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+    ) -> int:
+        # vLLM skips a running request with a zero aligned slice before
+        # allocating blocks. Its queue position and state stay intact.
+        if self._deferred_chunks and request.request_id in self._deferred_chunks:
+            return 0
+        count = super()._mamba_block_aligned_split(
+            request,
+            num_new_tokens,
+            num_new_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if not (
+            self.mamba_shared_prefix_checkpoint
+            and self.mamba_has_prefill_checkpoint_blocks
+            and self.mamba_partial_cache_hit
+        ):
+            return count
+
+        start = (
+            request.num_computed_tokens
+            + num_new_local_computed_tokens
+            + num_external_computed_tokens
+        )
+        end = start + count
+        if end == request.num_prompt_tokens and request in self._shared_prefills:
+            # A final chunk spanning pages exports its prompt-tail state into
+            # the previous page's slot. Preserve the last full page as well,
+            # even when no sibling has exposed the shared prefix yet.
+            unit = self.hash_block_size
+            boundary = (end - 1) // unit * unit
+        elif end == request.shared_prefix_boundary and end < request.num_prompt_tokens:
+            # Materialize an observed fork via the partial-tail copy path.
+            boundary = end
+        else:
+            return count
+
+        page_start = boundary - boundary % self.block_size
+        if start < page_start < boundary:
+            return page_start - start
+        return count
+
+    def _refresh_junction(self) -> None:
+        """Give the last partial fork one more LRU turn during prefill.
+
+        Whole pages are recoverable from the archive. A partial state is
+        not. Look it up by hash each time, never pin a page or retain IDs.
+        """
+        if self._last_junction is None:
+            return
+        pool = self.kv_cache_manager.block_pool
+        *parents, tail = self._last_junction
+        blocks = pool.get_cached_block(tail, self._junction_groups)
+        if not blocks:
+            self._last_junction = None
+            return
+        # A retained checkpoint is unreachable after the first missing
+        # attention page. Refresh the chain only if it is still complete.
+        groups = [g.kv_cache_group_id for g in self._prefix_groups]
+        pages = list(blocks)
+        for key in reversed(parents):
+            prefix = pool.get_cached_block(key, groups)
+            if not prefix:
+                self._last_junction = None
+                return
+            pages.extend(prefix)
+        idle = [b for b in pages if not b.ref_cnt and not b.is_null]
+        if idle:
+            pool.touch(idle)
+            pool.free_blocks(idle)
+
+    def _retain_previous_checkpoint(
+        self,
+        output: SchedulerOutput,
+        req: Request,
+        last: int,
+        retained: list[KVCacheBlock],
+    ) -> None:
+        """Export the preceding hash during the scan reaching the prompt tail.
+
+        The final hash is optimal for an identical prompt. A changed suffix
+        makes even the immediately preceding attention hit unusable without
+        its own recurrent state. Never alias the two states.
+        """
+        boundary = last - self.hash_block_size
+        start = req.num_computed_tokens
+        if (
+            boundary <= start
+            or not self._neighbor_alignment
+            or (boundary - start) % self._neighbor_alignment
+            or not self.kv_cache_manager.prefix_cache_lookup_enabled(req)
+        ):
+            return
+        pool = self.kv_cache_manager.block_pool
+        managers = self._checkpoint_groups
+        if not managers or pool.get_num_free_blocks() < len(managers):
+            return
+        # At a split the primary state is the normal end-of-step write.
+        # For an internal cut vLLM must have reserved its checkpoint.
+        if start + output.num_scheduled_tokens[req.request_id] != last:
+            for group in managers:
+                checkpoint = getattr(group, "_checkpoints", {}).get(req.request_id)
+                if not checkpoint or checkpoint[0] != last:
+                    return
+        key = req.block_hashes[boundary // self.hash_block_size - 1]
+        groups = [m.kv_cache_group_id for m in managers]
+        if pool.get_cached_block(key, groups):
+            return
+        blocks = pool.get_new_blocks(len(groups))
+        for manager, block in zip(managers, blocks, strict=True):
+            entry = pool.cache_partial_block(
+                request=req,
+                block=block,
+                num_tokens=boundary,
+                kv_cache_group_id=manager.kv_cache_group_id,
+                block_size=self.block_size,
+            )
+            if entry is not None:
+                manager.cached_blocks_this_step.add(entry)
+        targets = tuple(b.block_id for b in blocks)
+        if not hasattr(output, "metal_prompt_checkpoints"):
+            output.metal_prompt_checkpoints = {}
+        output.metal_prompt_checkpoints[req.request_id] = (boundary, targets)
+        retained.extend(blocks)
+
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        if self._prefix_groups:
+            retained: list[KVCacheBlock] = []
+            for rid, n in scheduler_output.num_scheduled_tokens.items():
+                req = self.requests[rid]
+                if req.num_computed_tokens >= req.num_prompt_tokens:
+                    continue
+                # Competing work changes which pages a chunk crosses. Remember
+                # contention until the prompt ends, even if its peers exit.
+                # An unopposed prefill keeps the one-pass internal checkpoint.
+                if (
+                    n < scheduler_output.total_num_scheduled_tokens
+                    and req.num_computed_tokens + n < req.num_prompt_tokens
+                ):
+                    self._shared_prefills.add(req)
+                unit = self.hash_block_size
+                last = (req.num_prompt_tokens - 1) // unit * unit
+                boundary = req.shared_prefix_boundary
+                if not boundary and req.num_computed_tokens % self.block_size:
+                    boundary = req.num_computed_tokens
+                if (
+                    0 < boundary < last
+                    and boundary % self.block_size
+                    and not boundary % unit
+                    and boundary <= len(req.block_hashes) * unit
+                ):
+                    self._last_junction = tuple(
+                        req.block_hashes[end // unit - 1]
+                        for end in range(self.block_size, boundary, self.block_size)
+                    ) + (req.block_hashes[boundary // unit - 1],)
+                if not req.num_computed_tokens < last <= req.num_computed_tokens + n:
+                    continue
+                page, tail = divmod(last, self.block_size)
+                if (
+                    self._neighbor_alignment
+                    and req.num_computed_tokens + n in (req.num_prompt_tokens, last)
+                    and last <= len(req.block_hashes) * unit
+                ):
+                    self._retain_previous_checkpoint(
+                        scheduler_output, req, last, retained
+                    )
+                if tail <= unit or last > len(req.block_hashes) * unit:
+                    continue
+                # A published attention page proves all its shorter prefixes.
+                # Index only its last partial page. Recurrent states are never
+                # aliased. vLLM will split at a detected junction and register
+                # the exact state using MambaManager's own CoW lifecycle.
+                for group in self._prefix_groups:
+                    blocks = group.req_to_blocks.get(rid, ())
+                    if (
+                        page >= len(blocks)
+                        or blocks[page].block_hash_num_tokens != last
+                    ):
+                        continue
+                    for offset in range(unit, tail, unit):
+                        group.block_pool.cache_partial_block(
+                            request=req,
+                            block=blocks[page],
+                            num_tokens=page * self.block_size + offset,
+                            kv_cache_group_id=group.kv_cache_group_id,
+                            block_size=self.block_size,
+                        )
+            if retained:
+                # Hold every destination until the batch is built, even
+                # when the connector does not defer frees. Otherwise one
+                # prompt could recycle another's slot in the same scan.
+                self._free_cow_retained_blocks(retained, self.sched_step_seq)
+        super()._update_after_schedule(scheduler_output)
 
     _decode_rows_left = 0
 
@@ -210,6 +459,76 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 return max(index, int(not self.running))
         return count
 
+    def _shared_checkpoint_pending(self, admissions: int) -> bool:
+        """Can one prompt publish the missing state for all its waiting peers?"""
+        if self.num_waiting_for_streaming_input or len(self.running) > 1:
+            return False
+
+        cache = self.kv_cache_manager
+        peers = islice(self.waiting, admissions)
+        if self.running:
+            # A partial checkpoint may need a cut at the preceding whole
+            # page. Keep its producer alone until it reaches the junction.
+            head = self.running[0]
+            if not head.is_prefill_chunk:
+                return False
+            boundary = head.shared_prefix_boundary
+            start = head.num_computed_tokens
+            missing = boundary - start
+        else:
+            if admissions < 2:
+                return False
+            head = next(peers)
+            if (
+                head.status != RequestStatus.WAITING
+                or not cache.prefix_cache_lookup_enabled(head)
+            ):
+                return False
+            # Read-only, as in _prompt_slots. vLLM reconciles the attention
+            # and recurrent hits and reports their difference in tokens.
+            _, start, missing = cache.coordinator.find_longest_cache_hit(
+                head.block_hashes, head.get_max_cache_hit_length()
+            )
+            boundary = start + missing
+
+        if missing <= 0:
+            # A cold cohort has no published junction yet. Let the first
+            # producer publish an end-of-prompt checkpoint while *all*
+            # waiting peers can reuse it. Recheck on every scheduling turn.
+            if (
+                self.policy != SchedulingPolicy.FCFS
+                or not (
+                    self.mamba_has_prefill_checkpoint_blocks or self._neighbor_alignment
+                )
+                or not cache.prefix_cache_lookup_enabled(head)
+                or head.num_output_tokens
+            ):
+                return False
+            unit = self.hash_block_size
+            last = (head.num_prompt_tokens - 1) // unit * unit
+            boundary = last - unit if self._neighbor_alignment else last
+            # A warm producer can be running its private tail. As soon
+            # as it reaches the shared cut, let all peers probe again.
+            if boundary < self.max_num_scheduled_tokens or start >= boundary:
+                return False
+        elif (
+            missing > self.max_num_scheduled_tokens
+            or boundary >= head.num_prompt_tokens
+        ):
+            return False
+        end, partial = divmod(boundary, self.hash_block_size)
+        if partial or not 0 < end <= len(head.block_hashes):
+            return False
+        key = head.block_hashes[end - 1]
+        return all(
+            req.status == RequestStatus.WAITING
+            and cache.prefix_cache_lookup_enabled(req)
+            and req.get_max_cache_hit_length() >= boundary
+            and len(req.block_hashes) >= end
+            and req.block_hashes[end - 1] == key
+            for req in peers
+        )
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if (
             self.waiting
@@ -231,12 +550,63 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                         return self._schedule_chunks(throttle_prefills)
         return self._schedule_chunks(throttle_prefills)
 
+    def _finishing_prompts(self, admissions: int, budget: int) -> frozenset[str]:
+        """Give short arrivals a bounded chance to finish before another full chunk."""
+        if (
+            not self.need_mamba_block_aligned_split
+            or self.policy != SchedulingPolicy.FCFS
+            or self.num_waiting_for_streaming_input
+        ):
+            return frozenset()
+        large = frozenset(
+            r.request_id
+            for r in self.running
+            if r.is_prefill_chunk and r.num_tokens - r.num_computed_tokens > budget
+        )
+        if not large:
+            self._finish_budget = None
+            return large
+        # Only count a contiguous set of admissible arrivals. Do not
+        # bypass the head of a waiting queue or guess its cache hits.
+        completing = sum(
+            r.is_prefill_chunk and r.request_id not in large for r in self.running
+        )
+        for r in islice(chain(self.waiting, self.async_kv_waiting), admissions):
+            if r.num_tokens > budget:
+                break
+            completing += 1
+        if completing and self._finish_budget is None:
+            # One opportunity per initial prompt plus the asynchronous
+            # cache probe. Later arrivals never extend this interval.
+            self._finish_budget = completing + int(self.connector is not None)
+        if completing and self._finish_budget:
+            self._finish_budget -= 1
+            return large
+        self._finish_budget = None
+        return frozenset()
+
     def _schedule_chunks(self, throttle_prefills: bool) -> SchedulerOutput:
         running, waiting = self.get_request_counts()
         waiting -= self.num_waiting_for_streaming_input
         occupied = running + self.num_waiting_for_streaming_input
         admissions = max(0, min(waiting, self.max_num_active_reqs - occupied))
+        if self._prefix_groups and (
+            admissions or any(r.is_prefill_chunk for r in self.running)
+        ):
+            self._refresh_junction()
+            if (
+                admissions
+                and waiting == len(self.waiting)
+                and self._shared_checkpoint_pending(admissions)
+            ):
+                # Re-probe on the next step. Only vLLM publishes the state
+                # and decides whether a sibling can safely take a CoW hit.
+                with temporary_scheduler_limits(
+                    self, tokens=self.max_num_scheduled_tokens, slots=1
+                ):
+                    return super().schedule(throttle_prefills=throttle_prefills)
         if running + admissions <= 1:
+            self._finish_budget = None
             self._decode_frontier.clear()
             self._decode_rows_left = 0
             return super().schedule(throttle_prefills=throttle_prefills)
@@ -248,6 +618,17 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             if r.is_prefill_chunk
         ]
         pending = len(remaining) + admissions
+        if remaining and not throttle_prefills and (admissions or len(remaining) > 1):
+            deferred = self._finishing_prompts(admissions, budget)
+            if deferred:
+                self._deferred_chunks = deferred
+                try:
+                    out = super().schedule(throttle_prefills=False)
+                finally:
+                    self._deferred_chunks = frozenset()
+                self._decode_frontier.clear()
+                self._decode_rows_left = budget if out.total_num_scheduled_tokens else 0
+                return out
         # Re-evaluate after upstream prefix matching. A long prompt can now
         # be only a short tail, which must join decode without waiting.
         if not admissions and sum(remaining) <= budget:

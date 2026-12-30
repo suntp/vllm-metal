@@ -112,6 +112,10 @@ class CacheViews(Sequence[mx.array]):
         """Read immutable layout metadata without creating a live buffer alias."""
         return self.descriptors[index][1]
 
+    def backing(self, index: int) -> mx.array:
+        """Current buffer identity for validating speculative reads across rebinds."""
+        return self.storage.buffers[self.descriptors[index][0]]
+
     def __getitem__(self, index: int) -> mx.array:
         return self._view(index)
 
@@ -153,6 +157,11 @@ class CacheViews(Sequence[mx.array]):
         """Read selected rows, optionally just a prefix of the last dimension."""
         _, _, strides, _, _ = self.descriptors[index]
         rows = self[index]
+        # Direct CacheViews retain the physical span in data_size(). MLX
+        # 0.32.5 uses it to choose 64-bit offsets (ml-explore/mlx#4724).
+        # Avoid slicing or reshaping the source before this gather.
+        if not paged and width is None:
+            return rows[ids]
         if width is not None:
             rows = rows[..., :width]
         return gather_cache_rows(rows if paged else rows[:, None], ids, strides[0])

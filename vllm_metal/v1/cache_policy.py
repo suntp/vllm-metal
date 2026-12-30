@@ -970,6 +970,20 @@ class ModelCachePolicy:
         return self._runner.kv_cache_dtype
 
 
+@dataclass(frozen=True, slots=True)
+class _PLETargetPlan:
+    initial_bytes: int
+    growth_bytes: int
+    admission_bytes: int | None
+
+    def limit_prefix_storage(self, budget: int, available: int) -> int:
+        # Auto length is resolved by the engine after KV sizing. Do not
+        # shorten its context to reserve room for a file-backed working set.
+        if self.admission_bytes is None:
+            return budget
+        return min(budget, max(self.admission_bytes, available))
+
+
 class WorkerCachePlanner:
     """Worker-owned cache budgeting and paged-attention setup."""
 
@@ -981,8 +995,8 @@ class WorkerCachePlanner:
         mx.eval(mx.array([0]))
         return mx.get_active_memory()
 
-    def _ple_target_floor(self, *, share_batch: bool = False) -> tuple[int, int]:
-        """Initial bytes and one batch of private pages for growing the window."""
+    def _ple_target_plan(self, *, share_batch: bool = False) -> _PLETargetPlan:
+        """Size initial residency, private growth and independent full prompts."""
         from vllm.v1.core.kv_cache_planning import (
             DefaultKVCacheConfigBuilder,
             _max_memory_usage_bytes_from_groups,
@@ -1016,7 +1030,15 @@ class WorkerCachePlanner:
         )
         null = _pool_bytes_per_block_from_builder(builder, config, groups)
         peers = sched.max_num_seqs - 1
-        return primary + peers * window + null, max(1, peers) * window
+        return _PLETargetPlan(
+            initial_bytes=primary + peers * window + null,
+            growth_bytes=max(1, peers) * window,
+            admission_bytes=(
+                None
+                if config.model_config.original_max_model_len == -1
+                else primary * sched.max_num_seqs + null
+            ),
+        )
 
     def _ple_kv_budget(self, plan: _PagedAttentionPlan) -> tuple[int, int]:
         """Apply a soft working-set limit inside the probed allocation."""
@@ -1039,7 +1061,7 @@ class WorkerCachePlanner:
         limit = _ple_working_set_limit(physical, plan.metal_limit, fixed, mapped)
         if limit >= budget:
             return budget, 0
-        minimum, _ = self._ple_target_floor()
+        minimum = self._ple_target_plan().initial_bytes
         logger.info(
             "PLE working set: file=%d, fixed=%d, probed KV=%d, soft KV=%d, minimum target=%d",
             mapped,
@@ -1068,6 +1090,7 @@ class WorkerCachePlanner:
             budget, minimum = self._ple_kv_budget(plan)
             runner = self._worker.model_runner
             runner.kv_residency = None
+            residency = None
             if (
                 plan.kv_offload_pool_transient
                 and plan.explicit_kv_budget is None
@@ -1075,7 +1098,8 @@ class WorkerCachePlanner:
                 and self._worker.vllm_config.cache_config.num_gpu_blocks_override
                 is None
             ):
-                runner.kv_residency = self._ple_target_floor(share_batch=True)
+                residency = self._ple_target_plan(share_batch=True)
+                runner.kv_residency = (residency.initial_bytes, residency.growth_bytes)
             drafter = getattr(self._worker.model_runner, "_drafter", None)
             if isinstance(drafter, QwenMTPProposer):
                 # Offload and the residency probe have already sized the
@@ -1099,6 +1123,32 @@ class WorkerCachePlanner:
                             overhead,
                             retained,
                         )
+            if residency is not None:
+                # Reserve the draft exactly once. Only idle prefix space
+                # above full scheduler admission can compete with mapped PLE.
+                draft = (
+                    drafter.cache_budget
+                    if isinstance(drafter, QwenMTPProposer)
+                    else None
+                )
+                reserved = draft.limit_bytes if draft is not None else 0
+                room = (
+                    plan.metal_limit
+                    - plan.model_memory
+                    - plan.overhead
+                    - runner.ple_mapped_bytes
+                    - reserved
+                )
+                target = residency.limit_prefix_storage(budget, room)
+                if target < budget:
+                    logger.info(
+                        "PLE working set: limiting surplus target KV from %d to %d bytes",
+                        budget,
+                        target,
+                    )
+                    budget = target
+                    if draft is not None:
+                        draft.total_bytes = budget + reserved
             logger.info(
                 "Upstream cache layout: reporting %.2f GB KV budget; "
                 "runtime allocation deferred until vLLM KVCacheConfig",

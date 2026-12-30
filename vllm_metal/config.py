@@ -7,6 +7,9 @@ from typing import Any, Literal, cast
 
 import vllm_metal.envs as envs
 
+# The Qwen4 GDN prefill scan can publish state at each complete tile.
+QWEN4_GDN_SCAN_ROWS = 16
+
 # Use the qualified name so loading platform config does not import the scheduler.
 ADAPTIVE_CHUNK_SCHEDULER = (
     "vllm_metal.v1.adaptive_chunk_scheduler.AdaptiveChunkScheduler"
