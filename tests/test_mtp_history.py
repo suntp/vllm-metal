@@ -84,3 +84,38 @@ def test_restored_draft_bridges_chunks_and_excludes_lookahead():
         history.restore(pr, worker)
         assert dst.pending_hidden is None
         assert budget.used_bytes == dst.cache[0].nbytes
+
+        # Restore a junction inside page two. No zero padding or lookahead
+        # may appear in the active cache.
+        shards[0], shards[1] = history._pack(
+            source, 0, 2, mx.stack([first, last]), end=6
+        )
+        pr.block_ids = [[0, 1], [0, 1]]
+        pr.start_pos = 6
+        worker._states.clear()
+        budget.used_bytes = 0
+        history.restore(pr, worker)
+        assert dst.next_position == dst.cache[0].offset == 5
+        assert mx.array_equal(dst.pending_hidden, last[None])
+        for result, ref in zip(
+            dst.cache[0].state[:3],
+            (data[:, :, :5], -data[:, :, :5], raw[:, :5]),
+            strict=True,
+        ):
+            assert mx.array_equal(result, ref)
+
+        # The attention lookup returns its first publisher, whose suffix
+        # can diverge before the end of that page.
+        shards[0], shards[1] = history._pack(
+            source, 1, 2, last[None], end=7, checkpoints=first[None]
+        )
+        shards[0] = mx.concatenate([left[:1], shards[0]])
+        shards[1] = mx.concatenate([right[:1], shards[1]])
+        history.restore(pr, worker)
+        assert mx.array_equal(dst.pending_hidden, first[None])
+        assert dst.cache[0].offset == 5
+        assert mx.array_equal(dst.cache[0].state[0], data[:, :, :5])
+        pr.start_pos = 5
+        dst.pending_hidden = None
+        history.restore(pr, worker)
+        assert dst.pending_hidden is None
