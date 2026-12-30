@@ -214,9 +214,16 @@ def _validate_offloading(vllm_config: VllmConfig, *, auto: bool) -> None:
                 "'recompute' cannot restore recurrent boundary states."
             )
     speculative_config = vllm_config.speculative_config
-    if speculative_config is not None and speculative_config.method in (
-        "dflash",
-        "dspark",
+    from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
+
+    if (
+        not is_qwen4_dflash(speculative_config)
+        and speculative_config is not None
+        and speculative_config.method
+        in (
+            "dflash",
+            "dspark",
+        )
     ):
         # Block drafters require a separate target/draft restore protocol.
         raise NotImplementedError(
@@ -257,10 +264,10 @@ def supports_async_mtp_transfer(vllm_config: VllmConfig) -> bool:
 def _async_qwen4_offload(vllm_config: VllmConfig) -> bool:
     if not vllm_config.model_config.is_hybrid:
         return False
-    from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+    from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
 
     return (
-        is_qwen4_mtp(vllm_config.speculative_config)
+        uses_qwen4_verifier(vllm_config.speculative_config)
         and vllm_config.scheduler_config.async_scheduling
     )
 

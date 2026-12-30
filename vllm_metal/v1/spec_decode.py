@@ -14,7 +14,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists
 
 from vllm_metal import envs
-from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.native_logprobs import gather_native_logprobs
 from vllm_metal.v1.proposer import DraftEligibility, PendingDraftIds
@@ -303,11 +303,13 @@ class SpeculativeDecodeController:
         max_num_seqs: int = 1,
         engine_seed: int = 0,
     ) -> None:
-        self._qwen_mtp = is_qwen_mtp(speculative_config)
+        self._qwen_mtp = is_qwen_mtp(speculative_config) or uses_qwen4_verifier(
+            speculative_config
+        )
         # Bind both proposal and target kernels to the same engine policy.
         # Zero selects ordinary decode, one selects singleton verification.
         self.qwen4_mtp_max_seqs = (
-            max_num_seqs if is_qwen4_mtp(speculative_config) else 0
+            max_num_seqs if uses_qwen4_verifier(speculative_config) else 0
         )
         self.draft_sampler = (
             QwenDraftSampler(
@@ -423,10 +425,13 @@ class SpeculativeDecodeController:
             method = (
                 speculative_config.method if speculative_config is not None else None
             )
-            if method != "ngram" and not is_qwen_mtp(speculative_config):
+            if method != "ngram" and not (
+                is_qwen_mtp(speculative_config)
+                or uses_qwen4_verifier(speculative_config)
+            ):
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    "Metal supports the ngram method and native Qwen MTP only "
+                    "Metal supports ngram, native Qwen MTP and Qwen4 DFlash2 only "
                     "(draft-model, other MTP, and block drafts are not "
                     "validated on hybrid GDN targets yet)."
                 )

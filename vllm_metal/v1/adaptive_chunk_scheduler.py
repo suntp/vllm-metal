@@ -3,7 +3,7 @@
 
 from itertools import chain, islice
 from typing import NamedTuple
-from weakref import WeakSet
+from weakref import WeakKeyDictionary, WeakSet
 
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -164,8 +164,28 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             MambaManager,
         )
 
+        from vllm_metal.config import QWEN4_GDN_SCAN_ROWS
+        from vllm_metal.patches.qwen4_registry import (
+            is_qwen4_dflash,
+            uses_qwen4_verifier,
+        )
+
+        spec = self.vllm_config.speculative_config
+        self._draft_block = 0
+        if is_qwen4_dflash(spec):
+            block = getattr(spec.draft_model_config.hf_config, "block_size", None)
+            if isinstance(block, int) and 1 < block <= self.num_spec_tokens:
+                self._draft_block = block
+                self._last_committed: WeakKeyDictionary[Request, tuple[int, bool]] = (
+                    WeakKeyDictionary()
+                )
         self._decode_frontier: dict[str, int] = {}
         self._shared_prefills: WeakSet[Request] = WeakSet()
+        self._draft_prefix_hashes = bool(
+            spec is not None
+            and spec.method == "dflash"
+            and self.vllm_config.cache_config.enable_prefix_caching
+        )
         self._prefix_groups = ()
         manager = self.kv_cache_manager
         co = manager.coordinator
@@ -189,6 +209,13 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # Local Metal drafts are private. There is no draft KV group to
         # mark as EAGLE, but target groups can still retain observed forks.
         self._prefix_groups = groups
+        # Both proposers can save the target state. The MTP split
+        # already ends at the primary hash, so do not change its size.
+        if (
+            uses_qwen4_verifier(spec)
+            and self.hash_block_size % QWEN4_GDN_SCAN_ROWS == 0
+        ):
+            self._neighbor_alignment = QWEN4_GDN_SCAN_ROWS
         self._checkpoint_groups = tuple(
             m for m in co.single_type_managers if isinstance(m, MambaManager)
         )
@@ -335,6 +362,27 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         retained.extend(blocks)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        if (
+            getattr(self, "_draft_prefix_hashes", False)
+            and scheduler_output.scheduled_new_reqs
+        ):
+            # Preserve the scheduler's salted prefix identity at admission.
+            # Physical page numbers can change after evictions or SSD loads.
+            for incoming in scheduler_output.scheduled_new_reqs:
+                req = self.requests[incoming.req_id]
+                if (
+                    req.block_hashes
+                    and not req.mm_features
+                    and req.prompt_embeds is None
+                    and req.lora_request is None
+                ):
+                    count = req.num_prompt_tokens // self.hash_block_size
+                    # NewRequestData is the local Python scheduler receipt.
+                    # Copy references to immutable hashes, never the live list.
+                    incoming.metal_prefix_hashes = (
+                        self.hash_block_size,
+                        tuple(req.block_hashes[:count]),
+                    )
         if self._prefix_groups:
             retained: list[KVCacheBlock] = []
             for rid, n in scheduler_output.num_scheduled_tokens.items():
@@ -401,6 +449,43 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 # when the connector does not defer frees. Otherwise one
                 # prompt could recycle another's slot in the same scan.
                 self._free_cow_retained_blocks(retained, self.sched_step_seq)
+        # Reserve a longer span for a unique prompt continuation or
+        # sustained full blocks. Only the worker can confirm the new token.
+        block = getattr(self, "_draft_block", 0)
+        if block:
+            expand = True
+            for rid in scheduler_output.num_scheduled_tokens:
+                req = self.requests[rid]
+                n = req.num_output_tokens
+                last, start = self._last_committed.get(req, (n, False))
+                greedy = req.sampling_params.temperature == 0
+                if (
+                    greedy
+                    and not n
+                    and req.prompt_token_ids
+                    and (
+                        req.num_computed_tokens
+                        + scheduler_output.num_scheduled_tokens[rid]
+                        == req.num_prompt_tokens
+                    )
+                ):
+                    from .mtp_tree.tree import MAX_TREE_ROWS
+                    from .qwen4_mtp_policy import prompt_continuation
+
+                    start = bool(
+                        prompt_continuation(
+                            req.prompt_token_ids,
+                            min(MAX_TREE_ROWS, self.num_spec_tokens + 1),
+                        )
+                    )
+                start = start and n <= 1
+                self._last_committed[req] = n, start
+                if not greedy or (not start and n - last < block):
+                    expand = False
+            if not expand:
+                scheduler_output.num_spec_tokens_to_schedule = min(
+                    scheduler_output.num_spec_tokens_to_schedule, block - 1
+                )
         super()._update_after_schedule(scheduler_output)
 
     _decode_rows_left = 0

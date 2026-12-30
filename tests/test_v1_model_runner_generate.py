@@ -2914,6 +2914,50 @@ class TestDeferredDecodeSampleThreading:
             mm_prefill_deltas={},
         )
 
+    def test_tree_suffix_preserves_separate_hidden_and_logit_boundaries(
+        self, monkeypatch
+    ):
+        # A new prompt can still be in prefill when a tree is ready.
+        # It needs every hidden row even if the head projects only one.
+        runner = make_stub_runner(model=SimpleNamespace())
+        with mx.stream(mx.cpu):
+            tree = self._paged_state(runner, [("r", self._decode_state("r"))])._replace(
+                cu_seqlens=[0, 2],
+                logits_cu_seqlens=[0, 2],
+                num_decode_tokens=2,
+                target_hidden_states=mx.array([[1], [2]]),
+                logits=mx.array([[[3], [4]]]),
+            )
+            prompt = tree._replace(
+                decode_reqs=[],
+                num_decode_tokens=0,
+                cu_seqlens=[0, 3],
+                logits_cu_seqlens=[0, 1],
+                target_hidden_states=mx.array([[5], [6], [7]]),
+                logits=mx.array([[[8]]]),
+            )
+            chunk = SimpleNamespace(req_id="new", start_pos=0, prompt_len=None)
+            prompt = prompt._replace(prefill_reqs=[chunk])
+            runner._drafter = SimpleNamespace(forest={"r": object()})
+            runner._native_sampling_enabled = True
+            monkeypatch.setattr(mr, "is_qwen4_dflash", lambda _: True)
+            monkeypatch.setattr(runner, "_verify_window_mismatch", lambda: None)
+            output = tree.scheduler_output
+            output.scheduled_spec_decode_tokens["r"] = [3]
+            forward = Mock(side_effect=[prompt, tree])
+            monkeypatch.setattr(runner, "_forward_paged", forward)
+            runner._start_paged_forward(tree.batch, [chunk], tree.decode_reqs, output)
+            first, second = forward.call_args_list
+            assert first.args[1:3] == ([chunk], [])
+            assert second.args[1:3] == ([], tree.decode_reqs)
+            assert second.kwargs["apply_block_updates"] is False
+            merged = runner._execute_model_state
+            assert merged.prefill_reqs == [chunk]
+            assert merged.cu_seqlens == [0, 2, 5]
+            assert merged.logits_cu_seqlens == [0, 2, 3]
+            assert merged.target_hidden_states.flatten().tolist() == [1, 2, 5, 6, 7]
+            assert merged.logits.flatten().tolist() == [3, 4, 8]
+
     def _random_decode_state(self) -> mr.RequestState:
         return mr.RequestState(
             token_ids=[3, 9],

@@ -930,10 +930,37 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             if cache is None:
                 cache = text.make_cache()
             captured: list[mx.array] = []
-            hidden_states = backbone(
-                input_ids, cache=cache, hidden_sink=captured, capture_layer_ids=[]
-            )
-            (pre_mixer,) = captured
+            taps = getattr(self, "dflash_layers", ())
+            if not taps:
+                hidden_states = backbone(
+                    input_ids, cache=cache, hidden_sink=captured, capture_layer_ids=[]
+                )
+                (pre_mixer,) = captured
+            else:
+                from vllm_metal.patches.aux_hidden_states import _CaptureLayer
+
+                # Qwen4-35B DFlash2 consumes the mixed input to the
+                # *next* attention, after HC normalization and down-mix.
+                def collect(mixed, _):
+                    captured.append(mixed)
+
+                layers = backbone.layers
+                originals = []
+                try:
+                    for i in taps:
+                        layer = layers[i + 1]
+                        name = "linear_attn" if layer.is_linear else "self_attn"
+                        original = layer[name]
+                        originals.append((layer, name, original))
+                        layer[name] = _CaptureLayer(original, collect)
+                    hidden_states = backbone(
+                        input_ids, cache=cache, hidden_sink=[], capture_layer_ids=[]
+                    )
+                finally:
+                    for layer, name, original in originals:
+                        layer[name] = original
+                assert len(captured) == len(taps)
+                pre_mixer = mx.concatenate(captured, axis=-1)
             flat_hidden_states = self._flatten_target_hidden_states(pre_mixer)
         else:
             hidden_states = self._forward_target_hidden_states(

@@ -69,6 +69,21 @@ def _pick_mb_buffer_default(
     return None
 
 
+def _mlx_default(name: str, installed: str | None, desired: str | None) -> str | None:
+    """Only replace defaults we installed, preserving manual overrides."""
+    current = os.environ.get(name)
+    if current is not None and current != installed:
+        return None
+    if desired is None:
+        os.environ.pop(name, None)
+    elif current != desired:
+        os.environ[name] = desired
+        logger.info(
+            "Metal: defaulting %s=%s (export it explicitly to override).", name, desired
+        )
+    return desired
+
+
 class MetalPlatform(Platform):
     """Platform implementation for Apple Silicon Metal/MLX.
 
@@ -85,6 +100,7 @@ class MetalPlatform(Platform):
     # distinguishes a plugin default from a user export so reconfiguration
     # recomputes instead of sticking (#585 shape via a second engine).
     _mb_default_installed: ClassVar[str | None] = None
+    _refresh_installed: ClassVar[str | None] = None
 
     # Whether the configured model is a block-diffusion LM, whose runner has
     # its own sampler; set by check_and_update_config for validate_request.
@@ -668,19 +684,21 @@ class MetalPlatform(Platform):
                 model_config.hf_text_config.model_type
             )
             if vllm_config.speculative_config is not None:
-                from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+                from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
                 from vllm_metal.v1.model_provider import is_qwen4_moe
                 from vllm_metal.v1.qwen_mtp_proposer import is_qwen_mtp
 
-                if is_qwen4_mtp(vllm_config.speculative_config) and not is_qwen4_moe(
-                    getattr(model_config, "hf_config", None)
-                ):
+                if uses_qwen4_verifier(
+                    vllm_config.speculative_config
+                ) and not is_qwen4_moe(getattr(model_config, "hf_config", None)):
                     raise NotImplementedError(
                         "Native Qwen4 MTP requires a Qwen4 MoE target."
                     )
                 spec_method = vllm_config.speculative_config.method
-                hybrid_validated = spec_method == "ngram" or is_qwen_mtp(
-                    vllm_config.speculative_config
+                hybrid_validated = (
+                    spec_method == "ngram"
+                    or uses_qwen4_verifier(vllm_config.speculative_config)
+                    or is_qwen_mtp(vllm_config.speculative_config)
                 )
                 if not hybrid_validated or state_family.label != "gdn":
                     # The verified hybrid targets use the GDN state wrapper.
@@ -989,6 +1007,7 @@ class MetalPlatform(Platform):
         # limit where the memory trade is safe (policy on the class constants
         # above; spawned engine workers inherit the environment).
         cls._default_mb_per_buffer(vllm_config)
+        cls._default_residency_refresh(vllm_config)
 
         # Log memory configuration
         total_mem = cls.get_device_total_memory()
@@ -1000,12 +1019,12 @@ class MetalPlatform(Platform):
 
     @staticmethod
     def _supports_async_qwen4_mtp(vllm_config: "VllmConfig") -> bool:
-        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
         from vllm_metal.v1.kv_offload.config import supports_async_mtp_transfer
 
         spec = vllm_config.speculative_config
         return (
-            is_qwen4_mtp(spec)
+            uses_qwen4_verifier(spec)
             and (spec.num_speculative_tokens or 0) > 0
             and vllm_config.parallel_config.distributed_executor_backend == "uni"
             and vllm_config.scheduler_config.scheduler_cls
@@ -1325,6 +1344,25 @@ class MetalPlatform(Platform):
         return [MetalBackend]
 
     @classmethod
+    def _default_residency_refresh(cls, vllm_config: "VllmConfig") -> None:
+        # MLX reads this once when the worker creates its Metal device. After
+        # about a second idle macOS may drop residency of the wired weights.
+        # Renew the existing request without dispatching GPU work or raising
+        # the wired limit. An explicit 0 lets idle servers relinquish residency.
+        from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
+
+        local = (
+            vllm_config.parallel_config.distributed_executor_backend
+            in _MB_BUFFER_LOCAL_BACKENDS
+        )
+        active = local and is_qwen4_dflash(vllm_config.speculative_config)
+        cls._refresh_installed = _mlx_default(
+            "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS",
+            cls._refresh_installed,
+            "500" if active else None,
+        )
+
+    @classmethod
     def _default_mb_per_buffer(cls, vllm_config: "VllmConfig") -> None:
         """Install or remove the plugin's MB-per-buffer default.
 
@@ -1334,9 +1372,6 @@ class MetalPlatform(Platform):
         value (#585 shape). Known limit: a process whose MLX is already
         initialized (in-process engines) keeps MLX's earlier setting.
         """
-        current = os.environ.get("MLX_MAX_MB_PER_BUFFER")
-        if current is not None and current != cls._mb_default_installed:
-            return
         desired = _pick_mb_buffer_default(
             total_memory_bytes=psutil.virtual_memory().total,
             memory_fraction=vllm_config.cache_config.resolved_gpu_memory_utilization,
@@ -1345,19 +1380,9 @@ class MetalPlatform(Platform):
             ),
             executor_backend=(vllm_config.parallel_config.distributed_executor_backend),
         )
-        if desired is None:
-            if current is not None:
-                del os.environ["MLX_MAX_MB_PER_BUFFER"]
-            cls._mb_default_installed = None
-            return
-        if desired != current:
-            os.environ["MLX_MAX_MB_PER_BUFFER"] = desired
-            logger.info(
-                "Metal: defaulting MLX_MAX_MB_PER_BUFFER=%s "
-                "(export it explicitly to override).",
-                desired,
-            )
-        cls._mb_default_installed = desired
+        cls._mb_default_installed = _mlx_default(
+            "MLX_MAX_MB_PER_BUFFER", cls._mb_default_installed, desired
+        )
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
@@ -1432,7 +1457,7 @@ class MetalPlatform(Platform):
         """Ask vLLM to keep aligned chunk boundaries for new prefix branches."""
         from math import lcm
 
-        from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
         from vllm_metal.v1.kv_offload.config import supports_async_mtp_transfer
         from vllm_metal.v1.model_provider import is_qwen4_moe
 
@@ -1448,7 +1473,9 @@ class MetalPlatform(Platform):
                 vllm_config.kv_transfer_config is not None
                 and not (
                     supports_async_mtp_transfer(vllm_config)
-                    and is_qwen4_mtp(getattr(vllm_config, "speculative_config", None))
+                    and uses_qwen4_verifier(
+                        getattr(vllm_config, "speculative_config", None)
+                    )
                 )
             )
             or cache.kv_offloading_size

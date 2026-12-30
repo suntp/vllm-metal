@@ -10,6 +10,7 @@ from transformers import Qwen4ExpConfig
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_metal import envs
 from vllm_metal.v1.model_provider import QWEN4_MOE_ARCHITECTURE, is_qwen4_moe
 
 if TYPE_CHECKING:
@@ -26,6 +27,20 @@ def is_qwen4_mtp(spec: object) -> bool:
         and getattr(getattr(draft, "hf_config", None), "model_type", None)
         == QWEN4_MTP_DRAFT_TYPE
     )
+
+
+def is_qwen4_dflash(spec: object) -> bool:
+    if getattr(spec, "method", None) != "dflash":
+        return False
+    target = getattr(spec, "target_model_config", None)
+    draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
+    return is_qwen4_moe(getattr(target, "hf_config", None)) and "DFlash2DraftModel" in (
+        getattr(draft, "architectures", None) or ()
+    )
+
+
+def uses_qwen4_verifier(spec: object) -> bool:
+    return is_qwen4_mtp(spec) or is_qwen4_dflash(spec)
 
 
 _original_draft_override = SpeculativeConfig.hf_config_override
@@ -55,22 +70,27 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
         if spec is not None:
-            if not is_qwen4_mtp(spec):
+            if not uses_qwen4_verifier(spec):
                 raise NotImplementedError(
-                    "Qwen4 MoE on Metal supports only native MTP speculation."
+                    "Qwen4 MoE supports native MTP or a Qwen4 DFlash2 checkpoint."
                 )
-            if getattr(spec, "rejection_sample_method", "standard") != "standard":
+            method = getattr(spec, "rejection_sample_method", "standard")
+            if method != "standard" and not (
+                method == "block"
+                and is_qwen4_dflash(spec)
+                and spec.draft_sample_method == "probabilistic"
+            ):
                 raise NotImplementedError(
-                    f"Qwen4 MTP on Metal does not support rejection_sample_method={spec.rejection_sample_method!r}. "
-                    "Use 'standard' for verification."
+                    f"Unsupported Qwen4 rejection_sample_method={method!r}. "
+                    "Use 'standard' or select 'block' with a probabilistic DFlash2 draft."
                 )
-            if (
-                spec.num_speculative_tokens or 0
-            ) < 1 or spec.model != model_config.model:
+            if (spec.num_speculative_tokens or 0) < 1 or (
+                is_qwen4_mtp(spec) and spec.model != model_config.model
+            ):
                 raise NotImplementedError(
                     "Qwen4 MTP requires a positive draft count from the embedded target head."
                 )
-            if getattr(spec, "revision", None) not in (
+            if is_qwen4_mtp(spec) and getattr(spec, "revision", None) not in (
                 None,
                 getattr(model_config, "revision", None),
             ):
@@ -80,6 +100,28 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
                 mm.get_limit_per_prompt(modality) for modality in ("image", "video")
             ):
                 raise NotImplementedError("Qwen4 MTP currently serves text only.")
+            if (
+                envs.VLLM_METAL_BACKEND == "mlx"
+                and is_qwen4_dflash(spec)
+                and getattr(spec, "enable_adaptive_verification", False)
+            ):
+                # The MLX worker budgets proposals before scheduling. The
+                # upstream CUDA worker instead trims captured decode graphs.
+                parallel = vllm_config.parallel_config
+                if (
+                    vllm_config.lora_config is not None
+                    or parallel.pipeline_parallel_size != 1
+                    or parallel.tensor_parallel_size != 1
+                    or getattr(model_config, "return_sampling_mask", False)
+                    or getattr(vllm_config.aux_output_config, "enabled", False)
+                ):
+                    raise ValueError(
+                        "Adaptive Qwen4 DFlash2 requires single-device text generation without LoRA, sampling replay or auxiliary output"
+                    )
+                spec = copy.copy(spec)
+                spec._metal_adaptive_verification = True
+                spec.enable_adaptive_verification = False
+                vllm_config.speculative_config = spec
         if not cache_config.enable_prefix_caching:
             return
         # The raw index ring belongs to the current request. A cached prefix

@@ -1,5 +1,7 @@
 # Experimental DFlash serving
 
+The following Qwen3 instructions apply to the original block drafter. For the separate Qwen4 path, see [Qwen4 DFlash2](#qwen4-dflash2).
+
 This implements the first experimental serving stage of
 [RFC #825](https://github.com/vllm-project/vllm-metal/issues/825): synchronous
 DFlash drafting with native Metal block attention and
@@ -227,3 +229,169 @@ DSpark serving integration (following [model/head qualification](dspark.md)),
 confidence/cost-based planning, sampled verification, and
 asynchronous execution remain separate roadmap items. Keep each
 change independently reviewable and qualify its lifecycle and serving behavior.
+
+## Qwen4 DFlash2
+
+This opt-in experiment pairs the text backbone of Qwen4-35B-A3B with its
+five-layer causal DFlash2 checkpoint. It shares the Qwen4 MTP target verifier
+and runs the draft on MLX. Supply local model directories and keep the
+checkpoint's original config and single BF16 safetensors file.
+
+```bash
+VLLM_METAL_MULTIMODAL_MODE=text-only VLLM_METAL_KV_OFFLOAD=1 \
+vllm serve /path/to/qwen4-target \
+    --language-model-only --dtype bfloat16 --mamba-ssm-cache-dtype float32 \
+    --distributed-executor-backend uni --async-scheduling \
+    --enable-prefix-caching --enable-chunked-prefill \
+    --max-num-seqs 4 --block-size 16 --max-model-len 67584 --max-num-batched-tokens 4224 \
+    --additional-config '{"ple_offload":{"mode":"on"}}' \
+    --speculative-config '{"method":"dflash","model":"/path/to/qwen4-draft","num_speculative_tokens":7}'
+```
+
+The eight-position draft block holds one committed input and up to seven
+candidate nodes. The scheduler may allocate fewer nodes. Siblings share a
+parent and compete for the same output position. Each accepted token follows
+a single path. Only that path updates the target and draft histories.
+
+For longer verbatim continuations, set `num_speculative_tokens` to 15
+in the same configuration. This raises the verification ceiling to 16
+positions including the anchor. The model still proposes at most seven
+tokens. The asynchronous scheduler can reserve extra space when every
+stream has committed a full block or has a long prompt suffix with a
+unique earlier occurrence. To start copying directly after prefill, the
+worker also checks that the first target token matches the source. Every
+stream must qualify. A mismatch, an ambiguous source, a state checkpoint
+or limited output space can prevent extension. During a confirmed copy
+the worker can skip draft scoring and advance the recurrent state along
+one path. The target still verifies each token and only the accepted path
+updates the history. Sampled proposals keep their original
+distribution and width. Keep the seven-token setting for the original
+verification ceiling.
+
+The default `draft_sample_method` is `greedy`. It applies to draft selection.
+For the measured target sampling settings, send `temperature=0.7`, `top_k=20`
+and `top_p=0.95` without specifying a seed. With a full 2,048-token draft
+window, native sampling and NAX, the worker builds independent trees and
+shares a verification budget across requests. The default selector also
+merges request-local suffix matches with model proposals and prices a small
+set of nearby batch widths.
+
+For experimental wide verification, include `"enable_adaptive_verification": true`
+inside the DFlash2 speculative configuration. Omit it to keep the original
+selector. On this MLX path the model configuration adapter passes the
+request to the Metal proposer before scheduling. This does not require
+CUDA graph capture. Use single-device text generation without LoRA,
+sampling replay or auxiliary output.
+
+For sampled requests, the experimental selector groups feasible
+verification widths by projection tiles, attention partitions and HC plans.
+It measures representative steps online and interpolates within a measured
+span. Unmeasured spans use the next larger launch or a proportional estimate
+above the measured range. Repeated observations at the same width estimate
+the additional cost of attending to longer histories.
+
+Sampling only uses bids reachable from funded draws. Cost observations
+from clipped or mixed steps are excluded. Saved costs are checked
+against live submissions before reuse.
+
+The Qwen4 warmup compares ordinary routed projections with paired and
+chained expert passes on representative wide matrices. A candidate must
+match the reference and win both timing orders. A single request's longest
+branching window determines recurrent state capacity, while projections
+and QSA partitioning use the total number of verification rows.
+
+For an unconstrained greedy target, send `temperature=0`. When the full
+draft window is available and the batch supports native greedy selection,
+the same NAX path can verify a tree. The worker ranks guesses deterministically
+even when the server allows probabilistic drafts. At each node it takes the
+target argmax over the valid vocabulary and follows the matching child, if
+any. Greedy and sampled trees maintain separate verification cost estimates.
+Mixed sampling modes or unsupported controls can fall back to chain
+verification. Near ties can resolve differently across verification layouts.
+
+A single greedy request keeps its available window, including any
+confirmed copy. For concurrent greedy requests, the worker ranks candidates
+by the probability of reaching them. It chooses the total width that
+maximizes expected output per unit of work, including one guaranteed
+target token per request. The work estimate includes a fixed cost, a
+per-row cost and an extra charge for crossing a Q8 projection fragment.
+Neither saved timings nor live measurements determine greedy width, even
+when experimental wide verification is enabled. If a full Q8 fragment
+fits, the device plan sets a lower bound to avoid extra attention
+partitions at narrower widths.
+
+When some requests use suffix matches and others rely on model guesses,
+the two sources have different confidence estimates. The worker keeps
+the shared model budget within the available slots and still assigns
+individual slots by probability. This prevents a high copy rate from
+shrinking the budget for the rest of the batch.
+
+Calibration restarts when the active request set changes. Each verified
+parent gives feedback about all its proposed children, including children
+that did not fit the budget. Only verified tokens can be committed.
+Changing batching, prompt chunking, cache hits or precision may change
+the selected tokens, especially when the top logits are close.
+
+To use probabilistic drafts, replace the speculative configuration in the
+example with the following argument.
+
+```bash
+--speculative-config '{"method":"dflash","model":"/path/to/qwen4-draft","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+```
+
+For unseeded sampled trees the worker uses measured execution time to price verification widths.
+It assigns nodes across requests one at a time. The score for a node is
+fixed before drawing its token. The probability of that draw can reduce
+the scores of its descendants, while the selected node stays funded. The worker draws
+siblings without replacement. The rejection sampler uses their conditional
+probabilities and preserves target mass outside the shortlist. A matching
+suffix can extend the tree with a request-local history path. The sampler
+can follow those extra edges after correction, but never uses them as
+random model proposals. Unsupported sampling constraints can move verification
+to the ordinary chain path.
+
+For probabilistic DFlash2 proposals, the default verification method is
+`standard`. To experiment with joint acceptance across a branch, add
+`"rejection_sample_method":"block"` to the same speculative configuration.
+This option supports native Top-k and Top-p sampling on a proposal tree.
+A sampled child carries its prefix probability into the
+next decision. Siblings compete for the residual distribution in draw
+order. Copy-only edges can match the selected token without consuming
+proposal probability. Ordinary chains retain their existing sampler.
+Timing data is kept separately for the two verification methods.
+
+With probabilistic drafts and block verification, a batch of seeded requests
+can also use the native tree with the default width selector. Each request
+receives an equal share of the batch budget before proposal draws. A clipped
+request leaves its unused slots free. Timing samples and previous requests
+do not set this share. Verification keys use the request seed, committed
+output length and row within the tree. Reordering unchanged trees preserves
+their draws. Changes to batch size, available context, model logits or tree
+shape can still change the generated text for the same seed.
+
+Seeded requests retain chain verification for the experimental adaptive
+selector, standard rejection, deterministic drafts and batches that mix
+seeded and unseeded sampling.
+
+During continuous tree verification, GDN can retain a materialized root
+and two sets of selected updates. A prefix checkpoint or request switch
+uses the reconstructed state. This optimization leaves the logical cache
+boundaries unchanged.
+
+The draft projects the five target features with eight-bit affine weights
+and uses four-bit affine projections in its five decoder layers. The
+candidate shortlist is rescored with the target head. A rotating draft
+history reserves one private block for uncommitted rows. The committed
+history remains available when a proposal is discarded.
+The target retains its own weights. Numerical results can vary with matrix
+shape and attention partitioning. No Splash runtime is required.
+
+The worker can reuse its private draft window after a matching local target
+prefix hit. For eligible text prompts the async scheduler provides vLLM's
+prefix hashes, including the cache salt. A matching draft snapshot can
+survive changes in physical page numbers during an SSD restore. Only target
+cache pages and recurrent state use the SSD connector. The draft window is
+private to the worker. A restart or a missing snapshot rebuilds draft history
+from the newly processed rows. This can affect acceptance. The tested scope
+is text-only, single-device serving. The Qwen3 qualification and scheduling
+claims above do not extend to this path.

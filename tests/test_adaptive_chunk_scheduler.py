@@ -533,3 +533,49 @@ def test_async_mtp_reserves_private_prefill_but_shares_cached_blocks(
     for key in ("third", "fourth"):
         add_request(scheduler, key, 64)
     assert _step(scheduler).num_scheduled_tokens == {"third": 8, "fourth": 8}
+
+
+def test_dflash_reserves_copy_space_only_for_confirmed_batches(monkeypatch):
+    from weakref import WeakKeyDictionary
+
+    class Stream:
+        num_output_tokens = 0
+        prompt_token_ids = None
+        sampling_params = SimpleNamespace(temperature=0)
+
+    scheduler = object.__new__(AsyncMTPChunkScheduler)
+    scheduler._prefix_groups = ()
+    scheduler._draft_block = 4
+    scheduler._last_committed = WeakKeyDictionary()
+    a, b = Stream(), Stream()
+    scheduler.requests = {"a": a, "b": b}
+    monkeypatch.setattr(AsyncScheduler, "_update_after_schedule", lambda *_: None)
+
+    def schedule(n, m, limit=7):
+        a.num_output_tokens += n
+        b.num_output_tokens += m
+        out = SimpleNamespace(
+            num_scheduled_tokens={"a": 4, "b": 4},
+            num_spec_tokens_to_schedule=limit,
+        )
+        scheduler._update_after_schedule(out)
+        return out.num_spec_tokens_to_schedule
+
+    scheduler.num_spec_tokens = 7
+    # Reserve only if every prompt has a disjoint and unambiguous source.
+    tail = list(range(24))
+    for stream in (a, b):
+        stream.prompt_token_ids = tail + list(range(24, 32)) + tail
+        stream.num_prompt_tokens = len(stream.prompt_token_ids)
+        stream.num_computed_tokens = stream.num_prompt_tokens - 4
+    assert schedule(0, 0) == 7
+    assert schedule(1, 1) == 7
+    assert schedule(1, 1) == 3
+    a, b = Stream(), Stream()
+    scheduler.requests = {"a": a, "b": b}
+    assert schedule(0, 0) == 3
+    assert schedule(4, 4) == 7
+    assert schedule(4, 1) == 3
+    assert schedule(4, 4, limit=2) == 2
+    b.sampling_params = SimpleNamespace(temperature=0.7)
+    assert schedule(4, 4) == 3

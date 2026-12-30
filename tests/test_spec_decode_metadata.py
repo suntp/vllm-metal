@@ -450,7 +450,7 @@ class TestSpecDecodePolicy:
 
     def test_hybrid_rejects_non_ngram_speculator(self) -> None:
         with pytest.raises(
-            NotImplementedError, match="ngram method and native Qwen MTP"
+            NotImplementedError, match="ngram, native Qwen MTP and Qwen4 DFlash2"
         ):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
@@ -750,7 +750,7 @@ class TestVerifySampledQwen:
             )
             for i, sp in enumerate(params)
         ]
-        runner = SimpleNamespace(_native_sampling_step=11)
+        runner = SimpleNamespace(_native_sampling_step=11, _drafter=None)
         logits = mx.random.normal((8, 64), key=mx.random.key(13))
         # Compare against the sequential verifier with the same keys,
         # including a stop, a seeded peer and an unused unseeded bonus.

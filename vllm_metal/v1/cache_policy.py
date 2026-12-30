@@ -612,11 +612,28 @@ class ModelCachePolicy:
         mamba_block_size = cache_config.mamba_block_size
         # Upstream resolves this during config setup and asserts it here.
         assert mamba_block_size is not None
-        return plan.state_cache_spec(
+        spec = plan.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
             mamba_cache_mode=cache_config.mamba_cache_mode,
         )
+        from vllm_metal.config import QWEN4_GDN_SCAN_ROWS
+        from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
+
+        config = getattr(self._runner, "vllm_config", None)
+        if (
+            cache_config.mamba_cache_mode == "align"
+            and getattr(cache_config, "prefix_match_unit", None)
+            and is_qwen4_dflash(getattr(config, "speculative_config", None))
+            and hasattr(spec, "prefill_checkpoint_alignment")
+            and cache_config.prefix_match_unit % QWEN4_GDN_SCAN_ROWS == 0
+        ):
+            return replace(
+                spec,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=QWEN4_GDN_SCAN_ROWS,
+            )
+        return spec
 
     def _attention_layer_spec(
         self,
