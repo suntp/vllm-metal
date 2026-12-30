@@ -219,6 +219,15 @@ def warm_forest(drafter, vocab, prefill_rows, max_len, page_rows, modules=()):
             else mx.zeros(ids.shape, mx.float32)
         )
         mx.eval(frontier(ids, scores, [1.0], [-1], noise))
+        if getattr(drafter, "_prefix_body", None) is not None:
+            try:
+                import vllm_metal.metal._tree_ops  # noqa: F401
+
+                from .prefix import layout
+            except ImportError:
+                pass
+            else:
+                mx.eval(layout(mx.zeros((1, depth, 4), mx.int32), 0))
         if noise is not None:
             mx.eval(frontier(ids, scores, [1.0], [-1]))
         if noise is not None and drafter.lanes > 1:

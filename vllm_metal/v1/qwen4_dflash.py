@@ -47,6 +47,12 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
             or embed.as_linear
         )
         worker.model = DFlash2Model(spec.model, embed, head)
+        # Full-graph replay remains separate from the checked recurrent prefix.
+        worker._prefix_body = (
+            adapter._target_backbone(runner.model)
+            if runner.vllm_config.lora_config is None
+            else None
+        )
         worker._prefix = None
         adapter.dflash_layers = worker.model.layers_to_capture
         worker.config_cache = runner.cache_config
@@ -499,6 +505,22 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
         return ends
 
     def start_prefix(self, ctx, nodes):
+        if self._prefix_body is not None:
+            try:
+                import vllm_metal.metal._tree_ops  # noqa: F401
+
+                from .mtp_tree.prefix import RecurrentPrefix
+            except ImportError:
+                logger.debug("Optional DFlash2 replay unavailable", exc_info=True)
+            else:
+                self._prefix = RecurrentPrefix.create(
+                    self._prefix_body, self.depth, self.tree_budget.stats
+                )
+            self._prefix_body = None
+        if self._prefix is not None:
+            self._prefix.stats = self.tree_budget.stats
+            rid, req = ctx.decode_reqs[0]
+            return self._prefix.start(rid, req, ctx.decode_token_ids[0][-1], nodes)
         return None
 
     def _propose(self, ctx):

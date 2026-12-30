@@ -386,6 +386,24 @@ history remains available when a proposal is discarded.
 The target retains its own weights. Numerical results can vary with matrix
 shape and attention partitioning. No Splash runtime is required.
 
+The optional native extension can overlap the first three recurrent target
+layers with scheduling for a single greedy request. For this local experiment,
+build it with the same Python environment as the server. The extension uses
+MLX 0.32.5 internals and must be rebuilt if the environment changes.
+
+```sh
+PYTHON="$(command -v python)" bash vllm_metal/metal/tree_replay/build.sh
+```
+
+A complete model-only proposal can start the first layer while the scheduler
+receives the tree. The next two layers need the resolved PLE rows. Before
+reuse, the worker checks the selected tree, request, history and state
+bindings. It compares each new replay plan with the ordinary forward pass
+on first use. Only the accepted path can update the cache. Clipped trees,
+LoRA, unsupported layouts and installations without the extension use the
+ordinary verifier. Full-model command replay remains experimental and is
+excluded from serving.
+
 The worker can reuse its private draft window after a matching local target
 prefix hit. For eligible text prompts the async scheduler provides vLLM's
 prefix hashes, including the cache salt. A matching draft snapshot can
