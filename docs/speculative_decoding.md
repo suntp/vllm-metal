@@ -17,6 +17,11 @@ Experimental [DFlash serving](dflash.md) is also available for a qualified Qwen3
 target/draft pair, with scheduler-owned prefix reuse. It supports fixed widths and
 vLLM's batch-size-based draft schedule, including K=0 pause/resume.
 
+The experimental Qwen4 MoE path also accepts a compatible
+`DFlash2DraftModel` through the same `dflash` method. See
+[Qwen4 DFlash2](dflash.md#qwen4-dflash2) for its separate cache and
+sampling constraints.
+
 Experimental [DSpark serving](dspark.md) uses the same scheduler-owned cache
 lifecycle with DSpark's own embeddings and Markov prediction head. It supports
 scheduler-owned prefix reuse and verifies greedy proposals on the target.
@@ -181,7 +186,36 @@ for recurrent drafts, local copies and scoped copies. For each observed vector o
 committed tokens by elapsed time, including drafting and rollback.
 It interpolates costs and estimates accepted prefixes for unseen vectors.
 
-A request can try a second recurrent draft after five consecutive hits.
+This experimental branch also prices short verification trees for local
+asynchronous Qwen4 sampling with BF16 activations, FP32 recurrent state,
+per-row commits, NAX and the coarse draft head. For example, use
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
+The reservation permits up to three candidate nodes. The first two form
+a chain. A third slot can hold an alternative to the first token, either
+a second model candidate or a request-local history match. Lanes with more
+expected misses at the second depth can instead put their spare edge
+under the primary candidate. A short suffix
+can only compete for this alternative slot. It cannot start a long copy.
+
+The worker samples the target distribution at each node and follows
+matching edges until a miss, stop or output limit. The accepted path
+determines the GDN state, convolution history, QSA writes and the hidden
+rows used by the next draft. Draft layers can run while the host resolves
+the path. Padding stays private to the draft cache and is trimmed before
+the next proposal. The three-node tree can commit at most three tokens
+including the correction or bonus.
+
+The worker measures the GPU span of target command buffers and elapsed
+cycle time. It checks stored cost estimates against live observations.
+Cost files under `~/.cache/vllm-metal/mtp` contain timings only. The
+worker keeps acceptance counters in memory. All lanes share the short
+tree shape. A checkpoint or a short remaining output can cap the whole
+batch. Unseeded native target sampling with deterministic proposals is
+the experimental path. Seeded requests, probabilistic drafting, explicit
+batch schedules and mixed prefill retain their existing behavior.
+
+Outside this experiment a request can try a second recurrent draft after
+five consecutive hits.
 The earlier observations must predict at least a 50% chance of another
 such run, excluding the five triggering steps. Peers can stay at one.
 If all requests meet the corresponding rejection criterion the worker
@@ -193,11 +227,15 @@ Supplying a positive Dynamic SD entry explicitly sets the recurrent depth.
 
 In a mixed batch the first copy window is limited to the mean available
 width across live requests. Ordinary peers keep one draft when eligible.
-An accepted copy prefix allows up to twice its length on the next step,
+When the mean rounds down to one, the worker first measures this compact
+window before trying a wider one. Larger initial windows can start copying
+immediately. An accepted copy prefix allows up to twice its length,
 subject to the same capacity and checkpoint constraints. A rejection
 limits further attempts at that position. When a mixed batch sustains a
 wider copy window, the worker also measures one draft per eligible request.
-It keeps the window that commits more tokens per second across the batch.
+The wider window must still commit more tokens per second after excluding
+its most favorable observation and the compact window's least favorable
+observation. Ties and inconclusive measurements favor the compact window.
 A copy-only batch can use the
 full window immediately. The common-prefix fallback retains batch-wide
 selection.

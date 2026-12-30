@@ -232,6 +232,8 @@ class RequestState:
     # First-position evidence for optional Qwen4 completed-output reuse.
     copy_hits: int = 0
     copy_misses: int = 0
+    page_revisions: tuple | None = None
+    draft_prefix_hashes: tuple[int, tuple[bytes, ...]] | None = None
 
 
 class PrefillRequest(NamedTuple):
@@ -641,22 +643,13 @@ class MetalModelRunner:
                     "window mode does not support non-GDN hybrid state "
                     f"families (this target is {family!r})"
                 )
-            head_dims = self.head_dim_per_layer
-            max_head_dim = (
-                max(head_dims) if head_dims else self.model_config.get_head_size()
-            )
-            if max_head_dim > PA_WINDOW_MAX_HEAD_SIZE:
-                return (
-                    f"head size {max_head_dim} exceeds the window mode's "
-                    f"{PA_WINDOW_MAX_HEAD_SIZE}"
-                )
-            return None
-        if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
-            return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
-        if self.is_mla:
-            return "window mode does not support MLA models"
-        if self.is_hybrid:
-            return "window mode does not support hybrid models"
+        else:
+            if not envs.VLLM_METAL_SPEC_VERIFY_WINDOW:
+                return "VLLM_METAL_SPEC_VERIFY_WINDOW is off"
+            if self.is_mla:
+                return "window mode does not support MLA models"
+            if self.is_hybrid:
+                return "window mode does not support hybrid models"
         head_dims = self.head_dim_per_layer
         max_head_dim = (
             max(head_dims) if head_dims else self.model_config.get_head_size()
@@ -1634,24 +1627,41 @@ class MetalModelRunner:
             if replay is not None:
                 self._execute_model_state = replay
                 return
-        # Bindings for a whole expert or KV bank can force frequent commits
-        # even when each verification row reads just a small part of it.
-        # Scope the larger limit to the runner thread, leaving profiling,
-        # prompt work, mixed batches and environment overrides untouched.
+        # Sparse routes reference entire banks. MLX counts the byte extent
+        # of each binding, including unused pages. Scope the submission
+        # limit to this forward and respect explicit environment settings.
         buffers: AbstractContextManager[object] = nullcontext()
         if (
             isinstance(self._drafter, Qwen4MTPProposer)
-            and not prefill_reqs
-            and decode_reqs
             and "MLX_MAX_MB_PER_BUFFER" not in os.environ
         ):
-            widths = {
-                len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
-                for rid, _ in decode_reqs
-            }
-            if widths == {1}:
-                buffers = mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=2000)
-                logger.info_once("Qwen4 one-draft scoped command buffers active")
+            runtime = self._paged_attention_runtime
+            budget = self._drafter.tree_budget
+            limit = None
+            if prefill_reqs:
+                from vllm_metal.attention.impls.qwen4_moe import sparse_route_batch
+
+                if (
+                    budget is not None
+                    and isinstance(runtime, HybridPagedAttentionRuntime)
+                    and all(p.start_pos for p in prefill_reqs)
+                    and sparse_route_batch(sum(len(p.token_ids) for p in prefill_reqs))
+                ):
+                    limit = runtime.cache_binding_limit
+            elif decode_reqs:
+                widths = {
+                    len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
+                    for rid, _ in decode_reqs
+                }
+                # A lane with only its root can share an in-flight tree.
+                tree = budget is not None and budget.pending is not None and any(widths)
+                if tree or widths == {1}:
+                    limit = 2000
+                    if tree and isinstance(runtime, HybridPagedAttentionRuntime):
+                        limit = max(limit, runtime.cache_binding_limit)
+            if limit is not None:
+                buffers = mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=limit)
+                logger.info_once("Qwen4 scoped command buffer limit %d", limit)
         with buffers:
             self._execute_model_state = self._forward_paged(
                 batch, prefill_reqs, decode_reqs, scheduler_output
@@ -1762,6 +1772,11 @@ class MetalModelRunner:
             and not has_prefill
             and len(all_token_ids) > len(decode_segments)
         ):
+            if (
+                isinstance(self._drafter, Qwen4MTPProposer)
+                and self._drafter.tree_budget is not None
+            ):
+                input_ids = self._drafter.tree_budget.mark(input_ids, start=True)
             ctx.qwen4_ple_tokens = input_ids, all_token_ids
             for wrapper in getattr(
                 self._paged_attention_runtime, "ple_prefetchers", ()
@@ -1830,10 +1845,13 @@ class MetalModelRunner:
         aligned_replay: AlignedReplayState | None = None,
         skip_logits: bool = False,
         apply_block_updates: bool = True,
+        split_mixed: bool = False,
     ) -> _PagedForwardState:
         """Run one packed forward without sampling or advancing history."""
         if replay_segment is not None:
             decode_segments = (replay_segment,)
+        elif split_mixed and prefill_reqs:
+            decode_segments = ()
         else:
             decode_segments = self._spec_decode_controller.build_decode_segments(
                 decode_reqs,
@@ -1896,7 +1914,7 @@ class MetalModelRunner:
             cu_seqlens.append(len(all_token_ids))
             decode_info.append(
                 (
-                    [list(group) for group in segment.block_ids],
+                    segment.block_ids,
                     segment.cache_start_pos,
                     segment.num_query_tokens,
                 )
@@ -1947,6 +1965,32 @@ class MetalModelRunner:
             ):
                 self._apply_kv_block_updates(scheduler_output)
             if ctx is not None and runtime is not None and runtime.needs_step_context():
+                if (
+                    isinstance(self._drafter, Qwen4MTPProposer)
+                    and self._drafter.tree_budget is not None
+                    and not (split_mixed and prefill_reqs)
+                ):
+                    ctx.draft_tree = self._drafter.bind_tree(
+                        decode_segments,
+                        decode_reqs,
+                        not prefill_reqs
+                        and self._native_sampling_enabled
+                        and self.merge_verify_windows
+                        and aligned_replay is None
+                        and not scheduler_output.has_structured_output_requests
+                        and envs.VLLM_METAL_QWEN4_QSA_NAX
+                        and not envs.VLLM_METAL_DISABLE_NAX
+                        and get_ops().nax_supported(),
+                    )
+                extra = getattr(scheduler_output, "metal_prompt_checkpoints", None)
+                if extra:
+                    for j, pr in enumerate(prefill_reqs, start=len(decode_reqs)):
+                        if pr.req_id in extra:
+                            boundary, targets = extra[pr.req_id]
+                            offset = boundary - pr.start_pos
+                            if not 0 < offset < len(pr.token_ids):
+                                raise RuntimeError("Checkpoint outside prefill span")
+                            ctx.prompt_checkpoints.append((j, offset, targets))
                 self._populate_paged_step(
                     ctx,
                     runtime,
@@ -1966,6 +2010,20 @@ class MetalModelRunner:
             )
             if stage_early:
                 ctx.ple_after_lookup = partial(self._stage_next_ple, prefill_reqs)
+                # The first prompt chunk has no predecessor to issue its read.
+                # Start it before the leading layers, using the same request-local
+                # row hashes as the normal one-chunk lookahead.
+                if (
+                    not decode_reqs
+                    and not use_mm_forward
+                    and all(pr.start_pos == 0 for pr in prefill_reqs)
+                ):
+                    try:
+                        runtime.ple_prefetchers[0].prefetch(
+                            [(pr.token_ids, []) for pr in prefill_reqs]
+                        )
+                    except Exception:
+                        logger.warning("PLE initial gather failed", exc_info=True)
 
             # ---- forward (lazy graph + async submit) ----
             offset_caches = [OffsetCache(0, index=i) for i in range(self.num_layers)]
@@ -2128,6 +2186,12 @@ class MetalModelRunner:
                         logits_indices=logits_layout.indices,
                     )
                     logits = target_output.logits
+                    if (
+                        not prefill_reqs
+                        and isinstance(self._drafter, Qwen4MTPProposer)
+                        and self._drafter.tree_budget is not None
+                    ):
+                        logits = self._drafter.tree_budget.mark(logits, start=False)
                     target_hidden_states = target_output.hidden_states
                     target_aux_hidden_states = target_output.aux_hidden_states
                     del target_output
@@ -2158,6 +2222,8 @@ class MetalModelRunner:
                 forward_outputs.append(target_hidden_states)
                 if (
                     not prefill_reqs
+                    and not split_mixed
+                    and (ctx is None or ctx.draft_tree is None)
                     and not scheduler_output.has_structured_output_requests
                     and (self.tp is None or self.tp.size == 1)
                 ):
@@ -2168,8 +2234,23 @@ class MetalModelRunner:
                     )
                     if greedy_verification is not None:
                         forward_outputs.append(greedy_verification)
+            decision_tree = (
+                self._drafter.tree_current
+                if isinstance(self._drafter, Qwen4MTPProposer)
+                and not (split_mixed and prefill_reqs)
+                else None
+            )
+            if decision_tree is not None:
+                greedy_verification = decision_tree.submit(
+                    logits, decode_reqs, self._vocab_size, self._next_native_sample_key
+                )
+                forward_outputs.append(greedy_verification)
             self._submit_paged_forward_outputs(*forward_outputs)
-            if not prefill_reqs:
+            if decision_tree is not None and not split_mixed:
+                self._drafter.dispatch_tree_ahead(
+                    decision_tree, target_hidden_states, decode_reqs
+                )
+            elif not prefill_reqs and not split_mixed:
                 greedy_verification = self._submit_pair_drafts(
                     decode_segments,
                     decode_reqs,
@@ -2428,6 +2509,31 @@ class MetalModelRunner:
         """Draw for the output rank, preserving the singleton verifier path."""
         decode_reqs = state.decode_reqs
         decode_segments = state.decode_segments
+        if (
+            isinstance(self._drafter, Qwen4MTPProposer)
+            and self._drafter.tree_current is not None
+        ):
+            tree = self._drafter.tree_current
+            if grammar_output is not None or tree.segments is not decode_segments:
+                raise RuntimeError("Mismatched MTP tree verification")
+            emitted = tree.accepted()
+            if tree.branched and not tree.dynamic:
+                self._drafter.tree_budget.calibrate(tree, emitted)
+            if state.prefill_reqs:
+                return (
+                    emitted,
+                    {},
+                    sample_prefill_tokens(
+                        logits,
+                        state.prefill_reqs,
+                        state.logits_cu_seqlens,
+                        len(decode_segments),
+                        self._sampler,
+                        vocab_size=self._vocab_size,
+                        next_native_rng_key=self._next_native_sample_key,
+                    ),
+                )
+            return emitted, {}, _SamplingResult([])
         if state.greedy_verification is not None and grammar_output is None:
             if len(decode_reqs) > 1 or not is_greedy_temperature(
                 decode_reqs[0][1].sampling_params
@@ -2721,6 +2827,20 @@ class MetalModelRunner:
                     batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
                 )
 
+        if (
+            isinstance(self._drafter, Qwen4MTPProposer)
+            and self._drafter.tree_current is not None
+        ):
+            # Ingest the hidden states and tokens along the selected path,
+            # including a non-contiguous sibling, never the flattened tree.
+            tree = self._drafter.tree_current
+            packed = target_hidden_states.reshape(-1, target_hidden_states.shape[-1])
+            target_hidden_states = packed[tree.rows]
+            if prefill_reqs:
+                target_hidden_states = mx.concatenate(
+                    [target_hidden_states, packed[paged_state.num_decode_tokens :]],
+                    axis=0,
+                )
         # ---- update decode state ----
         for i, (req_id, state) in enumerate(decode_reqs):
             sampled_ids = decode_token_ids[i]
@@ -2791,7 +2911,13 @@ class MetalModelRunner:
             )
 
         num_speculative_tokens = scheduler_output.num_spec_tokens_to_schedule
+        prompt_checkpoints = getattr(scheduler_output, "metal_prompt_checkpoints", None)
         draft_ctx = ProposeContext(
+            prompt_checkpoints={
+                rid: value[0] for rid, value in prompt_checkpoints.items()
+            }
+            if prompt_checkpoints
+            else None,
             target_hidden_states=target_hidden_states,
             target_aux_hidden_states=paged_state.target_aux_hidden_states,
             decode_reqs=decode_reqs,
@@ -3221,6 +3347,12 @@ class MetalModelRunner:
                     self._copy_paged_block_ids(new_block_ids)
                 ):
                     state.block_ids[group_index].extend(group_block_ids)
+                    if group_block_ids and state.page_revisions is not None:
+                        snapshots = list(state.page_revisions)
+                        snapshots[group_index] = snapshots[group_index].extend_snapshot(
+                            group_block_ids
+                        )
+                        state.page_revisions = tuple(snapshots)
                 if self._paged_state_group_indices:
                     req_state_ids = self._state_block_ids_by_req[req_id]
                     for group_index, group_block_ids in enumerate(

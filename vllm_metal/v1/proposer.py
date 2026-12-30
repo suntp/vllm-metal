@@ -103,6 +103,8 @@ class ProposeContext:
     # Accepted target state to submit with Qwen4 drafting, even on a step
     # that ends up producing no draft (e.g. a stop token).
     verify_state_roots: Sequence[mx.array] = ()
+    # Additional reusable prompt boundaries selected by the scheduler.
+    prompt_checkpoints: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
