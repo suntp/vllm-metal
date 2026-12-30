@@ -9,7 +9,27 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-from vllm_metal.attention.impls.affine_q6 import affine_q6_verify
+from vllm_metal.attention.impls.affine_q6 import affine_q6_verify, indexed_q6_scores
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal affine kernels")
+def test_shortlist_ties_tail_and_indexed_rescore():
+    from vllm_metal.v1.native_logprobs import _topk_token_ids
+
+    # A repeated maximum overflows the fast list, whereas the best
+    # candidate of the other row is in a partial tile.
+    logits = mx.zeros((2, 8193), mx.bfloat16)
+    logits[1, -1] = 3
+    logits[1, :8] = 2
+    ids = _topk_token_ids(logits, 8, shortlist=True)
+    assert ids.tolist() == [list(range(8)), [8192, *range(7)]]
+    linear = nn.Linear(256, 16, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    head = linear.to_quantized(group_size=64, bits=6)
+    rows = mx.stack([mx.ones((256,), mx.bfloat16), -mx.ones((256,), mx.bfloat16)])
+    ids = mx.array([list(range(8)), list(range(15, 7, -1))], mx.int32)
+    ref = mx.take_along_axis(head(rows), ids, axis=1)
+    assert mx.array_equal(indexed_q6_scores(head, rows, ids), ref).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal affine kernels")

@@ -171,6 +171,29 @@ class TestTopKTopPMaskParity:
         assert kept_mlx == kept_ref
 
     @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+    def test_sibling_rejection_retains_non_draft_mass(self):
+        from vllm_metal.v1.compact_nucleus import draw_nucleus
+
+        # The first rejected proposal removes all mass on token 0.
+        # The second sibling cannot be accepted. Token 16 is outside q.
+        logits = mx.full((3, 18), -mx.inf, mx.float32)
+        logits[:, 0] = logits[:, 16] = 0.0
+        logits[:, 17] = -0.1
+        tree = (
+            mx.broadcast_to(mx.arange(16, dtype=mx.int32), (3, 16)),
+            mx.broadcast_to(mx.array([0.5, 0.5] + [0.0] * 14), (3, 16)),
+            mx.array([17, 1, 0], mx.int32),
+            mx.array([-1, 0, 0], mx.int32),
+            mx.zeros((3,), mx.int32),
+            mx.full((3,), 3, mx.int32),
+        )
+        cut, _, draws = draw_nucleus(
+            logits, [0.95] * 3, mx.zeros((3,), mx.int64), ranks=[2] * 3, tree=tree
+        )
+        assert draws[0].item() == 16
+        assert cut[:, 0].tolist() == [0.0] * 3
+
+    @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
     def test_nucleus_selects_per_row_without_host_fallback(self):
         from vllm_metal.v1.compact_nucleus import compact_nucleus, topk_mask
 

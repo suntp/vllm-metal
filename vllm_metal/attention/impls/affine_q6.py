@@ -36,6 +36,11 @@ _SOURCE = r"""
     const int lane = thread_index_in_simdgroup;
     const int out_row = threadgroup_position_in_grid.y * 8
         + simdgroup_index_in_threadgroup * 4;
+    #ifdef INDEXED
+    const int first = threadgroup_position_in_grid.z;
+    #else
+    constexpr int first = 0;
+    #endif
     float acc[ROWS][4] = {};
 
     for (int block = 0; block < K; block += block_size) {
@@ -45,7 +50,7 @@ _SOURCE = r"""
         float sum[ROWS] = {};
         #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
-            const device T* src = x + r * K + input_col;
+            const device T* src = x + (first+r) * K + input_col;
             #pragma unroll
             for (int p = 0; p < 8; p += 4) {
                 const float a = float(src[p]);
@@ -62,7 +67,11 @@ _SOURCE = r"""
 
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
+            #ifdef INDEXED
+            const int col = ids[first * N + out_row + c];
+            #else
             const int col = out_row + c;
+            #endif
             const device uchar* w = (const device uchar*)weight
                 + size_t(col) * input_bytes + input_col * 3 / 4;
             const float scale = scales[col * groups + group];
@@ -96,7 +105,7 @@ _SOURCE = r"""
         for (int c = 0; c < 4; ++c) {
             float value = simd_sum(acc[r][c]);
             if (lane == 0) {
-                out[r * N + out_row + c] = T(value);
+                out[(first+r) * N + out_row + c] = T(value);
             }
         }
     }
@@ -104,12 +113,14 @@ _SOURCE = r"""
 
 
 @cache
-def _q6_verify_kernel():
+def _q6_verify_kernel(indexed=False):
     return mx.fast.metal_kernel(
-        name="vllm_metal_affine_q6_verify",
-        input_names=["x", "weight", "scales", "biases"],
+        name="vllm_metal_affine_q6_gather"
+        if indexed
+        else "vllm_metal_affine_q6_verify",
+        input_names=["x", "weight", "scales", "biases"] + (["ids"] if indexed else []),
         output_names=["out"],
-        source=_SOURCE,
+        source=("#define INDEXED 1\n" if indexed else "") + _SOURCE,
     )
 
 
@@ -163,5 +174,35 @@ def affine_q6_verify(linear: nn.Module, rows: mx.array) -> mx.array | None:
             ("N", output_size),
         ],
         grid=(32, output_size // 4, 1),
+        threadgroup=(32, 2, 1),
+    )[0]
+
+
+def indexed_q6_scores(linear, hidden, ids):
+    "Score shortlisted rows directly, without materializing per-token weights."
+    m, n = ids.shape
+    k = hidden.shape[-1]
+    if (
+        not is_affine_q6_head(linear)
+        or not n
+        or n % 8
+        or not m
+        or k % 256
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or hidden.dtype not in (mx.bfloat16, mx.float16)
+        or hidden.dtype != linear.scales.dtype
+        or hidden.dtype != linear.biases.dtype
+        or ids.dtype != mx.int32
+        or linear.weight.shape[1] * 32 != k * 6
+        or linear.scales.shape != (linear.weight.shape[0], k // 64)
+    ):
+        return None
+    return _q6_verify_kernel(True)(
+        inputs=[hidden, linear.weight, linear.scales, linear.biases, ids],
+        output_shapes=[(m, n)],
+        output_dtypes=[hidden.dtype],
+        template=[("T", hidden.dtype), ("ROWS", 1), ("K", k), ("N", n)],
+        grid=(32, n // 4, m),
         threadgroup=(32, 2, 1),
     )[0]
