@@ -323,6 +323,14 @@ def test_affine8_up_mix_preserves_stock_packed_bf16_bits(scale):
         low = mx.random.normal((1, rows, 256), dtype=mx.bfloat16) * scale
         normed = mx.random.normal((1, rows, 8192), dtype=mx.bfloat16)
         actual = up_mix.try_hc_up_mix(up, low, normed)
+        if (
+            rows >= up_mix.Q8_TILE_ROWS
+            and not up_mix.envs.VLLM_METAL_DISABLE_NAX
+            and up_mix.get_ops().nax_supported()
+        ):
+            # Returning the reference on the first invocation hides a bad
+            # dispatch unless we also check the qualification result.
+            assert up_mix._decode_nax_mix.ready.get(rows) is True
         if actual is None:
             assert up_mix._packed_mix.ready[rows] is False
             continue
@@ -520,7 +528,7 @@ def test_verify_hc_matches_wrapped_projections_and_serial_mixing(monkeypatch, wi
 
 
 @pytest.mark.parametrize(
-    ("requests", "width"), [(2, 2), (2, 3), (3, 2), (5, 3), (4, 2)]
+    ("requests", "width"), [(2, 2), (2, 3), (3, 2), (5, 3), (4, 2), (8, 3)]
 )
 def test_packed_hc_verify_preserves_per_depth_projection_and_request_order(
     monkeypatch, requests, width
@@ -538,7 +546,7 @@ def test_packed_hc_verify_preserves_per_depth_projection_and_request_order(
         verify_window_q=width,
         qwen4_mtp_max_seqs=requests,
     )
-    check = up_mix._batch_mix(width)
+    check = up_mix._batch_mix(width, up_mix._matrix_up(requests))
     monkeypatch.setattr(check, "ready", {})
     flag = "VLLM_METAL_QWEN4_VERIFY_HC_FUSED"
     try:

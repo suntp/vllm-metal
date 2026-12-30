@@ -136,10 +136,15 @@ def test_first_use_surfaces_invalid_arguments_without_disabling_fusion():
 
 def test_matrix_verification_obeys_layout_and_invariance(monkeypatch):
     from vllm_metal.attention.impls import qwen4_verify as verify
+    from vllm_metal.attention.impls import qwen4_verify_projection as projection
 
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
-    monkeypatch.setattr(verify, "get_ops", lambda: Mock(nax_supported=lambda: True))
+    monkeypatch.setattr(
+        verify,
+        "get_ops",
+        lambda: Mock(nax_supported=lambda: True, detected_gpu_core_count=lambda: 20),
+    )
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setattr(verify.vllm_envs, "VLLM_BATCH_INVARIANT", False)
     ctx = PagedAttentionContext(
@@ -153,21 +158,54 @@ def test_matrix_verification_obeys_layout_and_invariance(monkeypatch):
     )
     prepare_verify_window(ctx)
     assert ctx.qwen4_matrix_rows == 6
+    plan = ctx.qwen4_matrix_plan
+    assert plan is not None and plan.rows == 6 and plan.qsa_parts == 16
+    tree = replace(ctx)
+    tree.draft_tree = Mock()
+    prepare_verify_window(tree)
+    assert tree.qwen4_matrix_plan is plan
     mixed = replace(ctx, cu_seqlens=[0, 1, 4, 6])
     prepare_verify_window(mixed)
-    assert not mixed.qwen4_matrix_rows
+    assert not mixed.qwen4_matrix_rows  # inconsistent maximum
+    clipped = replace(
+        ctx,
+        offsets=[1, 2, 3, 4],
+        num_decode_requests=4,
+        qwen4_mtp_max_seqs=4,
+        cu_seqlens=[0, 1, 3, 5, 6],
+    )
+    prepare_verify_window(clipped)
+    assert not clipped.qwen4_matrix_rows
+    ragged = replace(mixed, verify_window_q=3)
+    prepare_verify_window(ragged)
+    assert ragged.qwen4_matrix_plan is plan
+    assert ragged.qwen4_matrix_rows == 6 and ragged.is_qwen4_hc_batch
+    assert not ragged.is_qwen4_verify_batch  # no shared QSA page stride
+    monkeypatch.setattr(projection, "get_context", lambda: ragged)
+    packed = Mock(shape=(1, 6, 16), dtype=mx.bfloat16)
+    project = Mock()
+    result = projection.project_verify_decode_rows(project, packed, [0, 1, 4, 6], 3)
+    assert result is project.return_value
+    project.assert_called_once_with(packed)
+
     # One long copy, one ordinary verification pair, one clipped request.
     copies = replace(
         ctx, cu_seqlens=[0, 16, 18, 19], num_decode_tokens=19, verify_window_q=16
     )
     prepare_verify_window(copies)
     assert copies.qwen4_matrix_rows == 19
+    assert copies.qwen4_matrix_plan.row_tiles == 2
+    # Identical total rows and QSA partitions, different GDN state sizes.
+    assert copies.qwen4_matrix_plan.state_width(4) == 4
+    assert copies.qwen4_matrix_plan.state_width(5) == 8
+    assert copies.qwen4_matrix_plan.state_width(9) == 16
     wide = replace(
         ctx, offsets=[2], cu_seqlens=[0, 6], num_decode_requests=1, verify_window_q=6
     )
     prepare_verify_window(wide)
     assert wide.qwen4_matrix_rows == 6
     monkeypatch.setattr(verify.vllm_envs, "VLLM_BATCH_INVARIANT", True)
-    for window in ctx, wide, copies:
+    for window in ctx, ragged, wide, copies:
         prepare_verify_window(window)
         assert not window.qwen4_matrix_rows
+        assert window.qwen4_matrix_plan is None

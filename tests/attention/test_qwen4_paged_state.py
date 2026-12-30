@@ -282,6 +282,37 @@ def test_narrow_prefill_preserves_rows_across_a_partial_tile() -> None:
     np.testing.assert_array_equal(actual, rows + 1)
 
 
+def test_qwen4_hc_prefill_keeps_low_bits_at_split_boundary() -> None:
+    # Direct K reduction cancels the two large terms before adding the last
+    # channel. In a split projection the second half loses that channel.
+    if not mx.metal.is_available() or not mx.metal.is_nax_available():
+        pytest.skip("Requires Metal tensor units")
+    bank = nn.QuantizedLinear(8192, 256, bias=False, group_size=64, bits=8)
+    bank.weight = mx.zeros_like(bank.weight)
+    bank.scales = mx.ones(bank.scales.shape, mx.bfloat16)
+    bank.biases = mx.ones_like(bank.scales)
+    bank.eval()
+    values = np.zeros(8192, dtype=np.float32)
+    values[[0, 4096, -1]] = [2048, -2048, 2**-15]
+    row = mx.array(values, mx.bfloat16)
+    # One full span between two one-row tails. Only the full span should
+    # switch to the single-pass reduction used by a longer prompt.
+    n = 1025
+    x = mx.broadcast_to(row, (1, n + 2, row.size))
+    set_context(
+        PagedAttentionContext(
+            slot_mapping=[], offsets=[0, 0, 0], cu_seqlens=[0, 1, n + 1, n + 2]
+        )
+    )
+    try:
+        y = _project_narrow_prefill(bank, x)
+        assert y.shape == (1, n + 2, 256)
+        assert mx.all(y[:, 1:-1] == 2**-15).item()
+        assert mx.all(y[:, :: n + 1] == 0).item()
+    finally:
+        clear_context()
+
+
 def test_sparse_tail_keeps_reference_rounding_at_the_padding_boundary() -> None:
     for budget in (900, 2048):
         assert not needs_sparse_tail_padding(1, budget - 1, budget)

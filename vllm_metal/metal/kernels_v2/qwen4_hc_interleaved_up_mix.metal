@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Project up to 16 rows from rank 256 onto four 2048-channel streams. Interleave
+// Project 16 rows per tile from rank 256 onto four 2048-channel streams. Interleave
 // output columns in registers so a lane owns all four gates for a channel.
 // The stored affine weights and residuals stay in stream-major order.
+// A complete tile needs no bounds checks. All tail sizes share one pipeline.
+const uint rows = low_shape[1];
+const uint first = 16 * threadgroup_position_in_grid.y;
 const short2 f = nax_gemm_coord(thread_index_in_simdgroup);
 const uint tile = thread_position_in_grid.x / 32;
 nax_gemm_acc lo = {}, hi = {};
@@ -21,10 +24,9 @@ for (uint c = 0; c < 256; c += 64) {
     for (uint k = 0; k < 4; ++k) {
         vec<bfloat, 8> a, left, right;
         for (uint h = 0; h < 4; ++h) {
-            const uint word = packed[h][k];
+            const float4 word = qwen4_unpack_q8(packed[h][k]);
             for (uint i = 0; i < 4; ++i) {
-                const float q = float((word >> (i * 8)) & 255);
-                const bfloat value = bfloat(scale[h] * q + bias[h]);
+                const bfloat value = bfloat(scale[h] * word[i] + bias[h]);
                 if (h < 2)
                     left[h * 4 + i] = value;
                 else
@@ -32,8 +34,8 @@ for (uint c = 0; c < 256; c += 64) {
             }
         }
         for (uint h = 0; h < 2; ++h) {
-            const uint offset = (f.y + 8 * h) * 256 + c + f.x + 16 * k;
-            const auto v = (f.y + 8 * h < Rows)
+            const uint offset = (first + f.y + 8 * h) * 256 + c + f.x + 16 * k;
+            const auto v = (Full || first + f.y + 8 * h < rows)
                                ? *(device const bfloat4 *)(low + offset)
                                : bfloat4(0);
             for (uint i = 0; i < 4; ++i)
@@ -43,8 +45,8 @@ for (uint c = 0; c < 256; c += 64) {
     }
 }
 for (uint h = 0; h < 2; ++h) {
-    const uint row = f.y + h * 8;
-    if (row >= Rows)
+    const uint row = first + f.y + h * 8;
+    if (!Full && row >= rows)
         continue;
     for (uint j = 0; j < 2; ++j) {
         const uint channel = tile * 8 + 4 * j + f.x / 4;
