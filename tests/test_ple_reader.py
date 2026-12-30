@@ -445,7 +445,11 @@ def readers(table_manifest):
 
 @pytest.mark.parametrize(
     "table_manifest",
-    [("build_quantized_ple_manifest", mode) for mode in ("affine", "nvfp4")],
+    [
+        ("build_quantized_ple_manifest", "affine"),
+        ("build_quantized_ple_manifest", "nvfp4"),
+        ("materialize_interleaved_ple_store", "affine"),
+    ],
     indirect=True,
 )
 def test_mapped_shard_gather_marks_only_requested_pages(readers):
@@ -706,6 +710,60 @@ def test_staged_rows_are_exact_and_only_misses_are_read(
     assert not reader._io_state.stages
 
 
+def test_exact_prefetch_reuses_staged_columns(readers):
+    base, reader = readers()
+    ids = np.array([0, 98, 200])
+    reader.prefetch(ids)
+    staged = reader._io_state.stages[0].future.result(timeout=5)
+    actual = reader._read_rows(ids)
+    assert actual is staged
+    for got, expected in zip(actual, base._read_rows(ids), strict=True):
+        assert_array_equal(got, expected)
+
+
+def test_prompt_prefetch_uses_only_matching_columns(readers):
+    base, reader = readers(row_cache_bytes=1 << 20)
+    ids = np.array([0, 98, 200])
+    reader.prefetch_prompt(ids)
+    stage = reader._io_state.stages[0]
+    assert reader._read_rows(ids) is stage.future.result(timeout=5)
+    reader.prefetch_prompt(ids)
+    other = np.array([0, 98, 201])
+    for actual, expected in zip(
+        reader._read_rows(other), base._read_rows(other), strict=True
+    ):
+        assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "table_manifest", [("build_quantized_ple_manifest", "affine")], indirect=True
+)
+def test_tree_prefetch_keeps_io_concurrency_across_page_boundary(readers, monkeypatch):
+    base, reader = readers(row_cache_bytes=1 << 20)
+    state = reader._io_state
+    monkeypatch.setattr(state, "mmap_workers", 1)
+    monkeypatch.setattr(state, "max_row_bytes", mmap.PAGESIZE)
+    native = Mock()
+    native.read.side_effect = lambda ids, workers: base._read_rows(ids)
+    native.read_initial.side_effect = native.read.side_effect
+    state.native_reader = native
+    for stage, start, expected, method in (
+        (reader.prefetch_initial, 10, 1, native.read_initial),
+        (reader.prefetch_prompt, 20, 1, native.read_initial),
+        (reader.prefetch_verification, 30, state.io_threads, native.read),
+        (None, 40, 1, native.read_initial),
+    ):
+        ids = np.arange(start, start + 3, dtype=np.int64)
+        if stage is not None:
+            stage(ids)
+        values = reader._read_rows(ids)
+        assert method.call_args.args[1] == expected
+        assert len(native.method_calls) == 1
+        native.reset_mock()
+        for actual, original in zip(values, base._read_rows(ids), strict=True):
+            assert_array_equal(actual, original)
+
+
 def test_failed_prefetch_falls_back_to_sync(readers, monkeypatch):
     base, reader = readers()
     fail = Mock(side_effect=OSError("prefetch failed"))
@@ -804,6 +862,8 @@ def test_prefetch_disabled_and_resource_fallback(readers, monkeypatch, action):
 def test_resource_release_and_base_fallback(readers, monkeypatch, release):
     base, reader = readers(row_cache_bytes=1)
     assert reader._row_cache is None
+    # Exercise the pread executor even on builds with native mmap gather.
+    reader._io_state.native_reader = None
     monkeypatch.setattr(
         ple_reader._ReaderState, "fits_mmap_read", lambda self, n: False
     )

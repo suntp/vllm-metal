@@ -41,6 +41,30 @@ companion scales); `off` logs a warning. Existing `text_config.ple_storage` view
 retain their `safetensors_ranges` or `interleaved_q4` manifest in every mode,
 including `off`. Their `cache_rows` stays unchanged unless explicitly overridden.
 
+### Prepare interleaved rows for SSD access
+
+For an indexed checkpoint with quantized PLE, prepare a separate model directory
+on the same volume. Run this once in the serving environment from the repository root.
+
+```sh
+python tools/prepare_ple_rows.py "$SOURCE_MODEL" "$NEW_MODEL"
+vllm serve "$NEW_MODEL" --trust-remote-code
+```
+
+Use a new destination and keep the source weights immutable. The tool uses
+mlx-vlm's external model format, hard-links the remaining weight files, and
+writes a packed copy of the PLE table. It publishes the directory when the
+conversion finishes. Allow disk space for the full table plus model metadata.
+For example, the Qwen4 oQ4e affine table contains 160,003,584 rows of 80 bytes
+each (11.92 GiB). Each record places the quantized weights, scales and biases
+together. A cold lookup usually faults in one page per record. Rows crossing a
+page boundary can touch two pages. No weights are requantized.
+
+Use the prepared directory in place of the original model path with the same
+server options. Check for `layout=interleaved_q4` in the startup log. The
+original model still supports automatic placement. The prepared view always
+uses SSD storage. Rebuild the view after changing the checkpoint.
+
 ## Resident windowed lookup
 
 Resident sharded tables use one Metal gather per n-gram head, followed by one
@@ -63,14 +87,17 @@ This option alone retains automatic storage selection.
 
 Following [oMLX's Qwen4 PLE reader](https://github.com/jundot/omlx/blob/main/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py),
 each file uses a read-only mmap with `MADV_RANDOM` and a seen-page bitmap.
-Gathers use mmap when the packed output for missing IDs fits in one OS page,
-counting all quantization columns of the widest shard. The source rows can span
-many pages. For sharded tables without the mlx-vlm row cache, the native reader
-copies these rows in parallel using up to `io_threads` workers. The NumPy path
-advises unseen pages with `MADV_WILLNEED` when the extension is unavailable or
-only one worker is configured.
-Larger gathers coalesce cold rows into `os.pread` runs in a lazy thread pool.
-Warm pages use mmap. Cache reporting keeps the 64-ID cutoff described below.
+With the native reader, both sharded and interleaved tables use parallel
+mmap gathers when mlx-vlm's ordered row cache is disabled. Initial bulk reads
+sample page residency and issue bounded read-ahead hints on cold mappings.
+The reader uses up to `io_threads` workers. The packed hot-row L1 below works
+with either layout.
+
+The fallback uses mmap when the packed output for missing IDs fits in one OS
+page, counting all quantization columns of the widest shard. The source rows
+can span many pages. The NumPy path advises unseen pages with `MADV_WILLNEED`.
+Larger fallback gathers coalesce cold rows into `os.pread` runs in a lazy
+thread pool. Warm pages use mmap. Cache reporting keeps the 64-ID cutoff described below.
 Fully seen gathers use `mincore` on up to eight evenly spaced pages including endpoints,
 once per mapping per minute. Eviction clears the bitmap and restores prefetch immediately,
 logging a re-arm counter at INFO. Unavailable or failing `mincore` disables probing silently.

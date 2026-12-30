@@ -2675,3 +2675,29 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(
         if committed == width:
             for got, ref in zip(actual, run(past, width, serial=True), strict=True):
                 np.testing.assert_array_equal(got, ref)
+
+
+def test_ple_prompt_preserves_dilated_history_and_silu_rounding():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Requires a Metal GPU")
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpRMSNorm
+
+    from vllm_metal.attention.impls.ple import _try_prompt_conv
+    from vllm_metal.attention.impls.qwen4_hc_up_mix import prefill_group_norm
+
+    norm = Qwen4ExpRMSNorm(4096, group_size=2048)
+    conv = nn.Conv1d(4096, 4096, 4, dilation=3, groups=4096, bias=False)
+    layer = SimpleNamespace(conv1d=conv, short_conv_state_len=9)
+
+    def sample(shape, key):
+        return mx.random.normal(shape, key=mx.random.key(key)).astype(mx.bfloat16)
+
+    norm.weight = sample((4096,), 1)
+    conv.weight = sample(conv.weight.shape, 2)
+    history, gated = sample((1, 9, 4096), 3), sample((1, 16, 4096), 4)
+    actual = prefill_group_norm(norm, gated)
+    expected = norm(gated)
+    assert mx.array_equal(actual, expected).item()
+    ref = gated + nn.silu(conv(mx.concatenate([history, expected], axis=1)))
+    result = _try_prompt_conv(layer, actual, history, gated)
+    assert result is not None and mx.array_equal(result, ref).item()
