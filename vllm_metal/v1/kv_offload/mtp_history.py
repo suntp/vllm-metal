@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cache
+from math import gcd
 from typing import TYPE_CHECKING
 
 import torch
@@ -45,6 +46,18 @@ class HistoryLayout:
             self.names[0]: 4 + 2 * (kv + self.block * self.raw + self.hidden),
             self.names[1]: 4 + 2 * kv,
         }
+
+    def interior_rows(self, end: int) -> tuple[int, int]:
+        """Prior HC checkpoints which fit wholly inside unused key slots.
+
+        Infer spacing from the page and the published end so the archive is
+        self describing. At the final prompt hash this recovers the prefix
+        unit. An unrepresented junction must miss rather than use a later HC.
+        """
+        tail = end % self.block
+        stride = gcd(tail, self.block)
+        spare = (self.block - tail) * self.heads * self.dim
+        return stride, max(0, min(tail // stride - 1, spare // self.hidden))
 
     @classmethod
     def plan(cls, config: VllmConfig, cache: KVCacheConfig) -> HistoryLayout | None:
@@ -88,7 +101,7 @@ def _restore_kernel():
 
     return mx.fast.metal_kernel(
         name="metal_mtp_unpack_pages",
-        input_names=["left", "right", "li", "ri"],
+        input_names=["left", "right", "li", "ri", "nrows"],
         output_names=["keys", "values", "raw", "hidden"],
         ensure_row_contiguous=False,
         source="""
@@ -101,7 +114,7 @@ def _restore_kernel():
         auto read16 = [](const device uchar* ptr, uint at) {
             return ushort(ptr[2*at]) | (ushort(ptr[2*at+1]) << 8);
         };
-        uint n = li_shape[0] * B - 1;
+        uint n = uint(nrows[0]);
         if (lane < K) {
             ulong dst = (ulong(lane / D) * n + t) * D + (lane % D);
             keys[dst] = read16(a, slot * K + lane);
@@ -110,20 +123,20 @@ def _restore_kernel():
         if (lane < R) raw[ulong(t) * R + lane] = read16(a, B * K + slot * R + lane);
         if (t + 1 == n) {
             for (uint j = lane; j < H; j += max(uint(K), uint(R)))
-                hidden[j] = read16(a, B * (K+R) + j);
+                hidden[j] = read16(a, nrows[1] + j);
         }
         """,
     )
 
 
-def _unpack(layout, pages, ids):
+def _unpack(layout, pages, ids, end, hc_offset):
     import mlx.core as mx
 
-    n = ids[0].size * layout.block - 1
+    n = end - 1
     width = layout.heads * layout.dim
     shape = (1, layout.heads, n, layout.dim)
     rows = _restore_kernel()(
-        inputs=[pages[0], pages[1], *ids],
+        inputs=[pages[0], pages[1], *ids, mx.array([n, hc_offset], mx.int32)],
         template=[
             ("B", layout.block),
             ("D", layout.dim),
@@ -166,13 +179,17 @@ class DraftHistory:
                 pool, src, dst, zero=rows is None
             )
 
-    def _pack(self, state, first, stop, hidden):
+    def _pack(self, state, first, stop, hidden, *, end=None, checkpoints=None):
         import mlx.core as mx
 
         if state is None or hidden is None:
             return None
         count = stop - first
-        end = stop * self.layout.block
+        capacity = stop * self.layout.block
+        if end is None:
+            end = capacity
+        if not first * self.layout.block < end <= capacity:
+            raise ValueError("Draft page must end within the final block")
         cache = state.cache[0]
         # A draft that started after a partial hit does not own the prefix.
         if (
@@ -209,13 +226,27 @@ class DraftHistory:
             if start < 0:
                 i = layout.block - 1
                 data = mx.concatenate([data[:i], mx.zeros_like(x[:1]), data[i:]])
+            if end < capacity:
+                # Keep the physical page layout and its single leading-page
+                # dummy. A restore never consumes the padding.
+                data = mx.pad(data, [(0, capacity - end)] + [(0, 0)] * (data.ndim - 1))
             return pack(data)
 
         key, value = (part(x[0].transpose(1, 0, 2)) for x in (cache.keys, cache.values))
         raw = part(cache.index_keys[0])
         tag = (
-            (mx.arange(first + 1, stop + 1, dtype=mx.int32) * layout.block)[:, None]
+            mx.minimum(
+                mx.arange(first + 1, stop + 1, dtype=mx.int32) * layout.block, end
+            )[:, None]
         ).view(mx.uint8)
+        if checkpoints is not None:
+            # Negative tags distinguish indexed partial pages from older
+            # single-HC entries, including pages restored from disk.
+            assert count == 1 and checkpoints.dtype == mx.bfloat16
+            assert checkpoints.size == layout.interior_rows(end)[1] * layout.hidden
+            extra = pack(checkpoints)
+            key = mx.concatenate([key[:, : -extra.shape[1]], extra], axis=1)
+            tag = mx.array([[-end]], mx.int32).view(mx.uint8)
         return mx.concatenate([tag, key, raw, pack(hidden)], axis=1), mx.concatenate(
             [tag, value], axis=1
         )
@@ -246,6 +277,42 @@ class DraftHistory:
                 segment.start_row,
             )
         for i, pr in enumerate(ctx.prefill_reqs):
+            end = pr.start_pos + len(pr.token_ids)
+            if (
+                pr.prompt_len is None
+                and pr.start_pos % block == 0
+                and 0 < len(pr.token_ids) < block
+            ):
+                # The first interior stop of a page can be a learned branch
+                # point. Preserve its HC row across later in-page appends.
+                first = pr.start_pos // block
+                h = ctx.target_hidden_states
+                checkpoints = None
+                if h is not None:
+                    row = (
+                        ctx.cu_seqlens[ctx.num_decode_segments + i]
+                        + len(pr.token_ids)
+                        - 1
+                    )
+                    h = h.reshape(-1, h.shape[-1])
+                    stride, rows = self.layout.interior_rows(end)
+                    if rows:
+                        checkpoints = h[row - stride * rows : row : stride]
+                    h = h[row : row + 1]
+                self._write(
+                    pr.block_ids,
+                    first,
+                    first + 1,
+                    self._pack(
+                        states.get(pr.req_id),
+                        first,
+                        first + 1,
+                        h,
+                        end=end,
+                        checkpoints=checkpoints,
+                    ),
+                )
+                continue
             save(
                 pr.req_id,
                 pr.block_ids,
@@ -259,11 +326,13 @@ class DraftHistory:
 
         layout = self.layout
         end = pr.start_pos
-        if not end or end % layout.block:
+        if not end:
             return
         budget = proposer.cache_budget
         prior = proposer._states.get(pr.req_id)
         if prior is not None:
+            if end % layout.block:
+                return
             if (
                 proposer._can_stream_prompt
                 and prior.pending_hidden is not None
@@ -283,7 +352,7 @@ class DraftHistory:
             # A terminal or partial chunk needs the complete private history.
             budget.used_bytes -= prior.cache[0].nbytes
             del proposer._states[pr.req_id]
-        n = end // layout.block
+        n = (end + layout.block - 1) // layout.block
         if not budget.limit_bytes:
             return
         state = proposer._state_at(pr.req_id, end, prefill=True)
@@ -293,31 +362,51 @@ class DraftHistory:
         ):
             return
         ids = [mx.array(pr.block_ids[g][:n], dtype=mx.int32) for g in self.groups]
-        expected = mx.arange(1, n + 1, dtype=mx.int32) * layout.block
-        for i, index in enumerate(ids):
-            tag = self.pages.gather_rows(i, index, width=4)
-            if not mx.all(tag.view(mx.int32).reshape(-1) == expected).item():
+        # Prefix lookup may choose an earlier publisher of a longer page.
+        # Validate both shards together before reading any draft payload.
+        tags = mx.stack(
+            [
+                self.pages.gather_rows(i, index, width=4).view(mx.int32).reshape(-1)
+                for i, index in enumerate(ids)
+            ]
+        )
+        full = mx.arange(1, n, dtype=mx.int32) * layout.block
+        valid = mx.all(tags[:, :-1] == full) & (tags[0, -1] == tags[1, -1])
+        tag = int(mx.where(valid, tags[0, -1], 0).item())
+        width = layout.heads * layout.dim * layout.block
+        hc_offset = width + layout.raw * layout.block
+        if tag != end:
+            if tag >= 0 or not end <= -tag < n * layout.block:
                 return
+            stride, rows = layout.interior_rows(-tag)
+            steps, remainder = divmod(-tag - end, stride)
+            if remainder or steps > rows:
+                return
+            if steps:
+                hc_offset = width - steps * layout.hidden
         if mx.default_device() == mx.gpu and end > 1:
-            k, v, raw, hidden = _unpack(layout, self.pages, ids)
+            k, v, raw, hidden = _unpack(layout, self.pages, ids, end, hc_offset)
         else:
             left, right = (
                 mx.contiguous(self.pages.gather_rows(i, index)[:, 4:]).view(mx.bfloat16)
                 for i, index in enumerate(ids)
             )
-            width = layout.heads * layout.dim * layout.block
 
             def kv(x):
-                rows = x[:, :width].reshape(end, layout.heads, layout.dim)
+                rows = x[:, :width].reshape(n * layout.block, layout.heads, layout.dim)
                 # Only the first physical block has a dummy row at its end.
                 return mx.contiguous(trim(rows).transpose(1, 0, 2)[None])
 
             def trim(x):
-                return mx.concatenate([x[: layout.block - 1], x[layout.block :]])
+                return mx.concatenate([x[: layout.block - 1], x[layout.block :]])[
+                    : end - 1
+                ]
 
-            raw = trim(left[:, width : -layout.hidden].reshape(end, layout.raw))[None]
+            raw = trim(
+                left[:, width : -layout.hidden].reshape(n * layout.block, layout.raw)
+            )[None]
             k, v = kv(left), kv(right)
-            hidden = mx.array(left[-1:, -layout.hidden :])
+            hidden = mx.array(left[-1:, hc_offset : hc_offset + layout.hidden])
         cache = state.cache[0]
         cache.state = k, v, raw, mx.arange(end - 1, dtype=mx.int32)[None]
         state.pending_hidden = hidden

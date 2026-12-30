@@ -16,7 +16,8 @@ from vllm_metal.v1.kv_offload.config import request_chunk_count
 
 
 class PrefixPersistence:
-    def __init__(self, scheduler):
+    def __init__(self, scheduler, *, batch_tokens: int):
+        self._batch_tokens = batch_tokens
         self.scheduler = scheduler
         self._empty_step = None
         self._key_template = None
@@ -77,27 +78,63 @@ class PrefixPersistence:
         while self._retained_pages > self.pool.num_gpu_blocks:
             self._retained_pages -= len(self._retained.popitem(last=False)[1])
 
-    def pending_pages(self, request_ids) -> int:
-        """Estimate the unfinished private prompts on this step, after APC."""
+    def pending_pages(self, request_ids, *, window: int, copy_pages: int = 0) -> int:
+        """Look ahead through unfinished prompt chunks, excluding local hits."""
         config = self.scheduler.manager.metal_config
-        chunks = 0
+        per_chunk = config.cache.blocks_per_chunk
+        hash_tokens = self._page // self._stride
+        chunks = outstanding = checkpoints = tails = 0
         for rid in request_ids:
             status = self.scheduler._req_status.get(rid)
-            if status is not None:
-                req = status.req
-                remaining = req.num_prompt_tokens - req.num_computed_tokens
-                if remaining > 0:
-                    chunks += request_chunk_count(config, remaining)
-        return chunks * config.cache.blocks_per_chunk
+            if status is None:
+                continue
+            req = status.req
+            remaining = req.num_prompt_tokens - req.num_computed_tokens
+            if remaining <= 0:
+                continue
+            chunks += request_chunk_count(config, remaining)
+            outstanding += remaining
+            checkpoints += (remaining - 1) // self._batch_tokens
+            tails += 1
+            # A fine-grained prefix can retain the preceding hash as well
+            # as the terminal state. Both need distinct recurrent pages.
+            if self._stride > per_chunk:
+                last = (req.num_prompt_tokens - 1) // hash_tokens * hash_tokens
+                if last - hash_tokens > req.num_computed_tokens:
+                    checkpoints += 1
+        if not outstanding:
+            return 0
+
+        # The offload chunk count covers terminal states only. Include
+        # intermediate checkpoints and the same private tails as at release
+        # before deciding whether a single growth window will suffice.
+        blocks = chunks * per_chunk
+        extra = checkpoints * len(self._boundaries) * per_chunk
+        if blocks + extra + copy_pages <= window:
+            return blocks
+        # The current step has already allocated the partial attention page.
+        # Keep one growth window beyond the estimated retained frontier.
+        full = sum(
+            outstanding // (group.tokens_per_block * per_chunk)
+            for group in config.groups
+            if group.sliding_window_size_in_chunks is None
+        )
+        states = (checkpoints + tails) * len(self._boundaries)
+        return max(blocks, (full + states) * per_chunk + window)
 
     def before_alloc(self, request, local) -> None:
         if not self._retained:
             return
         pool = self.pool
-        demand = request_chunk_count(
-            self.scheduler.manager.metal_config,
-            max(0, request.num_prompt_tokens - local),
-        )
+        missing = max(0, request.num_prompt_tokens - local)
+        demand = request_chunk_count(self.scheduler.manager.metal_config, missing)
+        if missing >= self._page:
+            # Look ahead by the estimated write size of the oldest retained
+            # prefix. A longer archive needs more time to drain. Keep sub-page
+            # continuations on the immediate eviction path: their short
+            # forward cannot hide speculative SSD traffic.
+            oldest = next(iter(self._retained.values()))
+            demand += len(oldest) * len(self._full_groups) + len(self._boundaries)
         queue = pool.free_block_queue
         block = queue.fake_free_list_head.next_free_block
         victims = set()

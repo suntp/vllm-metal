@@ -74,11 +74,17 @@ vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
 
 Eligible text-only servers use automatic KV offloading by default.
 For the single-page hybrid layout, a completed request leaves a bounded
-list of prefix hashes. On admission the connector examines the allocator's
-free queue for cached pages that the incoming prompt could displace. It
-excludes the shared prefix the request is about to reuse. A continuation
-can retire an earlier recurrent checkpoint while its attention pages stay
-resident, so the connector can save that checkpoint separately.
+list of prefix hashes. The automatic Qwen4 connector also uses this policy
+for independent DFlash2. At admission it checks the free queue for pages
+the new request could displace, excluding its shared prefix.
+
+If at least one page of prompt tokens remains after local reuse, the
+connector looks ahead by the estimated page count of the oldest retained
+prefix. This lets longer SSD writes start before the allocator reaches
+those pages. A prefix may be saved even if the next request never arrives.
+Shorter continuations check only the immediate allocation demand. A
+continuation can retire a recurrent checkpoint while its attention pages
+stay resident, so the connector can save that checkpoint separately.
 
 The disk tier resolves the hashes against live cache pages and writes
 immutable rows directly. The allocator waits if it must reuse a page while

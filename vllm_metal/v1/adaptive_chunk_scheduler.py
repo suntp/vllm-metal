@@ -590,6 +590,16 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         waiting -= self.num_waiting_for_streaming_input
         occupied = running + self.num_waiting_for_streaming_input
         admissions = max(0, min(waiting, self.max_num_active_reqs - occupied))
+        if admissions and self.connector is not None:
+            plan = getattr(self.connector, "plan_idle_prefills", None)
+            if plan is not None:
+                prompts = chain(self.waiting, self.async_kv_waiting)
+                batch = (
+                    islice(prompts, admissions)
+                    if not occupied and admissions > 1
+                    else ()
+                )
+                plan(r for r in batch if r.num_tokens > self.max_num_scheduled_tokens)
         if self._prefix_groups and (
             admissions or any(r.is_prefill_chunk for r in self.running)
         ):

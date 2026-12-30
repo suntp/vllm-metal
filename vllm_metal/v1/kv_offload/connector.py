@@ -8,6 +8,8 @@ is inherited. No mlx import here: the scheduler process loads this module.
 
 from __future__ import annotations
 
+import sys
+import time
 import weakref
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, ClassVar
@@ -70,6 +72,46 @@ def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
             raise NotImplementedError(f"Require uniform {field}; got {sorted(values)}")
 
 
+def _private_tail_pages(config, storage) -> int:
+    """One writable page per prefix-cacheable group for each follower."""
+    followers = config.scheduler_config.max_num_seqs - 1
+    return followers * len(storage.config.prefix_cacheable_group_ids)
+
+
+class _ColdPrefills:
+    """Keep simultaneous SSD misses together for at most one thread timeslice."""
+
+    def __init__(self) -> None:
+        self._group: set[str] = set()
+        self._pending: set[str] = set()
+        self._deadline: float | None = None
+        self._hold = False
+
+    def begin_step(self, group: set[str]) -> None:
+        # Freeze eligibility for the whole step, including reordered queues.
+        if group != self._group:
+            self._hold = len(group) > 1 and group.isdisjoint(self._group)
+            self._group = group
+            self._pending = group.copy()
+            # All peers can return pending on their first probe. Bound the
+            # retry window from dispatch, even if no miss is ready yet.
+            self._deadline = (
+                time.monotonic() + sys.getswitchinterval() if self._hold else None
+            )
+        else:
+            self._hold = (
+                bool(self._pending)
+                and self._deadline is not None
+                and time.monotonic() < self._deadline
+            )
+
+    def defer(self, request_id: str) -> bool:
+        if not self._hold or request_id not in self._group:
+            return False
+        self._pending.discard(request_id)
+        return True
+
+
 class MetalOffloadingConnector(OffloadingConnector):
     # The uni executor runs these in the worker's process, one per engine id.
     _scheduler_connectors: ClassVar[
@@ -86,6 +128,7 @@ class MetalOffloadingConnector(OffloadingConnector):
         from vllm_metal.v1.kv_offload.mtp_history import HistoryLayout
 
         self._persistence: PrefixPersistence | None = None
+        self._cold_prefills = _ColdPrefills()
         self.history_layout = None
         # The worker builds the connector before it allocates the KV cache.
         if role == KVConnectorRole.WORKER:
@@ -126,13 +169,21 @@ class MetalOffloadingConnector(OffloadingConnector):
                 ):
                     # Only publish complete terminal checkpoints on disk.
                     scheduler.config = scheduler.config._replace(retention_interval=0)
-                    self._persistence = PrefixPersistence(scheduler)
+                    self._persistence = PrefixPersistence(
+                        scheduler,
+                        batch_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+                    )
             self._scheduler_connectors[self._engine_id] = self
 
     def reset_cache(self):
+        self._cold_prefills.begin_step(set())
         if self._persistence is not None:
             self._persistence.reset()
         return super().reset_cache()
+
+    def plan_idle_prefills(self, requests) -> None:
+        if self._persistence is not None:
+            self._cold_prefills.begin_step({request.request_id for request in requests})
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         policy = self._persistence
@@ -140,6 +191,12 @@ class MetalOffloadingConnector(OffloadingConnector):
             return 0, False
         result = super().get_num_new_matched_tokens(request, num_computed_tokens)
         if policy is not None and result[0] is not None:
+            if (
+                not num_computed_tokens
+                and not result[0]
+                and self._cold_prefills.defer(request.request_id)
+            ):
+                return None, False
             policy.before_alloc(request, num_computed_tokens)
         return result
 
@@ -192,6 +249,8 @@ class MetalOffloadingConnector(OffloadingConnector):
         if not storage.elastic:
             return
         high = max(output.new_block_ids_to_zero or (), default=-1)
+        for _, targets in getattr(output, "metal_prompt_checkpoints", {}).values():
+            high = max(high, max(targets))
         for src, dst in output.kv_cache_block_copies or ():
             high = max(high, src, dst)
         for req in output.scheduled_new_reqs:
@@ -205,20 +264,27 @@ class MetalOffloadingConnector(OffloadingConnector):
             # only as lookahead to amortize imports during long prefills.
             owner = self._scheduler_connectors.get(self._engine_id)
             policy = owner._persistence if owner is not None else None
-            pending = policy.pending_pages(output.num_scheduled_tokens) if policy else 0
+            pending = (
+                policy.pending_pages(
+                    output.num_scheduled_tokens,
+                    window=storage.growth_blocks,
+                    copy_pages=_private_tail_pages(self._vllm_config, storage),
+                )
+                if policy
+                else 0
+            )
             storage.ensure_resident(high + 1, pending=pending)
         if (
             not output.finished_req_ids
             or output.total_num_scheduled_tokens
             or high >= 0
-            or storage.resident_blocks <= storage.initial_blocks
         ):
             return
         owner = self._scheduler_connectors.get(self._engine_id)
         if owner is None or owner._persistence is None:
             return
         pool = owner._persistence.pool
-        if pool is None or pool.get_usage():
+        if pool is None or owner._persistence.scheduler._req_status:
             return
         # Preserve all local prefix matches, including partial hash aliases.
         keep = storage.resident_blocks
@@ -232,13 +298,22 @@ class MetalOffloadingConnector(OffloadingConnector):
             ):
                 break
             keep -= 1
-        # Retain one private scheduling window over the last cached page.
-        # Shrinking right to the frontier would re-import and re-zero the
-        # whole suffix on the very next continuation.
-        keep = max(storage.initial_blocks, keep + storage.growth_blocks)
-        if keep < storage.resident_blocks:
-            runtime.materialize_pending_state()
-            storage.resize_residency(keep)
+        # A partial checkpoint needs a private tail in each cache group
+        # for each follower. Only restore the existing growth window if
+        # even that initial wave would run into a residency change.
+        target = min(
+            storage.config.num_blocks,
+            max(storage.initial_blocks, keep + storage.growth_blocks),
+        )
+        if target > storage.resident_blocks:
+            copies = _private_tail_pages(self._vllm_config, storage)
+            if storage.resident_blocks - keep >= copies:
+                return
+        elif target == storage.resident_blocks or pool.get_usage():
+            # Never release pages still fenced by asynchronous copies.
+            return
+        runtime.materialize_pending_state()
+        storage.resize_residency(target)
 
     def idle_step(self, output) -> bool:
         """A missing job on the current step alone does not imply an idle worker."""

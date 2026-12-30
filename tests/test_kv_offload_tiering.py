@@ -443,7 +443,129 @@ def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path)
         assert _counts(primary) == (1, 0, 0)
 
 
-def test_resident_prefix_only_archived_when_cached_pages_would_be_reused(tmp_path):
+def test_idle_prefills_defer_only_the_initial_miss(monkeypatch):
+    from vllm_metal.v1.kv_offload import connector
+
+    now = 0.0
+    monkeypatch.setattr(connector, "time", SimpleNamespace(monotonic=lambda: now))
+    batch = connector._ColdPrefills()
+    pair = {"a", "b"}
+    batch.begin_step(pair)
+    assert batch.defer("a")
+    batch.begin_step(pair)
+    # B resolves first on the retry. Don't split the batch in reverse.
+    assert batch.defer("b") and batch.defer("a")
+    batch.begin_step(pair)
+    assert not batch.defer("a") and not batch.defer("b")
+
+    # Both probes start asynchronously. The first miss must not race
+    # ahead while the other lookup is still pending.
+    batch.begin_step({"c", "d"})
+    batch.begin_step({"c", "d"})
+    assert batch.defer("c")
+    now += 2 * connector.sys.getswitchinterval()
+    batch.begin_step({"c", "d"})
+    assert not batch.defer("c") and not batch.defer("d")
+
+    batch.begin_step(pair)
+    assert batch.defer("b")
+    now += 2 * connector.sys.getswitchinterval()
+    batch.begin_step(pair)
+    assert not batch.defer("b")
+    batch.begin_step({"a"})
+    assert not batch.defer("a")
+
+
+def test_checkpoint_copy_headroom_respects_idle_and_release_fences():
+    from unittest.mock import Mock
+
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
+
+    # Two followers need one writable page per cache group. Pretend
+    # a previous asynchronous step still holds the last published page.
+    pool = Mock()
+    pool.blocks = [
+        SimpleNamespace(block_id=i, ref_cnt=0, block_hash=None) for i in range(16)
+    ]
+    pool.cached_block_hashes_by_block = pool._reuse_watchers = {}
+    pool.blocks[5].ref_cnt = 1
+    pool.get_usage.return_value = 0.1
+    policy = SimpleNamespace(pool=pool, scheduler=SimpleNamespace(_req_status={}))
+    owner = SimpleNamespace(_persistence=policy)
+    worker = Mock(_engine_id="test", _scheduler_connectors={"test": owner})
+    worker._vllm_config.scheduler_config.max_num_seqs = 3
+    runtime = Mock()
+    storage = runtime.storage
+    storage.config.num_blocks = 16
+    storage.config.prefix_cacheable_group_ids = (0, 1)
+    storage.initial_blocks = storage.resident_blocks = 10
+    storage.growth_blocks = 8
+    out = SchedulerOutput.make_empty()
+    out.finished_req_ids = {"done"}
+
+    def reconcile():
+        MetalOffloadingConnector.prepare_residency(worker, runtime, out)
+
+    reconcile()  # Four free pages suffice.
+    storage.resize_residency.assert_not_called()
+    pool.blocks[6].ref_cnt = 1
+    policy.scheduler._req_status["active"] = object()
+    reconcile()
+    storage.resize_residency.assert_not_called()
+    policy.scheduler._req_status.clear()
+    reconcile()
+    storage.resize_residency.assert_called_once_with(15)
+    storage.resize_residency.reset_mock()
+    storage.resident_blocks = 16
+    reconcile()
+    storage.resize_residency.assert_not_called()
+    pool.blocks[5].ref_cnt = pool.blocks[6].ref_cnt = 0
+    pool.get_usage.return_value = 0
+    reconcile()
+    storage.resize_residency.assert_called_once_with(10)
+
+
+def test_residency_counts_intermediate_states_across_partial_prefix_hits():
+    from dataclasses import replace
+
+    config = _offloading_config()
+    full = config.groups[0]
+    recurrent = replace(
+        full, group_id=1, layer_names=("l1",), sliding_window_size_in_chunks=1
+    )
+    scheduler = SimpleNamespace(
+        manager=SimpleNamespace(metal_config=replace(config, groups=(full, recurrent))),
+        config=SimpleNamespace(kv_group_configs=[SimpleNamespace(hashes_per_chunk=1)]),
+        _req_status={
+            key: SimpleNamespace(
+                req=SimpleNamespace(num_prompt_tokens=64, num_computed_tokens=used)
+            )
+            for key, used in [("a", 16), ("b", 48)]
+        },
+    )
+    policy = PrefixPersistence(scheduler, batch_tokens=32)
+    # The 48 + 16 unmatched tokens advance four full pages, one intermediate
+    # checkpoint and two terminal states. Retain room for the next wave.
+    assert policy.pending_pages(["a", "b"], window=4) == 11
+    # Six final pages fit, but the intermediate checkpoint needs a seventh.
+    assert policy.pending_pages(["a", "b"], window=6) == 13
+    assert policy.pending_pages(["a", "b"], window=7) == 6
+    assert policy.pending_pages(["a", "b"], window=7, copy_pages=1) == 14
+    # The same 64 remaining tokens can instead be two terminal steps.
+    for status in scheduler._req_status.values():
+        status.req.num_computed_tokens = 32
+    assert policy.pending_pages(["a", "b"], window=6) == 6
+    # One fine-grained prompt can also keep the previous hash. The other
+    # has already computed it, so only its final checkpoint is pending.
+    scheduler.config.kv_group_configs[0].hashes_per_chunk = 2
+    scheduler._req_status["b"].req.num_computed_tokens = 48
+    policy = PrefixPersistence(scheduler, batch_tokens=32)
+    assert policy.pending_pages(["a", "b"], window=5) == 11
+
+
+def test_resident_prefix_archived_ahead_of_reuse(tmp_path):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
         RequestOffloadState,
     )
@@ -453,13 +575,13 @@ def test_resident_prefix_only_archived_when_cached_pages_would_be_reused(tmp_pat
     from vllm_metal.v1.kv_offload import block_io
 
     with _tiering(tmp_path) as (_, manager):
-        pool = BlockPool(3, True, 16)
+        pool = BlockPool(4, True, 16)
         (block,) = pool.get_new_blocks(1)
         key = _key(b"resident")
         digest = key[:-4]
         pool._insert_block_hash(make_block_hash_with_group_id(digest, 0), block, 16)
         pool.free_blocks([block])
-        rows = torch.zeros((3, BLOCK_BYTES), dtype=torch.uint8)
+        rows = torch.zeros((4, BLOCK_BYTES), dtype=torch.uint8)
         rows[block.block_id].fill_(17)
         manager.primary_tier._mmap_region.bind_rows(rows)
         group = SimpleNamespace(hashes_per_chunk=1, tokens_per_chunk=16)
@@ -482,13 +604,13 @@ def test_resident_prefix_only_archived_when_cached_pages_would_be_reused(tmp_pat
             _req_status={"a": status},
             _block_id_to_pending_jobs={1: {1}},
         )
-        policy = PrefixPersistence(scheduler)
+        policy = PrefixPersistence(scheduler, batch_tokens=16)
         policy.pool = pool
         # Only the unmatched tail needs private target pages.
         req.num_computed_tokens = 16
-        assert policy.pending_pages(["a"]) == 1
+        assert policy.pending_pages(["a"], window=1) == 1
         req.num_computed_tokens = 17
-        assert policy.pending_pages(["a"]) == 0
+        assert policy.pending_pages(["a"], window=1) == 0
         handoff = SimpleNamespace(boundary_state_offloads={"a": [(0, 1, 16)]})
         step = SimpleNamespace(
             num_scheduled_tokens={"a": 1},
@@ -527,17 +649,29 @@ def test_resident_prefix_only_archived_when_cached_pages_would_be_reused(tmp_pat
         status.transfer_jobs.add(1)
         assert not policy.local_only(req, 16)
         status.transfer_jobs.clear()
+        # Two uncached pages precede the one-page archive. A single new
+        # page still leaves a full archive of slack.
+        policy.before_alloc(SimpleNamespace(num_prompt_tokens=16), 0)
+        assert not tier._direct_writes
+        # A sub-page continuation must not initiate an early write even
+        # when just one uncached page remains.
+        held = pool.get_new_blocks(1)
+        policy.before_alloc(SimpleNamespace(num_prompt_tokens=1), 0)
+        assert not tier._direct_writes
+        pool.free_blocks(held)
         # The allocator will touch this shared page ahead of new allocations.
         policy.before_alloc(
             SimpleNamespace(num_prompt_tokens=48, block_hashes=[digest]), 16
         )
         assert not tier._direct_writes
+        # Two new pages exhaust the slack. Start the write before the
+        # allocator actually needs the third page.
         policy.before_alloc(req, 0)
         assert len(tier._direct_writes) == 1
         policy.remember(status)
         policy.before_alloc(req, 0)
         assert len(tier._direct_writes) == 1
-        pool.get_new_blocks(2)
+        pool.get_new_blocks(3)
         rows.zero_()
         tier.drain_jobs()
         assert not list(tier.get_finished_jobs())
