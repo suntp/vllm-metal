@@ -473,3 +473,39 @@ def test_verify_pair_mismatch_disables_only_that_width(
             )
         launch.assert_called_once()
     assert decode._batch_verify(2).ready == {8: False}
+
+
+def test_affine4_nax_layout_preserves_all_codes_and_metadata():
+    from vllm_metal.attention.impls.qwen4_moe_layout import Bank, Layout, reorder
+
+    # More than one expert, column tile and input stripe. Check physical
+    # offsets independently of the packing transpose and Metal consumers.
+    rng = np.random.default_rng(37)
+    codes = rng.integers(0, 65536, (2, 64, 64), dtype=np.uint16)
+    meta = np.arange(2 * 64 * 4, dtype=np.uint16).reshape(2, 64, 4)
+    with mx.stream(mx.cpu):
+        bank = Bank(
+            mx.array(codes).view(mx.uint32),
+            mx.array(meta).view(mx.bfloat16),
+            mx.array(meta + 512).view(mx.bfloat16),
+        )
+        for layout in (Layout.STRIPE, Layout.LANE):
+            result = reorder(bank, layout)
+            e, n, k = np.indices(codes.shape)
+            column_tile = e * 2 + n // 32
+            if layout is Layout.STRIPE:
+                slot = ((column_tile * 2 + k // 32) * 32 + n % 32) * 32 + k % 32
+                group = slot[:, :, ::16] // 16
+            else:
+                # One aligned 64-bit read supplies the four adjacent channels.
+                channel = e * 64 + n
+                slot = ((channel // 4) * 64 + k) * 4 + channel % 4
+                group = ((channel // 4) * 4 + k // 16) * 4 + channel % 4
+                group = group[:, :, ::16]
+            np.testing.assert_array_equal(
+                np.asarray(result.weight.view(mx.uint16)).ravel()[slot], codes
+            )
+            for x, expected in ((result.scales, meta), (result.biases, meta + 512)):
+                np.testing.assert_array_equal(
+                    np.asarray(x.view(mx.uint16)).ravel()[group], expected
+                )

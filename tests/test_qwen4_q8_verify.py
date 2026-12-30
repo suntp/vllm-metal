@@ -65,6 +65,36 @@ def test_verify_binding_rechecks_weights_format_and_width(monkeypatch):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_nax_q8_unpack_preserves_each_byte():
+    from vllm_metal.metal import _read_v2_metal_source, get_ops
+
+    if not get_ops().nax_supported():
+        pytest.skip("requires NAX")
+    unpack = mx.fast.metal_kernel(
+        name="verify_qwen4_unpack_q8",
+        input_names=["words"],
+        output_names=["values"],
+        header=_read_v2_metal_source("qwen4_nax_gemm.metal"),
+        source="""
+            uint i = thread_position_in_grid.x;
+            ((device float4*)values)[i] = qwen4_unpack_q8(words[i]);
+        """,
+    )
+    # Exercise every code in every byte position, with distinct neighbors.
+    codes = np.arange(256, dtype=np.uint8)[:, None] + np.array(
+        [0, 1, 127, 255], dtype=np.uint8
+    )
+    (actual,) = unpack(
+        inputs=[mx.array(codes.view(np.uint32).ravel())],
+        grid=(256, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[codes.shape],
+        output_dtypes=[mx.float32],
+    )
+    np.testing.assert_array_equal(np.asarray(actual), codes)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(("k", "n"), [(2048, 32), (2048, 128), (4096, 256)])
 @pytest.mark.parametrize("width", [2, 3])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
