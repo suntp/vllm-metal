@@ -6,9 +6,12 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
+#include <memory>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -36,12 +39,99 @@ struct RowCopy {
 struct Batch {
   std::vector<RowCopy> work;
   size_t workers;
+  size_t page;
+
+  char* page_start(const RowCopy& item) const {
+    const auto address = reinterpret_cast<uintptr_t>(item.src);
+    return reinterpret_cast<char*>(address - address % page);
+  }
+
+  bool cold() const {
+    // Probe across the sorted gather, including previously touched pages that
+    // may have been reclaimed while the server was idle.
+    const size_t stride = std::max<size_t>(1, std::sqrt(work.size()));
+    for (size_t i = 0; i < work.size(); i += stride) {
+      char resident = 0;
+      if (mincore(page_start(work[i]), page, &resident) != 0) return false;
+      if (!(resident & MINCORE_INCORE)) return true;
+    }
+    return false;
+  }
+
+  template <bool Advise>
   static void copy(void* data, size_t worker) {
     const auto& batch = *static_cast<const Batch*>(data);
+    // Bound in-flight advice to a page of descriptors per worker. Hints
+    // are best effort. The regular load always supplies the actual bytes.
+    const size_t window = std::max<size_t>(1, batch.page / sizeof(RowCopy));
+    size_t next = worker;
+    auto advise = [&] {
+      const auto& item = batch.work[next];
+      madvise(batch.page_start(item), item.page_count * batch.page, MADV_WILLNEED);
+      next += batch.workers;
+    };
+    if constexpr (Advise) {
+      for (size_t k = 0; k < window && next < batch.work.size(); ++k) advise();
+    }
     for (size_t i = worker; i < batch.work.size(); i += batch.workers) {
+      if constexpr (Advise) {
+        if (next < batch.work.size()) advise();
+      }
       const auto& item = batch.work[i];
       std::memcpy(item.dst, item.src, item.bytes);
     }
+  }
+};
+
+// Pin the arrays and the mapping until the last copy has finished.
+// The dispatch block only uses the plain C++ work descriptor.
+class PendingRead {
+  nb::object source;
+  const pid_t creator = getpid();
+  dispatch_group_t group = nullptr;
+
+  static void copy(void* context) {
+    auto& batch = *static_cast<Batch*>(context);
+    dispatch_apply_f(batch.workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     &batch, Batch::copy<false>);
+  }
+
+ public:
+  nb::list buffers;
+  Batch batch;
+
+  PendingRead(nb::object owner, size_t workers, size_t page)
+      : source(std::move(owner)), batch{{}, workers, page} {}
+  PendingRead(const PendingRead&) = delete;
+  PendingRead& operator=(const PendingRead&) = delete;
+
+  void start() {
+    group = dispatch_group_create();
+    dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                           &batch, copy);
+  }
+
+  ~PendingRead() {
+    if (group && getpid() == creator) {
+      dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+      dispatch_release(group);
+    }
+  }
+
+  nb::list result() {
+    if (getpid() != creator) throw std::runtime_error("Cannot inherit a pending PLE read");
+    {
+      nb::gil_scoped_release release;
+      dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    }
+    // Concurrent callers can both pass the wait. Publish the page bits once
+    // under the GIL, then drop all pointers before releasing the mapping.
+    if (source.is_valid()) {
+      for (const auto& item : batch.work) std::memset(item.seen, 1, item.page_count);
+      batch.work.clear();
+      source.reset();
+    }
+    return buffers;
   }
 };
 
@@ -72,18 +162,32 @@ class MappedReader {
     }
   }
 
-  nb::list read(const Ids& ids, size_t workers) const {
+  PendingRead* submit(const Ids& ids, size_t workers) const {
+    if (!workers || !ids.size()) throw std::invalid_argument("Empty PLE batch");
+    auto request = std::make_unique<PendingRead>(
+        nb::cast(this, nb::rv_policy::reference), std::min(ids.size(), workers), page);
+    auto outputs = allocate_columns(request->buffers, ids.size());
+    prepare(request->batch, ids, outputs);
+    request->start();
+    return request.release();
+  }
+
+  nb::list read(const Ids& ids, size_t workers, bool initial) const {
     const size_t count = ids.size();
     if (!workers || !count) throw std::invalid_argument("Empty PLE batch");
     nb::list result;
     auto outputs = allocate_columns(result, count);
-    Batch batch{{}, std::min(count, workers)};
+    Batch batch{{}, std::min(count, workers), page};
     prepare(batch, ids, outputs);
     {
       nb::gil_scoped_release release;
+      const bool advise = initial && batch.cold();
+      // A worker with outstanding hints already overlaps I/O with copying.
+      // Leave the other half of the fault-handling budget for the driver.
+      if (advise) batch.workers = (batch.workers + 1) / 2;
       dispatch_apply_f(batch.workers,
                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &batch,
-                       Batch::copy);
+                       advise ? Batch::copy<true> : Batch::copy<false>);
     }
     // Only the calling thread marks pages. Different rows can share a page.
     for (const auto& item : batch.work) std::memset(item.seen, 1, item.page_count);
@@ -140,7 +244,14 @@ class MappedReader {
 }  // namespace
 
 void register_ple_reader(nb::module_& m) {
+  nb::class_<PendingRead>(m, "PendingPLERead").def("result", &PendingRead::result);
   nb::class_<MappedReader>(m, "MappedPLEReader")
       .def(nb::init<std::vector<Group>>())
-      .def("read", &MappedReader::read);
+      .def("submit", &MappedReader::submit, nb::rv_policy::take_ownership)
+      .def("read", [](const MappedReader& self, const Ids& ids, size_t workers) {
+        return self.read(ids, workers, false);
+      })
+      .def("read_initial", [](const MappedReader& self, const Ids& ids, size_t workers) {
+        return self.read(ids, workers, true);
+      });
 }

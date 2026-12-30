@@ -67,6 +67,58 @@ def _decode_mix(projected: mx.array, normed: mx.array) -> mx.array:
     return mx.multiply(total, 0.25)
 
 
+@cache
+def _group_rms_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_ple_group_norm",
+        input_names=["x", "weight", "eps"],
+        output_names=["y"],
+        source="""
+            // One group per HC stream. Match MLX's four adjacent floats per
+            // lane, then two simd_sum reductions and a single BF16 cast.
+            const uint idx = thread_position_in_grid.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            threadgroup float partial[32];
+            const float4 v = float4(((const device bfloat4*)x)[idx]);
+            const float4 sq = v * v;
+            const float sum = simd_sum(((sq.x + sq.y) + sq.z) + sq.w);
+            if (!lane) partial[sg] = sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float total = simd_sum(lane < H/128 ? partial[lane] : 0.f);
+            const float inv = metal::precise::rsqrt(total * (1.f/H) + eps[0]);
+            const uint col = (idx * 4) % C;
+            const float4 w = float4(weight[col],weight[col+1],weight[col+2],weight[col+3]);
+            ((device bfloat4*)y)[idx] = bfloat4((v * inv) * (1.f + w));
+        """,
+    )
+
+
+def prefill_group_norm(norm, x):
+
+    if (
+        type(norm) is Qwen4ExpRMSNorm
+        and norm.group_size
+        and 1024 < norm.group_size <= 4096
+        and norm.group_size % 128 == 0
+        and x.shape[-1] % norm.group_size == 0
+        and norm.weight.shape == (x.shape[-1],)
+        and x.dtype == mx.bfloat16
+        and x.size // norm.group_size >= 32
+        and x.size < 2**32
+        and mx.default_device() == mx.gpu
+    ):
+        return _group_rms_kernel()(
+            inputs=[x, norm.weight, mx.array([norm.eps], mx.float32)],
+            template=[("C", x.shape[-1]), ("H", norm.group_size)],
+            grid=(x.size // 4, 1, 1),
+            threadgroup=(norm.group_size // 4, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[x.dtype],
+        )[0]
+    return norm(x)
+
+
 @mx.compile
 def _decode_norm(x: mx.array, weight: mx.array) -> mx.array:
     # For 2048 BF16 inputs both MLX reductions use 512 threads, four

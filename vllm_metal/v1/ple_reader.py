@@ -336,12 +336,16 @@ class _ReaderState:
     def __init__(self, io_threads: int, prefetch: bool = True) -> None:
         self.pid = os.getpid()
         self.io_threads = io_threads
+        # Mapped fault handling shares cores with command encoding and
+        # driver submissions, unlike the blocking pread path.
+        self.mmap_workers = min(io_threads, max(1, (os.cpu_count() or 2) // 2))
         self.lock = Lock()
         self.pool: ThreadPoolExecutor | None = None
         self.prefetch_enabled = prefetch
         self.prefetch_lock = Lock()
         self.prefetch_pool: ThreadPoolExecutor | None = None
         self.stages: list[_StagedRows] = []
+        self.proposed: _StagedRows | None = None
         self.closed = False
         self.files: dict[str, _MappedFile] = {}
         self.region_groups: list[tuple[int, int, list[_MappedRows]]] = []
@@ -439,10 +443,23 @@ class _ReaderState:
             "PLE parallel mmap gather active with up to %d workers", self.io_threads
         )
 
-    def read_mapped_rows(self, ids: np.ndarray) -> tuple[np.ndarray, ...]:
+    def read_mapped_rows(
+        self, ids: np.ndarray, *, stage: _StagedRows | None = None
+    ) -> tuple[np.ndarray, ...]:
         """Resolve each packed miss once, including pages crossing a boundary."""
         if self.native_reader is not None:
-            raw = self.native_reader.read(ids, self.io_threads)
+            # A new admission can invalidate the staged prompt. Treat bulk
+            # synchronous misses like predicted ones. The native reader checks
+            # residency before issuing any page hints.
+            read = self.native_reader.read
+            if self.fits_mmap_read(ids.size) or (stage and stage.verification):
+                workers = self.io_threads
+            else:
+                workers = self.mmap_workers
+                read = getattr(self.native_reader, "read_initial", read)
+            # The staged lookup and the native copy share one frozen miss list.
+            pending = stage.pending if stage is not None else None
+            raw = pending.result() if pending is not None else read(ids, workers)
             return tuple(
                 np.frombuffer(buf, dtype=region.dtype).reshape(
                     ids.size, region.shape[1]
@@ -493,6 +510,7 @@ class _ReaderState:
                 self.prefetch_pool.shutdown(wait=True, cancel_futures=True)
                 self.prefetch_pool = None
             self.stages.clear()
+            self.proposed = None
 
     def close(self) -> None:
         if os.getpid() != self.pid:
@@ -519,7 +537,12 @@ class _ReaderState:
 @dataclass
 class _StagedRows:
     ids: np.ndarray
+    prompt: bool = False
+    verification: bool = False
+    initial: bool = False
     future: Future[tuple[np.ndarray, ...] | None] = field(init=False)
+    lookup: tuple[np.ndarray, np.ndarray] | None = None
+    pending: Any = None
 
 
 def __getattr__(name: str) -> Any:
@@ -552,7 +575,7 @@ def __getattr__(name: str) -> Any:
             reader._row_cache_next_log = 0.0
             reader._row_cache_last_stats = None
             try:
-                if row_cache_bytes:
+                if row_cache_bytes or embedding._interleaved is not None:
                     # Empty base reads expose the exact layout without any I/O.
                     columns = QuantizedMMapNGramEmbedding._read_rows(
                         reader, np.empty(0, dtype=np.int64)
@@ -564,9 +587,10 @@ def __getattr__(name: str) -> Any:
                             (slice(offset, end), column.dtype)
                         )
                         offset = end
-                    cache = _RowCache(row_cache_bytes, offset)
-                    if cache.capacity_rows:
-                        reader._row_cache = cache
+                    if row_cache_bytes:
+                        cache = _RowCache(row_cache_bytes, offset)
+                        if cache.capacity_rows:
+                            reader._row_cache = cache
                 if embedding._interleaved is not None:
                     reader._interleaved = state.wrap(
                         embedding._interleaved, 0, embedding.row_count
@@ -579,8 +603,8 @@ def __getattr__(name: str) -> Any:
                             for name in reader._tensor_names
                         }
                         reader._shards.append((start, end, wrapped))
-                    if not reader.cache_rows:
-                        state.bind_native_reader()
+                if not reader.cache_rows:
+                    state.bind_native_reader()
             except BaseException:
                 reader.close()
                 raise
@@ -642,10 +666,64 @@ def __getattr__(name: str) -> Any:
         ) -> tuple[np.ndarray, ...] | None:
             stage = stage_ref()
             if stage is not None:
+                if stage.prompt:
+                    # This runs on the prefetch worker. Never consume another
+                    # stage or wait for the prefetch lock during shutdown.
+                    return reader._gather_cached(stage.ids, stage=stage)
+                if stage.initial:
+                    return reader._read_rows_sync(stage.ids, stage=stage)
                 return ParallelPleReader._read_rows_sync(reader, stage.ids)
             return None
 
-        def prefetch(self, row_ids: np.ndarray) -> None:
+        def prefetch_initial(self, row_ids: np.ndarray) -> None:
+            self.prefetch(row_ids, prompt=True, initial=True)
+
+        def prefetch_prompt(self, row_ids: np.ndarray) -> None:
+            self.prefetch(row_ids, prompt=True)
+
+        def stage_proposal(self, row_ids: np.ndarray) -> None:
+            """Start one read-only gather while the scheduler binds the actual tree."""
+            state = self._io_state
+            cache = self._row_cache
+            if (
+                not self.prefetch_enabled
+                or cache is None
+                or self.cache_rows
+                or state.prefetch_pool is None
+                or not hasattr(state.native_reader, "submit")
+            ):
+                return
+            ids = np.unique(row_ids)
+            if not ids.size or ids[0] < 0 or ids[-1] >= self.row_count:
+                return
+            with state.prefetch_lock:
+                if state.closed or state.stages:
+                    return
+                stage = _StagedRows(ids, prompt=True, verification=True)
+                stage.lookup = cache.lookup(ids)
+                missing = ids[~stage.lookup[0]]
+                if missing.size:
+                    stage.pending = state.native_reader.submit(
+                        missing, state.io_threads
+                    )
+                state.proposed = stage
+
+        def prefetch_verification(self, row_ids: np.ndarray) -> None:
+            state = self._io_state
+            if self.prefetch_enabled and state.proposed is not None:
+                if np.array_equal(state.proposed.ids, np.unique(row_ids)):
+                    return
+                state.proposed = None
+            self.prefetch(row_ids, verification=True)
+
+        def prefetch(
+            self,
+            row_ids: np.ndarray,
+            *,
+            prompt: bool = False,
+            verification: bool = False,
+            initial: bool = False,
+        ) -> None:
             state = self._io_state
             if state is not None and os.getpid() != state.pid:
                 self.close()
@@ -654,7 +732,14 @@ def __getattr__(name: str) -> Any:
                 return
             ids = np.unique(np.asarray(row_ids, dtype=np.int64))
             cache = self._row_cache
-            if cache is not None:
+            prompt = (
+                (prompt or verification)
+                and cache is not None
+                and bool(ids.size)
+                and ids[0] >= 0
+                and ids[-1] < self.row_count
+            )
+            if cache is not None and not prompt:
                 ids = ids[~cache.contains(ids)]
             if not ids.size:
                 return
@@ -672,7 +757,7 @@ def __getattr__(name: str) -> Any:
                         if old.future.cancel() or old.future.done():
                             state.stages.pop(index)
                             break
-                stage = _StagedRows(ids)
+                stage = _StagedRows(ids, prompt, verification, initial)
                 # Cancelled work items must not retain large batches or keep the
                 # reader alive until its finalizer runs on the worker itself.
                 stage.future = state.prefetch_pool.submit(
@@ -680,7 +765,46 @@ def __getattr__(name: str) -> Any:
                 )
                 state.stages.append(stage)
 
-        def _read_rows_sync(self, row_ids: np.ndarray) -> tuple[np.ndarray, ...]:
+        def tree_embeddings(self, hashes):
+            """Read mapped verification rows in request order, including duplicates.
+
+            Small speculative reads are short-lived. Avoid sorting, cache
+            insertion and a device gather on the scheduler handoff.
+            """
+            started = time.perf_counter()
+            state = self._io_state
+            if (
+                state is None
+                or state.native_reader is None
+                or self.quantization["mode"] != "affine"
+                or self.cache_rows
+                or os.getpid() != state.pid
+                or state.closed
+            ):
+                return self(hashes)
+            import mlx.core as mx
+
+            ids = np.ascontiguousarray(hashes.reshape(-1), np.int64)
+            if not ids.size or ids.min() < 0 or ids.max() >= self.row_count:
+                return self(hashes)
+            w, s, b = self._read_rows_sync(ids)
+            if s.dtype != np.uint16 or b.dtype != np.uint16:
+                return self(hashes)
+            values = mx.dequantize(
+                mx.array(w, mx.uint32),
+                mx.array(s, mx.uint16).view(mx.bfloat16),
+                mx.array(b, mx.uint16).view(mx.bfloat16),
+                group_size=self._group_size,
+                bits=self._bits,
+            ).reshape(*hashes.shape, self.row_width)
+            self._rows += ids.size
+            self._lookups += 1
+            self._elapsed += time.perf_counter() - started
+            return values
+
+        def _read_rows_sync(
+            self, row_ids: np.ndarray, *, stage: _StagedRows | None = None
+        ) -> tuple[np.ndarray, ...]:
             state = self._io_state
             if state is None or os.getpid() != state.pid:
                 self.close()
@@ -688,20 +812,25 @@ def __getattr__(name: str) -> Any:
             with state.lock:
                 ids = np.asarray(row_ids, dtype=np.int64)
                 if self._io_state is not None and ids.ndim == 1:
+                    # Private interleaved reads retain NumPy negative indexing.
+                    # The public embedding API validates IDs before dispatch.
+                    if self._interleaved is not None and ids.size and ids.min() < 0:
+                        return QuantizedMMapNGramEmbedding._read_rows(self, ids)
                     # The row cache and prefetch paths already removed hits.
-                    # Keep mlx-vlm's ordered LRU and interleaved layout intact.
+                    # Keep mlx-vlm's ordered LRU intact.
                     if (
                         ids.size
                         and not self.cache_rows
-                        and self._interleaved is None
                         and (
                             state.native_reader is not None
                             or state.fits_mmap_read(ids.size)
                         )
                     ):
-                        columns = state.read_mapped_rows(ids)
+                        columns = state.read_mapped_rows(ids, stage=stage)
                         self._misses += ids.size
                         self._bytes += sum(c.nbytes for c in columns)
+                        if self._interleaved is not None:
+                            return self._unpack_rows(columns[0])
                         return columns
                     missing = ids if state.fits_mmap_read(ids.size) else np.unique(ids)
                     if self._cache:
@@ -722,18 +851,72 @@ def __getattr__(name: str) -> Any:
             cache = self._row_cache
             if cache is None or ids.min() < 0 or ids.max() >= self.row_count:
                 return self._read_rows_uncached(ids)
-            hits, packed_hits = cache.lookup(ids)
+            if state.proposed is not None:
+                candidate, state.proposed = state.proposed, None
+                # The embedding supplies sorted unique IDs. Request order may
+                # change, but a clipped or replaced tree cannot consume stale rows.
+                if np.array_equal(candidate.ids, ids):
+                    return self._gather_cached(ids, stage=candidate)
+            if state.stages and state.stages[0].prompt:
+                with state.prefetch_lock:
+                    staged = (
+                        state.stages.pop(0)
+                        if state.stages and state.stages[0].prompt
+                        else None
+                    )
+                if staged is not None:
+                    if np.array_equal(staged.ids, ids):
+                        try:
+                            result = staged.future.result()
+                            if result is not None:
+                                return result
+                        except Exception:
+                            logger.debug("PLE staged prompt failed", exc_info=True)
+                    else:
+                        staged.future.cancel()
+            return self._gather_cached(ids)
+
+        def _gather_cached(self, ids, *, stage: _StagedRows | None = None):
+            cache = self._row_cache
+            snapshot = stage.lookup if stage is not None else None
+            hits, packed_hits = snapshot if snapshot is not None else cache.lookup(ids)
             # Even an all-hit gather discards unused stages, without waiting.
             missing = ids[~hits]
-            columns = self._read_rows_uncached(missing)
+            if stage is not None:
+                columns = (
+                    self._read_rows_sync(missing, stage=stage) if missing.size else ()
+                )
+            else:
+                columns = self._read_rows_uncached(missing)
             packed = packed_hits
             if missing.size:
                 packed_misses = _pack_rows(columns)
+                if stage is not None and missing.size == ids.size:
+                    # Nothing to merge: the caller can consume the columns now.
+                    # The packed copy has independent storage. Fill the L1 on
+                    # the same single worker before the next staged read.
+                    state = self._io_state
+                    if not state.closed:
+                        try:
+                            state.prefetch_pool.submit(
+                                cache.insert, missing, packed_misses
+                            )
+                        except RuntimeError:
+                            if not state.closed:
+                                raise
+                    return columns
                 cache.insert(missing, packed_misses)
+                if missing.size == ids.size:
+                    self._log_row_cache()
+                    return columns
                 packed = np.empty((ids.size, cache.row_bytes), dtype=np.uint8)
                 packed[hits] = packed_hits
                 packed[~hits] = packed_misses
             self._log_row_cache()
+            return self._unpack_rows(packed)
+
+        def _unpack_rows(self, packed):
+            """The interleaved file and packed host cache share column order."""
             return tuple(
                 np.ascontiguousarray(packed[:, span]).view(dtype)
                 for span, dtype in self._row_cache_layout
@@ -745,6 +928,20 @@ def __getattr__(name: str) -> Any:
                 stages, state.stages = state.stages, []
             if not stages and ids.size:
                 return self._read_rows_sync(ids)
+            # A full match is already in lookup order. Consume the worker's
+            # owned arrays directly, without building a second gather map.
+            if len(stages) == 1 and np.array_equal(stages[0].ids, ids):
+                try:
+                    columns = stages[0].future.result()
+                except Exception:
+                    logger.debug(
+                        "PLE prefetch failed; reading synchronously", exc_info=True
+                    )
+                    return self._read_rows_sync(ids)
+                if columns is not None:
+                    with state.lock:
+                        self._hits += ids.size
+                    return columns
             found = np.zeros(ids.size, dtype=bool)
             result = None
             for stage in stages:

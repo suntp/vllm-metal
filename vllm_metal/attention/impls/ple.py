@@ -8,6 +8,7 @@ from bisect import bisect_right
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import cache
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -28,11 +29,80 @@ from vllm_metal.attention.impls.ple_batch import (
     packed_ngram_ids,
 )
 from vllm_metal.attention.impls.ple_decode import DecodeRows
+from vllm_metal.attention.impls.qwen4_hc_up_mix import prefill_group_norm
 from vllm_metal.attention.impls.qwen4_verify_projection import (
     project_verify_decode_rows,
 )
 
 logger = init_logger(__name__)
+
+
+@cache
+def _ple_kernel():
+    return mx.fast.metal_kernel(
+        name="qwen4_ple_depthwise",
+        compile_options={"math_mode": "safe"},
+        input_names=["X", "history", "weights", "residual"],
+        output_names=["output"],
+        source="""
+            uint i = thread_position_in_grid.x;
+            uint c = i % C;
+            float acc = 0;
+            #pragma unroll
+            for (int j = 0; j < K; ++j) {
+                int p = int(i) - (K - 1 - j) * D * C;
+                T x = p < 0 ? history[p + (K-1) * D * C] : X[p];
+                acc = fma(float(x), float(weights[c*K+j]), acc);
+            }
+            T z = T(acc);
+            const auto tail = 1 / (1 + metal::precise::exp(metal::abs(z)));
+            T s = z < 0 ? tail : 1-tail;
+            // Round SiLU to BF16 before adding the residual.
+            output[i] = T(float(residual[i]) + float(T(float(z)*float(s))));
+        """,
+    )
+
+
+def _ple_convolution(x, history, weights, residual, dilation):
+    return _ple_kernel()(
+        inputs=[x, history, weights, residual],
+        template=[
+            ("T", x.dtype),
+            ("C", x.shape[-1]),
+            ("K", weights.shape[1]),
+            ("D", dilation),
+        ],
+        grid=(x.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def _try_prompt_conv(inner, normed, history, gated):
+    # With one prompt the output positions are consecutive. Read the prefix
+    # in place, skipping a full concat, grouped im2col, and an identity gather.
+    if type(inner.conv1d) is not nn.Conv1d or "bias" in inner.conv1d:
+        return None
+    w = inner.conv1d.weight
+    width = inner.short_conv_state_len
+    c = normed.shape[-1]
+    if not (
+        normed.shape[0] == 1
+        and normed.shape[1] >= width > 0
+        and normed.size < 2**31
+        and normed.shape == gated.shape
+        and normed.dtype == history.dtype == w.dtype == gated.dtype == mx.bfloat16
+        and history.shape == (1, width, c)
+        and w.shape == (c, w.shape[1], 1)
+        and inner.conv1d.groups == c
+        and inner.conv1d.stride == 1
+        and inner.conv1d.padding == 0
+        and (w.shape[1] - 1) * inner.conv1d.dilation == width
+        and mx.default_device() == mx.gpu
+    ):
+        return None
+    return _ple_convolution(normed, history, w, gated, inner.conv1d.dilation)
 
 
 class _VerifyMMapLookup(QuantizedMMapNGramEmbedding):
@@ -240,7 +310,13 @@ class PLEPagedWrapper(nn.Module):
         )
         history = [tail for _, tail in chunks]
         boundaries = np.cumsum([0, *(len(ids) for ids, _ in chunks)]).tolist()
-        self._prefetch_ids(tokens, history, boundaries)
+        hashes = self._hash_ids(tokens, history, boundaries, xp=np)
+        table = self._inner.ple_embedding.ngram_embedding
+        read = getattr(table, "prefetch_prompt", table.prefetch)
+        # Only the initial gather has no previous GPU chunk to hide I/O.
+        if not any(history):
+            read = getattr(table, "prefetch_initial", read)
+        read(hashes)
 
     def _prefetch_ids(self, tokens, history, boundaries) -> np.ndarray:
         hashes = self._hash_ids(tokens, history, boundaries, xp=np)
@@ -254,13 +330,31 @@ class PLEPagedWrapper(nn.Module):
             host and ctx.ngram_context and ctx.cu_seqlens and self.prefetch_enabled
         ):
             return
+        tree = ctx.draft_tree
+        if (
+            tree is not None
+            and getattr(tree, "prefix", None) is not None
+            and tree.prefix.ple is self
+            and tree.prefix.ready(ctx)
+        ):
+            return
         inputs, ids = host
-        hashes = self._prefetch_ids(
-            np.array([ids], dtype=np.int64), ctx.ngram_context, ctx.cu_seqlens
-        )
+        tokens = np.array([ids], dtype=np.int64)
+        tree = ctx.draft_tree
+        if tree is None:
+            hashes = self._prefetch_ids(tokens, ctx.ngram_context, ctx.cu_seqlens)
+        else:
+            # Only a node's ancestors contribute to its n-gram, even if
+            # a different branch immediately precedes it in the input.
+            hashes = tree.hashes(self, tokens, ctx.ngram_context, np)
+            table = self._inner.ple_embedding.ngram_embedding
+            prefetch = getattr(table, "prefetch_verification", None)
+            if prefetch is None:
+                prefetch = getattr(table, "prefetch_prompt", table.prefetch)
+            prefetch(hashes)
         if ctx.qwen4_ple_hashes is None:
             ctx.qwen4_ple_hashes = {}
-        ctx.qwen4_ple_hashes[id(self)] = inputs, hashes
+        ctx.qwen4_ple_hashes[id(self)] = inputs, tree, hashes
 
     @staticmethod
     def _mapped_tokens(
@@ -286,8 +380,12 @@ class PLEPagedWrapper(nn.Module):
         if isinstance(table, QuantizedMMapNGramEmbedding):
             if host_ids is not None and ctx.qwen4_ple_hashes is not None:
                 staged = ctx.qwen4_ple_hashes.get(id(self))
-                if staged is not None and staged[0] is input_ids:
-                    return staged[1], table
+                if (
+                    staged is not None
+                    and staged[0] is input_ids
+                    and staged[1] is ctx.draft_tree
+                ):
+                    return staged[2], table
             tokens = self._mapped_tokens(ctx, input_ids, host_ids)
             xp = np
         elif (
@@ -302,6 +400,9 @@ class PLEPagedWrapper(nn.Module):
         else:
             tokens = input_ids.astype(mx.int64)
             xp = mx
+        if ctx.draft_tree is not None:
+            # A sibling is never a predecessor, even if it occupies the preceding row.
+            return ctx.draft_tree.hashes(self, tokens, history, xp), table
         hashed = self._hash_ids(tokens, history, boundaries, xp=xp, varlen=varlen)
         return hashed, table
 
@@ -365,7 +466,10 @@ class PLEPagedWrapper(nn.Module):
                 object.__setattr__(self, "_verify_lookup", lookup)
             table = lookup
         embeddings = table(hashed).reshape(*hidden_states.shape[:2], -1)
-        if ctx.ple_after_lookup is not None:
+        capture = getattr(ctx.draft_tree, "capture", None)
+        if capture is not None:
+            capture.ple_inputs = (embeddings, conv_rows)
+        if ctx.ple_after_lookup is not None and ctx.num_decode_requests:
             stage, ctx.ple_after_lookup = ctx.ple_after_lookup, None
             stage()
         if graph is not None:
@@ -391,21 +495,52 @@ class PLEPagedWrapper(nn.Module):
         else:
             projected_keys = inner.key_proj(embeddings)
             values = inner.value_proj(embeddings)
-        keys = inner.norm_key(projected_keys).reshape(
+        norm = (
+            prefill_group_norm
+            if not ctx.num_decode_requests and not inner.training
+            else lambda module, x: module(x)
+        )
+        keys = norm(inner.norm_key, projected_keys).reshape(
             *hidden_states.shape[:-1], inner.hc_count, inner.hidden_size
         )
-        queries = inner.norm_query(hidden_states).reshape(keys.shape)
+        queries = norm(inner.norm_query, hidden_states).reshape(keys.shape)
         gate = mx.sum(keys * queries, axis=-1, keepdims=True) / math.sqrt(
             inner.hidden_size
         )
         gate = mx.sign(gate) * mx.sqrt(mx.maximum(mx.abs(gate), 1e-6))
         gated = (mx.sigmoid(gate) * values[..., None, :]).reshape(hidden_states.shape)
-        normed = inner.norm_conv(gated)
+        normed = norm(inner.norm_conv, gated)
         if isinstance(mask, mx.array) and mask.ndim == 2:
             gated = mx.where(mask[..., None], gated, 0)
             normed = mx.where(mask[..., None], normed, 0)
 
+        for row, offset, targets in ctx.prompt_checkpoints:
+            target = targets[state_cache.layer_group_ordinal(cache_idx)]
+            if target in slots:
+                raise RuntimeError("PLE checkpoint aliases an active slot")
+            end = boundaries[row] + offset
+            state_cache.write_conv_rows(
+                cache_idx,
+                mx.contiguous(normed[:, end - inner.short_conv_state_len : end]),
+                mx.array([target], mx.int32),
+            )
+        if ctx.draft_tree is not None:
+            return ctx.draft_tree.ple(
+                inner, normed, gated, conv_rows, state_cache, cache_idx, ids
+            )
         width = inner.short_conv_state_len
+        if (
+            graph is None
+            and num_requests == 1
+            and not ctx.num_decode_requests
+            and not inner.training
+        ):
+            result = _try_prompt_conv(inner, normed, conv_rows, gated)
+            if result is not None:
+                state_cache.write_conv_rows(
+                    cache_idx, mx.contiguous(normed[:, -width:]), ids
+                )
+                return result
         if graph is not None:
             # The only prefix is the convolution history, so every valid
             # output belongs to this window in order.

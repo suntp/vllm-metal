@@ -118,6 +118,7 @@ class PagedAttentionContext:
     state_group_slot_mappings: tuple[list[int], ...] | None = None
     # Committed token IDs before each packed request slice, in row order.
     ngram_context: list[list[int]] | None = None
+    draft_tree: Any = None
     # Number of decode requests packed at the front of the batch.
     # This lets attention wrappers distinguish pure prefill from mixed prefill+decode
     # without reverse-engineering one-token segments from ``cu_seqlens``.
@@ -215,6 +216,16 @@ class PagedAttentionContext:
         default=None, init=False
     )
 
+    # Bound only across the immediately following prefill residual update.
+    qwen4_prefill_experts: tuple[Any, ...] | None = field(default=None, init=False)
+    # At most one source tensor, its INT8 codes and per-group statistics.
+    qwen4_int8_input: tuple[Any, Any, Any] | None = field(default=None, init=False)
+
+    # (batch row, query offset, one slot per state group), in scan order.
+    prompt_checkpoints: list[tuple[int, int, tuple[int, ...]]] = field(
+        default_factory=list, init=False
+    )
+
     # QSA page addresses only. Never retain cache contents or a layer view.
     qsa_verify_pages: dict[tuple, tuple[int, int, Any, Any]] = field(
         default_factory=dict, init=False
@@ -232,7 +243,7 @@ class PagedAttentionContext:
     # Keep IDs paired with their exact MLX input, never a deferred placeholder.
     qwen4_ple_tokens: tuple[Any, list[int]] | None = field(default=None, init=False)
     # Per-layer hashes belong to this forward and the original token tensor.
-    qwen4_ple_hashes: dict[int, tuple[Any, np.ndarray]] | None = field(
+    qwen4_ple_hashes: dict[int, tuple[Any, Any, np.ndarray]] | None = field(
         default=None, init=False
     )
     qwen4_matrix_rows: int = field(default=0, init=False)

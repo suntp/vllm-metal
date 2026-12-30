@@ -47,6 +47,27 @@ def packed_ngram_ids(
         prefixes = xp.array(
             [[eos] * (width - len(tail)) + tail for tail in history], dtype=xp.int64
         )
+    if (
+        xp is np
+        and tokens.shape == (1, len(history))
+        and len(boundaries) == len(history) + 1
+        and all(pos == i for i, pos in enumerate(boundaries))
+        and len(params[0]) == width + 1
+    ):
+        # Accumulate all n-gram orders in one pass. An EOS in the
+        # history hides older ancestors, never the current token.
+        multipliers, sizes, offsets = params
+        keys = np.empty((len(history), width + 1), dtype=np.int64)
+        keys[:, 0] = tokens[0]
+        prior = keys[:, 1:]
+        prior[:] = prefixes[:, ::-1]
+        prior[np.logical_or.accumulate(prior == eos, axis=1)] = eos
+        keys *= multipliers
+        np.bitwise_xor.accumulate(keys, axis=1, out=keys)
+        ids = prior[:, :, None] % sizes.reshape(width, heads) + offsets.reshape(
+            width, heads
+        )
+        return ids.reshape(1, len(history), width * heads)
     packed, positions = pack_with_prefixes(
         tokens, prefixes, boundaries, xp=xp, varlen=varlen
     )
@@ -161,13 +182,23 @@ def ngram_ids(tokens, multipliers, sizes, offsets, eos, heads_per_ngram, *, xp=n
         (xp.full((tokens.shape[0], 1), -1, dtype=xp.int64), inclusive[:, :-1]),
         axis=1,
     )
+
+    def predecessors():
+        for shift in range(1, len(multipliers)):
+            source = positions - shift
+            yield xp.where(
+                source[None] > previous_eos, tokens[:, xp.maximum(source, 0)], eos
+            )
+
+    return _hash_columns(
+        tokens, predecessors(), multipliers, sizes, offsets, heads_per_ngram, xp
+    )
+
+
+def _hash_columns(tokens, history, multipliers, sizes, offsets, heads_per_ngram, xp):
     mixed = tokens * multipliers[0]
     blocks = []
-    for shift in range(1, len(multipliers)):
-        source = positions - shift
-        shifted = xp.where(
-            source[None] > previous_eos, tokens[:, xp.maximum(source, 0)], eos
-        )
+    for shift, shifted in enumerate(history, 1):
         mixed = xp.bitwise_xor(mixed, shifted * multipliers[shift])
         start = (shift - 1) * heads_per_ngram
         end = start + heads_per_ngram
