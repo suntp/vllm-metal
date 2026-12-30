@@ -306,12 +306,23 @@ class TestWorkerRunnerBoundaryDelegation:
         worker.model_runner.ple_mapped_bytes = 5_000_000_000
         assert MetalWorker.determine_available_memory(worker) == 1_200_000_100
         # Private tails share the scheduled batch, not the admission limit.
-        assert WorkerCachePlanner(worker)._ple_target_floor(share_batch=True) == (
+        planner = WorkerCachePlanner(worker)
+        resident = planner._ple_target_plan(share_batch=True)
+        assert (resident.initial_bytes, resident.growth_bytes) == (
             1_000_000_100,
             200_000_000,
         )
-        assert config.model_config.max_model_len == 8
+        # Three independent full contexts and the shared null block must fit.
+        assert resident.limit_prefix_storage(2_900_000_000, 0) == 2_400_000_100
+        assert (
+            resident.limit_prefix_storage(2_900_000_000, 2_500_000_000) == 2_500_000_000
+        )
+        assert resident.limit_prefix_storage(1_500_000_000, 0) == 1_500_000_000
         config.model_config.original_max_model_len = -1
+        assert (
+            planner._ple_target_plan().limit_prefix_storage(2_900_000_000, 0)
+            == 2_900_000_000
+        )
         assert MetalWorker.determine_available_memory(worker) == 600_000_100
         # The draft reservation raises the combined pool above the planned
         # PLE limit. Charge only that difference against unused MLX buffers.

@@ -31,7 +31,7 @@ def track_preemptions_and_resumptions(
     scheduler.schedule = record_schedule
 
 
-def make_scheduler(tmp_path, *, num_blocks=4096, **options):
+def make_scheduler(tmp_path, *, num_blocks=4096, mamba_spec=None, **options):
     """Build the platform-selected scheduler with a real KV allocator, no weights."""
     import torch
     from vllm.engine.arg_utils import EngineArgs
@@ -81,12 +81,17 @@ def make_scheduler(tmp_path, *, num_blocks=4096, **options):
         kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
         kv_cache_layout="LBNHC",
     )
+    if mamba_spec is not None:
+        cfg.cache_config.mamba_cache_mode = mamba_spec.mamba_cache_mode
+        cfg.cache_config.mamba_block_size = mamba_spec.block_size
+        cache.kv_cache_groups.append(KVCacheGroupSpec(["ssm"], mamba_spec))
     cfg.cache_config.num_gpu_blocks = cache.num_blocks
     register_all_kvcache_specs(cfg)
     return cfg.scheduler_config.get_scheduler_cls()(
         vllm_config=cfg,
         kv_cache_config=cache,
         block_size=block_size,
+        hash_block_size=cfg.cache_config.prefix_match_unit,
         structured_output_manager=StructuredOutputManager(cfg),
     )
 

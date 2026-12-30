@@ -2,6 +2,7 @@
 """Mixed prefill and plain decode against vLLM's sync and async schedulers."""
 
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -11,6 +12,7 @@ from tests.scheduler_helpers import add_request, make_scheduler, update_schedule
 from vllm_metal.v1.adaptive_chunk_scheduler import (
     AdaptiveChunkScheduler,
     AsyncAdaptiveChunkScheduler,
+    AsyncMTPChunkScheduler,
 )
 
 
@@ -210,16 +212,24 @@ def test_failed_schedule_restores_limits(tmp_path, monkeypatch, defer):
     assert scheduler.prefill_capacity_bound is defer
 
 
-def test_speculative_prefill_shares_prompt_budget_and_bounds_decode_burst(
-    tmp_path, monkeypatch
-):
+def _mtp_scheduler(tmp_path, monkeypatch, **kwargs):
     from vllm_metal.config import ASYNC_MTP_CHUNK_SCHEDULER
 
     monkeypatch.delenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK")
-    scheduler = make_scheduler(
+    return make_scheduler(
         tmp_path,
         scheduler_cls=ASYNC_MTP_CHUNK_SCHEDULER,
         async_scheduling=True,
+        **kwargs,
+    )
+
+
+def test_speculative_prefill_shares_prompt_budget_and_bounds_decode_burst(
+    tmp_path, monkeypatch
+):
+    scheduler = _mtp_scheduler(
+        tmp_path,
+        monkeypatch,
         max_num_batched_tokens=16,
     )
     add_request(scheduler, "long", 64)
@@ -235,16 +245,247 @@ def test_speculative_prefill_shares_prompt_budget_and_bounds_decode_burst(
     assert _step(scheduler).num_scheduled_tokens["tail"] > 0
 
 
-def test_async_copy_slots_do_not_exhaust_decode_burst(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+def _hybrid_prompt_queue(tmp_path, monkeypatch, boundary):
+    import torch
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.request import Request
 
-    from vllm_metal.config import ASYNC_MTP_CHUNK_SCHEDULER
-
-    monkeypatch.delenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK")
-    scheduler = make_scheduler(
+    scheduler = _mtp_scheduler(
         tmp_path,
-        scheduler_cls=ASYNC_MTP_CHUNK_SCHEDULER,
-        async_scheduling=True,
+        monkeypatch,
+        enable_prefix_caching=True,
+        block_size=16,
+        prefix_match_unit=4,
+        prefix_cache_retention_interval=64,
+        max_num_batched_tokens=64,
+        mamba_spec=MambaSpec(
+            block_size=16,
+            shapes=((8,),),
+            dtypes=(torch.bfloat16,),
+            mamba_cache_mode="align",
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=4,
+        ),
+    )
+    hasher = get_request_block_hasher(scheduler.hash_block_size, sha256)
+
+    def enqueue(i, prefix=10, length=boundary):
+        tokens = [prefix] * length + [11 + i] * 8
+        scheduler.add_request(
+            Request(
+                str(i), tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher
+            )
+        )
+
+    return scheduler, enqueue
+
+
+def test_short_arrivals_cannot_renew_the_long_prompt_delay(tmp_path, monkeypatch):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 192)
+    enqueue(0)
+    assert _step(scheduler).num_scheduled_tokens == {"0": 64}
+    enqueue(1, prefix=20, length=40)
+    assert _step(scheduler).num_scheduled_tokens == {"1": 48}
+    enqueue(2, prefix=21, length=40)
+    assert _step(scheduler).num_scheduled_tokens["0"] > 0
+
+
+def test_cold_siblings_reuse_the_first_checkpoint(tmp_path, monkeypatch):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 64)
+    scheduler._neighbor_alignment = scheduler.hash_block_size
+    enqueue(0)
+    enqueue(1)
+    first = _step(scheduler)
+    assert first.num_scheduled_tokens == {"0": 64}
+    # The shared cut is now available. Do not defer another turn for
+    # the producing request to finish its private tail.
+    sibling = _step(scheduler).scheduled_new_reqs
+    assert [(r.req_id, r.num_computed_tokens) for r in sibling] == [("1", 64)]
+
+
+@pytest.mark.parametrize("internal", [True, False], ids=["internal", "split"])
+def test_first_prefill_keeps_neighbor_and_identical_prompt_hits(
+    tmp_path, monkeypatch, internal
+):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 100)
+    scheduler._neighbor_alignment = scheduler.hash_block_size
+    scheduler.mamba_has_prefill_checkpoint_blocks = internal
+    enqueue(0)
+    _step(scheduler)
+    if not internal:
+        assert _step(scheduler).num_scheduled_tokens == {"0": 32}
+    final = _step(scheduler)
+    if not internal:
+        assert final.num_scheduled_tokens == {"0": 8}
+        _step(scheduler)
+    _step(scheduler)
+    # No siblings were present when the producer finished. The next two
+    # requests need different recurrent states from the same physical page.
+    enqueue(1)
+    enqueue(0)
+    hits = {}
+    for _ in range(3):
+        out = _step(scheduler)
+        hits.update((r.req_id, r.num_computed_tokens) for r in out.scheduled_new_reqs)
+        if len(hits) == 2:
+            break
+    assert hits == {"1": 100, "0": 104}
+    boundary, slots = final.metal_prompt_checkpoints["0"]
+    assert boundary == 100 and len(slots) == 1 and slots[0] > 0
+
+
+def test_neighbor_checkpoint_cannot_recycle_a_slot_in_the_same_batch(
+    tmp_path, monkeypatch
+):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 20)
+    scheduler._neighbor_alignment = scheduler.hash_block_size
+    pool = scheduler.kv_cache_manager.block_pool
+    publish = scheduler._update_after_schedule
+
+    def with_one_spare(output):
+        pinned = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+        try:
+            publish(output)
+        finally:
+            pool.free_blocks(pinned)
+
+    monkeypatch.setattr(scheduler, "_update_after_schedule", with_one_spare)
+    enqueue(0)
+    enqueue(1, prefix=21)
+    out = _step(scheduler)
+    assert len(out.scheduled_new_reqs) == 2
+    assert len(out.metal_prompt_checkpoints) == 1
+
+
+@pytest.mark.parametrize("boundary", [96, 100], ids=["whole-page", "partial-page"])
+def test_prefill_siblings_replay_a_missing_checkpoint_once(
+    tmp_path, monkeypatch, boundary
+):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, boundary)
+    enqueue(0)
+    for _ in range(3):
+        _step(scheduler)
+    # The attention prefix goes farther than the last retained GDN state.
+    for i in range(1, 4):
+        enqueue(i)
+    # Sharing the budget would split the replay before page 6. The
+    # producer must reach it in one step, then finish any partial page.
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens == {"1": 32}
+    hits = {"1": out.scheduled_new_reqs[0].num_computed_tokens}
+    for _ in range(4):
+        out = _step(scheduler)
+        hits.update((r.req_id, r.num_computed_tokens) for r in out.scheduled_new_reqs)
+        if len(hits) == 3:
+            break
+    assert hits == {"1": 64, "2": boundary, "3": boundary}
+
+
+def test_internal_checkpoint_preserves_shared_tail(monkeypatch):
+    from weakref import WeakSet
+
+    scheduler = object.__new__(AsyncMTPChunkScheduler)
+    scheduler.cache_config = SimpleNamespace(block_size=8)
+    scheduler.block_size = 8
+    scheduler.hash_block_size = 2
+    scheduler.num_hash_lookahead_tokens = 0
+    scheduler.use_eagle_block_drop = False
+    scheduler.mamba_prefill_checkpoint_alignment = 2
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_partial_cache_hit = scheduler.mamba_shared_prefix_checkpoint = True
+
+    class Prompt:
+        num_prompt_tokens = num_tokens = 24
+        num_computed_tokens = 0
+        shared_prefix_boundary = 20
+        block_hashes = ()
+
+    req = Prompt()
+    scheduler._shared_prefills = WeakSet()
+    split = scheduler._mamba_block_aligned_split
+    # Eight rows hit locally. First finish the page, then materialize
+    # the shared state via the manager's partial-tail copy.
+    assert split(req, 16, num_new_local_computed_tokens=8) == 8
+    req.num_computed_tokens = 16
+    assert split(req, 8) == 4
+
+    # Whole-page forks and unopposed prompts need no extra cut.
+    req.num_computed_tokens = 0
+    req.shared_prefix_boundary = 16
+    assert split(req, 24) == 16
+    req.shared_prefix_boundary = 0
+    assert split(req, 24) == 24
+
+    # Competing prefill work can change the last chunk. Even if the peer
+    # exits, preserve both the whole page and the tail.
+    scheduler.requests = {"r": req}
+    scheduler._prefix_groups = (object(),)
+    monkeypatch.setattr(AsyncScheduler, "_update_after_schedule", lambda *_: None)
+    scheduler._update_after_schedule(
+        SimpleNamespace(num_scheduled_tokens={"r": 8}, total_num_scheduled_tokens=16)
+    )
+    req.num_computed_tokens = 8
+    assert split(req, 16) == 8
+    req.num_computed_tokens = 16
+    assert split(req, 8) == 6
+
+
+def test_prefix_aliases_stop_at_published_tail(monkeypatch):
+    seen = []
+    scheduler = object.__new__(AsyncMTPChunkScheduler)
+    scheduler.hash_block_size = 2
+    scheduler.block_size = 8
+    req = SimpleNamespace(
+        num_prompt_tokens=16,
+        num_computed_tokens=8,
+        block_hashes=range(8),
+        shared_prefix_boundary=12,
+    )
+    scheduler.requests = {"r": req}
+    pool = SimpleNamespace(
+        cache_partial_block=lambda **kw: seen.append(kw["num_tokens"])
+    )
+    block = SimpleNamespace(block_hash_num_tokens=14)
+    scheduler._prefix_groups = (
+        SimpleNamespace(
+            req_to_blocks={"r": [None, block]}, block_pool=pool, kv_cache_group_id=0
+        ),
+    )
+    monkeypatch.setattr(AsyncScheduler, "_update_after_schedule", lambda *_: None)
+    output = SimpleNamespace(
+        num_scheduled_tokens={"r": 6}, total_num_scheduled_tokens=6
+    )
+    scheduler._update_after_schedule(output)
+    assert seen == [10, 12]
+    block.block_hash_num_tokens = 10
+    scheduler._update_after_schedule(output)
+    assert seen == [10, 12]
+    assert scheduler._last_junction == (3, 5)
+    scheduler._junction_groups = [0]
+    pool.get_cached_block = lambda key, _: (
+        [block] if key == 5 else [SimpleNamespace(is_null=False, ref_cnt=1)]
+    )
+    scheduler.kv_cache_manager = SimpleNamespace(block_pool=pool)
+    block.is_null = False
+    block.ref_cnt = 0
+    pool.touch = lambda blocks: setattr(blocks[0], "ref_cnt", blocks[0].ref_cnt + 1)
+    pool.free_blocks = lambda blocks: setattr(
+        blocks[0], "ref_cnt", blocks[0].ref_cnt - 1
+    )
+    scheduler._refresh_junction()
+    assert block.ref_cnt == 0
+    pool.get_cached_block = lambda key, _: [block] if key == 5 else None
+    scheduler._refresh_junction()
+    assert scheduler._last_junction is None
+
+
+def test_async_copy_slots_do_not_exhaust_decode_burst(tmp_path, monkeypatch):
+    scheduler = _mtp_scheduler(
+        tmp_path,
+        monkeypatch,
         max_num_batched_tokens=16,
     )
     add_request(scheduler, "long", 80)
@@ -273,13 +514,9 @@ def test_async_mtp_reserves_private_prefill_but_shares_cached_blocks(
 ):
     from vllm.v1.request import RequestStatus
 
-    from vllm_metal.config import ASYNC_MTP_CHUNK_SCHEDULER
-
-    monkeypatch.delenv("VLLM_METAL_ADAPTIVE_PREFILL_CHUNK")
-    scheduler = make_scheduler(
+    scheduler = _mtp_scheduler(
         tmp_path,
-        scheduler_cls=ASYNC_MTP_CHUNK_SCHEDULER,
-        async_scheduling=True,
+        monkeypatch,
         enable_prefix_caching=True,
         num_blocks=7,  # null + six usable pages
         max_num_batched_tokens=16,
