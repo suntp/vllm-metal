@@ -57,5 +57,7 @@ def prefix_pages(
             page * size + (lengths[i] - 1) % size
             for i, page in zip(writing, last, strict=True)
         )
-    pages = np.asarray([t + [first] * (width - len(t)) for t in used], dtype=np.int32)
+    pages = np.asarray(
+        [list(t) + [first] * (width - len(t)) for t in used], dtype=np.int32
+    )
     return QSAPageBatch(pages, slots)

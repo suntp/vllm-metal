@@ -170,10 +170,13 @@ def test_verify_span_keeps_paged_score_reduction(monkeypatch, batch_index, width
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
-def test_verify_index_packs_depths_without_exposing_a_later_group(monkeypatch):
+@pytest.mark.parametrize("ragged", [False, True])
+def test_verify_index_packs_depths_without_exposing_a_later_group(ragged, monkeypatch):
     from vllm_metal.attention.impls.qsa_paged_scores import (
         score_decode_index,
         score_verify_index,
+        score_verify_layout,
+        verify_chunks,
     )
     from vllm_metal.attention.impls.qsa_prefill_topk import try_qsa_radix_topk
     from vllm_metal.metal import get_ops
@@ -187,20 +190,32 @@ def test_verify_index_packs_depths_without_exposing_a_later_group(monkeypatch):
     pages = mx.stack([(mx.arange(66) * 5 + r) % 66 for r in [0] * 5 + [3] * 5])
     query = mx.random.normal((10, 4, 1, 128), key=mx.random.key(36)).astype(mx.bfloat16)
     query[2] = 0
-    scores = score_verify_index(query, keys, pages, lengths, 5)
+    if ragged:
+        # A new request starts mid-tile. The last query must be scored
+        # even with no later row available to complete its tile.
+        lengths = lengths[:3] + lengths[5:] + [1025]
+        pages = mx.concatenate([pages[:3], pages[5:], pages[:1]])
+        query = query[: len(lengths)]
+        layout = mx.array([max(lengths), *lengths], mx.uint32)
+        scores = score_verify_layout(
+            query, keys, pages, layout, 4, max(lengths), verify_chunks([3, 5, 1])
+        )
+    else:
+        scores = score_verify_index(query, keys, pages, lengths, 5)
     selected = try_qsa_radix_topk(
-        scores.reshape(1, 10, -1),
+        scores.reshape(1, len(lengths), -1),
         mx.array([lengths], dtype=mx.int32),
         topk=512,
     )
     assert selected is not None
-    from vllm_metal.attention.impls import qsa
+    if not ragged:
+        from vllm_metal.attention.impls import qsa
 
-    # Force the scratch limit inside a request and before a table change.
-    monkeypatch.setattr(qsa, "score_window_rows", lambda _: 3)
-    actual = qsa._verify_topk(query, keys, pages, lengths, 5)
-    assert actual is not None
-    assert mx.array_equal(actual, selected[0]).item()
+        # Force the scratch limit inside a request and before a table change.
+        monkeypatch.setattr(qsa, "score_window_rows", lambda _: 3)
+        actual = qsa._verify_topk(query, keys, pages, lengths, 5)
+        assert actual is not None
+        assert mx.array_equal(actual, selected[0]).item()
     for i, n in enumerate(lengths):
         ref = score_decode_index(query[i : i + 1], keys, pages[i], n, True)
         assert mx.array_equal(scores[i : i + 1, :, :n], ref).item()

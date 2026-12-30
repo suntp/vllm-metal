@@ -11,7 +11,14 @@ const uint row = threadgroup_position_in_grid.y;
 const uint width = scores_shape[1];
 const uint valid = uint(clamp(visible[row], 0, int(width)));
 const device float* row_scores = scores + size_t(row) * width;
+// A path can close several index blocks. Read the compact new scores
+// in place without copying the committed prefix into a second matrix.
+#ifdef TREE_KEY
+const uint first_new=uint(columns[row]);
+#define QSA_SCORE(i) (uint(i)-first_new<uint(TREE_KEY) ? extra[row*TREE_KEY+uint(i)-first_new] : row_scores[i])
+#else
 #define QSA_SCORE(i) row_scores[i]
+#endif
 device int* row_indices = selected + size_t(row) * TOPK;
 if (valid <= TOPK) {
     for (uint i = tid; i < TOPK; i += THREADS) {

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 oMLX contributors
 # Adapted from oMLX's Qwen4 QSA NAX kernel (jundot/omlx#4020).
-"""Tensor-unit attention over one query's selected QSA blocks."""
+"""Tensor-unit attention over selected QSA blocks in a single request."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import mlx.core as mx
 
 from vllm_metal import envs
 from vllm_metal.attention.impls.qsa_paged_decode import merge_paged_partials
-from vllm_metal.metal import get_ops
+from vllm_metal.metal import _read_v2_metal_source, get_ops
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,7 @@ _HEAD_DIM = 256
 _KV_HEADS = 2
 _GQA = 8
 _nax_ready: bool | None = None
+_union_ready: bool | None = None
 
 _ATTN_HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -77,7 +78,15 @@ _ATTENTION = r"""
     const short fcol = 2 * fn;
     const device bfloat* kb = bank + kvh * bank_strides[2] + dh * 128 + fcol;
     auto row_address = [&](int token) -> const device bfloat* {
-        const int page_rows = bank_shape[1];
+#ifdef TREE_PATH
+        int past = ancestor[tq*17];
+#ifdef LOCAL_TREE
+        if(token>=past) return recent+ulong(ancestor[tq*17+1+token-past])*1024+kvh*512+dh*128+fcol;
+#else
+        if (token >= past) token = ancestor[tq*17+1+token-past];
+#endif
+#endif
+        constexpr int page_rows = PageRows;
         const int page = pages[table_start + token / page_rows];
         return kb+ulong(page) * bank_strides[0] + ulong(token % page_rows) * bank_strides[1];
     };
@@ -118,6 +127,7 @@ _ATTENTION = r"""
     float max_s = -FLT_MAX;
     float sum_s = 0.0f;
 
+#ifdef VERIFY_PAGES
     // Step metadata, prefetched one step ahead: the block of each key row this
     // lane loads (keys 16 (r / 2) + fm + 8 (r % 2) -> slot key / 4) and the
     // number of visible tokens of this lane's S column block (slot 4 f + fn / 4).
@@ -152,6 +162,11 @@ _ATTENTION = r"""
         fetch((step + step_stride) * SB);
       }
 
+#else
+    // Every selected four-token block is complete. Separate the at most
+    // three causal tail rows so no bounds branch is needed inside the loop.
+    auto consume = [&](const device bfloat *thread *krow, int2 nvis) __attribute__((always_inline)) {
+#endif
       // S = Q K^T over this half of D: one 16x32x32 op per 32 head dims.
       auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
       UNROLL for (short i = 0; i < 16; ++i) {
@@ -219,6 +234,7 @@ _ATTENTION = r"""
       if (simd_any(factor != 1.0f)) {
         UNROLL for (short j = 0; j < TDH; ++j) numerator[j] *= factor;
       }
+#ifdef VERIFY_PAGES
       // Pack the two FP16 pieces of each probability along K for one MMA.
       UNROLL for (short f = 0; f < 2; ++f) {
         UNROLL for (short i = 0; i < 4; ++i) {
@@ -251,6 +267,59 @@ _ATTENTION = r"""
           }
         }
       }
+#else
+
+      // Reuse each 32x32 V tile for the high and low halves of all eight
+      // query heads. Output rows 8..15 carry the residuals of rows 0..7.
+      UNROLL for(short f=0;f<2;++f){
+        UNROLL for(short j=0;j<4;++j){
+          const float scaled=s[f][j]*PV_SCALE;
+          const half hi=half(scaled);
+          pa_ct[8*f+j]=hi;
+          pa_ct[8*f+4+j]=half(scaled-float(hi));
+        }
+      }
+      UNROLL for (short id=0;id<TDH;id+=2){
+        UNROLL for(short r=0;r<4;++r){
+          const vec<bfloat,8> v=*(const device vec<bfloat,8>*)(D+krow[r]+16*id);
+          UNROLL for(short j=0;j<4;++j){
+            vb_ct[16*(r/2)+4*(r%2)+j]=v[j];
+            vb_ct[16*(r/2)+4*(r%2)+8+j]=v[4+j];
+          }
+        }
+        auto tile=pv_op.template get_destination_cooperative_tensor<pa_t,vb_t,float>();
+        UNROLL for(short j=0;j<16;++j)tile[j]=0.0f;
+        pv_op.run(pa_ct,vb_ct,tile);
+        UNROLL for(short j=0;j<4;++j){
+          numerator[id][j]+=tile[j]+tile[j+4];
+          numerator[id+1][j]+=tile[j+8]+tile[j+12];
+        }
+      }
+#endif
+#ifndef VERIFY_PAGES
+    };
+    const device bfloat *krow[4];
+    UNROLL for (short r=0; r<4; ++r) {
+        const int j=(16*(r>>1)+fm+8*(r&1))>>2;
+        krow[r]=row_address(clamp(blk[j],0,complete-1)*4+(fm&3));
+    }
+    for (int step=0;step<TOPK/SB;++step) {
+        const device bfloat *next[4];
+        UNROLL for(short r=0;r<4;++r){
+            const int j=(16*(r>>1)+fm+8*(r&1))>>2;
+            const int next_id=blk[((step+1)*SB+j)%TOPK];
+            next[r]=row_address(clamp(next_id,0,complete-1)*4+(fm&3));
+        }
+        consume(krow,int2(4));
+        UNROLL for (short r=0; r<4; ++r) krow[r]=next[r];
+    }
+    if(ntail) {
+        // Only the first fragment has live tokens. Masked values still
+        // have to come from initialized storage, even for a zero weight.
+        UNROLL for(short r=0;r<4;++r)
+            krow[r]=row_address(min(complete*4+(fm&3),kL-1));
+        consume(krow,int2(fn==0?ntail:0,0));
+#endif
     }
     const size_t head = size_t(tq) * (2 * GQA) + h0;
 """
@@ -297,6 +366,92 @@ def _nax_kernel():
     )
 
 
+@cache
+def _union_kernels():
+    merge = mx.fast.metal_kernel(
+        name="qwen4_qsa_union_list",
+        input_names=["sel", "params", "pages"],
+        output_names=["packed", "sizes"],
+        source=_read_v2_metal_source("qwen4_qsa_union_list.metal"),
+    )
+    attend = mx.fast.metal_kernel(
+        name="qwen4_qsa_union_attend",
+        input_names=["q", "bank", "packed", "sizes", "params", "scale"],
+        output_names=["out"],
+        source=_read_v2_metal_source("qwen4_qsa_union_attend.metal"),
+        header=_ATTN_HEADER,
+        ensure_row_contiguous=False,
+    )
+    return merge, attend
+
+
+def _union_prefill(
+    queries: mx.array,
+    bank: mx.array,
+    pages: mx.array,
+    selected: mx.array,
+    q_offset: int,
+    scale: float,
+) -> mx.array | None:
+    """Pair consecutive positions of this request only. Keep all counts on GPU."""
+    global _union_ready  # noqa: PLW0603
+    length = queries.shape[2]
+    # Each entry uses six bits for visibility and 26 for a physical block.
+    if (
+        length < 2
+        or bank.shape[1] % 4
+        or bank.shape[0] * bank.shape[1] > 1 << 28
+        or _union_ready is False
+    ):
+        return None
+
+    pairs = (length + 1) // 2
+    tile = 32  # Eight SIMD groups score four blocks each.
+    capacity = 2 * _TOPK + tile  # Disjoint lists plus a padded causal tail.
+    params = mx.array([q_offset], dtype=mx.int32)
+    layout = [("PageRows", bank.shape[1]), ("Capacity", capacity)]
+    try:
+        merge, attend = _union_kernels()
+        packed, sizes = merge(
+            inputs=[selected, params, pages],
+            template=[*layout, ("TopK", _TOPK), ("TileBlocks", tile)],
+            grid=(_TOPK * pairs, 1, 1),
+            threadgroup=(_TOPK, 1, 1),
+            output_shapes=[(pairs, capacity), (pairs,)],
+            output_dtypes=[mx.uint32, mx.uint32],
+        )
+        (out,) = attend(
+            inputs=[
+                queries,
+                bank,
+                packed,
+                sizes,
+                params,
+                mx.array([scale], dtype=mx.float32),
+            ],
+            template=layout,
+            grid=(256 * pairs, _KV_HEADS, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, length, _KV_HEADS * _GQA, _HEAD_DIM)],
+            output_dtypes=[queries.dtype],
+        )
+        if _union_ready is None:
+            mx.eval(out)
+            _union_ready = True
+            logger.info(
+                "Qwen4 BF16 QSA prefill is sharing selected KV blocks across query pairs"
+            )
+        return out
+    except RuntimeError:
+        if _union_ready is not None:
+            raise
+        logger.warning(
+            "Qwen4 paired QSA unavailable, using single-query NAX", exc_info=True
+        )
+        _union_ready = False
+        return None
+
+
 def try_qsa_nax_prefill(
     queries: mx.array,
     bank: mx.array,
@@ -313,7 +468,7 @@ def try_qsa_nax_prefill(
     The cache supplies an aligned packed K/V view and validated physical
     page IDs relative to that view. All queries share one logical page table.
     Scores and the online softmax use FP32. P @ V uses two power-of-two
-    scaled FP16 pieces and combines tile outputs in scalar FP32.
+    scaled FP16 pieces and accumulates in FP32.
     """
     global _nax_ready  # noqa: PLW0603
 
@@ -348,17 +503,22 @@ def try_qsa_nax_prefill(
     if not indices_in_position_order:
         selected = mx.sort(selected, axis=-1)
     selected = mx.contiguous(selected)
+    pages = mx.contiguous(pages)
+    paired = _union_prefill(queries, bank, pages, selected, q_offset, scale)
+    if paired is not None:
+        return paired.transpose(0, 2, 1, 3)
+
     try:
         (output,) = _nax_kernel()(
             inputs=[
                 queries,
                 bank,
-                mx.contiguous(pages),
+                pages,
                 selected,
                 mx.array([q_offset], dtype=mx.int32),
                 mx.array([scale], dtype=mx.float32),
             ],
-            template=[("GQA", _GQA), ("TOPK", _TOPK)],
+            template=[("GQA", _GQA), ("TOPK", _TOPK), ("PageRows", bank.shape[1])],
             grid=(length * 64, _KV_HEADS, 1),
             threadgroup=(64, 1, 1),
             output_shapes=[(1, length, _KV_HEADS * _GQA, _HEAD_DIM)],
@@ -379,12 +539,25 @@ def try_qsa_nax_prefill(
 
 
 @cache
-def _verify_kernel():
+def _verify_kernel(tree=False, local=False):
     return mx.fast.metal_kernel(
-        name="qwen4_qsa_nax_verify",
-        input_names=["q", "bank", "pages", "sel", "ends", "scale"],
+        name="qwen4_tree_nax_local"
+        if local
+        else "qwen4_tree_nax_verify"
+        if tree
+        else "qwen4_qsa_nax_verify",
+        input_names=["q", "bank", "pages", "sel", "ends", "scale"]
+        + (["ancestor"] if tree else [])
+        + (["recent"] if local else []),
         output_names=["partials", "stats"],
-        source=_GEOMETRY + _VERIFY_INPUT + _ATTENTION + _VERIFY_OUTPUT + _STORE,
+        source=("#define LOCAL_TREE\n" if local else "")
+        + ("#define TREE_PATH\n" if tree else "")
+        + _GEOMETRY
+        + "\n#define VERIFY_PAGES 1\n"
+        + _VERIFY_INPUT
+        + _ATTENTION
+        + _VERIFY_OUTPUT
+        + _STORE,
         header=_ATTN_HEADER,
         ensure_row_contiguous=False,
     )
@@ -414,7 +587,11 @@ def try_qsa_nax_verify(
     tables,
     scale,
     *,
+    ancestor=None,
+    recent=None,
+    partition_rows=None,
     gate=None,
+    plan=None,
 ):
     """Split each independently selected 2K-key row across SIMD-group pairs."""
     global _verify_ready  # noqa: PLW0603
@@ -424,11 +601,16 @@ def try_qsa_nax_verify(
         or (_verify_ready is None and not get_ops().nax_supported())
     ):
         return None
-    parts = _verify_parts(get_ops().detected_gpu_core_count(), len(ends), _KV_HEADS)
+    rows = partition_rows or len(ends)
+    parts = (
+        plan.qsa_parts
+        if plan is not None and plan.rows == rows
+        else _verify_parts(get_ops().detected_gpu_core_count(), rows, _KV_HEADS)
+    )
     logger.info_once("Qwen4 NAX verify split: %d rows, %d parts", len(ends), parts)
     heads = len(ends) * _KV_HEADS * _GQA
     try:
-        partials, stats = _verify_kernel()(
+        partials, stats = _verify_kernel(ancestor is not None, recent is not None)(
             inputs=[
                 mx.contiguous(q).swapaxes(0, 2),
                 bank,
@@ -436,8 +618,15 @@ def try_qsa_nax_verify(
                 mx.contiguous(blocks),
                 ends if isinstance(ends, mx.array) else mx.array(ends, dtype=mx.int32),
                 mx.array([scale], dtype=mx.float32),
+            ]
+            + ([ancestor] if ancestor is not None else [])
+            + ([mx.contiguous(recent)] if recent is not None else []),
+            template=[
+                ("GQA", _GQA),
+                ("TOPK", _TOPK),
+                ("PARTS", parts),
+                ("PageRows", bank.shape[1]),
             ],
-            template=[("GQA", _GQA), ("TOPK", _TOPK), ("PARTS", parts)],
             grid=(len(ends) * 64, _KV_HEADS, parts),
             threadgroup=(64, 1, 1),
             output_shapes=[(heads, parts, _HEAD_DIM), (heads, parts, 2)],

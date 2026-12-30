@@ -9,7 +9,7 @@ from functools import lru_cache
 from itertools import pairwise
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 from mlx_vlm.models.qwen4_exp.language import Qwen4ExpAttention, Qwen4ExpQSAIndexer
 from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 from vllm import envs as vllm_envs
@@ -222,6 +222,10 @@ def _packed_qkv(inner, x: mx.array, positions: mx.array):
         project_singletons(proj, x)
         for proj in (inner.q_proj, inner.k_proj, inner.v_proj)
     )
+    return _pack_projected(inner, query, key, value, positions)
+
+
+def _pack_projected(inner, query, key, value, positions):
     if (
         envs.VLLM_METAL_QWEN4_QSA_DECODE_PACKED_QK
         and envs.VLLM_METAL_QWEN4_QSA_DECODE_QK
@@ -273,6 +277,8 @@ class QSAPagedAttentionWrapper(nn.Module):
             return self._inner(x, mask, cache, position_ids, position_embeddings)
         if ctx.kv_groups is None or ctx.cu_seqlens is None:
             raise RuntimeError("Paged QSA requires grouped KV block tables")
+        if ctx.draft_tree is not None:
+            return ctx.draft_tree.attention(self, x, ctx)
         step = ctx.qwen4_decode
         if (
             ctx.is_single_text_decode
@@ -1432,7 +1438,16 @@ class QSAPagedAttentionWrapper(nn.Module):
         output = self._attend_prefix(
             q, kv_table, past, end, dense, selection, sparse_start, tail_only
         )
-        gated = _gate_attention(output, gate)
+        if tail_only and projected is None:
+            projected_tail = project(
+                _gate_attention(
+                    output[:, :, sparse_start:],
+                    gate[:, sparse_start:],
+                    compile_gate=True,
+                )
+            )
+            return mx.pad(projected_tail, [(0, 0), (sparse_start, 0), (0, 0)])
+        gated = _gate_attention(output, gate, compile_gate=True)
         if short_prefill and projected is None:
             return project_prefill_tile(gated, inner.o_proj)[0]
         return project(gated)
@@ -1462,7 +1477,22 @@ class QSAPagedAttentionWrapper(nn.Module):
                 for linear in (inner.q_proj, inner.k_proj, inner.v_proj)
             )
         else:
-            query, key, value = inner.q_proj(x), inner.k_proj(x), inner.v_proj(x)
+            tail = ctx.qwen4_final_tail_rows
+            if (
+                tail
+                and length > tail
+                and getattr(inner, "_sampled_prefill_tail", False)
+                and not inner.training
+                and ctx.cu_seqlens == [0, length]
+                and not ctx.num_decode_tokens
+                and x.dtype == mx.bfloat16
+            ):
+                query = mx.pad(
+                    inner.q_proj(x[:, -tail:]), [(0, 0), (length - tail, 0), (0, 0)]
+                )
+            else:
+                query = inner.q_proj(x)
+            key, value = inner.k_proj(x), inner.v_proj(x)
         prepared = None
         if (
             (fused_verify or single_decode)

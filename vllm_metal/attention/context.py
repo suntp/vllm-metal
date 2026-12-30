@@ -86,6 +86,64 @@ class Qwen4Decode:
         )
 
 
+class PageRevision(tuple):
+    """Read-only table for a scheduler-owned request, replaced on append."""
+
+    def __new__(cls, blocks, previous=None):
+        row = super().__new__(cls, blocks)
+        row.revision = object()
+        row.parent = previous.revision if previous is not None else None
+        row.shared = len(previous) if previous is not None else 0
+        row.device = None
+        row.batch = None
+        return row
+
+    def device_row(self):
+        if self.device is None:
+            import mlx.core as mx
+
+            self.device = mx.array(self, mx.int32)
+        return self.device
+
+    @staticmethod
+    def device_batch(rows):
+        """Keep one ordered batch on its first request, with no reference cycle.
+
+        A page append creates a revision. A request exiting or a scheduler
+        reorder also changes the key. The matrix contains only page IDs.
+        """
+        import mlx.core as mx
+
+        first = rows[0]
+        if len(rows) == 1:
+            return first.device_row()[None]
+        key = tuple(row.revision for row in rows)
+        cached = first.batch
+        if cached is None or cached[0] != key:
+            size = max(map(len, rows))
+            table = mx.stack(
+                [
+                    mx.pad(row.device_row(), (0, size - len(row)))
+                    if len(row) < size
+                    else row.device_row()
+                    for row in rows
+                ]
+            )
+            first.batch = (key, table)
+            return table
+        return cached[1]
+
+    def extend_snapshot(self, blocks):
+        if not blocks:
+            return self
+        out = PageRevision(self + tuple(blocks), self)
+        if self.device is not None:
+            import mlx.core as mx
+
+            out.device = mx.concatenate([self.device, mx.array(blocks, mx.int32)])
+        return out
+
+
 @dataclass
 class PagedKVGroupContext:
     """Per-cache-group paged metadata for one packed forward pass."""
@@ -449,7 +507,9 @@ def prepare_grouped(
 
         for group_index, block_size in enumerate(block_sizes):
             block_ids = block_ids_by_group[group_index]
-            block_table = list(block_ids)
+            block_table = (
+                block_ids if isinstance(block_ids, PageRevision) else list(block_ids)
+            )
             if group_index not in slotless_groups:
                 for pos in range(seq_len, seq_len + num_tokens):
                     block_idx = block_ids[pos // block_size]

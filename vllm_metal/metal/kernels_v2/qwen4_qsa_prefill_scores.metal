@@ -106,6 +106,20 @@
         }
     }
 
+    if (sm + 32 <= S && sn + 32 <= P && (sn + 32) * ratio <= before + sm + 1) {
+        for (short tm = 0; tm < 2; ++tm) {
+            for (short i = 0; i < 2; ++i) {
+                const int row = sm + tm * 16 + fm + i * 8;
+                for (short tn = 0; tn < 2; ++tn) {
+                    for (short j = 0; j < 4; ++j) {
+                        out[ulong(row) * P + sn + tn * 16 + fn + j] =
+                            acc[tm][tn * 8 + i * 4 + j] / divisor;
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (short tm = 0; tm < 2; ++tm) {
         for (short i = 0; i < 2; ++i) {
             const int s = sm + tm * 16 + fm + i * 8;
