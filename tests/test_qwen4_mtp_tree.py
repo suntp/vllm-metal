@@ -415,6 +415,102 @@ def test_dflash_greedy_follows_sibling_without_random_draws():
     assert not Qwen4DFlashProposer._greedy(reqs)
 
 
+def test_dflash_native_prefix_hash_follows_parents_and_stops_at_eos():
+    import numpy as np
+
+    ops = pytest.importorskip("vllm_metal.metal._tree_ops")
+    if not hasattr(ops, "tree_indices"):
+        pytest.skip("Rebuild the optional tree replay extension to test PLE hashing")
+
+    # Both 5 and 7 follow the anchor 3. Only 7 is an ancestor of 11.
+    # The previous EOS masks the older 13 for the anchor's trigram.
+    result = np.empty(8, dtype=np.int64)
+    ops.tree_indices(
+        [3, 5, 7, 11],
+        [0, 0, 2],
+        [13, 0],
+        0,
+        np.array([1, 2, 4], dtype=np.int64),
+        np.array([97, 97], dtype=np.int64),
+        np.array([0, 97], dtype=np.int64),
+        result,
+    )
+    expected = []
+    for token, parent, grandparent in [(3, 0, 0), (5, 3, 0), (7, 3, 0), (11, 7, 3)]:
+        pair = token ^ (parent * 2)
+        expected.extend([pair, 97 + (pair ^ (grandparent * 4))])
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_dflash_prefix_without_native_extension_falls_back(monkeypatch):
+    import sys
+
+    from vllm_metal.v1.qwen4_dflash import Qwen4DFlashProposer
+
+    monkeypatch.setitem(sys.modules, "vllm_metal.metal._tree_ops", None)
+    worker = SimpleNamespace(_prefix_body=object(), _prefix=None)
+    assert Qwen4DFlashProposer.start_prefix(worker, None, None) is None
+    assert worker._prefix_body is None
+
+
+def test_dflash_prefix_requires_same_receipt_and_live_history():
+    from vllm_metal.v1.mtp_tree.prefix import Flight, RecurrentPrefix
+
+    slot = 3
+    backing = object()
+    cache = SimpleNamespace(
+        conv_states=SimpleNamespace(backing=lambda i: backing),
+        step_slot_ids=lambda ctx, i, n: [slot],
+    )
+    ple = SimpleNamespace(_state_cache=cache, _cache_idx=0)
+    prefix = RecurrentPrefix([None, SimpleNamespace(ple=ple), None], 2, {})
+    nodes = DraftTree((3, 8), (0, 0))
+    seg = SimpleNamespace(req_id="a")
+    tree = SimpleNamespace(
+        trees=[nodes],
+        segments=[seg],
+        input_tokens=[5, 3, 8],
+        greedy=True,
+        max_rows=3,
+        prefix_result=None,
+    )
+    history = [10, 11]
+    ctx = SimpleNamespace(draft_tree=tree, ngram_context=[history])
+    states = [(None, i, object(), object()) for i in range(3)]
+    job = Flight(
+        "a",
+        5,
+        states,
+        (),
+        None,
+        [],
+        history,
+        tree=nodes,
+        slot=(slot,),
+        backing=backing,
+        rest=[],
+    )
+    prefix.pending = job
+    prefix.bind(tree)
+    assert prefix.pending is None and tree.prefix_result is job
+    assert prefix.ready(ctx) and job.same_states(states[1:], False)
+    assert not job.same_states([(None, 0, states[0][2], object())], True)
+    seg.req_id = "b"
+    assert not job.matches(tree)
+    seg.req_id = "a"
+    tree.trees = [DraftTree(nodes.tokens, (0, 1))]
+    assert not job.matches(tree)
+    tree.trees = [nodes]
+    slot += 1
+    assert not prefix.ready(ctx)
+    slot -= 1
+    backing = object()
+    assert not prefix.ready(ctx)
+    prefix.pending = job
+    prefix.clear()
+    assert prefix.pending is None
+
+
 def test_completed_prompt_joins_next_forest_without_moving_decode_rows(monkeypatch):
     import mlx.core as mx
 
