@@ -231,6 +231,15 @@ def test_layout_signature_discriminates_turboquant(
     assert fs_tier.layout_signature() == tq
 
 
+def test_hybrid_signature_separates_batch_invariant_state(
+    monkeypatch, hybrid_kv_config
+):
+    monkeypatch.setattr(fs_tier.vllm_envs, "VLLM_BATCH_INVARIANT", False)
+    original = fs_tier.layout_signature(hybrid_kv_config)
+    monkeypatch.setattr(fs_tier.vllm_envs, "VLLM_BATCH_INVARIANT", True)
+    assert fs_tier.layout_signature(hybrid_kv_config) != original
+
+
 def test_hybrid_signature_separates_int8_prefill(monkeypatch, hybrid_kv_config):
     monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
     monkeypatch.setenv("VLLM_METAL_INT8_PREFILL", "0")

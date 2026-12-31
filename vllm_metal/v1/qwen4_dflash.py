@@ -21,6 +21,7 @@ from vllm_metal.v1.mtp_tree.tree import MAX_TREE_ROWS
 from vllm_metal.v1.proposer import DraftEligibility, PendingDraftIds
 from vllm_metal.v1.qwen4_draft_vocab import draft_prefix
 from vllm_metal.v1.qwen4_mtp_proposer import Qwen4MTPProposer
+from vllm_metal.v1.qwen4_replay import independent_greedy_tails
 from vllm_metal.v1.sampling_policy import (
     params_allow_native_greedy,
     params_allow_native_random,
@@ -508,13 +509,18 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
             tails[rid] = offsets
         return tails
 
-    def _project_history(self, batch, ends, tails, window):
+    def _project_history(self, batch, ends, tails, window, independent):
         features = []
         positions = []
         for (rid, _, x, _), end in zip(batch, ends, strict=True):
             n = min(window + tails.get(rid, (0,))[0], x.shape[0])
             features.append(x[-n:])
             positions.append(mx.arange(end - n, end))
+        if independent:
+            return [
+                self.model.history_keys(x, pos)
+                for x, pos in zip(features, positions, strict=True)
+            ]
         packed = self.model.history_keys(
             mx.concatenate(features), mx.concatenate(positions)
         )
@@ -532,7 +538,10 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
         prompts = {p.req_id: p for p in ctx.prefill_reqs}
         ends = [pos + x.shape[0] for _, pos, x, _ in batch]
         tails = self._snapshot_tails(ctx, batch, prompts, unit)
-        windows = self._project_history(batch, ends, tails, window)
+        independent = len(prompts) == len(batch) and independent_greedy_tails(
+            prompts.values()
+        )
+        windows = self._project_history(batch, ends, tails, window, independent)
         for (rid, pos, _, _), fresh, end in zip(batch, windows, ends, strict=True):
             old = self.slots.get(rid)
             p = prompts.get(rid)

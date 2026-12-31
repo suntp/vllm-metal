@@ -499,6 +499,27 @@ def test_prefix_aliases_stop_at_published_tail(monkeypatch):
     assert scheduler._last_junction is None
 
 
+@pytest.mark.parametrize("invariant", [False, True])
+def test_cached_greedy_tails_start_decode_together(tmp_path, monkeypatch, invariant):
+    monkeypatch.setattr("vllm.envs.VLLM_BATCH_INVARIANT", invariant)
+    monkeypatch.setattr("vllm_metal.v1.model_provider.is_qwen4_moe", lambda _: True)
+    scheduler = _mtp_scheduler(
+        tmp_path, monkeypatch, enable_prefix_caching=True, block_size=16
+    )
+    add_request(scheduler, "first", 33)
+    assert _step(scheduler).num_scheduled_tokens == {"first": 33}
+    add_request(scheduler, "second", 33)
+    expected = {"second": 1} if invariant else {"first": 1, "second": 1}
+    assert _step(scheduler).num_scheduled_tokens == expected
+    assert _step(scheduler).num_scheduled_tokens == {"first": 1, "second": 1}
+    add_request(scheduler, "later", 33)
+    assert _step(scheduler).num_scheduled_tokens == {
+        "first": 1,
+        "second": 1,
+        "later": 1,
+    }
+
+
 def test_async_copy_slots_do_not_exhaust_decode_burst(tmp_path, monkeypatch):
     scheduler = _mtp_scheduler(
         tmp_path,

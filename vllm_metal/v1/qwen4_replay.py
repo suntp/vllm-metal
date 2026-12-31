@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
+from vllm import envs as vllm_envs
 
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.v1.sampling_policy import is_greedy_temperature
 from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 if TYPE_CHECKING:
@@ -20,6 +23,19 @@ if TYPE_CHECKING:
         RequestState,
         _ExecutionBatch,
         _PagedForwardState,
+    )
+
+
+def independent_greedy_tails(prompts: Collection[PrefillRequest]) -> bool:
+    """Keep projection geometry local to each completed cached prompt."""
+    if len(prompts) < 2 or not vllm_envs.VLLM_BATCH_INVARIANT:
+        return False
+    return all(
+        p.start_pos > 0
+        and p.prompt_len is not None
+        and p.sampling_params is not None
+        and is_greedy_temperature(p.sampling_params)
+        for p in prompts
     )
 
 
@@ -61,6 +77,39 @@ class AlignedReplayState:
         for row, req_id in enumerate(req_ids):
             if req_id in self._scheduled_positions:
                 self._slots[req_id] = tuple(group[row] for group in mappings)
+
+
+def forward_prompt_parts(
+    runner: MetalModelRunner,
+    batch: _ExecutionBatch,
+    prefill_reqs: list[PrefillRequest],
+    decode_reqs: list[tuple[str, RequestState]],
+    scheduler_output: SchedulerOutput,
+) -> _PagedForwardState:
+    """Apply page updates once. Verification must own the last pending state."""
+    groups = (prefill_reqs,) if decode_reqs else ([req] for req in prefill_reqs)
+    prompts = [
+        runner._forward_paged(
+            batch,
+            group,
+            [],
+            scheduler_output,
+            split_mixed=True,
+            apply_block_updates=i == 0,
+        )
+        for i, group in enumerate(groups)
+    ]
+    if not decode_reqs:
+        return prompts[0].with_prompt_suffix(*prompts[1:])
+    decode = runner._forward_paged(
+        batch,
+        [],
+        decode_reqs,
+        scheduler_output,
+        split_mixed=True,
+        apply_block_updates=False,
+    )
+    return decode.with_prompt_suffix(*prompts)
 
 
 def forward_qwen4_replay(

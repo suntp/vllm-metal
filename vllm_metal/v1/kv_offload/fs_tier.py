@@ -24,6 +24,7 @@ from functools import partial
 from itertools import accumulate, groupby, pairwise
 from typing import TYPE_CHECKING, TypedDict
 
+from vllm import envs as vllm_envs
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
@@ -177,6 +178,10 @@ def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
                     for spec in specs
                 ],
             ]
+            # A fast-path checkpoint can already contain batch-dependent
+            # recurrent state. Keep the default namespace backwards compatible.
+            if vllm_envs.VLLM_BATCH_INVARIANT:
+                layout.append("batch-invariant-v1")
             payload = json.dumps(layout, sort_keys=True, default=str).encode()
             return "hybrid-" + hashlib.sha256(payload).hexdigest()
     cfg = get_config()

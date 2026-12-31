@@ -327,6 +327,26 @@ on that token limits the group to one token. The target samples the next
 position only if every peer can commit it. Dynamic arrivals and client-side
 string stops can still change the batch schedule.
 
+### Greedy reproducibility for Qwen4 cached continuations
+
+The default (`VLLM_BATCH_INVARIANT` unset or `0`) favors throughput. The
+runner batches prompt tails and DFlash2 history projections and lets each
+request start decoding as soon as it is ready.
+
+Set `VLLM_BATCH_INVARIANT=1` **before starting the server** to reduce
+sensitivity to how cached greedy requests enter a batch. For eligible
+text-only Qwen4 continuations, the runner processes final prompt tails and
+DFlash2 history projections per request. The asynchronous scheduler can
+delay the first decode by one step if the other ready cache hits fit in the
+next step. Ongoing generation does not wait for future arrivals.
+
+Hybrid KV offload uses a separate SSD namespace in this mode, so switching
+modes can require a new prefill. The default keeps its existing cache.
+
+This can increase time to first token. Compare outputs within one decoding
+method and with the same cached prefix. This path does not guarantee identical
+tokens across decoding methods, arbitrary arrival patterns or sampling modes.
+
 ## Hybrid GDN targets
 
 Hybrid GDN targets (Qwen3.5/Qwen3.8-style linear-attention hybrids) support

@@ -5,6 +5,7 @@ from itertools import chain, islice
 from typing import NamedTuple
 from weakref import WeakKeyDictionary, WeakSet
 
+from vllm import envs as vllm_envs
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -14,6 +15,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.request import Request, RequestStatus
 
 import vllm_metal.envs as envs
+from vllm_metal.v1.sampling_policy import is_greedy_temperature
 from vllm_metal.v1.scheduler_limits import (
     PREFILL_TAIL_TOKENS,
     temporary_scheduler_limits,
@@ -175,6 +177,13 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             else 1
         )
         self._seen_chunked_prefill = False
+        self._align_greedy_start = (
+            vllm_envs.VLLM_BATCH_INVARIANT
+            and is_qwen4_moe(self.vllm_config.model_config.hf_config)
+            and self.vllm_config.cache_config.enable_prefix_caching
+            and local
+        )
+        self._last_join_step = -1
         self._draft_block = 0
         if is_qwen4_dflash(spec):
             block = getattr(spec.draft_model_config.hf_config, "block_size", None)
@@ -660,7 +669,66 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # scheduled a chunked prompt, allow earlier checks for new arrivals.
         if self._prefill_depth > 1 and not self._seen_chunked_prefill:
             self._seen_chunked_prefill = any(r.is_prefill_chunk for r in self.running)
+        if (
+            self._align_greedy_start
+            and not throttle_prefills
+            and self.running
+            and (self.waiting or self.kv_holding_waiting or self.async_kv_waiting)
+            and self._can_join_greedy_start()
+        ):
+            # Reuse vLLM's decode eligibility check. Keep the original order,
+            # slots and async placeholders, even if the next admission fails.
+            held = [(r, r.next_decode_eligible_step) for r in self.running]
+            self._last_join_step = self.current_step + 1
+            try:
+                for r, _ in held:
+                    r.next_decode_eligible_step = self._last_join_step + 1
+                return self._schedule_step(False)
+            finally:
+                for r, previous in held:
+                    r.next_decode_eligible_step = previous
         return self._schedule_step(throttle_prefills)
+
+    def _can_join_greedy_start(self) -> bool:
+        """Align the first decode when waiting cache hits fit in one step."""
+        if (
+            self.current_step == self._last_join_step
+            or self.num_waiting_for_streaming_input
+        ):
+            return False
+        if not all(
+            not r.is_prefill_chunk
+            and r.num_computed_tokens == r.num_prompt_tokens
+            and r.sampling_params is not None
+            and is_greedy_temperature(r.sampling_params)
+            and _can_decode(self, r)
+            for r in self.running
+        ):
+            return False
+
+        queues = self.kv_holding_waiting, self.waiting, self.async_kv_waiting
+        if len(self.running) + sum(map(len, queues)) > self.max_num_active_reqs:
+            return False
+        budget = self.max_num_scheduled_tokens
+        cache = self.kv_cache_manager
+        for req in chain(*queues):
+            if (
+                req.sampling_params is None
+                or not is_greedy_temperature(req.sampling_params)
+                or req.num_output_tokens
+                or not self._can_start_waiting(req)
+            ):
+                return False
+            hit = req.num_computed_tokens
+            if not hit and cache.prefix_cache_lookup_enabled(req):
+                _, hit, _ = cache.coordinator.find_longest_cache_hit(
+                    req.block_hashes, req.get_max_cache_hit_length()
+                )
+            remaining = req.num_prompt_tokens - hit
+            if not hit or not 0 < remaining <= budget:
+                return False
+            budget -= remaining
+        return True
 
     def _schedule_step(self, throttle_prefills: bool) -> SchedulerOutput:
         if (
