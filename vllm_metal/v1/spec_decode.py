@@ -273,8 +273,10 @@ def bind_async_pairs(
         or any(s.num_query_tokens != 2 for s in segments)
     ):
         raise RuntimeError("Invalid resident MTP layout")
-    anchors = mx.array([s.input_token_ids[0] for s in segments], mx.int32)
-    inputs = mx.stack([anchors, vector.reshape(-1).astype(mx.int32)], axis=1)
+    inputs = pending.next_rows
+    if inputs is None:
+        anchors = mx.array([s.input_token_ids[0] for s in segments], mx.int32)
+        inputs = mx.stack([anchors, vector.reshape(-1).astype(mx.int32)], axis=1)
     drafts = pending.resolve()
     mapping = dict(zip(drafts.req_ids, drafts.draft_token_ids, strict=True))
     bound = tuple(

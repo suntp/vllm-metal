@@ -1946,10 +1946,20 @@ class MetalModelRunner:
                 or ctx is None
             ):
                 raise RuntimeError("Invalid resident MTP layout")
-            pipeline_input_ids, decode_segments, scheduler_output = bind_async_pairs(
-                device_pairs, decode_segments, scheduler_output
-            )
-            all_token_ids = [t for s in decode_segments for t in s.input_token_ids]
+            if device_pairs.next_rows is not None:
+                if (
+                    tuple(device_pairs.rows)
+                    != tuple(seg.req_id for seg in decode_segments)
+                    or any(seg.num_query_tokens != 2 for seg in decode_segments)
+                    or device_pairs.next_rows.shape != (1, 2 * len(decode_segments))
+                ):
+                    raise RuntimeError("Invalid prebound MTP rows")
+                pipeline_input_ids = device_pairs.next_rows
+            else:
+                pipeline_input_ids, decode_segments, scheduler_output = (
+                    bind_async_pairs(device_pairs, decode_segments, scheduler_output)
+                )
+                all_token_ids = [t for s in decode_segments for t in s.input_token_ids]
             logger.info_once("Qwen4 GPU resident pair handoff active")
         if pipeline_input_ids is not None and has_prefill:
             raise RuntimeError(
@@ -1973,6 +1983,11 @@ class MetalModelRunner:
                 and self._drafter.tree_budget is not None
             ):
                 input_ids = self._drafter.tree_budget.mark(input_ids, start=True)
+            if device_pairs is not None and device_pairs.next_rows is not None:
+                # The host span still contains placeholders. Mapped PLE reads
+                # the already submitted device vector at its first consumer.
+                logger.info_once("Qwen4 deferred device pair receipt active")
+                return input_ids, decode_segments, scheduler_output
             ctx.qwen4_ple_tokens = input_ids, all_token_ids
             for wrapper in getattr(
                 self._paged_attention_runtime, "ple_prefetchers", ()
@@ -2422,6 +2437,10 @@ class MetalModelRunner:
         finally:
             clear_context()
 
+        if self._device_pairs is not None and self._device_pairs.next_rows is not None:
+            _, decode_segments, scheduler_output = bind_async_pairs(
+                self._device_pairs, decode_segments, scheduler_output
+            )
         if prefill_reqs and (not stage_early or ctx.ple_after_lookup is not None):
             self._stage_next_ple(prefill_reqs)
 

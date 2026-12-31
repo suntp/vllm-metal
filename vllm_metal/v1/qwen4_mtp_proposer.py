@@ -455,7 +455,9 @@ class Qwen4MTPProposer(QwenMTPProposer):
     _tree_history = None
     _ahead_ranks = None
     _pair_probs: mx.array | None = None
-    _pair_batch: tuple[Sequence[PagedDecodeSegment], mx.array] | None = None
+    _pair_batch: (
+        tuple[Sequence[PagedDecodeSegment], mx.array, mx.array | None] | None
+    ) = None
 
     def release_requests(self, req_ids: set[str]) -> None:
         if self.tree_budget is not None:
@@ -654,13 +656,28 @@ class Qwen4MTPProposer(QwenMTPProposer):
         for st in states:
             st.round_appended = 2
         roots = [proposals, *(st.cache[0].state for st in states)]
+        next_rows = None
+        # Only greedy batches benefit consistently from staging the next
+        # input alongside the draft. Keep native sampling on its current path.
+        if (
+            pending is not None
+            and not random_targets
+            and len(states) > 1
+            and self._controller.async_qwen4
+        ):
+            # Lanes clipped by an EOS or by the output limit are discarded
+            # in _resolve_batch before any successor can use this matrix.
+            next_rows = mx.stack(
+                (targets[selected], proposals.astype(mx.int32)), axis=1
+            ).reshape(1, -1)
+            roots.append(next_rows)
         if self._pair_probs is not None:
             roots.append(self._pair_probs)
         if pending is None:
             mx.async_eval(*roots)
         else:
             pending.extend(roots)
-        self._pair_batch = segments, proposals
+        self._pair_batch = segments, proposals, next_rows
         logger.info_once("Qwen4 overlapping packed pair proposals active")
         return targets if decision is None else decision
 
@@ -801,7 +818,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
             primary = mx.take_along_axis(
                 ids, mx.argmax(scores, axis=-1, keepdims=True), axis=-1
             )[:, 0]
-            self._pair_batch = tree.segments, primary
+            self._pair_batch = tree.segments, primary, None
             early = (primary,)
         mx.async_eval(matrix, *early, *(st.cache[0].state for st in states))
         self._ahead = tree.segments, matrix, width
@@ -841,7 +858,7 @@ class Qwen4MTPProposer(QwenMTPProposer):
         self, ctx: ProposeContext
     ) -> PendingDraftIds | DraftTokenIds | None:
         assert self._pair_batch is not None
-        segments, proposals = self._pair_batch
+        segments, proposals, next_rows = self._pair_batch
         if (
             ctx.prefill_reqs
             or ctx.decode_segments is not segments
@@ -874,7 +891,9 @@ class Qwen4MTPProposer(QwenMTPProposer):
         # Reuse the vector already submitted by dispatch_pairs. A clipped
         # batch must preserve the individual slices and their request IDs.
         packed = proposals if len(active) == len(segments) else None
-        return PendingDraftIds(active, packed)
+        return PendingDraftIds(
+            active, packed, next_rows=next_rows if packed is not None else None
+        )
 
     def _lookup(self, ctx: ProposeContext, policy: BatchDepth):
         ids = policy.batch

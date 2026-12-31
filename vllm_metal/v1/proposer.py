@@ -14,9 +14,9 @@ drafting policy.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import mlx.core as mx
 from vllm.utils.math_utils import cdiv
@@ -114,16 +114,23 @@ class PendingDraftIds:
     rows: Mapping[str, mx.array]
     # Set only for a complete, request-ordered vector of one draft per row.
     packed: mx.array | None = None
+    # The accepted anchor and its next proposals, produced on the same stream.
+    next_rows: mx.array | None = field(default=None, kw_only=True)
 
     def resolve(self) -> DraftTokenIds:
-        return DraftTokenIds(
-            req_ids=list(self.rows),
-            draft_token_ids=(
-                self.packed.reshape(len(self.rows), 1).tolist()
-                if self.packed is not None
-                else [tokens.tolist() for tokens in self.rows.values()]
-            ),
-        )
+        if self.packed is None:
+            tokens = [row.tolist() for row in self.rows.values()]
+        elif (
+            self.next_rows is not None
+            and self.packed.ndim == 1
+            and self.packed.size == len(self.rows)
+        ):
+            # Reshaping an already submitted vector creates another MLX
+            # command solely to format the scheduler receipt.
+            tokens = [[token] for token in cast(list[int], self.packed.tolist())]
+        else:
+            tokens = self.packed.reshape(len(self.rows), 1).tolist()
+        return DraftTokenIds(req_ids=list(self.rows), draft_token_ids=tokens)
 
 
 class MetalProposer(Protocol):

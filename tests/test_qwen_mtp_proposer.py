@@ -1064,10 +1064,21 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     policy.depth = 1
     assert worker.can_overlap(15) and not worker.can_overlap(0)
     ctx = replace(ctx, num_speculative_tokens=15)
-    decision = worker.dispatch_pairs(segments, reqs, logits, hidden, None)
+    roots = []
+    worker._controller.async_qwen4 = True
+    decision = worker.dispatch_pairs(
+        segments, reqs, logits, hidden, None, pending=roots
+    )
     assert decision is not None and decision.tolist() == [5, 6, 4, 5]
+    # First lane rejects (5, not 6), second accepts and uses the bonus (5, not 4).
+    assert worker._pair_batch is not None
+    _, proposals, next_rows = worker._pair_batch
+    assert any(root is next_rows for root in roots)
+    left, right = proposals.tolist()
+    assert next_rows.tolist() == [[5, left, 5, right]]
     pending = worker.propose(ctx)
     assert isinstance(pending, PendingDraftIds)
+    assert pending.next_rows is None
     assert pending.resolve().req_ids == ["accept"]
     assert policy.depth == 1
     for rid, expected in (("reject", 3), ("accept", 4)):
@@ -1093,9 +1104,16 @@ def test_qwen4_greedy_pair_handoff_trims_only_rejected_rows(make_qwen4_proposer)
     )
     sampled_req.sampling_params.seed = 5
     decision = worker.dispatch_pairs(
-        segments, reqs, logits, hidden, None, sampling_vocab_size=cfg.vocab_size
+        segments,
+        reqs,
+        logits,
+        hidden,
+        None,
+        sampling_vocab_size=cfg.vocab_size,
+        pending=[],
     )
     assert decision is not None and decision.tolist() == [5, 6, 4, 5]
+    assert worker._pair_batch is not None and worker._pair_batch[2] is None
     pending = worker.propose(replace(ctx, decode_segments=segments, draft_caps=None))
     assert isinstance(pending, PendingDraftIds)
     assert pending.resolve().req_ids == ["accept"]
