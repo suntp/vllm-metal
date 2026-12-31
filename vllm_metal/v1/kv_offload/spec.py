@@ -198,7 +198,8 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
             manager.primary_tier.track_persistence(manager.secondary_tiers)
             if self.stream_pages:
                 tier = manager.secondary_tiers[0]
-                tier.file_slots = manager.primary_tier._mmap_region.file_slots
+                tier.stream_region = manager.primary_tier._mmap_region
+                tier.file_slots = tier.stream_region.file_slots
                 logger.info("Streaming verified KV files into shared Metal pages")
             logger.info("KV offloading host pool runs in staging mode")
         elif self.secondary_tier_configs:

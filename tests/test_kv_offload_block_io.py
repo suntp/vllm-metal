@@ -42,6 +42,22 @@ def test_round_trip_uses_byte_offsets(block: Path) -> None:
     assert data == b"." + PAYLOAD + b"..."
 
 
+def test_draft_window_is_atomic_with_the_target_page(block: Path) -> None:
+    from vllm_metal.v1.kv_offload.block_io import read_page, verify_file
+
+    draft = b"window"
+    path = str(block.with_name("draft.bin"))
+    store_blocks([path], memoryview(PAYLOAD), [0], SIZE, trailers={path: (draft,)})
+    assert verify_file(path, SIZE, max_extra=len(draft)) == path
+    dst = memoryview(bytearray(SIZE))
+    assert read_page(path, dst, max_extra=len(draft)) == draft
+    assert dst == PAYLOAD
+    _flip_bit(Path(path), HEADER_BYTES)
+    with pytest.raises(CorruptBlockError, match="CRC32"):
+        verify_file(path, SIZE, max_extra=len(draft))
+    assert not Path(path).exists() and block.exists()
+
+
 def test_v2_parent_round_trip(tmp_path: Path) -> None:
     assert FORMAT_VERSION == 2 and HEADER_BYTES == 32
     paths = [str(tmp_path / f"{i}.bin") for i in range(2)]

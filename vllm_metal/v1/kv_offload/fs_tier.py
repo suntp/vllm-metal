@@ -59,7 +59,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 NOINDEX_DIRNAME = "blocks.noindex"
-# Both frame versions share a namespace so v1 blocks remain reusable.
+# Keep the original directory for v1 and v2. Drafts have a separate signature.
 FORMAT_DIRNAME = "framed-v1"
 HYBRID_LAYOUT_KEY = "_metal_hybrid_layout_signature"
 HYBRID_PAGE_BYTES_KEY = "_metal_hybrid_page_valid_bytes"
@@ -183,6 +183,19 @@ def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
     if envs.VLLM_METAL_INT8_PREFILL and not envs.VLLM_METAL_DISABLE_NAX:
         return f"{signature}-a8g64-moe-v2" if signature else "a8g64-moe-v2"
     return signature
+
+
+def draft_signature(model: str) -> str:
+    """Keep draft revisions and their local checkpoint format isolated."""
+    from pathlib import Path
+
+    root = Path(model).resolve()
+    files = [root / "config.json", *sorted(root.glob("*.safetensors"))]
+    digest = hashlib.sha256()
+    for path in files:
+        stat = path.stat()
+        digest.update(str((path, stat.st_size, stat.st_mtime_ns)).encode())
+    return "-df2-" + digest.hexdigest()
 
 
 def _weights_namespace(gguf_weights_path: str | None) -> str:
@@ -407,6 +420,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             self._children.setdefault(parent, set()).add(path)
 
     file_slots: dict[int, str] | None = None
+    stream_region = None
 
     def missing_store_keys(self, keys, req_id: str) -> list[OffloadKey]:
         """Skip published prefixes before staging, preserving the parent of each suffix."""
@@ -726,7 +740,17 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 job = TieringTransferJob(
                     jid, context, keys, False, chunk_ids=np.asarray(ids, dtype=np.int64)
                 )
-                self._store_pages(job, resident=(pool, rows))
+                trailers: dict[str, tuple[bytes, memoryview]] = {}
+                draft = self.stream_region.draft if self.stream_region else None
+                if draft is not None and boundaries:
+                    # Store once, on the first terminal state page. A full KV
+                    # group has one file per block and must stay unchanged.
+                    key = make_offload_key(hashes[-1], boundaries[0])
+                    if key in keys:
+                        blob = draft.export_snapshot(hashes[-1])
+                        if blob is not None:
+                            trailers[self.file_mapper.get_file_name(key)] = blob
+                self._store_pages(job, resident=(pool, rows), trailers=trailers)
                 logger.info("Resident prefix archive pages=%d", len(keys))
             return True
         finally:
@@ -735,7 +759,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def submit_store(self, job_metadata: TransferJob) -> None:
         self._store_pages(job_metadata)
 
-    def _store_pages(self, job_metadata: TransferJob, *, resident=None) -> None:
+    def _store_pages(
+        self, job_metadata: TransferJob, *, resident=None, trailers=None
+    ) -> None:
         paths = []
         parents = []
         by_path = {}
@@ -758,7 +784,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             indices.append(i)
             paths.append(path)
             parents.append(parent_hash)
-            by_path[path] = (self._file_size(key, parent_hash), key)
+            size = self._file_size(key, parent_hash)
+            if trailers:
+                size += sum(map(len, trailers.get(path, ())))
+            by_path[path] = (size, key)
         if len(paths) != len(job_metadata.keys):
             # Only publish stored events and lookup hits for the retained keys.
             job_metadata = TieringTransferJob(
@@ -775,7 +804,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             if self._store_bytes > target:
                 # Don't evict the prefix to make room for its own extension.
                 self._evict_to(target, protected=self._touch(paths))
-        self._submit_store_io(job_metadata, paths, parents=parents, resident=resident)
+        self._submit_store_io(
+            job_metadata, paths, parents=parents, resident=resident, trailers=trailers
+        )
 
     def submit_load(self, job_metadata: TransferJob) -> None:
         # vLLM claims a promotion's chunks on the load thread, so its keys
@@ -849,9 +880,15 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             if self.file_slots is None:
                 block_io.load_blocks(paths, self._primary_kv_view, offsets, size)
                 return
+            draft = self.stream_region.draft if self.stream_region else None
             for path in paths:
                 slot = int(job.chunk_ids[start])
-                self.file_slots[slot] = block_io.verify_file(path, size)
+                if draft is not None:
+                    self.file_slots[slot] = block_io.verify_file(
+                        path, size, max_extra=draft.max_snapshot_bytes
+                    )
+                else:
+                    self.file_slots[slot] = block_io.verify_file(path, size)
                 start += 1
         except Exception as exc:
             failed = start + getattr(exc, "num_succeeded", 0)
@@ -865,6 +902,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         *,
         parents: list[bytes | None],
         resident=None,
+        trailers=None,
     ) -> None:
         """Mirror upstream's job tracking so it still handles completion and misses.
 
@@ -892,6 +930,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                     size,
                     parents=parents[start:end],
                     streaming=self.file_slots is not None,
+                    **({"trailers": trailers} if trailers else {}),
                 )
                 start = end
 
@@ -918,6 +957,11 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 tasks.append(write)
         else:
             tasks = [partial(task, start, stop) for start, stop in pairwise(bounds)]
-        self._job_payloads[job_id] = sum(sizes), keys
+        extra = (
+            sum(sum(map(len, trailers.get(path, ()))) for path in paths)
+            if trailers
+            else 0
+        )
+        self._job_payloads[job_id] = sum(sizes) + extra, keys
         self._store_jobs[job_id] = job
         self._pool.enqueue_store(job_id, n_tasks, tasks)

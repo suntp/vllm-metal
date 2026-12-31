@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import mmap
 import threading
+import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from operator import index
@@ -30,6 +31,7 @@ class _RegionState:
     row_stride: int
     refs: int
     page_rows: torch.Tensor | None = None
+    draft: weakref.ReferenceType | None = None
     # Slots are reserved and pinned by the primary tier. A promotion holds a
     # verified file reference instead of dirtying the entire anonymous pool.
     file_slots: dict[int, str] = field(default_factory=dict)
@@ -143,6 +145,16 @@ class MetalSharedOffloadRegion(SharedOffloadRegion):
         # resize. A DLPack alias shares bytes but owns its storage metadata.
         # Resolve the current address only after the KV cache has woken.
         return torch.from_dlpack(rows).numpy()
+
+    @property
+    def draft(self):
+        if self._state is not None and self._state.draft is not None:
+            return self._state.draft()
+        return None
+
+    def bind_draft(self, proposer) -> None:
+        if self._state is not None:
+            self._state.draft = weakref.ref(proposer)
 
     def bind_rows(self, rows: torch.Tensor | None) -> None:
         if self._state is not None:
