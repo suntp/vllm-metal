@@ -17,10 +17,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     TransferJob,
 )
 from vllm.engine.arg_utils import EngineArgs
+from vllm.v1.kv_cache_interface import KVCacheStage
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
     ReqContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
@@ -216,7 +218,7 @@ def test_mla_latent_cache_reads_loaded_rows() -> None:
     storage = make_storage(mla=True, head_dim=36)
     cache = MLAPagedLatentCache.from_upstream(storage, list(storage.tensors))
     worker = make_worker(storage)
-    block, block_size = 2, storage.config.kv_cache_groups[0].kv_cache_spec.block_size
+    block, block_size = 2, storage.config.kv_cache_groups[0].block_size
     slots = mx.arange(block * block_size, (block + 1) * block_size)
     for layer in range(cache.num_layers):
         rows = mx.random.normal((block_size, cache.latent_dim)) + layer
@@ -555,6 +557,21 @@ class TestConnectorHostPool:
         connector.restore_host_pool()
 
 
+def _scheduler_config(storage):
+    """Supply the single pipeline stage normally set during cache planning."""
+    config = storage.config
+    config.global_kv_cache_groups = tuple(config.kv_cache_groups)
+    config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=gpu_block_bytes(storage),
+            layers=frozenset(
+                name for g in config.kv_cache_groups for name in g.layer_names
+            ),
+        ),
+    )
+    return config
+
+
 def _offloading_engine_config(model_dir):
     """A real engine config with --kv-offloading-size, built offline."""
     (model_dir / "config.json").write_text(json.dumps(TINY_QWEN3_CONFIG))
@@ -611,7 +628,7 @@ class TestConnectorRegistration:
         storage = make_storage(num_kv_heads=2, head_dim=64, block_size=16)
         # Both roles share one process, as under the uni executor.
         scheduler = MetalOffloadingConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, storage.config
+            vllm_config, KVConnectorRole.SCHEDULER, _scheduler_config(storage)
         )
         connector = MetalOffloadingConnector(
             vllm_config, KVConnectorRole.WORKER, storage.config
@@ -694,8 +711,8 @@ class TestConnectorRegistration:
         ctx = ReqContext(req_id="r-sleep")
         manager.on_new_request(ctx)
         key = make_offload_key(hashlib.sha256(b"slept").digest(), 0)
-        manager.prepare_store([key], ctx)
-        manager.complete_store([key], ctx)
+        manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         before = manager.lookup(key, ctx)
         region = connector.connector_worker.worker.region
         free_pages = region.release_pages

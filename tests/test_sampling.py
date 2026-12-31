@@ -1272,7 +1272,7 @@ class TestV1SamplingBatch:
             data_parallel_rank=None,
             external_req_id="req-1",
         )
-        output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+        output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
         output_processor.add_request(request, prompt=None)
 
         result = output_processor.process_outputs(
@@ -1280,14 +1280,15 @@ class TestV1SamplingBatch:
                 EngineCoreOutput(
                     request_id="req-1",
                     new_token_ids=[7],
-                    new_logprobs=LogprobsLists(
-                        logprob_token_ids=np.array([[7, 5, 3]], dtype=np.int32),
-                        logprobs=np.array([[-0.1, -1.0, -2.0]], dtype=np.float32),
-                        sampled_token_ranks=np.array([1], dtype=np.int32),
-                    ),
                     finish_reason=FinishReason.LENGTH,
                 )
-            ]
+            ],
+            packed_logprobs=LogprobsLists(
+                logprob_token_ids=np.array([[7, 5, 3]], dtype=np.int32),
+                logprobs=np.array([[-0.1, -1.0, -2.0]], dtype=np.float32),
+                sampled_token_ranks=np.array([1], dtype=np.int32),
+                cu_num_generated_tokens=[0],
+            ),
         )
 
         assert not result.reqs_to_abort

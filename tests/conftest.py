@@ -6,7 +6,6 @@ import multiprocessing as mp
 import os
 import random
 import signal
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -24,8 +23,13 @@ def hybrid_kv_config():
     from dataclasses import replace
 
     from vllm.v1 import kv_cache_interface as kv
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+    )
 
-    attention = kv.FullAttentionSpec(
+    attention = kv.AttentionSpec(
         block_size=544, num_kv_heads=4, head_size=128, dtype=torch.float16
     )
     state = kv.MambaSpec(
@@ -33,17 +37,26 @@ def hybrid_kv_config():
         shapes=((4, 128, 128),),
         dtypes=(torch.float32,),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     specs = [
         attention,
         state,
         replace(state, shapes=((2, 256),), dtypes=(torch.float16,)),
-        kv.CircularBufferSpec(
+        kv.AttentionSpec(
             block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16
         ),
     ]
-    groups = [kv.KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)]
+    state_policy = MambaManager.config(enable_prefix_caching=True)
+    policies = (
+        FullAttentionManager.config(),
+        state_policy,
+        state_policy,
+        CircularBufferManager.config(),
+    )
+    groups = [
+        kv.KVCacheGroup({f"layer{i}": spec}, policies[i], spec.block_size)
+        for i, spec in enumerate(specs)
+    ]
     return kv.KVCacheConfig(8, [], groups)
 
 
@@ -256,6 +269,7 @@ def _no_kv_commit_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 def spy_group(monkeypatch) -> SpyTransferGroup:
     """Install a spy as the KV transfer group the runner's connector uses."""
     import vllm.v1.worker.gpu.kv_connector as upstream
+    from vllm.config import VllmConfig
 
     import vllm_metal.v1.model_runner as mr
     from tests.kv_connector_spy import SpyTransferGroup
@@ -271,6 +285,6 @@ def spy_group(monkeypatch) -> SpyTransferGroup:
     monkeypatch.setattr(
         mr.MetalModelRunner,
         "_kv_connector_driver",
-        upstream.ActiveKVConnector(SimpleNamespace(), {}),
+        mr._build_kv_connector_driver(VllmConfig(), None, {}),
     )
     return group

@@ -8,6 +8,7 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import gemma4, gemma4_text, llama, qwen3
 
+from tests.kv_cache_helpers import full_attention_group
 from vllm_metal.patches.aux_hidden_states import AuxHiddenStateCapture
 from vllm_metal.v1.model_adapter import DefaultModelAdapter
 
@@ -268,7 +269,7 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
     import torch
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from vllm_metal.attention.context import (
         OffsetCache,
@@ -281,15 +282,15 @@ def test_capture_preserves_paged_writes_and_packed_row_order(family):
     models = [_model(family, head_dim=64) for _ in range(2)]
     models[1].load_weights(tree_flatten(models[0].parameters()))
     names = tuple(f"layers.{i}.self_attn" for i in range(6))
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float32
     )
     config = VllmConfig()
     config.cache_config.kv_cache_layout = "LBNHC"
     kv_config = get_kv_cache_config_from_groups(
         config,
-        [KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)],
-        6 * 8 * spec.page_size_bytes,
+        [full_attention_group(names, spec)],
+        num_blocks=8,
     )
     kv_config.kv_cache_layout = "LBNHC"
     runtimes = []

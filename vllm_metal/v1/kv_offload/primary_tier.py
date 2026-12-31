@@ -2,7 +2,7 @@
 """Release persisted Metal host chunks after their last reader finishes.
 
 Upstream private dependencies: _mmap_region for page advice, _policy,
-_free_chunk and _num_evictable_cache_chunks for targeted eviction.
+_remove_chunk and _num_evictable_cache_chunks for targeted eviction.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, override
 
 from vllm.v1.kv_offload.base import (
-    OffloadingEvent,
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
@@ -46,11 +45,23 @@ class MetalCPUPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             persisted.difference_update(keys)
 
     @override
-    def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+    def _prepare_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        allow_partial: bool = False,
+        drain: bool = False,
+        record_stored: bool = False,
     ) -> PrepareStoreOutput | None:
         # Also prepare_write for promotions. Neither writer sees the slots yet.
-        result = super().prepare_store(keys, req_context)
+        result = super()._prepare_store(
+            keys,
+            req_context,
+            allow_partial=allow_partial,
+            drain=drain,
+            record_stored=record_stored,
+        )
         if result is not None and result.keys_to_store:
             self._forget(result.evicted_keys)
             assert isinstance(result.store_spec, CPULoadStoreSpec)
@@ -58,15 +69,17 @@ class MetalCPUPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         return result
 
     @override
-    def complete_store(
+    def _complete_store(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
         success: bool = True,
-    ) -> None:
-        super().complete_store(keys, req_context, success)
+    ) -> list[OffloadKey]:
+        dropped = super()._complete_store(keys, req_context, success)
         if not success:
             self._forget(keys)
+        self._forget(dropped)
+        return dropped
 
     @override
     def complete_load(
@@ -85,8 +98,7 @@ class MetalCPUPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 continue
             if not all(key in persisted for persisted in self._persisted):
                 continue
-            self._policy.remove(key)
-            self._free_chunk(chunk)
+            self._remove_chunk(key, chunk)
             removed.append(key)
             chunk_ids.append(chunk.chunk_id)
 
@@ -94,10 +106,7 @@ class MetalCPUPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             return
         self._num_evictable_cache_chunks -= len(removed)
         self._forget(removed)
-        if self.events is not None:
-            self.events.append(
-                OffloadingEvent(keys=removed, medium=self.medium, removed=True)
-            )
+        self._add_removed_event(removed)
         self._mmap_region.release_chunks(chunk_ids)
 
     @override

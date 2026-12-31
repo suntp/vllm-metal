@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from tests.stub_runner import (
     initialize_hybrid_runtime,
@@ -79,7 +80,7 @@ class TestAlignStateManager:
 
     def test_none_mode_keeps_compact_updates_between_decode_steps(self) -> None:
         cache = _make_cache()
-        manager = AlignStateManager(cache, 4096, mamba_cache_mode="none")
+        manager = AlignStateManager(cache, 4096, prefix_caching=False)
         self._populate(manager, ["a"], [[[3]]], [(0, 1)])
         cache.set_pending_recurrent_state(
             0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
@@ -103,7 +104,7 @@ class TestAlignStateManager:
         # Two components interpret the same scheduler-owned pages.
         auxiliary = PagedStateCache([primary.conv_states], group_ordinals=[1])
         manager = AlignStateManager(
-            primary, BLOCK, mamba_cache_mode="none", auxiliary_caches=(auxiliary,)
+            primary, BLOCK, prefix_caching=False, auxiliary_caches=(auxiliary,)
         )
         primary.set_pending_conv_state(0, [3], mx.full((1, 1, 4), 9, dtype=mx.float32))
         manager.release_requests({"a"})
@@ -171,12 +172,28 @@ class TestHybridAlignRuntime:
                 key_head_dim=32,
             ),
             dtype=mx.float32,
-            mamba_cache_mode="align",
+            prefix_caching=True,
         )
+
+    def test_detached_checkpoint_requires_matching_state_groups(self):
+        runtime = HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
+        runtime._state_group_indices = (3, 1)
+        slots = {1: {"r": (8, 9)}, 3: {"r": (8, 7)}}
+        assert runtime.prefill_checkpoint(slots, "r") == (8, (7, 9))
+        assert runtime.prefill_checkpoint(slots, "other") is None
+        assert runtime.prefill_checkpoints("r", 12, 10, slots, (16, (3, 4))) == [
+            (4, (3, 4)),
+            (8, (7, 9)),
+        ]
+        with pytest.raises(RuntimeError, match="Invalid prompt checkpoint"):
+            runtime.prefill_checkpoints("r", 12, 10, slots, (20, (3, 4)))
+        slots[1]["r"] = (4, 9)
+        with pytest.raises(RuntimeError, match="Inconsistent state groups"):
+            runtime.prefill_checkpoint(slots, "r")
 
     def test_storage_matches_upstream_allocation(self) -> None:
         runtime = self._make_runtime()
-        config = initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+        config = initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
         assert runtime.state_cache.conv_states[0].shape[0] == config.num_blocks
         assert runtime.storage.nbytes == config.kv_cache_tensors[0].size
         # One allocation supplies attention and state, with no extra state budget.
@@ -226,7 +243,7 @@ class TestHybridAlignRuntime:
 
 def test_scheduler_copy_and_zero_preserve_unrelated_compact_updates():
     runtime = TestHybridAlignRuntime()._make_runtime()
-    initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
     cache = runtime.state_cache
     cache.set_pending_recurrent_state(
         0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
@@ -243,7 +260,7 @@ def test_scheduler_copy_and_zero_preserve_unrelated_compact_updates():
 
 def test_sleep_release_discards_pending_state_and_restore_zeroes_it():
     runtime = TestHybridAlignRuntime()._make_runtime()
-    initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
     cache = runtime.state_cache
     cache.set_pending_recurrent_state(
         0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
@@ -290,7 +307,7 @@ def test_compact_decode_state_does_not_cross_a_checkpoint_or_change_width():
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
     runtime = TestHybridAlignRuntime()._make_runtime()
-    initialize_hybrid_runtime(runtime, 8, mamba_cache_mode="align")
+    initialize_hybrid_runtime(runtime, 8, prefix_caching=True)
     stride = runtime.state_checkpoint_stride
     assert stride is not None
     cache = runtime.state_cache

@@ -23,6 +23,7 @@ from tests.gqa_test_utils import (
     _interleaved_table,
     _run_primitive,
 )
+from tests.kv_cache_helpers import full_attention_group
 from tools.attention_bench_utils import ref_paged_attn
 from vllm_metal.metal import get_ops
 
@@ -351,9 +352,8 @@ def test_gqa_reads_upstream_views_after_writes_and_block_copy(
     """
     import torch
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
         KVCacheTensor,
     )
 
@@ -364,7 +364,7 @@ def test_gqa_reads_upstream_views_after_writes_and_block_copy(
     n = 2 * max(block_size, GQA_PARTITION_SIZE) + 1
     pages = _interleaved_table((n + 1 + block_size - 1) // block_size)
     num_blocks = max(pages) + 2
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=kv_heads,
         head_size=head,
@@ -374,9 +374,7 @@ def test_gqa_reads_upstream_views_after_writes_and_block_copy(
     storage = KVCacheStorage(
         KVCacheConfig(
             num_blocks=num_blocks,
-            kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)
-            ],
+            kv_cache_groups=[full_attention_group(["attn"], spec)],
             kv_cache_tensors=[
                 KVCacheTensor(
                     size=num_blocks * page_bytes,

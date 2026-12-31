@@ -20,7 +20,6 @@ class PrefixPersistence:
         self._batch_tokens = batch_tokens
         self.scheduler = scheduler
         self._empty_step = None
-        self._key_template = None
         self._local: set[str] = set()
         self.pool = None
         self._retained = OrderedDict()
@@ -35,7 +34,6 @@ class PrefixPersistence:
         self._stride = scheduler.config.kv_group_configs[0].hashes_per_chunk
 
     def reset(self) -> None:
-        self._key_template = None
         self._local.clear()
         self._retained.clear()
         self._retained_pages = 0
@@ -185,36 +183,8 @@ class PrefixPersistence:
             self._local.add(request.request_id)
             return True
         self._local.discard(request.request_id)
-        if not status.group_states[0].offload_keys:
-            self._seed_keys(status)
+        # vLLM's lazy chunk-key views follow the request hashes directly.
         return False
-
-    def _seed_keys(self, status) -> None:
-        request = status.req
-        if request.resumable:
-            return
-        groups = self.scheduler.config.kv_group_configs
-        stride = self._stride
-        if any(g.hashes_per_chunk != stride for g in groups):
-            return
-        # The upstream expansion is identical for matching complete hash
-        # sequences. Share only immutable keys. Positions and list tails
-        # remain private as decoding appends blocks or a request preempts.
-        hashes = tuple(request.block_hashes[stride - 1 :: stride])
-        if not hashes:
-            return
-        template = self._key_template
-        if template is not None and hashes == template[0]:
-            for state, keys in zip(status.group_states, template[1], strict=True):
-                state.offload_keys.extend(keys)
-            status.req_context._offload_key_positions.update(template[2])
-        else:
-            status.update_offload_keys()
-            self._key_template = (
-                hashes,
-                tuple(tuple(g.offload_keys) for g in status.group_states),
-                status.req_context._offload_key_positions.copy(),
-            )
 
     def build(self, output, build_meta):
         # Preserve upstream load and preemption handling. The retained

@@ -2,7 +2,9 @@
 """Qwen4 hyper-connection normalization, projection and stream mixing."""
 
 import logging
-from functools import cache
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import cache, partial
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -95,6 +97,28 @@ def _group_rms_kernel():
             ((device bfloat4*)y)[idx] = bfloat4((v * inv) * (1.f + w));
         """,
     )
+
+
+@contextmanager
+def profile_group_norms(model: nn.Module) -> Iterator[None]:
+    """Use the prefill kernel while building the dummy graph before KV binding.
+
+    MLX-VLM materializes a full FP32 cast and square in each grouped norm.
+    Their overlap with the next projection depends on Metal completion timing.
+    Only swap the affected instance slots during profiling, never the class.
+    """
+    replaced = []
+    try:
+        if isinstance(model, nn.Module) and mx.default_device() == mx.gpu:
+            for parent in model.modules():
+                for name, norm in parent.items():
+                    if type(norm) is Qwen4ExpRMSNorm and norm.group_size:
+                        replaced.append((parent, name, norm))
+                        parent[name] = partial(prefill_group_norm, norm)
+        yield
+    finally:
+        for parent, name, norm in replaced:
+            parent[name] = norm
 
 
 def prefill_group_norm(norm, x):

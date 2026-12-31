@@ -389,7 +389,7 @@ shape and attention partitioning. No Splash runtime is required.
 The optional native extension can overlap the first three recurrent target
 layers with scheduling for a single greedy request. For this local experiment,
 build it with the same Python environment as the server. The extension uses
-MLX 0.32.5 internals and must be rebuilt if the environment changes.
+MLX 0.33.0 internals and must be rebuilt if the environment changes.
 
 ```sh
 PYTHON="$(command -v python)" bash vllm_metal/metal/tree_replay/build.sh

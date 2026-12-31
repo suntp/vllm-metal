@@ -22,8 +22,8 @@ from vllm_metal.attention.runtime.hybrid_plan import (
     StateComponentPlan,
     StateFamilySpec,
 )
+from vllm_metal.v1.model_provider import QWEN4_MODEL_TYPES as QWEN4_MODEL_TYPES
 
-QWEN4_MODEL_TYPES = frozenset({"qwen4_moe", "qwen4_moe_text"})
 _QSA_LAYER_TYPES = frozenset(
     {"full_attention", "indexed_attention", "qwen_sparse_attention"}
 )
@@ -33,7 +33,7 @@ _PLE_FAMILY = StateFamilySpec(
     wrapper_cls=PLEPagedWrapper,
     is_state_module=is_qwen4_ple,
     mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
-    supported_cache_modes=("none", "align"),
+    supports_prefix_caching=True,
     layer_name="ple",
     tp_replicated=True,
 )

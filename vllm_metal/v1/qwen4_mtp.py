@@ -35,7 +35,7 @@ def load_qwen4_mtp_head(
         or text.get("mtp_num_hidden_layers") != 1
     ):
         raise ValueError("Expected an embedded single-layer Qwen4 MoE MTP head")
-    # MLX-VLM 0.8.3's automatic splitter registry only recognizes qwen4_exp.
+    # Load the native head from the same checkpoint as the target.
     head = Qwen4ExpMTPSplitter().load(checkpoint, lazy=lazy, source_config=config)
     install_draft_attention(head)
     return head

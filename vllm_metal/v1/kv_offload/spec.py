@@ -24,11 +24,12 @@ from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 from vllm_metal.v1.kv_offload.config import (
+    AUTO_OFFLOAD_KEY,
     AUTO_POOL_KEY,
     request_chunk_count,
     uses_staging,
 )
-from vllm_metal.v1.kv_offload.fs_tier import HYBRID_PAGE_BYTES_KEY
+from vllm_metal.v1.kv_offload.fs_tier import HYBRID_LAYOUT_KEY, HYBRID_PAGE_BYTES_KEY
 from vllm_metal.v1.kv_offload.primary_tier import MetalCPUPrimaryTierOffloadingManager
 
 logger = init_logger(__name__)
@@ -67,13 +68,13 @@ class MetalTieringManager(TieringOffloadingManager):
         )
 
     @override
-    def prepare_store(self, keys, req_context):
+    def prepare_store(self, keys, req_context, *, trigger, drain=False):
         # Persisted chunks no longer occupy transient host slots. Don't
         # gather them from the GPU again on every in-memory prefix hit.
         # Promotions bypass this method and still allocate real slots.
         if len(self.secondary_tiers) == 1:
             keys = self.secondary_tiers[0].missing_store_keys(keys, req_context.req_id)
-        return super().prepare_store(keys, req_context)
+        return super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
 
 
 @contextmanager
@@ -104,6 +105,13 @@ def _metal_tiering(*, staging: bool) -> Iterator[None]:
 
 class MetalTieringOffloadingSpec(TieringOffloadingSpec):
     """Host pool plus optional ``fs`` disk tiers, on Metal."""
+
+    extra_config_keys = TieringOffloadingSpec.extra_config_keys | {
+        AUTO_POOL_KEY,
+        AUTO_OFFLOAD_KEY,
+        HYBRID_LAYOUT_KEY,
+        HYBRID_PAGE_BYTES_KEY,
+    }
 
     _storage: KVCacheStorage | None = None
     _metal_worker: MetalKVOffloadWorker | None = None

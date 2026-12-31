@@ -9,14 +9,11 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheTensor,
+    AttentionSpec,
 )
 
+from tests.kv_cache_helpers import shared_draft_storage
 from tests.test_dflash import _config, _torch_forward
-from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.v1.dflash import DFlashModel
 from vllm_metal.v1.dflash_paged import DFlashPagedCache
 
@@ -33,7 +30,7 @@ def make_cache(dtype=mx.float16, *, block_size=16):
     model.set_dtype(dtype)
     embed = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
     embed.set_dtype(dtype)
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=cfg.num_key_value_heads,
         head_size=cfg.head_dim,
@@ -41,24 +38,7 @@ def make_cache(dtype=mx.float16, *, block_size=16):
     )
     # Target and draft layers occupy distinct regions of ONE allocation.
     names = ("target", "dflash_layers.0.self_attn", "dflash_layers.1.self_attn")
-    size = 12 * spec.page_size_bytes
-    storage = KVCacheStorage(
-        KVCacheConfig(
-            num_blocks=12,
-            kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=list(names), kv_cache_spec=spec)
-            ],
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=len(names) * size,
-                    layers=list(names),
-                    layer_stride=size,
-                    block_stride=spec.page_size_bytes,
-                )
-            ],
-            kv_cache_layout="LBNHC",
-        )
-    )
+    storage = shared_draft_storage(names, spec, 12)
     for tensor in storage.tensors.values():
         tensor.fill_(7)
     cache = DFlashPagedCache(model, storage, names[1:], max_model_len=64)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lazy Qwen4 metadata and multimodal processor for the vLLM 0.34 registry."""
+"""Lazy Qwen4 metadata and multimodal processor for the Metal registry."""
 
 from __future__ import annotations
 
@@ -81,7 +81,6 @@ class Qwen4MoeForConditionalGeneration(
             component.state_cache_spec(
                 mamba_block_size=-1,
                 page_size_padded=None,
-                mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,
             )
             for component in plan.state_components
         )

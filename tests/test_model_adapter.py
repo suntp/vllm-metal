@@ -695,12 +695,25 @@ class TestSupportsSelectiveLogits:
     def test_rejects_a_model_the_split_path_cannot_drive(self) -> None:
         # No `.model` backbone: the split path raises, so the probe declines
         # instead of propagating out of load_model.
-        class Model:
+        import mlx.nn as nn
+
+        class Model(nn.Module):
+            def make_cache(self):
+                return []
+
             def __call__(self, input_ids, cache=None):
-                del input_ids, cache
+                # MLX-VLM lazily packs projections on a cached single row.
+                self.projection._fused_decode_linears = (input_ids,)
                 return mx.array([[[1.0, 2.0]]])
 
-        assert DefaultModelAdapter().supports_selective_logits(Model()) is False
+        model = Model()
+        model.projection = nn.QuantizedLinear(64, 1)
+        model.other = nn.QuantizedLinear(64, 1)
+        existing = (model.other.weight,)
+        model.other._fused_decode_linears = existing
+        assert DefaultModelAdapter().supports_selective_logits(model) is False
+        assert "_fused_decode_linears" not in model.projection
+        assert model.other._fused_decode_linears is existing
 
 
 class TestTargetForwardEmbeddings:

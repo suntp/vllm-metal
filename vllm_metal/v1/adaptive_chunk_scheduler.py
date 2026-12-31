@@ -10,7 +10,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.request import Request, RequestStatus
 
 import vllm_metal.envs as envs
@@ -199,8 +199,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         if (
             not self.mamba_partial_cache_hit
             or self.num_hash_lookahead_tokens
-            or co.num_reprefillable_tokens
-            or self.use_eagle_block_drop
+            or self.prefix_replay_tokens
             or manager.block_pool.enable_kv_cache_events
         ):
             return
@@ -301,6 +300,10 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         page_start = boundary - boundary % self.block_size
         if start < page_start < boundary:
             return page_start - start
+        # vLLM 0.36 can export the last checkpoint inside a final chunk.
+        # On a contended prompt, publish it before advancing the live slot.
+        if start < boundary < end:
+            return boundary - start
         return count
 
     def _refresh_junction(self) -> None:
@@ -362,8 +365,11 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # For an internal cut vLLM must have reserved its checkpoint.
         if start + output.num_scheduled_tokens[req.request_id] != last:
             for group in managers:
-                checkpoint = getattr(group, "_checkpoints", {}).get(req.request_id)
-                if not checkpoint or checkpoint[0] != last:
+                checkpoints = output.mamba_prefill_checkpoints or {}
+                checkpoint = checkpoints.get(group.kv_cache_group_id, {}).get(
+                    req.request_id
+                )
+                if not checkpoint or start + checkpoint[0] != last:
                     return
         key = req.block_hashes[boundary // self.hash_block_size - 1]
         groups = [m.kv_cache_group_id for m in managers]
@@ -371,15 +377,13 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             return
         blocks = pool.get_new_blocks(len(groups))
         for manager, block in zip(managers, blocks, strict=True):
-            entry = pool.cache_partial_block(
+            pool.cache_partial_block(
                 request=req,
                 block=block,
                 num_tokens=boundary,
                 kv_cache_group_id=manager.kv_cache_group_id,
                 block_size=self.block_size,
             )
-            if entry is not None:
-                manager.cached_blocks_this_step.add(entry)
         targets = tuple(b.block_id for b in blocks)
         if not hasattr(output, "metal_prompt_checkpoints"):
             output.metal_prompt_checkpoints = {}
@@ -526,7 +530,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         groups = [
             (i, m)
             for i, m in enumerate(cache.coordinator.single_type_managers)
-            if isinstance(m.kv_cache_spec, FullAttentionSpec)
+            if type(m) is FullAttentionManager
         ]
         if not groups:
             return count

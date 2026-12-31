@@ -79,10 +79,10 @@ During prefill, the head updates its cache without requesting lookahead.
 It starts proposing on the first decode-only step. This keeps a new prompt
 admitted on the next scheduler tick on the same prefill path at either depth.
 
-For local Qwen4 MTP, Metal sets vLLM's `disable_eagle_block_drop` because
-the shared prefix excludes draft lookahead. Prompts that first differ immediately
-after a complete page can share that page. Explicit KV transfer and KV events retain the upstream hash policy. Setting `disable_lookahead_block_hashes`
-explicitly to true retains vLLM's trailing-block fallback.
+For local Qwen4 MTP, the drafter keeps its own KV state. Prefix hashes cover
+only target tokens, so two prompts can share a complete page even when the
+following token differs. External KV transfer and KV events keep the upstream
+hash policy.
 
 Use the same FP32 recurrent state for both sides of a greedy comparison.
 `num_speculative_tokens` limits the entire proposal, including copies.
@@ -387,13 +387,10 @@ snapshot path in `qwen_mtp_drafter` and omit the speculative revision.
 | Plain greedy or random sampling with temperature, top-k, top-p, and an optional seed | Qwen MTP can draft. |
 | Non-neutral penalties, token constraints such as `allowed_token_ids` or `bad_words`, or random sampling with structured outputs | The request uses ordinary decoding. |
 | Fewer generated tokens than `min_tokens` | Ordinary decoding until the minimum is met. The request can then draft. |
-| Random sampling with `min_p > 1e-5`, or any nonempty `logit_bias` | vLLM 0.34.0 rejects the request with HTTP 400 when speculative decoding is configured. |
 
 Qwen proposes greedy tokens by default. For a random request, the target samples each
 verification position and accepts matching drafts until it emits a correction
-or a bonus token. The HTTP validation for `min_p` and `logit_bias` applies
-before Metal selects a route for the request. vLLM resets `min_p` to zero
-for greedy requests before this validation.
+or a bonus token.
 
 For native Qwen4 MTP, an explicit `draft_sample_method` pins the proposal
 method. `greedy` uses argmax and a point mass. `probabilistic` draws from
@@ -418,10 +415,10 @@ uses separate random coordinates for the acceptance test, correction and
 bonus. Only proposals that survive scheduler and output limits are retained.
 Switching proposal paths can change individual seeded draws.
 
-The proposal distribution `q` inherits the request temperature. On versions
-of vLLM that expose `draft_temperature_scale`, a positive scale applies to
+The proposal distribution `q` inherits the request temperature. A positive
+`draft_temperature_scale` applies to
 the draft temperature alone, with a minimum of 0.01. The upstream config
-resolves a zero scale to greedy drafting. vLLM 0.34 lacks this option.
+resolves a zero scale to greedy drafting.
 The target distribution `p` also applies request filters. The verifier accepts token
 `d` with probability `min(1, p[d] / q[d])`. On rejection it samples from
 the positive part of `p - q`, normalized over the vocabulary. If rounding

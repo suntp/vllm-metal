@@ -5,8 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 python="${PYTHON:-python3}"
 "$python" -c 'from importlib.metadata import version
-if version("mlx") != "0.32.5":
-    raise SystemExit("Tree replay requires MLX 0.32.5")'
+if version("mlx") != "0.33.0":
+    raise SystemExit("Tree replay requires MLX 0.33.0")'
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 nb=$("$python" -c 'import nanobind;print(nanobind.__path__[0])')

@@ -121,10 +121,16 @@ class InterleavedNgramScheduler(AsyncScheduler):
         if not self.running or self.max_num_scheduled_tokens < _LONG_PROMPT:
             return None
 
+        # vLLM drives the cadence from EngineCore. Paired admission and
+        # local deferral both need control of the next prefill opportunity.
+        local_cadence = (
+            self.scheduler_config.prefill_schedule_interval == 1
+            and self.prefill_hold is None
+        )
         active = len(self.running)
         if (
             active >= 2
-            and self.local_prefill_interval == 1
+            and local_cadence
             and (len(self.waiting) >= 2 or self.running[-2].is_prefill_chunk)
         ):
             paired = self._paired_prefill_limits()
@@ -192,7 +198,7 @@ class InterleavedNgramScheduler(AsyncScheduler):
             and not unaligned
             and gap_boundary
             and decodes_with_work
-            and self.local_prefill_interval == 1
+            and local_cadence
         ):
             return _StepLimits(
                 self.max_num_scheduled_tokens,

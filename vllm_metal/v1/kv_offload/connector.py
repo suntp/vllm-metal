@@ -26,12 +26,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheSpec,
     MambaSpec,
-    iter_layer_specs,
 )
 
 from vllm_metal.v1.kv_offload.config import AUTO_OFFLOAD_KEY
@@ -51,21 +56,33 @@ if TYPE_CHECKING:
     from vllm_metal.v1.kv_offload.worker import MetalKVOffloadWorker
 
 
+def _distinct_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
+    """The group's distinct specs, in layer order."""
+    return tuple(dict.fromkeys(group.kv_cache_specs.values()))
+
+
 def validate_metal_support(kv_cache_config: KVCacheConfig) -> None:
     pages, blocks = set(), set()
     for group_id in get_offloading_group_ids(kv_cache_config):
         group = kv_cache_config.kv_cache_groups[group_id]
         if any(name.startswith("draft_layers.") for name in group.layer_names):
             raise NotImplementedError("Cannot offload draft KV (--speculative-config)")
-        blocks.add(group.kv_cache_spec.block_size)
-        for spec in iter_layer_specs(group.kv_cache_spec):
+        blocks.add(group.block_size)
+        for spec in _distinct_specs(group):
             if isinstance(spec, MambaSpec):
-                if spec.mamba_cache_mode != "align":
-                    raise NotImplementedError("Mamba requires mamba_cache_mode='align'")
-            elif not isinstance(spec, FullAttentionSpec) or isinstance(
-                spec, HiddenStateCacheSpec
+                if (
+                    group.manager_cls is not MambaManager
+                    or not group.manager_config.params.enable_prefix_caching
+                ):
+                    raise NotImplementedError("Mamba requires prefix caching")
+            elif (
+                group.manager_cls is not FullAttentionManager
+                or not isinstance(spec, AttentionSpec)
+                or isinstance(spec, HiddenStateCacheSpec)
             ):
-                raise NotImplementedError(f"Metal cannot offload {type(spec).__name__}")
+                raise NotImplementedError(
+                    f"Metal cannot offload {group.manager_cls.__name__} with {type(spec).__name__}"
+                )
             pages.add(spec.page_size_bytes)
             blocks.add(spec.block_size)
     for values, field in ((pages, "page_size_bytes"), (blocks, "block_size")):
@@ -274,7 +291,7 @@ class MetalOffloadingConnector(OffloadingConnector):
         if owner is None or owner.connector_scheduler is None:
             return
         statuses = owner.connector_scheduler._req_status
-        stride = storage.config.kv_cache_groups[0].kv_cache_spec.block_size
+        stride = storage.config.kv_cache_groups[0].block_size
         arriving = {r.req_id for r in output.scheduled_new_reqs}
         demand = 0
         for rid, rows in output.num_scheduled_tokens.items():
@@ -309,6 +326,10 @@ class MetalOffloadingConnector(OffloadingConnector):
         if not storage.elastic:
             return
         high = max(output.new_block_ids_to_zero or (), default=-1)
+        # Detached blocks may not appear in the list of pages to zero.
+        for group in (output.mamba_prefill_checkpoints or {}).values():
+            for _, target in group.values():
+                high = max(high, target)
         for _, targets in getattr(output, "metal_prompt_checkpoints", {}).values():
             high = max(high, max(targets))
         for src, dst in output.kv_cache_block_copies or ():

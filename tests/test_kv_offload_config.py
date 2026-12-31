@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig
+from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, SchedulerConfig
 
 from vllm_metal.config import reset_config
 from vllm_metal.platform import MetalPlatform
@@ -76,7 +76,9 @@ def _base_config(**cache_overrides) -> SimpleNamespace:
             quantization=None,
             enable_sleep_mode=False,
         ),
-        scheduler_config=SimpleNamespace(
+        scheduler_config=SchedulerConfig(
+            max_model_len=4096,
+            is_encoder_decoder=False,
             async_scheduling=False,
             enable_chunked_prefill=True,
             max_num_batched_tokens=2048,
@@ -324,13 +326,16 @@ def test_lmcache_backend_rejected() -> None:
 def test_validate_metal_support_guards(hybrid_kv_config) -> None:
     """Only supported prefix-cacheable groups reach the offload path."""
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         HiddenStateCacheSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         MLAAttentionSpec,
-        SlidingWindowSpec,
     )
 
     from vllm_metal.v1.kv_offload.connector import validate_metal_support
@@ -341,14 +346,15 @@ def test_validate_metal_support_guards(hybrid_kv_config) -> None:
         "head_size": 64,
         "dtype": torch.float16,
     }
-    full = FullAttentionSpec(**dims)
+    full = AttentionSpec(**dims)
 
-    def check(spec, layer_names=("layer0",)):
-        group = KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=spec)
+    def check(spec, layer_names=("layer0",), manager=None):
+        layer = manager or FullAttentionManager.layer_config(spec)
+        group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer))
         validate_metal_support(KVCacheConfig(8, [], [group]))
 
-    with pytest.raises(NotImplementedError, match="SlidingWindowSpec"):
-        check(SlidingWindowSpec(**dims, sliding_window=128))
+    with pytest.raises(NotImplementedError, match="SlidingWindowManager"):
+        check(full, manager=SlidingWindowManager.layer_config(full, sliding_window=128))
     # MLA keeps one latent head per token and offloads like full attention.
     check(MLAAttentionSpec(**{**dims, "num_kv_heads": 1}))
     with pytest.raises(NotImplementedError, match="HiddenStateCacheSpec"):
@@ -361,13 +367,12 @@ def test_validate_metal_support_guards(hybrid_kv_config) -> None:
     check(full)  # no raise
     validate_metal_support(hybrid_kv_config)
     group = hybrid_kv_config.kv_cache_groups[1]
-    original = group.kv_cache_spec
+    original = group.kv_cache_specs["layer1"]
     for changes, match in (
         ({"page_size_padded": 2_228_224}, "page_size_bytes"),
         ({"block_size": 1088}, "block_size"),
-        ({"mamba_cache_mode": "none"}, "mamba_cache_mode='align'"),
     ):
-        group.kv_cache_spec = replace(original, **changes)
+        group.kv_cache_specs["layer1"] = replace(original, **changes)
         with pytest.raises(NotImplementedError, match=match):
             validate_metal_support(hybrid_kv_config)
 
@@ -447,16 +452,13 @@ def test_pooling_rejected_at_config_time() -> None:
     [
         ("cache", "enable_prefix_caching", True, None),
         ("cache", "enable_prefix_caching", False, "enable-prefix-caching"),
-        ("cache", "mamba_cache_mode", "none", "mamba_cache_mode='align'"),
         ("parallel", "tensor_parallel_size", 2, "tensor_parallel_size=1"),
         ("parallel", "distributed_executor_backend", "mp", "uni"),
         ("kv_transfer", "kv_load_failure_policy", "recompute", "recompute"),
     ],
 )
 def test_hybrid_gate_and_load_policy(section, field, value, match):
-    config = _base_config(
-        kv_offloading_size=1.0, enable_prefix_caching=True, mamba_cache_mode="align"
-    )
+    config = _base_config(kv_offloading_size=1.0, enable_prefix_caching=True)
     config.model_config.is_hybrid = True
     config.parallel_config.distributed_executor_backend = "uni"
     transfer = config.kv_transfer_config = KVTransferConfig(
@@ -613,7 +615,7 @@ def auto_config(monkeypatch, tmp_path, disk_usage):
     monkeypatch.setattr(logging.getLogger("vllm_metal"), "propagate", True)
     monkeypatch.setattr("vllm.envs.VLLM_CACHE_ROOT", str(tmp_path))
     monkeypatch.setattr("vllm.envs.VLLM_USE_SIMPLE_KV_OFFLOAD", False)
-    config = _base_config(enable_prefix_caching=True, mamba_cache_mode="none")
+    config = _base_config(enable_prefix_caching=True)
     config.parallel_config.distributed_executor_backend = "uni"
     config.is_mm_encoder_only = False
     config.model_config.is_encoder_decoder = False
@@ -686,7 +688,6 @@ def test_auto_hybrid_async_qwen4_mtp(auto_config, monkeypatch):
     from vllm_metal.patches.qwen4_registry import QWEN4_MTP_DRAFT_TYPE
 
     auto_config.model_config.is_hybrid = True
-    auto_config.cache_config.mamba_cache_mode = "align"
     auto_config.scheduler_config.async_scheduling = True
     auto_config.scheduler_config.scheduler_cls = None
     auto_config.speculative_config = SimpleNamespace(
@@ -715,7 +716,6 @@ def test_auto_hybrid_defers_pool_sizing_and_honors_store_override(
     root = tmp_path / "custom"
     monkeypatch.setenv("VLLM_METAL_KV_OFFLOAD_DIR", str(root))
     auto_config.model_config.is_hybrid = True
-    auto_config.cache_config.mamba_cache_mode = "align"
     auto_config.cache_config.prefix_caching_hash_algo = "sha256_cbor"
     configure_kv_offloading(auto_config)
 
@@ -797,7 +797,6 @@ def test_explicit_connector_cannot_claim_auto_mode(auto_config):
         ("cache_config.prefix_caching_hash_algo", "xxhash_cbor"),
         ("cache_config.kv_offloading_backend", "lmcache"),
         ("model_config.runner_type", "pooling"),
-        ("model_config.is_hybrid", True),  # mamba_cache_mode=none
         ("model_config.is_attention_free", True),
         ("model_config.is_encoder_decoder", True),
         ("is_mm_encoder_only", True),

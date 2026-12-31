@@ -198,7 +198,6 @@ def _validate_offloading(vllm_config: VllmConfig, *, auto: bool) -> None:
     if model_config.is_hybrid:
         for supported, requirement in (
             (cache_config.enable_prefix_caching, "--enable-prefix-caching"),
-            (cache_config.mamba_cache_mode == "align", "mamba_cache_mode='align'"),
             (parallel_config.tensor_parallel_size == 1, "tensor_parallel_size=1"),
         ):
             if not supported:

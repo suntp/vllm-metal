@@ -69,7 +69,20 @@ def prefill_topk(
 
 
 def index_scores(query: mx.array, keys: mx.array) -> mx.array:
-    dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
+    # A single decode query can select MLX's wide GEMV. Keep the matrix
+    # reduction used for batched queries and by the paged index kernel.
+    # Only the reference path materializes this tile.
+    if (
+        query.ndim == 4
+        and query.shape[0] == query.shape[2] == 1
+        and query.shape[1] < 16
+    ):
+        heads = query.shape[1]
+        tile = mx.pad(query.reshape(heads, -1), [(0, 16 - heads), (0, 0)])
+        scores = tile.astype(mx.float32) @ keys.astype(mx.float32).T
+        dots = scores[:heads].reshape(1, heads, 1, -1)
+    else:
+        dots = query.astype(mx.float32) @ keys.astype(mx.float32).T
     return mx.sum(mx.maximum(dots, 0), axis=1)
 
 

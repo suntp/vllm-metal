@@ -11,37 +11,13 @@ from mlx.utils import tree_flatten
 from mlx_lm.models import llama, qwen3
 from mlx_lm.models.cache import make_prompt_cache
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheTensor,
+    AttentionSpec,
 )
 
+from tests.kv_cache_helpers import shared_draft_storage
 from tests.test_draft_model_proposer import _context, _request_state
-from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.v1.draft_model_proposer import DraftDims, DraftModelProposer
 from vllm_metal.v1.spec_decode import SpeculativeDecodeController
-
-
-def _draft_kv_cache_config(num_blocks: int) -> KVCacheConfig:
-    """The scheduler-visible config ``_draft_layer_specs`` registers."""
-    spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32
-    )
-    names = ["draft_layers.0.self_attn", "draft_layers.1.self_attn"]
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=2 * num_blocks * spec.page_size_bytes,
-                layers=names,
-                layer_stride=num_blocks * spec.page_size_bytes,
-                block_stride=spec.page_size_bytes,
-            )
-        ],
-        kv_cache_layout="LBNHC",
-    )
 
 
 @pytest.mark.parametrize("family", [llama, qwen3], ids=["llama", "qwen3"])
@@ -85,13 +61,16 @@ def test_draft_kv_matches_native_after_rejection_and_recompute(
     # Bind the draft views into the shared storage, as serving does, and NaN
     # the whole backing first: every slot the asserts read must be written by
     # the proposer, never inherited from allocation.
-    config = _draft_kv_cache_config(num_blocks=9)
-    storage = KVCacheStorage(config)
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32
+    )
+    names = ["draft_layers.0.self_attn", "draft_layers.1.self_attn"]
+    storage = shared_draft_storage(names, spec, num_blocks=9)
     for tensor in storage.tensors.values():
         tensor.fill_(torch.nan)
     proposer.bind_paged_cache(
         storage=storage,
-        kv_cache_config=config,
+        kv_cache_config=storage.config,
         dtype=mx.float32,
         target_max_model_len=128,
     )
@@ -102,8 +81,8 @@ def test_draft_kv_matches_native_after_rejection_and_recompute(
 
     runtime = SDPAPagedAttentionRuntime(block_size=16, dtype=mx.float32)
     runtime.initialize_from_config(
-        config,
-        ("draft_layers.0.self_attn", "draft_layers.1.self_attn"),
+        storage.config,
+        tuple(names),
         storage=storage,
     )
     blocks = [5, 1, 7, 3, 6, 2, 8, 4]

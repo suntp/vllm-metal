@@ -96,7 +96,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         self,
         num_scheduled_tokens: dict[str, int],
         scheduled_spec_decode_tokens: dict[str, list[int]],
-        num_invalid_spec_tokens: dict[str, int] | None = None,
         num_spec_tokens_to_schedule: int = 1,
     ) -> SchedulerOutput:
         return SchedulerOutput(
@@ -108,7 +107,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            num_invalid_spec_tokens=num_invalid_spec_tokens,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
 

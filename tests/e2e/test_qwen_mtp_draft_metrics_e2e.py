@@ -35,7 +35,6 @@ def _llm(target, drafter=None):
         # single-request fixture for each resident request.
         num_gpu_blocks_override=1 + 8 * len(WIDTHS),
         kv_cache_memory_bytes=8 << 30,
-        mamba_cache_mode="none",
         mamba_ssm_cache_dtype="float32",
         async_scheduling=False,
         enable_prefix_caching=False,

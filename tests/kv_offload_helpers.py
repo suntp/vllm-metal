@@ -17,8 +17,7 @@ from vllm.config import VllmConfig
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
+    AttentionSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import (
@@ -27,9 +26,13 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     DevicePointers,
     GPULoadStoreSpec,
+    ReqContext,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+from vllm.v1.kv_offload.tiering import manager as tiering_manager
+from vllm.v1.kv_offload.tiering.base import TransferJob
 
+from tests.kv_cache_helpers import full_attention_group
 from vllm_metal.attention.caches.placement import KV_CACHE_LAYOUT
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
@@ -56,7 +59,7 @@ def make_storage(
     With ``mla``, one latent head of ``head_dim`` per token, as MLA binds it.
     """
     if mla:
-        spec: FullAttentionSpec = MLAAttentionSpec(
+        spec: AttentionSpec = MLAAttentionSpec(
             block_size=block_size, num_kv_heads=1, head_size=head_dim, dtype=dtype
         )
     elif turboquant:
@@ -69,7 +72,7 @@ def make_storage(
             v_quant=v_quant,
         )
     else:
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
@@ -80,8 +83,8 @@ def make_storage(
     record_kv_cache_layout(vllm_config.cache_config, KV_CACHE_LAYOUT)
     config = get_kv_cache_config_from_groups(
         vllm_config,
-        [KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
-        spec.page_size_bytes * num_blocks * num_layers,
+        [full_attention_group(names, spec)],
+        num_blocks=num_blocks,
     )
     config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     assert config.num_blocks == num_blocks, (config.num_blocks, num_blocks)
@@ -211,3 +214,28 @@ def device_ptrs(
 ) -> DevicePointers:
     """The pointers upstream's connector worker submits for these blocks."""
     return resolve_device_pointers(gpu_spec(block_ids, block_index), worker.kv_caches)
+
+
+def make_tier_job(
+    job_id: int,
+    keys: list,
+    chunk: int | list[int],
+    ctx: ReqContext,
+    promotion: bool = False,
+) -> TransferJob:
+    """A tier job on ``chunk``; promotions get it from the load thread's alloc."""
+    ids = (
+        np.asarray(chunk, dtype=np.int64)
+        if isinstance(chunk, list)
+        else np.full(len(keys), chunk, dtype=np.int64)
+    )
+    return tiering_manager.TieringTransferJob(
+        job_id,
+        ctx,
+        keys,
+        promotion,
+        chunk_ids=None if promotion else ids,
+        alloc_fn=(lambda requested, _ctx: (list(requested), ids))
+        if promotion
+        else None,
+    )

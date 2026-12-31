@@ -210,6 +210,8 @@ def _worker_schedule(
 def resolve_async_drafts(
     scheduler_output: SchedulerOutput,
     proposals: DraftTokenIds | None,
+    *,
+    draft_counts: dict[str, tuple[int, int]] | None = None,
 ) -> SchedulerOutput:
     """Resolve AsyncScheduler's draft slots for the worker's forward."""
     slots_by_request = scheduler_output.scheduled_spec_decode_tokens
@@ -228,30 +230,30 @@ def resolve_async_drafts(
     )
     effective_drafts: dict[str, list[int]] = {}
     effective_counts = scheduler_output.num_scheduled_tokens.copy()
-    unused_slots: dict[str, int] = {}
+    unused_slots = 0
     for req_id, slots in slots_by_request.items():
         width = len(slots)
         if slots.count(-1) != width or effective_counts.get(req_id) != width + 1:
             raise ValueError(f"Invalid async draft slots for {req_id!r}")
-        draft = (
-            proposed.get(req_id, [])[:width]
+        issued = (
+            proposed.get(req_id, [])
             if req_id in continuing and req_id not in retired
             else []
         )
+        draft = issued[:width]
+        if draft_counts is not None:
+            draft_counts[req_id] = (len(issued), len(draft))
         if draft:
             effective_drafts[req_id] = draft
-        if len(draft) < width:
-            unused_slots[req_id] = width - len(draft)
+        unused_slots += width - len(draft)
         effective_counts[req_id] = 1 + len(draft)
 
     # UniProc shares the original output with AsyncScheduler. Its update still
     # needs the reserved width to roll back computed tokens and placeholders.
     # Unused slots count as rejected for accounting, but were never proposals.
-    scheduler_output.num_invalid_spec_tokens = unused_slots or None
     worker = _worker_schedule(scheduler_output, effective_drafts)
     worker.num_scheduled_tokens = effective_counts
-    worker.total_num_scheduled_tokens -= sum(unused_slots.values())
-    worker.num_invalid_spec_tokens = None
+    worker.total_num_scheduled_tokens -= unused_slots
     return worker
 
 
@@ -343,26 +345,13 @@ class SpeculativeDecodeController:
     def active_spec_decode_tokens(
         scheduler_output: SchedulerOutput,
     ) -> dict[str, tuple[int, ...]]:
-        """Scheduler drafts with vLLM 0.25's placeholder padding removed.
+        """Drop uniform-width placeholder drafts for newly admitted requests.
 
-        vLLM 0.25 pads a request it admits into an ongoing decode batch up to
-        the uniform speculative width and hands back ``[-1] * num_spec_tokens``
-        with no invalid-token accounting (``pad_spec_decode``, upstream
-        ``v1/core/sched/scheduler.py``). Those placeholders stand for drafts
-        that were never proposed, so Metal treats such a request as carrying no
-        drafts at all.
-
-        Only that exact signature is dropped: ``-1`` placeholders, no
-        invalid-token count, and token accounting matching the padded width.
-        An all-``-1`` list that DOES carry an invalid-token count is the
-        grammar-rejection handoff, any other negative id is a genuine
-        violation, and both still reach the sentinel guards and raise. The one
-        upstream path that breaks the accounting condition (a padded request
-        clipped by ``long_prefill_token_threshold``) is rejected at config
-        time by :meth:`MetalPlatform.check_and_update_config`.
+        Synchronous scheduling can pad drafts with -1 when admitting a request
+        to a decode batch. Other negative IDs and mismatched token accounting
+        still reach the sentinel guards.
         """
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
-        invalid_counts = scheduler_output.num_invalid_spec_tokens or {}
         num_scheduled = scheduler_output.num_scheduled_tokens
         return {
             req_id: tuple(tokens)
@@ -370,7 +359,6 @@ class SpeculativeDecodeController:
             if not (
                 tokens
                 and all(token_id == -1 for token_id in tokens)
-                and not invalid_counts.get(req_id)
                 and num_scheduled.get(req_id) == 1 + len(tokens)
             )
         }
@@ -399,14 +387,12 @@ class SpeculativeDecodeController:
             )
 
         spec_tokens = self.active_spec_decode_tokens(scheduler_output)
-        invalid_counts = scheduler_output.num_invalid_spec_tokens or {}
-        if not spec_tokens and not invalid_counts:
+        if not spec_tokens:
             return
 
         active_spec_tokens = {
             req_id: tuple(tokens) for req_id, tokens in spec_tokens.items() if tokens
         }
-        has_invalid_spec_tokens = any(count > 0 for count in invalid_counts.values())
 
         # Hybrid GDN targets verify n-gram and Qwen MTP drafts through packed
         # decode spans:
@@ -417,7 +403,7 @@ class SpeculativeDecodeController:
         # families (mamba2, KDA, shortconv) have no rollback, so a partial
         # accept would silently corrupt their recurrent state — and the other
         # speculators are not validated on hybrid targets yet.
-        if (active_spec_tokens or has_invalid_spec_tokens) and is_hybrid:
+        if active_spec_tokens and is_hybrid:
             if hybrid_family is not None and hybrid_family != "gdn":
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
@@ -444,12 +430,6 @@ class SpeculativeDecodeController:
             raise ValueError(
                 "Speculative decode scheduler handoff referenced requests "
                 f"outside the current decode set: {unexpected_req_ids}"
-            )
-
-        if has_invalid_spec_tokens:
-            raise NotImplementedError(
-                "Speculative decode verification on Metal does not support "
-                "scheduler-invalid draft-token sentinels yet."
             )
 
         if not active_spec_tokens:

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -13,15 +13,18 @@ import mlx.core as mx
 import torch
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
-    MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 
 import vllm_metal.envs as envs
@@ -72,8 +75,8 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True)
-class TurboQuantAttentionSpec(FullAttentionSpec):
-    """FullAttentionSpec for TurboQuant-compressed KV cache.
+class TurboQuantAttentionSpec(AttentionSpec):
+    """AttentionSpec for TurboQuant-compressed KV cache.
 
     Publishes the packed per-(head, token) byte count through the base
     spec's ``state_content_bytes`` field so vLLM's scheduler budgets
@@ -101,49 +104,6 @@ class TurboQuantAttentionSpec(FullAttentionSpec):
                     self.head_size, self.k_quant, self.v_quant
                 ),
             )
-
-    @classmethod
-    def merge(cls, specs: Sequence[FullAttentionSpec]) -> TurboQuantAttentionSpec:
-        # vLLM's uniformity probe treats AssertionError as "mixed spec type".
-        turbo_specs: list[TurboQuantAttentionSpec] = []
-        for spec in specs:
-            if not isinstance(spec, TurboQuantAttentionSpec):
-                raise AssertionError(
-                    "All attention layers in the same KV cache group must be "
-                    "TurboQuantAttentionSpec."
-                )
-            turbo_specs.append(spec)
-        if not turbo_specs:
-            raise ValueError("TurboQuantAttentionSpec.merge() requires specs")
-
-        k_set = {s.k_quant for s in turbo_specs}
-        v_set = {s.v_quant for s in turbo_specs}
-        if len(k_set) != 1 or len(v_set) != 1:
-            raise ValueError(
-                "All TurboQuant layers in the same cache group must share the "
-                "same (k_quant, v_quant); mixed-quant groups are not supported."
-            )
-        first = turbo_specs[0]
-        return cls(
-            block_size=first.block_size,
-            num_kv_heads=first.num_kv_heads,
-            head_size=first.head_size,
-            head_size_v=first.head_size_v,
-            dtype=first.dtype,
-            page_size_padded=first.page_size_padded,
-            sliding_window=cls.merge_window_sizes(
-                {s.sliding_window for s in turbo_specs if s.sliding_window is not None}
-            ),
-            attention_chunk_size=cls.merge_window_sizes(
-                {
-                    s.attention_chunk_size
-                    for s in turbo_specs
-                    if s.attention_chunk_size is not None
-                }
-            ),
-            k_quant=k_set.pop(),
-            v_quant=v_set.pop(),
-        )
 
 
 def turboquant_state_content_bytes(head_dim: int, k_quant: str, v_quant: str) -> int:
@@ -509,8 +469,8 @@ class ModelCachePolicy:
             and any(window < 0 for window in sliding_windows)
         )
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Build the scheduler-visible KV cache specification."""
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Build each physical layout together with its allocation policy."""
         pooling_backend = self._runner._pooling_backend
         if (
             pooling_backend is not None
@@ -530,83 +490,113 @@ class ModelCachePolicy:
         # mapping assigns the owners first).  Emit no spec for the sharers, so
         # the engine sizes against the layers that were actually allocated --
         # the same way upstream expresses sharing by omission in
-        # ``GPUModelRunner.get_kv_cache_spec``.
+        # ``get_kv_cache_layer_configs`` in vllm/v1/worker/gpu/attn_utils.py.
         num_spec_layers = self._runner.num_layers
         if self._runner._yoco_cache_mapping is not None:
             num_spec_layers, _ = self._runner._yoco_cache_mapping
-        specs: dict[str, KVCacheSpec] = {}
-        use_grouped_attention = self._uses_grouped_attention()
+        # TurboQuant and MLA layers always allocate as full attention.
+        windows = (
+            self._runner.sliding_window_per_layer
+            if self._uses_grouped_attention()
+            and not use_turboquant
+            and not self._runner.is_mla
+            else None
+        )
+        full = FullAttentionManager.config()
 
-        def attention_spec(layer_idx: int) -> KVCacheSpec:
-            return self._attention_layer_spec(
-                layer_idx,
+        def attention_config(layer_idx: int) -> KVCacheLayerConfig:
+            manager = full
+            if windows is not None and windows[layer_idx] >= 0:
+                manager = SlidingWindowManager.config(sliding_window=windows[layer_idx])
+            spec = self._attention_layer_spec(
                 block_size=block_size,
                 num_kv_heads=kv_heads[layer_idx],
                 head_dim=head_dims[layer_idx],
                 torch_dtype=torch_dtype,
                 use_turboquant=use_turboquant,
                 config=config,
-                use_grouped_attention=use_grouped_attention,
             )
+            return KVCacheLayerConfig(manager, spec)
 
         if self._runner.is_hybrid:
-            hybrid_plan = self._hybrid_plan()
-            state_spec = self._state_layer_spec(hybrid_plan)
-            # Wider index pages would change the prefix lookup granularity
-            # and the connector's transfer unit. Keep both layouts intact.
-            pack_index = (
-                hybrid_plan.qsa_indexer is not None
-                and not self._runner.cache_config.enable_prefix_caching
-                and getattr(self._runner.vllm_config, "kv_transfer_config", None)
-                is None
-                and envs.VLLM_METAL_QSA_PACK_INDEX_PAGES
-            )
-            for layer_idx in range(num_spec_layers):
-                if hybrid_plan.layers.is_state_layer(layer_idx):
-                    specs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
-                        state_spec
-                    )
-                elif hybrid_plan.layers.is_attention_layer(layer_idx):
-                    name = f"layers.{layer_idx}.self_attn"
-                    spec = attention_spec(layer_idx)
-                    specs[name] = spec
-                    if hybrid_plan.qsa_indexer is not None:
-                        specs.update(
-                            hybrid_plan.qsa_indexer.cache_specs(
-                                name, spec, pack_index=pack_index
-                            )
-                        )
-            if (
-                hybrid_plan.qsa_indexer is not None
-                and not pack_index
-                and envs.VLLM_METAL_QSA_PACK_INDEX_PAGES
-                and uses_metal_offloading(self._runner.vllm_config)
-            ):
-                from vllm_metal.attention.caches.qsa import pack_index_layers
-                from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
-
-                # HistoryLayout uses the first two index page tails.
-                mtp = is_qwen4_mtp(self._runner.vllm_config.speculative_config)
-                pack_index_layers(specs, reserved=2 if mtp else 0)
-            for component in hybrid_plan.auxiliary_states:
-                spec = self._state_layer_spec(component)
-                for layer_idx, name in zip(
-                    component.layer_indices, component.cache_names, strict=True
-                ):
-                    if layer_idx < num_spec_layers:
-                        specs[name] = spec
+            configs = self._hybrid_layer_configs(num_spec_layers, attention_config)
         else:
-            for layer_idx in range(num_spec_layers):
-                specs[f"layers.{layer_idx}.self_attn"] = attention_spec(layer_idx)
+            configs = {
+                f"layers.{i}.self_attn": attention_config(i)
+                for i in range(num_spec_layers)
+            }
 
-        specs.update(
-            self._draft_layer_specs(block_size=block_size, torch_dtype=torch_dtype)
+        draft_specs = self._draft_layer_specs(
+            block_size=block_size, torch_dtype=torch_dtype
         )
         if self._runner._drafter is not None:
-            specs.update(self._runner._drafter.kv_specs(block_size))
-        return specs
+            draft_specs.update(self._runner._drafter.kv_specs(block_size))
+        for name, spec in draft_specs.items():
+            configs[name] = KVCacheLayerConfig(full, spec, is_draft=True)
+        return configs
 
-    def _state_layer_spec(self, plan: StateCachePlan) -> MambaSpec:
+    def _hybrid_layer_configs(
+        self,
+        num_spec_layers: int,
+        attention_config: Callable[[int], KVCacheLayerConfig],
+    ) -> dict[str, KVCacheLayerConfig]:
+        """Keep state, attention and auxiliary names in physical binding order."""
+        configs: dict[str, KVCacheLayerConfig] = {}
+        hybrid_plan = self._hybrid_plan()
+        state_config = self._state_layer_config(hybrid_plan)
+        index_specs: dict[str, KVCacheSpec] = {}
+        # Wider index pages would change the prefix lookup granularity
+        # and the connector's transfer unit. Keep both layouts intact.
+        pack_index = (
+            hybrid_plan.qsa_indexer is not None
+            and not self._runner.cache_config.enable_prefix_caching
+            and getattr(self._runner.vllm_config, "kv_transfer_config", None) is None
+            and envs.VLLM_METAL_QSA_PACK_INDEX_PAGES
+        )
+        for layer_idx in range(num_spec_layers):
+            if hybrid_plan.layers.is_state_layer(layer_idx):
+                configs[f"layers.{layer_idx}.{hybrid_plan.family.layer_name}"] = (
+                    state_config
+                )
+            elif hybrid_plan.layers.is_attention_layer(layer_idx):
+                name = f"layers.{layer_idx}.self_attn"
+                configs[name] = attention_config(layer_idx)
+                if hybrid_plan.qsa_indexer is not None:
+                    index_specs.update(
+                        hybrid_plan.qsa_indexer.cache_specs(
+                            name, configs[name].spec, pack_index=pack_index
+                        )
+                    )
+        if (
+            index_specs
+            and not pack_index
+            and envs.VLLM_METAL_QSA_PACK_INDEX_PAGES
+            and uses_metal_offloading(self._runner.vllm_config)
+        ):
+            from vllm_metal.attention.caches.qsa import pack_index_layers
+            from vllm_metal.patches.qwen4_registry import is_qwen4_mtp
+
+            # HistoryLayout uses the first two index page tails.
+            mtp = is_qwen4_mtp(self._runner.vllm_config.speculative_config)
+            pack_index_layers(index_specs, reserved=2 if mtp else 0)
+        for name, spec in index_specs.items():
+            # Raw QSA keys occupy a single private ring per request.
+            manager = (
+                FullAttentionManager
+                if isinstance(spec, MLAAttentionSpec)
+                else CircularBufferManager
+            )
+            configs[name] = manager.layer_config(spec)
+        for component in hybrid_plan.auxiliary_states:
+            component_config = self._state_layer_config(component)
+            for layer_idx, name in zip(
+                component.layer_indices, component.cache_names, strict=True
+            ):
+                if layer_idx < num_spec_layers:
+                    configs[name] = component_config
+        return configs
+
+    def _state_layer_config(self, plan: StateCachePlan) -> KVCacheLayerConfig:
         """Build the scheduler-visible spec shared by a state component."""
         cache_config = self._runner.cache_config
         mamba_block_size = cache_config.mamba_block_size
@@ -615,29 +605,29 @@ class ModelCachePolicy:
         spec = plan.state_cache_spec(
             mamba_block_size=mamba_block_size,
             page_size_padded=cache_config.mamba_page_size_padded,
-            mamba_cache_mode=cache_config.mamba_cache_mode,
         )
         from vllm_metal.config import QWEN4_GDN_SCAN_ROWS
         from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
 
         config = getattr(self._runner, "vllm_config", None)
         if (
-            cache_config.mamba_cache_mode == "align"
+            cache_config.enable_prefix_caching
             and getattr(cache_config, "prefix_match_unit", None)
             and is_qwen4_dflash(getattr(config, "speculative_config", None))
-            and hasattr(spec, "prefill_checkpoint_alignment")
             and cache_config.prefix_match_unit % QWEN4_GDN_SCAN_ROWS == 0
         ):
-            return replace(
+            return MambaManager.layer_config(
                 spec,
+                enable_prefix_caching=True,
                 num_prefill_checkpoint_blocks=1,
                 prefill_checkpoint_alignment=QWEN4_GDN_SCAN_ROWS,
             )
-        return spec
+        return MambaManager.layer_config(
+            spec, enable_prefix_caching=cache_config.enable_prefix_caching
+        )
 
     def _attention_layer_spec(
         self,
-        layer_idx: int,
         *,
         block_size: int,
         num_kv_heads: int,
@@ -645,7 +635,6 @@ class ModelCachePolicy:
         torch_dtype: torch.dtype,
         use_turboquant: bool,
         config: MetalConfig,
-        use_grouped_attention: bool,
     ) -> KVCacheSpec:
         """Build the scheduler-visible spec for one attention layer."""
         if use_turboquant:
@@ -664,15 +653,7 @@ class ModelCachePolicy:
                 head_size=head_dim,
                 dtype=torch_dtype,
             )
-        if use_grouped_attention:
-            return self._build_attention_spec(
-                layer_idx=layer_idx,
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_dim=head_dim,
-                torch_dtype=torch_dtype,
-            )
-        return FullAttentionSpec(
+        return AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
@@ -686,14 +667,14 @@ class ModelCachePolicy:
 
         Draft models must be plain transformers (no sliding window / MLA /
         hybrid) -- enforced at startup by ``resolve_draft_dims`` -- so a
-        uniform ``FullAttentionSpec`` per layer under distinct synthetic names
+        uniform ``AttentionSpec`` per layer under distinct synthetic names
         is enough to let the scheduler size the draft's KV cache.
         """
         draft_dims = self._runner._draft_dims
         if draft_dims is None:
             return {}
         return {
-            f"draft_layers.{layer_idx}.self_attn": FullAttentionSpec(
+            f"draft_layers.{layer_idx}.self_attn": AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=draft_dims.num_kv_heads,
                 head_size=draft_dims.head_dim,
@@ -701,31 +682,6 @@ class ModelCachePolicy:
             )
             for layer_idx in range(draft_dims.num_layers)
         }
-
-    def _build_attention_spec(
-        self,
-        layer_idx: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_dim: int,
-        torch_dtype: torch.dtype,
-    ) -> FullAttentionSpec | SlidingWindowSpec:
-        """Build the scheduler spec for one standard attention cache layer."""
-        sliding_windows = self._runner.sliding_window_per_layer
-        if sliding_windows is not None and sliding_windows[layer_idx] >= 0:
-            return SlidingWindowSpec(
-                block_size=block_size,
-                num_kv_heads=num_kv_heads,
-                head_size=head_dim,
-                dtype=torch_dtype,
-                sliding_window=sliding_windows[layer_idx],
-            )
-        return FullAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_dim,
-            dtype=torch_dtype,
-        )
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """Bind layout-driven caches from the final engine configuration."""
@@ -845,21 +801,21 @@ class ModelCachePolicy:
 
     def get_cache_block_size_bytes(self) -> int:
         """Return the attention storage that grows with each logical block."""
-        specs = self.get_kv_cache_spec()
+        configs = self.get_kv_cache_layer_configs()
         drafter = self._runner._drafter
         if drafter is not None:
             # Preserve the estimate's exclusion of block-drafter storage.
             for name in drafter.kv_specs(self._runner.cache_config.block_size):
-                del specs[name]
+                del configs[name]
         # vLLM allocates one circular buffer per request for the raw QSA
         # group. Charging its padded page again on every block starves the
         # draft cache. Keep the ring in the scheduler's specs and actual
         # target backing, just like the other fixed per-request states.
         return sum(
-            spec.page_size_bytes
-            for spec in specs.values()
-            if isinstance(spec, AttentionSpec)
-            and not isinstance(spec, CircularBufferSpec)
+            layer.spec.page_size_bytes
+            for layer in configs.values()
+            if isinstance(layer.spec, AttentionSpec)
+            and layer.manager_cls is not CircularBufferManager
         )
 
     def install_gemma4_mtp_kv_sharing(
@@ -892,7 +848,7 @@ class ModelCachePolicy:
         return HybridPagedAttentionRuntime(
             hybrid_plan=self._hybrid_plan(),
             dtype=self._require_kv_cache_dtype(),
-            mamba_cache_mode=self._runner.cache_config.mamba_cache_mode,
+            prefix_caching=self._runner.cache_config.enable_prefix_caching,
             qwen4_mtp_max_seqs=self._runner._spec_decode_controller.qwen4_mtp_max_seqs,
             kv_residency=self._runner.kv_residency,
         )
@@ -1347,10 +1303,7 @@ class WorkerCachePlanner:
         if fixed_length and explicit is None:
             if offload is not None:
                 request_blocks = 1 + sum(
-                    cdiv(
-                        group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
-                        group.kv_cache_spec.page_size_bytes,
-                    )
+                    group.max_allocated_blocks_per_request(vllm_config)
                     for group in layout.kv_cache_groups
                 )
             else:
@@ -1367,7 +1320,8 @@ class WorkerCachePlanner:
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
         return get_kv_cache_groups(
-            self._worker.vllm_config, self._worker.model_runner.get_kv_cache_spec()
+            self._worker.vllm_config,
+            self._worker.model_runner.get_kv_cache_layer_configs(),
         )
 
     @cached_property
@@ -1376,16 +1330,27 @@ class WorkerCachePlanner:
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
             build_offloading_config,
         )
-        from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+        from vllm.v1.core.kv_cache_planning import (
+            DefaultKVCacheConfigBuilder,
+            _pool_bytes_per_block_from_builder,
+        )
+        from vllm.v1.kv_cache_interface import KVCacheStage
 
         config = self._worker.vllm_config
         groups = self._cache_groups()
-        layout = get_kv_cache_config_from_groups(
-            config,
-            groups,
-            sum(
-                group.kv_cache_spec.page_size_bytes * len(group.layer_names)
-                for group in groups
+        builder = DefaultKVCacheConfigBuilder()
+        layout = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=1)
+        # Hybrid offloading is single-stage. Mirror plan_kv_cache's shared
+        # worker stride before the final block count is known.
+        layout.global_kv_cache_groups = tuple(groups)
+        layout.pipeline_stages = (
+            KVCacheStage(
+                bytes_per_block=_pool_bytes_per_block_from_builder(
+                    builder, config, groups
+                ),
+                layers=frozenset(
+                    name for group in groups for name in group.layer_names
+                ),
             ),
         )
         return build_offloading_config(config, layout), layout

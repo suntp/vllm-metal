@@ -457,9 +457,9 @@ def test_prefill_up_mix_keeps_decode_prefix_and_partial_tile(monkeypatch, rows, 
     try:
         expected = mix(hc.input_mix_weight_up(low), normed)
         actual = up_mix.mix_normalized(hc, normed, decode_rows=3)
-        if offset and rows <= 32:
+        if offset and rows <= up_mix.PREFILL_TILE_ROWS:
             assert not up_mix._prefill_mix.ready
-            assert 64 in up_mix._tiled_prefill_mix.ready
+            assert up_mix.PREFILL_TILE_ROWS in up_mix._tiled_prefill_mix.ready
         else:
             assert not up_mix._tiled_prefill_mix.ready
             assert min(65, rows) in up_mix._prefill_mix.ready

@@ -31,17 +31,22 @@ def track_preemptions_and_resumptions(
     scheduler.schedule = record_schedule
 
 
-def make_scheduler(tmp_path, *, num_blocks=4096, mamba_spec=None, **options):
+def make_scheduler(
+    tmp_path, *, num_blocks=4096, mamba_spec=None, checkpoint_alignment=None, **options
+):
     """Build the platform-selected scheduler with a real KV allocator, no weights."""
     import torch
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import init_none_hash
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
     )
     from vllm.v1.structured_output import StructuredOutputManager
 
@@ -72,21 +77,34 @@ def make_scheduler(tmp_path, *, num_blocks=4096, mamba_spec=None, **options):
     if cfg.cache_config.enable_prefix_caching:
         init_none_hash(sha256)
     block_size = cfg.cache_config.block_size
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
     )
     cache = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
+        ],
         kv_cache_layout="LBNHC",
     )
     if mamba_spec is not None:
-        cfg.cache_config.mamba_cache_mode = mamba_spec.mamba_cache_mode
         cfg.cache_config.mamba_block_size = mamba_spec.block_size
-        cache.kv_cache_groups.append(KVCacheGroupSpec(["ssm"], mamba_spec))
+        cache.kv_cache_groups.append(
+            KVCacheGroup.from_layers(
+                {
+                    "ssm": MambaManager.layer_config(
+                        mamba_spec,
+                        enable_prefix_caching=cfg.cache_config.enable_prefix_caching,
+                        num_prefill_checkpoint_blocks=int(
+                            checkpoint_alignment is not None
+                        ),
+                        prefill_checkpoint_alignment=checkpoint_alignment,
+                    )
+                }
+            )
+        )
     cfg.cache_config.num_gpu_blocks = cache.num_blocks
-    register_all_kvcache_specs(cfg)
     return cfg.scheduler_config.get_scheduler_cls()(
         vllm_config=cfg,
         kv_cache_config=cache,

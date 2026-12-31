@@ -29,9 +29,8 @@ def _apply_vision_sidecar_scheduler_policy(vllm_config: Any, model_config: Any) 
     # Same gate as upstream (vllm/platforms/cuda.py): only a prefix-LM
     # multimodal model needs its image block kept whole. vLLM derives the flag
     # for Gemma 4 from ``text_config.use_bidirectional_attention == "vision"``.
-    if (
-        getattr(model_config, "is_mm_prefix_lm", False)
-        and getattr(vllm_config.cache_config, "mamba_cache_mode", None) != "align"
+    if getattr(model_config, "is_mm_prefix_lm", False) and not (
+        model_config.is_hybrid and vllm_config.cache_config.enable_prefix_caching
     ):
         scheduler_config.disable_chunked_mm_input = True
         logger.info(

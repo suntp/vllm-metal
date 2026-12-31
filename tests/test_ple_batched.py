@@ -331,8 +331,13 @@ def test_batched_layer_matches_native_requests(
             ctx.ple_after_lookup = lambda: staged.append((len(calls), conv.called))
         actual = wrapper(hidden, inputs, None, mask)
         if stage_next:
-            assert staged == [(1, False)]
-            assert ctx.ple_after_lookup is None
+            if ctx.num_decode_requests:
+                assert staged == [(1, False)]
+                assert ctx.ple_after_lookup is None
+            else:
+                # Pure prefill defers staging until the first attention submission.
+                assert not staged
+                assert ctx.ple_after_lookup is not None
         conv.assert_called_once()
         assert len(calls) == 1
         ids, rows = calls[0]

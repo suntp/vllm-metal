@@ -157,7 +157,7 @@ separate batches. The default plain scheduler is unchanged.
 
 ## MLX Command-Buffer Defaults
 
-Staged submits and MLX's automatic commits are independent. MLX 0.32.5
+Staged submits and MLX's automatic commits are independent. MLX 0.33.0
 commits when either the dispatch count or the total size of distinct input
 buffers in MiB exceeds its limit. A large MoE weight buffer can trigger the
 size limit even with few dispatches. Set both MLX limits before startup when
@@ -222,6 +222,13 @@ single-process executor without a KV connector. Use
 `--no-async-scheduling` to select synchronous scheduling.
 See [Speculative Decoding](speculative_decoding.md) for supported methods,
 model pairing, and memory considerations.
+
+## LoRA embedding modules
+
+MLX follows vLLM's opt-in behavior for `embed_tokens` and `lm_head` adapters.
+Pass `--enable-lora-embedding-modules`, or explicitly include these modules in
+`--lora-target-modules`, to apply their LoRA weights. Other supported linear
+modules retain their existing defaults.
 
 ## Sleep Mode
 
