@@ -259,10 +259,18 @@ class MetalOffloadingConnector(OffloadingConnector):
         owner = self._scheduler_connectors.get(self._engine_id)
         if owner is not None and owner._persistence is not None:
             scheduler = owner.connector_scheduler
+            assert scheduler is not None
+            manager = scheduler.manager
+            assert isinstance(manager, MetalTieringManager)
             with scheduler._manager_locked():
                 if persist:
                     owner._persistence.persist()
-                scheduler.manager.secondary_tiers[0].drain_jobs()
+                manager.secondary_tiers[0].drain_jobs()
+                if persist:
+                    # Waiting for the I/O pool doesn't publish completions.
+                    # No next scheduler step will charge the last archives
+                    # and enforce the disk cap after shutdown.
+                    manager._process_finished_jobs()
 
     def shutdown(self):
         self.drain_archive(persist=True)

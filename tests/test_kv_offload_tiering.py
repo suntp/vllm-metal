@@ -756,6 +756,46 @@ def test_draft_and_boundary_are_charged_and_evicted_as_one_file(tmp_path):
         assert not path.exists() and tier._store_bytes == 0
 
 
+def test_archive_pins_unchanged_group_until_checkpoint_is_complete(tmp_path):
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    with _tiering(tmp_path) as (_, manager):
+        tier = manager.secondary_tiers[0]
+        retained, other = _key(b"prefix"), _key(b"other")
+        _store(manager, [retained])
+        _store(manager, [other])
+        tier._max_store_bytes = tier._store_bytes
+        pool = BlockPool(2, True, 16)
+        (block,) = pool.get_new_blocks(1)
+        digest = retained[:-4]
+        pool._insert_block_hash(make_block_hash_with_group_id(digest, 1), block, 16)
+        pool.free_blocks([block])
+        rows = np.zeros((2, BLOCK_BYTES), dtype=np.uint8)
+        assert tier.archive_resident(42, pool, rows, (0,), (1,), (digest,))
+        tier.drain_jobs()
+        assert not list(tier.get_finished_jobs())
+        assert {entry[1] for entry in tier._store_index.values()} == {
+            retained,
+            _key(b"prefix", 1),
+        }
+
+
+def test_streaming_auto_pool_covers_concurrent_target_pages(tmp_path):
+    layout = {
+        "num_blocks": 3,
+        "page_bytes": [BLOCK_BYTES],
+        "valid_bytes": {"0": [BLOCK_BYTES]},
+    }
+    extra = {HYBRID_PAGE_BYTES_KEY: layout}
+    with _tiering(tmp_path, chunks=2, **extra) as (spec, _):
+        assert spec.num_chunks == 2  # Respect an explicit host budget.
+    extra[AUTO_POOL_KEY] = True
+    with _tiering(tmp_path, chunks=2, **extra) as (spec, manager):
+        assert spec.stream_pages
+        assert manager.primary_tier._mmap_region.num_chunks == 3
+
+
 def test_staging_drops_after_the_last_promoted_reader(tmp_path):
     with _tiering(tmp_path) as (spec, manager):
         key = _key(b"shared")

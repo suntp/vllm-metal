@@ -75,6 +75,19 @@ def _finish_jobs(tier, job_ids):
     } == dict.fromkeys(job_ids, True)
 
 
+def test_restart_keeps_a_complete_hybrid_checkpoint(tmp_path: Path) -> None:
+    a, b = _key(b"A", 1), _key(b"B", 1)
+    with _chain_tier(tmp_path, hybrid=True) as tier:
+        _transfer(tier, 1, [A, a])
+        _transfer(tier, 2, [B, b])
+        # Parallel writers completed both state pages after both KV pages.
+        for t, key in enumerate((A, B, a, b), 1):
+            os.utime(tier.file_mapper.get_file_name(key), (t, t))
+        cap = tier._store_bytes // 2
+    with _chain_tier(tmp_path, cap=cap, hybrid=True) as tier:
+        _assert_store(tier, tmp_path, [B, b])
+
+
 def test_store_continues_previous_store_and_promoted_prefix(tmp_path: Path) -> None:
     with _chain_tier(tmp_path) as tier:
         for job_id, key in enumerate((A, B), 1):

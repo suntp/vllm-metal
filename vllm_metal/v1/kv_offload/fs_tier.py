@@ -38,6 +38,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingGaugeMetadata,
     OffloadingMetricMetadata,
     OffloadKey,
+    get_offload_block_hash,
     get_offload_group_idx,
     make_offload_key,
 )
@@ -112,6 +113,7 @@ def prepare_root_dir(root_dir: str) -> str:
 
 
 class HybridPageLayout(TypedDict):
+    num_blocks: int
     page_bytes: list[int]
     valid_bytes: dict[str, list[int]]
 
@@ -133,6 +135,7 @@ def hybrid_page_layout(
                 extra_bytes or {}
             ).get(tensor.layers[i], 0)
     return HybridPageLayout(
+        num_blocks=config.num_blocks,
         page_bytes=[size for _, _, size in regions],
         valid_bytes={
             str(group_id): [page.get(group_id, 0) for page in regions.values()]
@@ -306,7 +309,28 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             store_dir, max_size_gib, self._store_bytes
         )
         if self._max_store_bytes:
+            if self._payload_sizes and self._prefix_groups:
+                self._touch_checkpoints(len(offloading_spec.config.groups))
             self._evict_to(self._max_store_bytes)
+
+    def _touch_checkpoints(self, group_count: int) -> None:
+        """Replay interleaved file timestamps as complete hybrid checkpoints."""
+        # A hybrid hit requires all groups at one hash. File workers can
+        # finish different groups of unrelated requests in any order.
+        # Keep each checkpoint and its ancestors together in the existing LRU.
+        groups: dict[bytes, list[str]] = {}
+        for path, (_, key) in self._store_index.items():
+            if key is not None:
+                digest = get_offload_block_hash(key)
+                groups.setdefault(digest, []).append(path)
+        self._touch(
+            [
+                path
+                for group in groups.values()
+                if len(group) == group_count
+                for path in group
+            ]
+        )
 
     @staticmethod
     def _resolve_store_cap(
@@ -709,6 +733,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         from vllm.v1.kv_offload.base import ReqContext, make_offload_key
 
         keys, ids = [], []
+        retained = {}
         context = ReqContext(req_id=f"metal-evict-{jid}")
         try:
             for group in full + boundaries:
@@ -721,6 +746,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                         # Do not link an earlier gap to its own descendant.
                         if extending or path in self._orphans:
                             return False
+                        if path in self._store_index:
+                            retained[path] = (self._store_index[path][0], key)
                         self._last_paths.setdefault(context.req_id, {})[group] = path
                         continue
                     hit = pool.get_cached_block(h, [group])
@@ -750,7 +777,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                         blob = draft.export_snapshot(hashes[-1])
                         if blob is not None:
                             trailers[self.file_mapper.get_file_name(key)] = blob
-                self._store_pages(job, resident=(pool, rows), trailers=trailers)
+                self._store_pages(
+                    job, resident=(pool, rows), trailers=trailers, retained=retained
+                )
                 logger.info("Resident prefix archive pages=%d", len(keys))
             return True
         finally:
@@ -760,7 +789,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._store_pages(job_metadata)
 
     def _store_pages(
-        self, job_metadata: TransferJob, *, resident=None, trailers=None
+        self, job_metadata: TransferJob, *, resident=None, trailers=None, retained=None
     ) -> None:
         paths = []
         parents = []
@@ -797,7 +826,11 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                 keys=[by_path[path][1] for path in paths],
                 chunk_ids=job_metadata.chunk_ids[indices],
             )
-        self._store_job_paths[job_metadata.job_id] = by_path
+        # Pin and refresh the entire checkpoint through completion, including
+        # unchanged groups. Reserve and write only the missing files.
+        self._store_job_paths[job_metadata.job_id] = (
+            {**retained, **by_path} if retained else by_path
+        )
         if self._max_store_bytes:
             reserve = sum(size for size, _ in by_path.values())
             target = self._max_store_bytes - reserve
