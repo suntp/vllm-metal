@@ -1545,3 +1545,31 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             runner.sample_tokens(grammar_output=None)
 
         assert req_state.token_ids == [1, 6]
+
+
+def test_join_cached_prompt_tails_preserves_row_order():
+    with mx.stream(mx.cpu):
+
+        def part(n):
+            rows = mx.full((1, n, 1), n)
+            return mr._PagedForwardState(
+                batch=Mock(),
+                prefill_reqs=[Mock()],
+                decode_reqs=[],
+                scheduler_output=Mock(),
+                logits=rows[:, -1:],
+                target_hidden_states=rows,
+                cu_seqlens=[0, n],
+                decode_segments=(),
+                num_decode_tokens=0,
+                logits_cu_seqlens=[0, 1],
+                mm_prefill_deltas={},
+            )
+
+        a, b, c = map(part, (2, 1, 3))
+        joined = a.with_prompt_suffix(b, c)
+        assert joined.prefill_reqs == a.prefill_reqs + b.prefill_reqs + c.prefill_reqs
+        assert joined.cu_seqlens == [0, 2, 3, 6]
+        assert joined.logits_cu_seqlens == [0, 1, 2, 3]
+        assert joined.logits.reshape(-1).tolist() == [2, 1, 3]
+        assert joined.target_hidden_states.reshape(-1).tolist() == [2, 2, 1, 3, 3, 3]

@@ -86,19 +86,28 @@ def test_ragged_forest_allocates_the_best_reachable_nodes():
     )
 
 
-def test_dflash_shared_page_keeps_each_prompt_tail():
+@pytest.mark.parametrize("invariant", [False, True])
+def test_dflash_shared_page_keeps_each_prompt_tail(monkeypatch, invariant):
     from collections import Counter, OrderedDict
 
     import mlx.core as mx
 
     from vllm_metal.v1.qwen4_dflash import Qwen4DFlashProposer
 
+    monkeypatch.setattr("vllm.envs.VLLM_BATCH_INVARIANT", invariant)
     with mx.stream(mx.cpu):
         worker = object.__new__(Qwen4DFlashProposer)
+
+        projected = []
+
+        def history_keys(x, _):
+            projected.append(x.shape[0])
+            return x[None, None]
+
         worker.model = SimpleNamespace(
             config={"sliding_window": 8},
             history_token_bytes=4,
-            history_keys=lambda x, _: x[None, None],
+            history_keys=history_keys,
         )
         worker.lanes = 1
         worker.config_cache = SimpleNamespace(
@@ -122,6 +131,8 @@ def test_dflash_shared_page_keeps_each_prompt_tail():
                 SimpleNamespace(
                     req_id=rid,
                     start_pos=12,
+                    prompt_len=13,
+                    sampling_params=SimpleNamespace(temperature=0),
                     lora_id=None,
                     full_prompt_token_ids=tokens,
                     token_ids=[0],
@@ -141,6 +152,7 @@ def test_dflash_shared_page_keeps_each_prompt_tail():
         worker.snapshots[worker._snapshot_key(ctx, prompts[0], 8)] = (shared,)
         worker.slots = {p.req_id: (8, shared) for p in prompts}
         worker._append_batch(ctx, batch)
+        assert projected == ([4, 4] if invariant else [8])
         assert worker.snapshot_bytes == 16 * 4
         assert len(worker.snapshots) == 3
         worker.slots.clear()
