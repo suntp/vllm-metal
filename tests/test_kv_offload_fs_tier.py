@@ -277,6 +277,7 @@ def test_hybrid_page_layout_follows_region_order_and_skips_circular(hybrid_kv_co
         ],
     )
     assert fs_tier.hybrid_page_layout(config) == {
+        "num_blocks": config.num_blocks,
         "page_bytes": [page, page],
         "valid_bytes": {"0": [0, page], "2": [1024, 262144]},
     }

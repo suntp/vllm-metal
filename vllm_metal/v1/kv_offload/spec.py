@@ -121,6 +121,12 @@ class MetalTieringOffloadingSpec(TieringOffloadingSpec):
         self._staging = uses_staging(config.extra_config)
         route_fs_tiers_to_metal(config.extra_config)
         super().__init__(config)
+        if self.stream_pages and self.extra_config.get(AUTO_POOL_KEY):
+            # Concurrent promotions pin one file reference per destination
+            # page until the worker completes the read. No host KV copy is
+            # needed, so cover the shared target pool, not just one prefix.
+            layout = self.extra_config[HYBRID_PAGE_BYTES_KEY]
+            self.num_chunks = max(self.num_chunks, layout["num_blocks"])
 
     @property
     def stream_pages(self) -> bool:
