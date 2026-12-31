@@ -380,18 +380,15 @@ class DecodePipeline:
                 )
             perm.append(row)
 
-        if pending.next_input is not None:
-            if perm != [0]:
-                raise RuntimeError(
-                    "Prepared decode input requires one matching request"
-                )
-            return pending.next_input.ids
-        tokens = pending.tokens
-        if perm == list(range(tokens.shape[0])):
-            gathered = tokens
-        else:
-            gathered = tokens[mx.array(perm, dtype=mx.int32)]
-        return gathered.astype(mx.int32)[None, :]
+        prepared = pending.next_input
+        if perm == list(range(pending.tokens.shape[0])):
+            if prepared is not None:
+                return prepared.ids
+            return pending.tokens.astype(mx.int32)[None, :]
+        rows = mx.array(perm, dtype=mx.int32)
+        if prepared is not None:
+            return mx.take(prepared.ids, rows, axis=1)
+        return pending.tokens[rows].astype(mx.int32)[None, :]
 
     def barrier(self) -> None:
         """Resolve the pending step (if any) into the single-slot cache."""

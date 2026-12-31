@@ -406,6 +406,8 @@ class _PagedForwardState(NamedTuple):
     # Singleton [accepted count, correction or bonus], or packed pairs
     # of native target decisions (greedy or position-keyed sampling).
     greedy_verification: mx.array | None = None
+    # The decode graph owns KV and recurrent writes on the same stream.
+    state_submitted: bool = False
 
     def with_prompt_suffix(self, prompt: "_PagedForwardState") -> "_PagedForwardState":
         """Restore decode-first row order after two forwards of one step."""
@@ -970,6 +972,28 @@ class MetalModelRunner:
         # forward (recv -> local layers -> final norm + head on the last stage);
         # the runner owns the downstream send (see the PP branch in the forward).
         self._pp_model = PipelinedModel(self._forward_model, pp)
+
+    def _plain_decode_runtime(self, count: int) -> HybridPagedAttentionRuntime | None:
+        """Allow same-stream state handoff only with a fenced cache reader."""
+        runtime = self._paged_attention_runtime
+        if (
+            count > 1
+            and self._decode_pipeline.step_eligible
+            and isinstance(runtime, HybridPagedAttentionRuntime)
+            and self.hybrid_runtime_plan is not None
+            and self.hybrid_runtime_plan.qsa_indexer is not None
+            and self.vllm_config.speculative_config is None
+            and (self.tp is None or self.tp.size == 1)
+            and (
+                not has_kv_transfer_group()
+                or (
+                    self._archive_connector is not None
+                    and get_kv_transfer_group() is self._archive_connector
+                )
+            )
+        ):
+            return runtime
+        return None
 
     def _submit_paged_forward_outputs(
         self,
@@ -1687,32 +1711,18 @@ class MetalModelRunner:
             and get_ops().nax_supported()
         )
 
-    def _start_paged_forward(
+    def _paged_buffer_scope(
         self,
-        batch: _ExecutionBatch,
         prefill_reqs: list[PrefillRequest],
         decode_reqs: list[tuple[str, RequestState]],
         scheduler_output: SchedulerOutput,
-    ) -> None:
-        """Submit the scheduled forward work and stash its sampling state."""
-        split_prompt = False
-        plan = self.hybrid_runtime_plan if prefill_reqs else None
-        if plan is not None and plan.qsa_indexer is not None and self._drafter is None:
-            replay = forward_qwen4_replay(
-                self, batch, prefill_reqs, decode_reqs, scheduler_output
-            )
-            if replay is not None:
-                self._execute_model_state = replay
-                return
-            split_prompt = bool(decode_reqs) and self._split_int8_prompt(prefill_reqs)
+    ) -> AbstractContextManager[object]:
         # Sparse routes reference entire banks. MLX counts the byte extent
         # of each binding, including unused pages. Scope the submission
         # limit to this forward and respect explicit environment settings.
-        buffers: AbstractContextManager[object] = nullcontext()
-        if (
-            isinstance(self._drafter, Qwen4MTPProposer)
-            and "MLX_MAX_MB_PER_BUFFER" not in os.environ
-        ):
+        if "MLX_MAX_MB_PER_BUFFER" in os.environ:
+            return nullcontext()
+        if isinstance(self._drafter, Qwen4MTPProposer):
             runtime = self._paged_attention_runtime
             budget = self._drafter.tree_budget
             limit = None
@@ -1738,9 +1748,37 @@ class MetalModelRunner:
                     if tree and isinstance(runtime, HybridPagedAttentionRuntime):
                         limit = max(limit, runtime.cache_binding_limit)
             if limit is not None:
-                buffers = mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=limit)
                 logger.info_once("Qwen4 scoped command buffer limit %d", limit)
-        with buffers:
+                return mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=limit)
+        elif (
+            not prefill_reqs
+            and self._drafter is None
+            and (plain := self._plain_decode_runtime(len(decode_reqs))) is not None
+        ):
+            return mx.config.scoped_update(
+                MLX_MAX_MB_PER_BUFFER=plain.cache_binding_limit
+            )
+        return nullcontext()
+
+    def _start_paged_forward(
+        self,
+        batch: _ExecutionBatch,
+        prefill_reqs: list[PrefillRequest],
+        decode_reqs: list[tuple[str, RequestState]],
+        scheduler_output: SchedulerOutput,
+    ) -> None:
+        """Submit the scheduled forward work and stash its sampling state."""
+        split_prompt = False
+        plan = self.hybrid_runtime_plan if prefill_reqs else None
+        if plan is not None and plan.qsa_indexer is not None and self._drafter is None:
+            replay = forward_qwen4_replay(
+                self, batch, prefill_reqs, decode_reqs, scheduler_output
+            )
+            if replay is not None:
+                self._execute_model_state = replay
+                return
+            split_prompt = bool(decode_reqs) and self._split_int8_prompt(prefill_reqs)
+        with self._paged_buffer_scope(prefill_reqs, decode_reqs, scheduler_output):
             if (
                 prefill_reqs
                 and decode_reqs
@@ -2387,6 +2425,7 @@ class MetalModelRunner:
         if prefill_reqs and (not stage_early or ctx.ple_after_lookup is not None):
             self._stage_next_ple(prefill_reqs)
 
+        state_submitted = False
         greedy_verification = None
         if has_pooling_work:
             assert pooling_hidden_states is not None
@@ -2431,7 +2470,20 @@ class MetalModelRunner:
                     logits, decode_reqs, self._vocab_size, self._next_native_sample_key
                 )
                 forward_outputs.append(greedy_verification)
-            self._submit_paged_forward_outputs(*forward_outputs)
+            if (
+                not prefill_reqs
+                and not split_mixed
+                and (plain := self._plain_decode_runtime(len(decode_reqs))) is not None
+            ):
+                # Write deferred GDN and PLE rows before submission. CacheViews
+                # track these writes on the shared region, so exporting each
+                # layer alias again would only fragment command buffers.
+                plain.state_manager.apply_pending_states()
+                plain.storage.depend(forward_outputs)
+                mx.async_eval(*forward_outputs, *plain.storage.buffers)
+                state_submitted = True
+            else:
+                self._submit_paged_forward_outputs(*forward_outputs)
             if decision_tree is not None and not split_mixed:
                 self._drafter.dispatch_tree_ahead(
                     decision_tree, target_hidden_states, decode_reqs
@@ -2465,6 +2517,7 @@ class MetalModelRunner:
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
             greedy_verification=greedy_verification,
+            state_submitted=state_submitted,
         )
 
     def _stage_next_ple(self, prefill_reqs: list[PrefillRequest]) -> None:
@@ -4212,6 +4265,7 @@ class MetalModelRunner:
         scored_rows = [
             row for row, sp in enumerate(params) if needs_sample_logprobs(sp)
         ]
+        runtime = self._paged_attention_runtime
         logits_2d = logits[0, : len(decode_reqs)]
         if scored_rows:
             # Match synchronous sampling when scores exclude padded LM-head columns.
@@ -4259,6 +4313,11 @@ class MetalModelRunner:
             # consumes only this row while the worker waits on the argmax.
             next_input = PreparedDecodeInput.from_tokens(tokens)
             mx.async_eval(tokens, next_input.ids)
+        elif paged_state.state_submitted:
+            # Submit the next input before the CPU publishes this batch.
+            # The sampled row order stays immutable until output backfill.
+            next_input = PreparedDecodeInput.from_tokens(tokens)
+            mx.async_eval(tokens, next_input.ids)
         else:
             mx.async_eval(tokens)
 
@@ -4285,8 +4344,7 @@ class MetalModelRunner:
                 )
             )
 
-        runtime = self._paged_attention_runtime
-        if runtime is not None:
+        if runtime is not None and not paged_state.state_submitted:
             runtime.materialize_pending_state()
         # Close the connector step at submit, not resolve. The close queues this
         # step's stores, and the next step submits them before their blocks are
@@ -4302,7 +4360,7 @@ class MetalModelRunner:
                 next_input=next_input,
             )
         )
-        if next_input is not None:
+        if next_input is not None and len(params) == 1:
             next_input.host_token = self._prefetch_ple_decode(
                 decode_reqs[0][1], partial(get_ops().read_decode_token, tokens)
             )

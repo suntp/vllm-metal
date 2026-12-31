@@ -194,18 +194,16 @@ def test_tree_forward_scopes_cache_binding_for_sparse_steps(monkeypatch):
     runner = SimpleNamespace(
         _drafter=proposer,
         _paged_attention_runtime=runtime,
-        hybrid_runtime_plan=None,
-        _forward_paged=lambda *_: mx.config.get(name, -1),
-    )
-    scheduled = SimpleNamespace(
-        scheduled_spec_decode_tokens={"a": [1, 2, 3, 4], "b": []}
     )
 
     def submit(prefill=()):
-        MetalModelRunner._start_paged_forward(
-            runner, None, prefill, [("a", None), ("b", None)], scheduled
+        scheduled = SimpleNamespace(
+            scheduled_spec_decode_tokens={"a": [1, 2, 3, 4], "b": []}
         )
-        return runner._execute_model_state
+        with MetalModelRunner._paged_buffer_scope(
+            runner, prefill, [("a", None), ("b", None)], scheduled
+        ):
+            return mx.config.get(name, -1)
 
     with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=70):
         assert submit() > 6144
