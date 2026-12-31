@@ -177,10 +177,18 @@ class MetalOffloadingConnector(OffloadingConnector):
             validate_metal_support(kv_cache_config)
             if vllm_config.model_config.is_hybrid:
                 # Scheduler specs lose per-layer state dtypes when flattened.
+                assert vllm_config.kv_transfer_config is not None
                 extra = vllm_config.kv_transfer_config.kv_connector_extra_config
                 layout = HistoryLayout.plan(vllm_config, kv_cache_config)
                 self.history_layout = layout
                 signature = layout_signature(kv_cache_config)
+                from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
+
+                spec = vllm_config.speculative_config
+                if spec is not None and is_qwen4_dflash(spec):
+                    from vllm_metal.v1.kv_offload.fs_tier import draft_signature
+
+                    signature += draft_signature(spec.model)
                 if layout is not None:
                     signature += f"-mtp1-{layout.heads}-{layout.dim}-{layout.raw}-{layout.hidden}"
                 extra[HYBRID_LAYOUT_KEY] = signature
@@ -422,6 +430,16 @@ class MetalOffloadingConnector(OffloadingConnector):
             return False
         worker = self._metal_worker()
         return worker is not None and not worker.has_transfers()
+
+    def bind_draft_snapshots(self, proposer) -> None:
+        worker = self._metal_worker()
+        if (
+            worker is not None
+            and worker.region is not None
+            and worker._reads is not None
+        ):
+            worker.region.bind_draft(proposer)
+            proposer.archive_prefixes = True
 
     def set_before_gather(self, callback: Callable[[Sequence[int]], None]) -> None:
         self._before_gather = callback

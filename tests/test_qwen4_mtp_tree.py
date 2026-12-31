@@ -178,6 +178,55 @@ def test_dflash_shared_page_keeps_each_prompt_tail():
             assert snap.reshape(-1).tolist() == list(range(end - 8, end))
 
 
+def test_dflash_archive_uses_the_whole_page_before_both_hash_tails():
+    from collections import OrderedDict
+
+    import mlx.core as mx
+
+    from vllm_metal.v1.qwen4_dflash import Qwen4DFlashProposer
+
+    with mx.stream(mx.cpu):
+        worker = object.__new__(Qwen4DFlashProposer)
+        worker.archive_prefixes = True
+        worker.model = SimpleNamespace(
+            config={
+                "sliding_window": 8,
+                "num_hidden_layers": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 1,
+            },
+            history_token_bytes=4,
+            history_keys=lambda x, _: x.T[None, :, :, None],
+        )
+        worker.lanes = 1
+        worker.slots = {}
+        worker._ring = None
+        worker.snapshots = OrderedDict()
+        worker.config_cache = SimpleNamespace(
+            prefix_match_unit=2, block_size=8, enable_prefix_caching=True
+        )
+        worker.cache_budget = SimpleNamespace(limit_bytes=256, peak_bytes=0)
+        p = SimpleNamespace(req_id="r", lora_id=None)
+        state = SimpleNamespace(
+            mrope_position_delta=None,
+            draft_prefix_hashes=(2, tuple(bytes([i]) for i in range(7))),
+        )
+        ctx = SimpleNamespace(
+            prefill_reqs=[p], request_states={"r": state}, prompt_checkpoints={"r": 10}
+        )
+        x = mx.arange(28).reshape(14, 2).astype(mx.bfloat16)
+        worker._append_batch(ctx, [("r", 0, x, None)])
+        digest = state.draft_prefix_hashes[1][3]
+        frame = bytearray(b"".join(worker.export_snapshot(digest)))
+        worker.snapshots.clear()
+        worker.import_snapshot(b"another prefix", frame)
+        assert not worker.snapshots
+        worker.import_snapshot(digest, frame)
+        (restored,) = worker.snapshots[8, digest]
+        assert mx.array_equal(restored[0, :, :, 0], x[:8].T).item()
+        assert worker.snapshot_bytes == 8 * worker.model.history_token_bytes
+
+
 def test_tree_forward_scopes_cache_binding_for_sparse_steps(monkeypatch):
     import mlx.core as mx
 

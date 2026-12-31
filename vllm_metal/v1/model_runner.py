@@ -1212,6 +1212,7 @@ class MetalModelRunner:
                 "runtime with storage bound from the KV cache config; "
                 f"{type(runtime).__name__} provides none."
             )
+        connector = None
         if isinstance(runtime, HybridPagedAttentionRuntime):
             connector = self._offloading_connector()
             if connector is None:
@@ -1238,6 +1239,12 @@ class MetalModelRunner:
         self._kv_connector_driver = _build_kv_connector_driver(
             self.vllm_config, storage.config, storage
         )
+
+        if connector is not None:
+            from vllm_metal.v1.qwen4_dflash import Qwen4DFlashProposer
+
+            if isinstance(self._drafter, Qwen4DFlashProposer):
+                connector.bind_draft_snapshots(self._drafter)
 
     def _kv_connector(self) -> KVConnector:
         """The connector driver, in MRv2's shape; a no-op without a connector.

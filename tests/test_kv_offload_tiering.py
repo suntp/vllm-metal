@@ -725,6 +725,37 @@ def test_resident_prefix_archived_ahead_of_reuse(tmp_path):
         assert restored == bytes([17]) * BLOCK_BYTES
 
 
+def test_draft_and_boundary_are_charged_and_evicted_as_one_file(tmp_path):
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    from vllm_metal.v1.kv_offload import block_io
+
+    with _tiering(tmp_path) as (_, manager):
+        pool = BlockPool(2, True, 16)
+        (block,) = pool.get_new_blocks(1)
+        key = _key(b"draft")
+        digest = key[:-4]
+        pool._insert_block_hash(make_block_hash_with_group_id(digest, 0), block, 16)
+        pool.free_blocks([block])
+        tier = manager.secondary_tiers[0]
+        window = b"one private window"
+        tier.stream_region = SimpleNamespace(
+            draft=SimpleNamespace(
+                export_snapshot=lambda h: (window,) if h == digest else None
+            )
+        )
+        rows = np.zeros((2, BLOCK_BYTES), dtype=np.uint8)
+        assert tier.archive_resident(1, pool, rows, (), (0,), (digest,))
+        tier.drain_jobs()
+        assert not list(tier.get_finished_jobs())
+        path = Path(tier.file_mapper.get_file_name(key))
+        target = block_io.HEADER_BYTES + BLOCK_BYTES
+        assert tier._store_bytes == path.stat().st_size == target + len(window)
+        tier._evict_to(target)
+        assert not path.exists() and tier._store_bytes == 0
+
+
 def test_staging_drops_after_the_last_promoted_reader(tmp_path):
     with _tiering(tmp_path) as (spec, manager):
         key = _key(b"shared")

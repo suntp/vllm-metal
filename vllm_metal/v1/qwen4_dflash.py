@@ -2,6 +2,7 @@
 """Independent DFlash2 proposals over the Qwen4 target verifier."""
 
 import atexit
+import struct
 from array import array
 from collections import OrderedDict
 from hashlib import sha256
@@ -29,6 +30,9 @@ logger = init_logger(__name__)
 
 
 class Qwen4DFlashProposer(Qwen4MTPProposer):
+    archive_prefixes = False
+    _snapshot_header = struct.Struct("<Q32s")
+
     @classmethod
     def build(cls, runner):
         from pathlib import Path
@@ -364,6 +368,61 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
                 return group, page, end, digest
         return None
 
+    @property
+    def max_snapshot_bytes(self):
+        return self._snapshot_header.size + (
+            self.model.config["sliding_window"] * self.model.history_token_bytes
+        )
+
+    def export_snapshot(self, digest: bytes):
+        """Freeze a committed sliding window before the tier starts file I/O."""
+        for key in reversed(self.snapshots):
+            if len(key) != 2 or key[1] != digest:
+                continue
+            end = key[0]
+            data = self._window(self.snapshots[key])
+            if data.dtype != mx.bfloat16 or data.nbytes != (
+                min(end, self.model.config["sliding_window"])
+                * self.model.history_token_bytes
+            ):
+                return None
+            header = self._snapshot_header.pack(end, sha256(digest).digest())
+            return header, memoryview(mx.contiguous(data).view(mx.uint16)).cast("B")
+        return None
+
+    def import_snapshot(self, digest: bytes, payload: bytearray) -> None:
+        """Publish only complete, verified windows under the salted prefix key."""
+        import numpy as np
+
+        header = self._snapshot_header
+        if len(payload) < header.size:
+            return
+        end, identity = header.unpack_from(payload)
+        cfg = self.model.config
+        window = cfg["sliding_window"]
+        count = min(end, window)
+        if (
+            not end
+            or end % self.config_cache.block_size
+            or sha256(digest).digest() != identity
+            or len(payload) != header.size + count * self.model.history_token_bytes
+        ):
+            return
+        key = end, digest
+        if key in self.snapshots:
+            return
+        values = mx.array(np.frombuffer(payload, np.uint16, offset=header.size))
+        shape = (
+            cfg["num_hidden_layers"],
+            2 * cfg["num_key_value_heads"],
+            count,
+            cfg["head_dim"],
+        )
+        self.snapshots[key] = (values.view(mx.bfloat16).reshape(shape),)
+        self._trim_snapshots(window)
+        self._account_history()
+        logger.info("DFlash2 restored %d draft rows at prefix %d", count, end)
+
     def _collect_batch(self, ctx, h):
         batch = []
         for (rid, _state), seg, accepted in zip(
@@ -425,44 +484,56 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
             self.snapshots.popitem(last=False)
         self.snapshot_bytes = used
 
+    def _snapshot_tails(self, ctx, batch, prompts, unit):
+        """Offsets from the end, oldest first, for one projection per window."""
+        if not prompts or not self.config_cache.enable_prefix_caching:
+            return {}
+        tails = {}
+        checkpoints = getattr(ctx, "prompt_checkpoints", None) or {}
+        for rid, start, features, _ in batch:
+            size = features.shape[0]
+            if rid not in prompts or size <= unit:
+                continue
+            end = start + size
+            # The exact end, when aligned, is saved separately as the live window.
+            offsets = [(end - 1) % unit + 1]
+            boundary = checkpoints.get(rid)
+            if boundary is not None and start < boundary < end - offsets[0]:
+                offsets.insert(0, end - boundary)
+            if self.archive_prefixes:
+                # Disk transfers use a whole target page, possibly before both cuts.
+                distance = end % self.config_cache.block_size
+                if offsets[0] < distance < size:
+                    offsets.insert(0, distance)
+            tails[rid] = offsets
+        return tails
+
+    def _project_history(self, batch, ends, tails, window):
+        features = []
+        positions = []
+        for (rid, _, x, _), end in zip(batch, ends, strict=True):
+            n = min(window + tails.get(rid, (0,))[0], x.shape[0])
+            features.append(x[-n:])
+            positions.append(mx.arange(end - n, end))
+        packed = self.model.history_keys(
+            mx.concatenate(features), mx.concatenate(positions)
+        )
+        windows = []
+        offset = 0
+        for x in features:
+            length = x.shape[0]
+            windows.append(packed[:, :, offset : offset + length])
+            offset += length
+        return windows
+
     def _append_batch(self, ctx, batch):
         window = self.model.config["sliding_window"]
         unit = self.config_cache.prefix_match_unit or self.config_cache.block_size
         prompts = {p.req_id: p for p in ctx.prefill_reqs}
-
-        tails = {}
-        checkpoints = getattr(ctx, "prompt_checkpoints", None)
-        for rid, pos, x, _ in batch:
-            # Snapshot the prompt hash boundary inside a chunk. Project
-            # the additional suffix only when prefix reuse is enabled.
-            if (
-                self.config_cache.enable_prefix_caching
-                and rid in prompts
-                and x.shape[0] > unit
-            ):
-                tail = (pos + x.shape[0] - 1) % unit + 1
-                # Project one span for the live history and every exact
-                # prefix we can restore. Never use a later prompt's keys.
-                extra = checkpoints.get(rid) if checkpoints else None
-                if extra is not None and pos < extra < pos + x.shape[0] - tail:
-                    tails[rid] = (pos + x.shape[0] - extra, tail)
-                else:
-                    tails[rid] = (tail,)
-        lengths = [
-            min(window + tails.get(rid, (0,))[0], x.shape[0]) for rid, _, x, _ in batch
-        ]
-        features = mx.concatenate(
-            [x[-n:] for (_, _, x, _), n in zip(batch, lengths, strict=True)]
-        )
-        ends = [p + x.shape[0] for _, p, x, _ in batch]
-        positions = mx.concatenate(
-            [mx.arange(e - n, e) for e, n in zip(ends, lengths, strict=True)]
-        )
-        packed = self.model.history_keys(features, positions)
-        offset = 0
-        for (rid, pos, _, _), n, end in zip(batch, lengths, ends, strict=True):
-            fresh = packed[:, :, offset : offset + n]
-            offset += n
+        ends = [pos + x.shape[0] for _, pos, x, _ in batch]
+        tails = self._snapshot_tails(ctx, batch, prompts, unit)
+        windows = self._project_history(batch, ends, tails, window)
+        for (rid, pos, _, _), fresh, end in zip(batch, windows, ends, strict=True):
             old = self.slots.get(rid)
             p = prompts.get(rid)
             if rid in tails:
@@ -479,7 +550,7 @@ class Qwen4DFlashProposer(Qwen4MTPProposer):
                         self.snapshots.move_to_end(snap_key)
 
                 fresh = fresh[:, :, -window:]
-                n = fresh.shape[2]
+            n = fresh.shape[2]
             key = self._snapshot_key(ctx, p, end) if p and not end % unit else None
             if key is not None:
                 # Keep only the private suffix. The active input is still a

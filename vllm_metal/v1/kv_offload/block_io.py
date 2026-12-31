@@ -16,6 +16,10 @@ from contextlib import suppress
 
 _MAGIC = b"VMKV"
 FORMAT_VERSION = 2
+# A v3 terminal page carries its private draft window before the target
+# payload. Parent links and optional history never share a frame.
+_DRAFT_VERSION = 3
+_DRAFT_SIZE = struct.Struct("<Q3x")
 # v2 uses the first reserved byte of v1 for the trailing parent hash length.
 _HEADER = struct.Struct("<4sHHQIB11s")
 HEADER_BYTES = _HEADER.size
@@ -43,28 +47,32 @@ def _blocks(
         yield path, data[offset : offset + size]
 
 
-def _write_frame(fd: int, payload: memoryview, parent: bytes) -> None:
+def _write_frame(fd: int, payload: memoryview, parent: bytes, trailer=()) -> None:
     header_len = HEADER_BYTES + len(parent)
+    extra = sum(map(len, trailer))
+    if extra and parent:
+        raise ValueError("Draft history requires a terminal state page")
+    crc = 0
+    for part in trailer:
+        crc = zlib.crc32(part, crc)
     header = _HEADER.pack(
         _MAGIC,
-        FORMAT_VERSION,
+        _DRAFT_VERSION if extra else FORMAT_VERSION,
         header_len,
-        len(payload),
-        zlib.crc32(payload),
+        len(payload) + extra,
+        zlib.crc32(payload, crc),
         len(parent),
-        _RESERVED,
+        _DRAFT_SIZE.pack(extra) if extra else _RESERVED,
     )
-    header += parent
-    written = 0
-    while written < header_len + len(payload):
-        if written < header_len:
-            buffers = [header[written:], payload]
-        else:
-            buffers = [payload[written - header_len :]]
+    buffers = [header + parent, *trailer, payload]
+    while buffers:
         count = os.writev(fd, buffers)
         if not count:
             raise OSError("KV block write made no progress")
-        written += count
+        while buffers and count >= len(buffers[0]):
+            count -= len(buffers.pop(0))
+        if count:
+            buffers[0] = buffers[0][count:]
 
 
 def store_blocks(
@@ -74,6 +82,7 @@ def store_blocks(
     size: int,
     parents: list[bytes | None] | None = None,
     streaming: bool = False,
+    trailers=None,
 ) -> None:
     """Publish each block atomically, skipping existing content hashes."""
     if parents is None:
@@ -96,7 +105,8 @@ def store_blocks(
             try:
                 if streaming and hasattr(fcntl, "F_NOCACHE"):
                     fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-                _write_frame(fd, payload, parent or b"")
+                trailer = trailers.get(path, ()) if trailers else ()
+                _write_frame(fd, payload, parent or b"", trailer)
             finally:
                 os.close(fd)
             # Another writer may have published the same hash first.
@@ -109,7 +119,9 @@ def store_blocks(
                     os.remove(tmp)
 
 
-def _parse_header(header: bytes | bytearray, file_size: int) -> tuple[int, int]:
+def _parse_header(
+    header: bytes | bytearray, file_size: int, *, extra: int = 0
+) -> tuple[int, int]:
     """Validate the fixed header and return the full header length and CRC."""
     if len(header) < HEADER_BYTES:
         raise CorruptBlockError("truncated header")
@@ -118,9 +130,16 @@ def _parse_header(header: bytes | bytearray, file_size: int) -> tuple[int, int]:
     )
     if magic != _MAGIC:
         raise CorruptBlockError("invalid magic")
-    if version not in (1, FORMAT_VERSION):
+    if extra:
+        if (
+            version != _DRAFT_VERSION
+            or parent_len
+            or reserved != _DRAFT_SIZE.pack(extra)
+        ):
+            raise CorruptBlockError("invalid draft history size or version")
+    elif version not in (1, FORMAT_VERSION):
         raise CorruptBlockError(f"unsupported version {version}")
-    if reserved != _RESERVED or (version == 1 and parent_len):
+    elif reserved != _RESERVED or (version == 1 and parent_len):
         raise CorruptBlockError("nonzero reserved bytes")
     if header_len != HEADER_BYTES + parent_len:
         raise CorruptBlockError(f"invalid header length {header_len}")
@@ -148,43 +167,55 @@ def read_parent(path: str) -> bytes | None:
         return parent if len(parent) == parent_len else None
 
 
-def _read_frame(path: str, payload: memoryview, *, streaming: bool = False) -> None:
+def _read_frame(
+    path: str, payload: memoryview, *, streaming: bool = False, max_extra: int = 0
+) -> bytearray | None:
     fd = os.open(path, os.O_RDONLY)
     try:
         if streaming and hasattr(fcntl, "F_NOCACHE"):
             fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
         size = os.fstat(fd).st_size
         # Infer the header size for a single readv, then verify it below.
-        header_len = size - len(payload)
-        if not HEADER_BYTES <= header_len <= HEADER_BYTES + _MAX_PARENT_BYTES:
+        prefix_size = size - len(payload) - HEADER_BYTES
+        if not 0 <= prefix_size <= max(_MAX_PARENT_BYTES, max_extra):
             raise CorruptBlockError(f"invalid file size {size}")
-        header = bytearray(header_len)
-        count = os.readv(fd, [header, payload])
+        header = bytearray(HEADER_BYTES)
+        prefix = bytearray(prefix_size) if prefix_size else None
+        count = os.readv(fd, [header, prefix, payload] if prefix else [header, payload])
         if count != size:
             raise CorruptBlockError(f"short read: expected {size} bytes, got {count}")
     finally:
         os.close(fd)
 
-    expected_header_len, crc = _parse_header(header, size)
-    if expected_header_len != header_len:
-        raise CorruptBlockError(f"invalid payload length {size - expected_header_len}")
-    if zlib.crc32(payload) != crc:
+    is_draft = _HEADER.unpack_from(header)[1] == _DRAFT_VERSION
+    if is_draft and not 0 < prefix_size <= max_extra:
+        raise CorruptBlockError("unexpected draft history")
+    extra = prefix if is_draft else None
+    n = prefix_size if is_draft else 0
+    expected_header_len, crc = _parse_header(header, size, extra=n)
+    if expected_header_len + n + len(payload) != size:
+        raise CorruptBlockError("invalid payload length")
+    actual = zlib.crc32(payload, zlib.crc32(extra) if extra else 0)
+    if actual != crc:
         raise CorruptBlockError("CRC32 mismatch")
+    return extra
 
 
-def verify_file(path: str, size: int) -> str:
+def verify_file(path: str, size: int, *, max_extra: int = 0) -> str:
     """Validate before promotion in bounded scratch, retaining only a file reference."""
     scratch = getattr(_local, "scratch", None)
     if scratch is None or len(scratch) < size:
         scratch = _local.scratch = bytearray(size)
-    read_page(path, memoryview(scratch)[:size])
+    read_page(path, memoryview(scratch)[:size], max_extra=max_extra)
     return path
 
 
-def read_page(path: str, payload: memoryview, *, streaming: bool = True) -> None:
+def read_page(
+    path: str, payload: memoryview, *, streaming: bool = True, max_extra: int = 0
+) -> bytearray | None:
     """Read a frame and discard corrupt files on either restore path."""
     try:
-        _read_frame(path, payload, streaming=streaming)
+        return _read_frame(path, payload, streaming=streaming, max_extra=max_extra)
     except CorruptBlockError:
         with suppress(OSError):
             os.remove(path)

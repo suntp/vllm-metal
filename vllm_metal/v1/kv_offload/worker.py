@@ -343,6 +343,10 @@ class MetalKVOffloadWorker(OffloadingWorker):
             host = hosts[0]
             width = host.shape[2]
 
+            draft = getattr(self.region, "draft", None)
+            extra = draft.max_snapshot_bytes if draft is not None else 0
+            restored = []
+
             def read(first):
                 for i in range(first, len(chunks), count):
                     row = pages[gpu_ids[i]]
@@ -351,7 +355,14 @@ class MetalKVOffloadWorker(OffloadingWorker):
                     if path is None:
                         row[:width] = host[chunk, 0]
                     else:
-                        block_io.read_page(path, memoryview(row[:width]))
+                        if extra:
+                            data = block_io.read_page(
+                                path, memoryview(row[:width]), max_extra=extra
+                            )
+                            if data is not None:
+                                restored.append((path, data))
+                        else:
+                            block_io.read_page(path, memoryview(row[:width]))
                     row[width:] = 0
 
             count = min(len(chunks), _READ_THREADS)
@@ -359,6 +370,12 @@ class MetalKVOffloadWorker(OffloadingWorker):
             wait(pending)
             for task in pending:
                 task.result()
+            if restored:
+                assert draft is not None
+                from vllm_metal.v1.kv_offload.fs_tier import _block_hash
+
+                for path, data in restored:
+                    draft.import_snapshot(_block_hash(path), data)
             return width * len(chunks)
         moved = 0
         rows = []
