@@ -331,8 +331,27 @@ def test_first_prefill_keeps_neighbor_and_identical_prompt_hits(
         if len(hits) == 2:
             break
     assert hits == {"1": 100, "0": 104}
-    boundary, slots = final.metal_prompt_checkpoints["0"]
+    ((boundary, slots),) = final.metal_prompt_checkpoints["0"]
     assert boundary == 100 and len(slots) == 1 and slots[0] > 0
+
+
+def test_disk_and_neighbor_checkpoints_have_separate_slots_in_scan_order(
+    tmp_path, monkeypatch
+):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 100)
+    scheduler._neighbor_alignment = scheduler.hash_block_size
+    enqueue(0)
+    _step(scheduler)
+    req = scheduler.requests["0"]
+    assert req.num_computed_tokens == 64
+    scheduler.connector = SimpleNamespace(requires_full_checkpoint=True)
+    output = SimpleNamespace(num_scheduled_tokens={"0": 40})
+    retained = []
+    scheduler._retain_previous_checkpoint(output, req, 104, retained)
+    (full, a), (neighbor, b) = output.metal_prompt_checkpoints["0"]
+    assert (full, neighbor) == (96, 100)
+    assert a + b == tuple(block.block_id for block in retained)
+    assert set(a).isdisjoint(b)
 
 
 def test_neighbor_checkpoint_cannot_recycle_a_slot_in_the_same_batch(

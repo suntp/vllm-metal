@@ -2740,6 +2740,46 @@ def test_qwen4_verify_qsa_matches_each_visible_prefix_and_raw_tail(
                 np.testing.assert_array_equal(got, ref)
 
 
+def test_qsa_sparse_probe_and_cached_dispatch_use_the_same_reduction(monkeypatch):
+    """Loading a disk prefix can make the first sparse verify a cold probe."""
+    monkeypatch.setattr(qsa._verify_sparse, "ready", {})
+    monkeypatch.setattr(qsa, "_verify_projection", lambda _, value: value)
+    monkeypatch.setattr(qsa, "_gate_attention", lambda value, *a, **kw: value)
+    with mx.stream(mx.cpu):
+        x = mx.zeros((1, 2, 1))
+        packed = mx.ones_like(x)
+        probe = Mock(return_value=x)
+        wrapper = SimpleNamespace(
+            _inner=SimpleNamespace(
+                indexer=SimpleNamespace(compress_ratio=4, block_topk=512), o_proj=None
+            ),
+            _layer_cache=None,
+            _single_packed_attention=Mock(return_value=packed),
+            _attend_verify_window=probe,
+            _gather_decode=lambda row, verify: row.gate,
+        )
+        for _ in range(2):
+            result = qsa.QSAPagedAttentionWrapper._verify_row(
+                wrapper,
+                ctx=None,
+                x=x,
+                q=x[:, None],
+                gate=x,
+                index_query=x,
+                positions=None,
+                past=4096,
+                dense=0,
+                kv_table=[],
+                compressed_table=[],
+                project=lambda y: y,
+                verify_blocks=[None, None],
+                verify_deferred=None,
+                fused_verify=True,
+            )
+            assert result is packed
+        probe.assert_called_once()
+
+
 def test_gdn_prompt_checkpoint_matches_standalone_prefix():
     """Stop inside a scan without changing the live rows or checkpoint decay."""
     if mx.default_device() != mx.gpu or not mx.metal.is_nax_available():

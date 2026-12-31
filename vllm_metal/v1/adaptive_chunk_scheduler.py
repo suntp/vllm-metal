@@ -164,11 +164,8 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             MambaManager,
         )
 
-        from vllm_metal.config import QWEN4_GDN_SCAN_ROWS
-        from vllm_metal.patches.qwen4_registry import (
-            is_qwen4_dflash,
-            uses_qwen4_verifier,
-        )
+        from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
+        from vllm_metal.v1.model_provider import is_qwen4_moe
 
         spec = self.vllm_config.speculative_config
         local = self.vllm_config.parallel_config.distributed_executor_backend == "uni"
@@ -215,13 +212,13 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # Local Metal drafts are private. There is no draft KV group to
         # mark as EAGLE, but target groups can still retain observed forks.
         self._prefix_groups = groups
-        # Both proposers can save the target state. The MTP split
-        # already ends at the primary hash, so do not change its size.
-        if (
-            uses_qwen4_verifier(spec)
-            and self.hash_block_size % QWEN4_GDN_SCAN_ROWS == 0
+        # The scan capability belongs to the target, including plain decode.
+        if self.mamba_prefill_checkpoint_alignment and is_qwen4_moe(
+            self.vllm_config.model_config.hf_config
         ):
-            self._neighbor_alignment = QWEN4_GDN_SCAN_ROWS
+            alignment = self.mamba_prefill_checkpoint_alignment
+            if self.hash_block_size % alignment == 0:
+                self._neighbor_alignment = alignment
         self._checkpoint_groups = tuple(
             m for m in co.single_type_managers if isinstance(m, MambaManager)
         )
@@ -364,31 +361,44 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # At a split the primary state is the normal end-of-step write.
         # For an internal cut vLLM must have reserved its checkpoint.
         if start + output.num_scheduled_tokens[req.request_id] != last:
+            checkpoints = output.mamba_prefill_checkpoints or {}
             for group in managers:
-                checkpoints = output.mamba_prefill_checkpoints or {}
                 checkpoint = checkpoints.get(group.kv_cache_group_id, {}).get(
                     req.request_id
                 )
                 if not checkpoint or start + checkpoint[0] != last:
                     return
-        key = req.block_hashes[boundary // self.hash_block_size - 1]
+        # Disk transfers cover whole pages. When the final scan spans a
+        # page boundary, retain its state as well as the preceding hash.
+        # Reuse the same scan and allocator, and only publish distinct cuts.
+        cuts = [boundary]
+        full = last // self.block_size * self.block_size
+        if start < full < boundary and getattr(
+            self.connector, "requires_full_checkpoint", False
+        ):
+            cuts.insert(0, full)
         groups = [m.kv_cache_group_id for m in managers]
-        if pool.get_cached_block(key, groups):
-            return
-        blocks = pool.get_new_blocks(len(groups))
-        for manager, block in zip(managers, blocks, strict=True):
-            pool.cache_partial_block(
-                request=req,
-                block=block,
-                num_tokens=boundary,
-                kv_cache_group_id=manager.kv_cache_group_id,
-                block_size=self.block_size,
+        for cut in cuts:
+            key = req.block_hashes[cut // self.hash_block_size - 1]
+            if pool.get_cached_block(key, groups):
+                continue
+            if pool.get_num_free_blocks() < len(groups):
+                break
+            blocks = pool.get_new_blocks(len(groups))
+            for group_id, block in zip(groups, blocks, strict=True):
+                pool.cache_partial_block(
+                    request=req,
+                    block=block,
+                    num_tokens=cut,
+                    kv_cache_group_id=group_id,
+                    block_size=self.block_size,
+                )
+            if not hasattr(output, "metal_prompt_checkpoints"):
+                output.metal_prompt_checkpoints = {}
+            output.metal_prompt_checkpoints.setdefault(req.request_id, []).append(
+                (cut, tuple(b.block_id for b in blocks))
             )
-        targets = tuple(b.block_id for b in blocks)
-        if not hasattr(output, "metal_prompt_checkpoints"):
-            output.metal_prompt_checkpoints = {}
-        output.metal_prompt_checkpoints[req.request_id] = (boundary, targets)
-        retained.extend(blocks)
+            retained.extend(blocks)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         if (
@@ -413,109 +423,111 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                         tuple(req.block_hashes[:count]),
                     )
         if self._prefix_groups:
-            retained: list[KVCacheBlock] = []
-            for rid, n in scheduler_output.num_scheduled_tokens.items():
-                req = self.requests[rid]
-                if req.num_computed_tokens >= req.num_prompt_tokens:
+            self._retain_prompt_checkpoints(scheduler_output)
+        if block := getattr(self, "_draft_block", 0):
+            self._limit_draft_window(scheduler_output, block)
+        super()._update_after_schedule(scheduler_output)
+
+    def _retain_prompt_checkpoints(self, scheduler_output: SchedulerOutput) -> None:
+        retained: list[KVCacheBlock] = []
+        for rid, n in scheduler_output.num_scheduled_tokens.items():
+            req = self.requests[rid]
+            if req.num_computed_tokens >= req.num_prompt_tokens:
+                continue
+            # Competing work changes which pages a chunk crosses. Remember
+            # contention until the prompt ends, even if its peers exit.
+            # An unopposed prefill keeps the one-pass internal checkpoint.
+            if (
+                n < scheduler_output.total_num_scheduled_tokens
+                and req.num_computed_tokens + n < req.num_prompt_tokens
+            ):
+                self._shared_prefills.add(req)
+            unit = self.hash_block_size
+            last = (req.num_prompt_tokens - 1) // unit * unit
+            boundary = req.shared_prefix_boundary
+            if not boundary and req.num_computed_tokens % self.block_size:
+                boundary = req.num_computed_tokens
+            if (
+                0 < boundary < last
+                and boundary % self.block_size
+                and not boundary % unit
+                and boundary <= len(req.block_hashes) * unit
+            ):
+                self._last_junction = tuple(
+                    req.block_hashes[end // unit - 1]
+                    for end in range(self.block_size, boundary, self.block_size)
+                ) + (req.block_hashes[boundary // unit - 1],)
+            if not req.num_computed_tokens < last <= req.num_computed_tokens + n:
+                continue
+            page, tail = divmod(last, self.block_size)
+            if (
+                self._neighbor_alignment
+                and req.num_computed_tokens + n in (req.num_prompt_tokens, last)
+                and last <= len(req.block_hashes) * unit
+            ):
+                self._retain_previous_checkpoint(scheduler_output, req, last, retained)
+            if tail <= unit or last > len(req.block_hashes) * unit:
+                continue
+            # A published attention page proves all its shorter prefixes.
+            # Index only its last partial page. Recurrent states are never
+            # aliased. vLLM will split at a detected junction and register
+            # the exact state using MambaManager's own CoW lifecycle.
+            for group in self._prefix_groups:
+                blocks = group.req_to_blocks.get(rid, ())
+                if page >= len(blocks) or blocks[page].block_hash_num_tokens != last:
                     continue
-                # Competing work changes which pages a chunk crosses. Remember
-                # contention until the prompt ends, even if its peers exit.
-                # An unopposed prefill keeps the one-pass internal checkpoint.
-                if (
-                    n < scheduler_output.total_num_scheduled_tokens
-                    and req.num_computed_tokens + n < req.num_prompt_tokens
-                ):
-                    self._shared_prefills.add(req)
-                unit = self.hash_block_size
-                last = (req.num_prompt_tokens - 1) // unit * unit
-                boundary = req.shared_prefix_boundary
-                if not boundary and req.num_computed_tokens % self.block_size:
-                    boundary = req.num_computed_tokens
-                if (
-                    0 < boundary < last
-                    and boundary % self.block_size
-                    and not boundary % unit
-                    and boundary <= len(req.block_hashes) * unit
-                ):
-                    self._last_junction = tuple(
-                        req.block_hashes[end // unit - 1]
-                        for end in range(self.block_size, boundary, self.block_size)
-                    ) + (req.block_hashes[boundary // unit - 1],)
-                if not req.num_computed_tokens < last <= req.num_computed_tokens + n:
-                    continue
-                page, tail = divmod(last, self.block_size)
-                if (
-                    self._neighbor_alignment
-                    and req.num_computed_tokens + n in (req.num_prompt_tokens, last)
-                    and last <= len(req.block_hashes) * unit
-                ):
-                    self._retain_previous_checkpoint(
-                        scheduler_output, req, last, retained
+                for offset in range(unit, tail, unit):
+                    group.block_pool.cache_partial_block(
+                        request=req,
+                        block=blocks[page],
+                        num_tokens=page * self.block_size + offset,
+                        kv_cache_group_id=group.kv_cache_group_id,
+                        block_size=self.block_size,
                     )
-                if tail <= unit or last > len(req.block_hashes) * unit:
-                    continue
-                # A published attention page proves all its shorter prefixes.
-                # Index only its last partial page. Recurrent states are never
-                # aliased. vLLM will split at a detected junction and register
-                # the exact state using MambaManager's own CoW lifecycle.
-                for group in self._prefix_groups:
-                    blocks = group.req_to_blocks.get(rid, ())
-                    if (
-                        page >= len(blocks)
-                        or blocks[page].block_hash_num_tokens != last
-                    ):
-                        continue
-                    for offset in range(unit, tail, unit):
-                        group.block_pool.cache_partial_block(
-                            request=req,
-                            block=blocks[page],
-                            num_tokens=page * self.block_size + offset,
-                            kv_cache_group_id=group.kv_cache_group_id,
-                            block_size=self.block_size,
-                        )
-            if retained:
-                # Hold every destination until the batch is built, even
-                # when the connector does not defer frees. Otherwise one
-                # prompt could recycle another's slot in the same scan.
-                self._free_cow_retained_blocks(retained, self.sched_step_seq)
+        if retained:
+            # Hold every destination until the batch is built, even
+            # when the connector does not defer frees. Otherwise one
+            # prompt could recycle another's slot in the same scan.
+            self._free_cow_retained_blocks(retained, self.sched_step_seq)
+
+    def _limit_draft_window(
+        self, scheduler_output: SchedulerOutput, block: int
+    ) -> None:
         # Reserve a longer span for a unique prompt continuation or
         # sustained full blocks. Only the worker can confirm the new token.
-        block = getattr(self, "_draft_block", 0)
-        if block:
-            expand = True
-            for rid in scheduler_output.num_scheduled_tokens:
-                req = self.requests[rid]
-                n = req.num_output_tokens
-                last, start = self._last_committed.get(req, (n, False))
-                greedy = req.sampling_params.temperature == 0
-                if (
-                    greedy
-                    and not n
-                    and req.prompt_token_ids
-                    and (
-                        req.num_computed_tokens
-                        + scheduler_output.num_scheduled_tokens[rid]
-                        == req.num_prompt_tokens
-                    )
-                ):
-                    from .mtp_tree.tree import MAX_TREE_ROWS
-                    from .qwen4_mtp_policy import prompt_continuation
-
-                    start = bool(
-                        prompt_continuation(
-                            req.prompt_token_ids,
-                            min(MAX_TREE_ROWS, self.num_spec_tokens + 1),
-                        )
-                    )
-                start = start and n <= 1
-                self._last_committed[req] = n, start
-                if not greedy or (not start and n - last < block):
-                    expand = False
-            if not expand:
-                scheduler_output.num_spec_tokens_to_schedule = min(
-                    scheduler_output.num_spec_tokens_to_schedule, block - 1
+        expand = True
+        for rid in scheduler_output.num_scheduled_tokens:
+            req = self.requests[rid]
+            n = req.num_output_tokens
+            last, start = self._last_committed.get(req, (n, False))
+            params = req.sampling_params
+            greedy = params is not None and params.temperature == 0
+            if (
+                greedy
+                and not n
+                and req.prompt_token_ids
+                and (
+                    req.num_computed_tokens + scheduler_output.num_scheduled_tokens[rid]
+                    == req.num_prompt_tokens
                 )
-        super()._update_after_schedule(scheduler_output)
+            ):
+                from .mtp_tree.tree import MAX_TREE_ROWS
+                from .qwen4_mtp_policy import prompt_continuation
+
+                start = bool(
+                    prompt_continuation(
+                        req.prompt_token_ids,
+                        min(MAX_TREE_ROWS, self.num_spec_tokens + 1),
+                    )
+                )
+            start = start and n <= 1
+            self._last_committed[req] = n, start
+            if not greedy or (not start and n - last < block):
+                expand = False
+        if not expand:
+            scheduler_output.num_spec_tokens_to_schedule = min(
+                scheduler_output.num_spec_tokens_to_schedule, block - 1
+            )
 
     _decode_rows_left = 0
 

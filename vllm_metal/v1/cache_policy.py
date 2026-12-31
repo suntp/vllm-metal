@@ -607,14 +607,16 @@ class ModelCachePolicy:
             page_size_padded=cache_config.mamba_page_size_padded,
         )
         from vllm_metal.config import QWEN4_GDN_SCAN_ROWS
-        from vllm_metal.patches.qwen4_registry import is_qwen4_dflash
 
-        config = getattr(self._runner, "vllm_config", None)
+        unit = getattr(cache_config, "prefix_match_unit", None)
         if (
             cache_config.enable_prefix_caching
-            and getattr(cache_config, "prefix_match_unit", None)
-            and is_qwen4_dflash(getattr(config, "speculative_config", None))
-            and cache_config.prefix_match_unit % QWEN4_GDN_SCAN_ROWS == 0
+            and unit
+            # All QSA paths use the same GDN and PLE scans. A detached
+            # checkpoint keeps the last hash inside the prefill, avoiding
+            # a small final chunk with a different activation precision.
+            and self._hybrid_plan().qsa_indexer is not None
+            and unit % QWEN4_GDN_SCAN_ROWS == 0
         ):
             return MambaManager.layer_config(
                 spec,
