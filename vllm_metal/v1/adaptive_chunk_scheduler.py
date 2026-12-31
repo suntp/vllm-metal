@@ -446,6 +446,14 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                     )
         if self._prefix_groups:
             self._retain_prompt_checkpoints(scheduler_output)
+            if (
+                self._deferred_chunks
+                and self._neighbor_alignment
+                and not self.num_spec_tokens
+                and len(scheduler_output.num_scheduled_tokens) > 1
+                and not vllm_envs.VLLM_BATCH_INVARIANT
+            ):
+                scheduler_output.metal_finishing_prefills = True
         if block := getattr(self, "_draft_block", 0):
             self._limit_draft_window(scheduler_output, block)
         super()._update_after_schedule(scheduler_output)

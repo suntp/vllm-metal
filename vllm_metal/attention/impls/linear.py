@@ -300,7 +300,10 @@ class GDNPagedAttentionWrapper(nn.Module):
             not state.is_spec_verify
             and not state.num_decode_requests
             and type(self._inner) is Qwen4ExpGatedDeltaNet
-            and state.num_requests == 1
+            and (
+                state.num_requests == 1
+                or getattr(get_context(), "finishing_prefills", False)
+            )
             and self._should_try_conv_prefill_containing_lazy(state)
         ):
             from .qwen4_gdn_prefill import try_wide_prefill

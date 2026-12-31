@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 affine8 prompt projections and single-sequence recurrent scan."""
+"""Qwen4 affine8 prompt projections and independent aligned recurrent scans."""
 
 from functools import cache
 
@@ -39,10 +39,11 @@ def _prepare():
         const uint head = thread_position_in_grid.x / 32;
         const uint lane = thread_index_in_simdgroup;
         const uint row = thread_position_in_grid.y;
-        const uint n = packed_shape[1];
+        const uint n = packed_shape[1] / history_shape[0];
+        const uint seq = row / n;
         bfloat activation[4];
         gdn_conv_l2<bfloat,16,32,false,12352>(
-            packed,history,weights,carry,activation,0,0,n,row,head,lane,0,true);
+            packed,history,weights,carry,activation,seq,seq*n,n,row-seq*n,head,lane,seq*3*8192,true);
         // Layout consumed directly by the 16-row NAX recurrence.
         const uint offset = ((row / 16 * 16 + head%16) * 32 +
                              (head < 16 ? 16 : 0) + row%16) * 128 + lane*4;
@@ -120,16 +121,55 @@ def _project_gated(inner, y, packed, int8):
     return proj(_normalize(y, packed, inner.norm.weight, inner.norm.eps))
 
 
+def _checkpoint_layout(checkpoints, active, width, group):
+    """Map each scan plane's live state and matching interior cuts to private slots."""
+    cuts: list[list[int]] = [[] for _ in active]
+    targets = [[slot] for slot in active]
+    slots: list[int] = []
+    for row, offset, groups in checkpoints:
+        dst = groups[group]
+        if (
+            not 0 <= row < len(active)
+            or dst in active
+            or dst in slots
+            or not 0 < offset < width
+            or offset % 16
+            or (cuts[row] and offset <= cuts[row][-1])
+        ):
+            if len(active) == 1:
+                raise RuntimeError("Invalid GDN checkpoint location")
+            return None
+        cuts[row].append(offset)
+        targets[row].append(dst)
+        slots.append(dst)
+    if any(other != cuts[0] for other in cuts[1:]):
+        return None
+    # Conv rows follow the caller's order. Recurrent rows follow grid planes.
+    return cuts[0], slots, [slot for plane in targets for slot in plane]
+
+
 def try_wide_prefill(wrapper, state):
     inner = wrapper._inner
     x = state.x
     n = state.total_tokens
-    # The smallest output (2048) must clear MLX's split-K boundary.
+    batch = state.num_requests
+    width, remainder = divmod(n, batch)
+    # Each Metal grid plane must own a complete sequence of 16-row
+    # tiles. Keep unequal spans on the variable-length implementation.
+    if batch > 1 and (
+        remainder
+        or width == 0
+        or len(set(state.slot_ids)) != batch
+        or state.cu_seqlens != list(range(0, n + 1, width))
+    ):
+        return None
+    # Each prompt must independently clear MLX's split-K boundary.
     # The 64 gate columns are part of the BF16 matrix projection, so
     # rounding can differ from the singleton QMV used in decode.
+    output_tiles = ((width + 63) // 64) * (2048 // 64)
     if (
-        2 * ((n + 63) // 64) * (2048 // 64) <= 256
-        or n % 16 != 0
+        2 * output_tiles <= 256
+        or width % 16 != 0
         or x.shape != (1, n, 2048)
         or x.dtype != mx.bfloat16
         or inner.training
@@ -168,23 +208,17 @@ def try_wide_prefill(wrapper, state):
     bank = gdn_prefill_bank(inner)
     if bank is None or bank.cuts != [8192, 12288, 12320]:
         return None
-    slot = state.slot_ids[0]
     ctx = get_context()
     checkpoints = ctx.prompt_checkpoints if ctx else ()
-    stops = []
-    slots = []
-    for row_id, boundary, targets in checkpoints:
-        dst = targets[owner.layer_group_ordinal(idx)]
-        if (
-            row_id != 0
-            or dst == slot
-            or dst in slots
-            or not (0 < boundary < n and boundary % 16 == 0)
-            or (stops and boundary <= stops[-1])
-        ):
-            raise RuntimeError("Invalid GDN checkpoint location")
-        stops.append(boundary)
-        slots.append(dst)
+    if checkpoints:
+        layout = _checkpoint_layout(
+            checkpoints, state.slot_ids, width, owner.layer_group_ordinal(idx)
+        )
+        if layout is None:
+            return None
+        stops, slots, destinations = layout
+    else:
+        stops = ()
     packed = None
     if envs.VLLM_METAL_INT8_PREFILL:
         packed = try_int8_prefill(ctx, x, *bank.arrays, group_size=64, bits=8)
@@ -192,7 +226,9 @@ def try_wide_prefill(wrapper, state):
     if packed is None:
         packed = mx.quantized_matmul(x, *bank.arrays, group_size=64, bits=8)
     owner.apply_pending_conv_state(idx)
-    history = owner.conv_states[idx][slot : slot + 1]
+    ids = mx.array(state.slot_ids, mx.int32)
+    src = slice(state.slot_ids[0], state.slot_ids[0] + 1) if batch == 1 else ids
+    history = owner.conv_states[idx][src]
     blocks, v, carry, g, beta = _prework(
         packed,
         history,
@@ -202,20 +238,23 @@ def try_wide_prefill(wrapper, state):
     )
     owner.set_pending_conv_state(idx, state.slot_ids, carry)
     owner.apply_pending_recurrent_state(idx)
-    initial = owner.recurrent_states[idx][slot : slot + 1]
+    initial = owner.recurrent_states[idx][src]
 
     y, states = _run_blocks(blocks, v, g, beta, initial, n, stops)
-    update = states[:1]
-    if stops:
-        ids = mx.array(slots, mx.int32)
-        rows = [packed[:, stop - 3 : stop, :8192] for stop in stops]
-        owner.write_conv_rows(idx, mx.contiguous(mx.concatenate(rows)), ids)
-        owner.write_recurrent_rows(idx, states[1:], ids)
-    owner.write_recurrent_rows(idx, update, mx.array(state.slot_ids, mx.int32))
+    if checkpoints:
+        rows = [
+            packed[:, row * width + stop - 3 : row * width + stop, :8192]
+            for row, stop, _ in checkpoints
+        ]
+        owner.write_conv_rows(
+            idx, mx.contiguous(mx.concatenate(rows)), mx.array(slots, mx.int32)
+        )
+        ids = mx.array(destinations, mx.int32)
+    owner.write_recurrent_rows(idx, states, ids)
     logger.info_once("Qwen4 GDN block prefill active")
     out = _project_gated(inner, y, packed, int8)
     if envs.VLLM_METAL_QWEN4_STAGED_SUBMIT:
-        mx.async_eval(out, carry, update)
+        mx.async_eval(out, carry, states)
     return out
 
 
@@ -241,12 +280,16 @@ def _scans():
         output_names=["output", "state_out"],
         header=hdr,
         source="""
-    uint n=rows[0];
+    uint seq=thread_position_in_grid.z;
+    uint n=rows[0]/state_in_shape[0];
+    uint start=seq*n;
     uint idx=thread_position_in_grid.x/32;
     uint hv=idx/8;
-    auto first=blocks+hv/2*4096;
+    auto first=blocks+start*4096+hv/2*4096;
     gdn_scan_blocks<32,float>(first,65536,first+((n-1)/16)*65536,
-        (device const GDNBlockSolution*)solutions+hv,32,v,state_in,state_out,output,n,hv,idx%8*16,thread_index_in_simdgroup,rows+1);
+        (device const GDNBlockSolution*)solutions+start/16*32+hv,32,
+        v+start*4096,state_in+seq*32*128*128,
+        state_out+seq*(rows_shape[0]-1)*32*128*128,output+start*4096,n,hv,idx%8*16,thread_index_in_simdgroup,rows+1);
     """,
     )
     return solve, scan
@@ -264,9 +307,12 @@ def _run_blocks(blocks, v, g, b, initial, n, checkpoints=()):
     )[0]
     out, state = scan(
         inputs=[blocks, sol, v, initial, rows],
-        grid=(8192, 1, 1),
+        grid=(8192, 1, initial.shape[0]),
         threadgroup=(64, 1, 1),
-        output_shapes=[(1, n, 32, 128), (1 + len(checkpoints), 32, 128, 128)],
+        output_shapes=[
+            (1, n, 32, 128),
+            (initial.shape[0] * (1 + len(checkpoints)), 32, 128, 128),
+        ],
         output_dtypes=[mx.bfloat16, mx.float32],
     )
     return out, state
@@ -285,7 +331,7 @@ def _prework(packed, history, weights, a_log, dt_bias):
         grid=(2048, n, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(n // 16, 16, 32, 128)]
-        + [(1, n, 32, 128), (1, 3, 8192), (1, n, 32), (1, n, 32)],
+        + [(1, n, 32, 128), (history.shape[0], 3, 8192), (1, n, 32), (1, n, 32)],
         output_dtypes=[packed.dtype] * 3 + [mx.float32, packed.dtype],
     )
 

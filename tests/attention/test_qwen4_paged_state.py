@@ -2780,6 +2780,15 @@ def test_qsa_sparse_probe_and_cached_dispatch_use_the_same_reduction(monkeypatch
         probe.assert_called_once()
 
 
+def test_gdn_checkpoint_slots_follow_scan_planes():
+    from vllm_metal.attention.impls.qwen4_gdn_prefill import _checkpoint_layout
+
+    cuts = [(1, 16, (8,)), (0, 16, (3,))]
+    # Convolution gathers in input order, but each scan emits its live row first.
+    assert _checkpoint_layout(cuts, [6, 2], 32, 0) == ([16], [8, 3], [6, 3, 2, 8])
+    assert _checkpoint_layout(cuts[:1], [6, 2], 32, 0) is None
+
+
 def test_gdn_prompt_checkpoint_matches_standalone_prefix():
     """Stop inside a scan without changing the live rows or checkpoint decay."""
     if mx.default_device() != mx.gpu or not mx.metal.is_nax_available():
@@ -2802,6 +2811,20 @@ def test_gdn_prompt_checkpoint_matches_standalone_prefix():
         )
         assert mx.array_equal(out[:, :end], prefix).item()
         assert mx.array_equal(states[index : index + 1], stop).item()
+
+    # A neighboring sequence must not consume the first lane's history
+    # or overwrite either of its checkpoints.
+    joint, saved = _run_blocks(
+        mx.concatenate([qk, qk]),
+        mx.concatenate([v, v], axis=1),
+        mx.concatenate([g, g], axis=1),
+        mx.concatenate([beta, beta], axis=1),
+        mx.concatenate([-state, state]),
+        96,
+        (16, 32),
+    )
+    assert mx.array_equal(joint[:, 48:], out).item()
+    assert mx.array_equal(saved[3:], states).item()
 
 
 def test_ple_prompt_preserves_dilated_history_and_silu_rounding():
