@@ -211,7 +211,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         assert captured["input_ids"] == [[6, 7, 8]]
         assert captured["collect_hidden_states"] is True
-        assert captured["decode_info"] == [([[0, 1]], 1, 3)]
+        assert captured["decode_info"] == [(((0, 1),), 1, 3)]
         assert captured["prefill_info"] == []
         assert captured["block_size"] == 4
         assert captured["merge_verify_windows"] is True
@@ -252,9 +252,58 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
 
         assert captured["input_ids"] == [[6]]
-        assert captured["decode_info"] == [([[0, 1]], 1, 1)]
+        assert captured["decode_info"] == [(((0, 1),), 1, 1)]
         assert runner._execute_model_state is not None
         assert runner._execute_model_state.cu_seqlens == [0, 1]
+
+    @pytest.mark.parametrize("final", [False, True])
+    def test_plain_int8_mixed_prompt_preserves_sample_rows(self, monkeypatch, final):
+        from vllm_metal.attention.impls.qwen4_int8 import INT8_PREFILL_MIN_ROWS
+
+        runner = self._make_runner()
+        runner.hybrid_runtime_plan = SimpleNamespace(qsa_indexer=object())
+        runner._selective_logits_supported = True
+        runner.num_layers = 0
+        runner._paged_request_seq_lens["d"] = 1
+        monkeypatch.setenv("VLLM_METAL_INT8_PREFILL", "1")
+        monkeypatch.setenv("VLLM_METAL_DISABLE_NAX", "0")
+        monkeypatch.setattr(
+            mr, "get_ops", lambda: SimpleNamespace(nax_supported=lambda: True)
+        )
+        rows = INT8_PREFILL_MIN_ROWS
+        prompt = mr.PrefillRequest(
+            "p",
+            [3] * rows,
+            SamplingParams(),
+            [list(range(1, 2 + rows // 4))],
+            None,
+            rows,
+            0,
+            None,
+        )
+        admit_prefill_request(runner, prompt)
+        if not final:
+            prompt = prompt._replace(prompt_len=None)
+        decode = self._make_state([1, 6])
+        decode.block_ids = [[0]]
+        captured = self._capture_forward(monkeypatch, runner, 1, hidden=False)
+        intermediate = Mock(
+            return_value=SimpleNamespace(hidden_states=mx.zeros((1, rows, 1)))
+        )
+        monkeypatch.setattr(runner._model_adapter, "intermediate_forward", intermediate)
+        runner._start_paged_forward(
+            mr._ExecutionBatch(),
+            [prompt],
+            [("d", decode)],
+            self._make_scheduler_output({"d": 1, "p": rows}, {}),
+        )
+        result = runner._execute_model_state
+        assert captured["input_ids"] == [[6]]
+        assert intermediate.call_count == int(not final)
+        assert result.cu_seqlens == [0, 1, 1 + rows]
+        assert result.logits_cu_seqlens == [0, 1, 1 + int(final)]
+        assert result.logits.shape[1] == 1 + int(final)
+        assert result.prefill_reqs == [prompt] and not result.intermediate_only
 
     def test_start_paged_forward_skips_hidden_states_without_drafts(
         self, monkeypatch
@@ -279,7 +328,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         assert captured["input_ids"] == [[6]]
         assert captured["collect_hidden_states"] is False
-        assert captured["decode_info"] == [([[0, 1]], 1, 1)]
+        assert captured["decode_info"] == [(((0, 1),), 1, 1)]
         assert captured["prefill_info"] == []
         assert captured["block_size"] == 4
         assert runner._execute_model_state is not None
@@ -405,7 +454,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
 
         assert captured["input_ids"] == [[6]]
         assert captured["collect_hidden_states"] is True
-        assert captured["decode_info"] == [([[0, 1]], 1, 1)]
+        assert captured["decode_info"] == [(((0, 1),), 1, 1)]
         assert captured["prefill_info"] == []
         assert captured["block_size"] == 4
         assert runner._execute_model_state is not None
@@ -1047,7 +1096,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         runner._spec_decode_controller = mr.SpeculativeDecodeController(
             qwen_mtp_spec_config(qwen4=True), max_num_seqs=2
         )
-        runner._drafter = Mock(spec=mr.Qwen4MTPProposer)
+        runner._drafter = Mock(spec=mr.Qwen4MTPProposer, tree_current=None)
         runtime = Mock(spec=HybridPagedAttentionRuntime, state_checkpoint_stride=None)
         runner._paged_attention_runtime = runtime
         root = mx.array([41])

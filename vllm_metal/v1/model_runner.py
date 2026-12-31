@@ -408,25 +408,36 @@ class _PagedForwardState(NamedTuple):
     greedy_verification: mx.array | None = None
 
     def with_prompt_suffix(self, prompt: "_PagedForwardState") -> "_PagedForwardState":
-        """Restore packed ordering after independent prompt and tree forwards."""
-        assert self.logits is not None and prompt.logits is not None
-        assert (
-            self.target_hidden_states is not None
-            and prompt.target_hidden_states is not None
-        )
+        """Restore decode-first row order after two forwards of one step."""
+        assert self.logits is not None
         assert not self.target_aux_hidden_states and not prompt.target_aux_hidden_states
 
         def append(left: list[int], right: list[int]) -> list[int]:
             return left + [left[-1] + n for n in right[1:]]
 
+        hidden = self.target_hidden_states
+        if hidden is not None:
+            assert prompt.target_hidden_states is not None
+            hidden = mx.concatenate([hidden, prompt.target_hidden_states], axis=-2)
+        else:
+            assert prompt.target_hidden_states is None
+
+        logits = self.logits
+        if prompt.logits is None:
+            # A plain continuation writes cache state but has no sample row.
+            assert prompt.intermediate_only
+            bounds = self.logits_cu_seqlens + [self.logits_cu_seqlens[-1]] * len(
+                prompt.prefill_reqs
+            )
+        else:
+            logits = mx.concatenate([logits, prompt.logits], axis=-2)
+            bounds = append(self.logits_cu_seqlens, prompt.logits_cu_seqlens)
         return self._replace(
             prefill_reqs=prompt.prefill_reqs,
-            logits=mx.concatenate([self.logits, prompt.logits], axis=-2),
-            target_hidden_states=mx.concatenate(
-                [self.target_hidden_states, prompt.target_hidden_states], axis=-2
-            ),
+            logits=logits,
+            target_hidden_states=hidden,
             cu_seqlens=append(self.cu_seqlens, prompt.cu_seqlens),
-            logits_cu_seqlens=append(self.logits_cu_seqlens, prompt.logits_cu_seqlens),
+            logits_cu_seqlens=bounds,
         )
 
 
@@ -1660,8 +1671,21 @@ class MetalModelRunner:
         )
 
     # ------------------------------------------------------------------
-    # Unified prefill + decode (single forward pass)
+    # Paged prefill and decode within one scheduler step
     # ------------------------------------------------------------------
+
+    def _split_int8_prompt(self, prefill_reqs: list[PrefillRequest]) -> bool:
+        """Keep single-prompt INT8, recurrent scan and routed expert dispatch."""
+        from vllm_metal.attention.impls.qwen4_int8 import INT8_PREFILL_MIN_ROWS
+
+        return (
+            self.vllm_config.speculative_config is None
+            and envs.VLLM_METAL_INT8_PREFILL
+            and not envs.VLLM_METAL_DISABLE_NAX
+            and len(prefill_reqs) == 1
+            and len(prefill_reqs[0].token_ids) >= INT8_PREFILL_MIN_ROWS
+            and get_ops().nax_supported()
+        )
 
     def _start_paged_forward(
         self,
@@ -1671,6 +1695,7 @@ class MetalModelRunner:
         scheduler_output: SchedulerOutput,
     ) -> None:
         """Submit the scheduled forward work and stash its sampling state."""
+        split_prompt = False
         plan = self.hybrid_runtime_plan if prefill_reqs else None
         if plan is not None and plan.qsa_indexer is not None and self._drafter is None:
             replay = forward_qwen4_replay(
@@ -1679,6 +1704,7 @@ class MetalModelRunner:
             if replay is not None:
                 self._execute_model_state = replay
                 return
+            split_prompt = bool(decode_reqs) and self._split_int8_prompt(prefill_reqs)
         # Sparse routes reference entire banks. MLX counts the byte extent
         # of each binding, including unused pages. Scope the submission
         # limit to this forward and respect explicit environment settings.
@@ -1718,10 +1744,19 @@ class MetalModelRunner:
             if (
                 prefill_reqs
                 and decode_reqs
-                and getattr(self._drafter, "forest", None)
-                and is_qwen4_dflash(self.vllm_config.speculative_config)
-                and self._native_sampling_enabled
-                and self.merge_verify_windows
+                and (
+                    split_prompt
+                    or (
+                        getattr(self._drafter, "forest", None)
+                        and is_qwen4_dflash(self.vllm_config.speculative_config)
+                        and self._native_sampling_enabled
+                        and self.merge_verify_windows
+                        and any(
+                            scheduler_output.scheduled_spec_decode_tokens.get(rid)
+                            for rid, _ in decode_reqs
+                        )
+                    )
+                )
                 and not scheduler_output.has_structured_output_requests
                 and not self._is_pooling
                 and not self._lora.step_uses_adapter
@@ -1734,10 +1769,6 @@ class MetalModelRunner:
                     for p in prefill_reqs
                 )
                 and all(state.mrope_position_delta is None for _, state in decode_reqs)
-                and any(
-                    scheduler_output.scheduled_spec_decode_tokens.get(rid)
-                    for rid, _ in decode_reqs
-                )
             ):
                 # The two groups own distinct writable pages after CoW.
                 # Submit the suffix first: only the last forward may leave
@@ -1745,7 +1776,7 @@ class MetalModelRunner:
                 prompt = self._forward_paged(
                     batch, prefill_reqs, [], scheduler_output, split_mixed=True
                 )
-                verify = self._forward_paged(
+                decode = self._forward_paged(
                     batch,
                     [],
                     decode_reqs,
@@ -1753,10 +1784,8 @@ class MetalModelRunner:
                     split_mixed=True,
                     apply_block_updates=False,
                 )
-                self._execute_model_state = verify.with_prompt_suffix(prompt)
-                logger.info_once(
-                    "Qwen4 independent prompt and tree verification active"
-                )
+                self._execute_model_state = decode.with_prompt_suffix(prompt)
+                logger.info_once("Qwen4 independent prompt and decode forwards active")
                 return
             self._execute_model_state = self._forward_paged(
                 batch, prefill_reqs, decode_reqs, scheduler_output
