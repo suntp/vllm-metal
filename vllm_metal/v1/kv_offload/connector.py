@@ -121,13 +121,21 @@ def _stage_next_pages(storage, owner, demand: int) -> None:
 
 
 class _ColdPrefills:
-    """Keep simultaneous SSD misses together for at most one thread timeslice."""
+    """Coalesce cold misses without waiting on a hit or sleeping in the scheduler."""
 
     def __init__(self) -> None:
         self._group: set[str] = set()
         self._pending: set[str] = set()
         self._deadline: float | None = None
         self._hold = False
+
+    def join_misses(self, group: set[str]) -> None:
+        # Defer only the first step with a completed miss. Asynchronous
+        # partial-tail probes may span several otherwise empty steps.
+        if group != self._group:
+            self._pending = group.copy() if group.isdisjoint(self._group) else set()
+            self._group = group
+        self._hold = len(group) > 1 and self._pending == group
 
     def begin_step(self, group: set[str]) -> None:
         # Freeze eligibility for the whole step, including reordered queues.
@@ -171,6 +179,8 @@ class MetalOffloadingConnector(OffloadingConnector):
 
         self._persistence: PrefixPersistence | None = None
         self._cold_prefills = _ColdPrefills()
+        self._finishing: set[str] = set()
+        self._joining: set[str] = set()
         self.history_layout = None
         # The worker builds the connector before it allocates the KV cache.
         if role == KVConnectorRole.WORKER:
@@ -202,55 +212,90 @@ class MetalOffloadingConnector(OffloadingConnector):
         assert kv_transfer_config.engine_id is not None
         self._engine_id = kv_transfer_config.engine_id
         if role == KVConnectorRole.SCHEDULER:
-            if uses_qwen4_verifier(vllm_config.speculative_config):
-                # Local CoW may reuse sub-page prefixes. Only a complete
-                # page has a committed draft history and boundary HC. Keep
-                # the scheduler's aligned recurrent hand-offs enabled.
-                scheduler = self.connector_scheduler
-                assert scheduler is not None
+            scheduler = self.connector_scheduler
+            assert scheduler is not None
+            verifier = uses_qwen4_verifier(vllm_config.speculative_config)
+            if verifier:
+                # Only whole pages carry committed draft history.
                 scheduler.config = scheduler.config._replace(
                     supports_partial_tail=False
                 )
-                if (
-                    kv_transfer_config.kv_connector_extra_config.get(AUTO_OFFLOAD_KEY)
-                    and isinstance(scheduler.manager, MetalTieringManager)
-                    and len(scheduler.manager.secondary_tiers) == 1
-                    and scheduler.manager.secondary_tiers[0].file_slots is not None
-                ):
-                    # Only publish complete terminal checkpoints on disk.
+            # Plain async prefill may export several partial checkpoints
+            # together. Reuse the resident archive instead of immediately
+            # gathering every handoff in front of the first decode.
+            plain_tails = (
+                vllm_config.speculative_config is None
+                and vllm_config.scheduler_config.async_scheduling
+                and scheduler.config.supports_partial_tail
+                and not scheduler.config.num_hash_lookahead_tokens
+                and scheduler.config.cache_hit_alignment_tokens
+                == scheduler.config.tokens_per_hash
+            )
+            if (
+                (verifier or plain_tails)
+                and kv_transfer_config.kv_connector_extra_config.get(AUTO_OFFLOAD_KEY)
+                and isinstance(scheduler.manager, MetalTieringManager)
+                and len(scheduler.manager.secondary_tiers) == 1
+                and scheduler.manager.secondary_tiers[0].file_slots is not None
+            ):
+                if verifier:
                     scheduler.config = scheduler.config._replace(retention_interval=0)
-                    self._persistence = PrefixPersistence(
-                        scheduler,
-                        batch_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
-                    )
+                self._persistence = PrefixPersistence(
+                    scheduler,
+                    batch_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+                )
             self._scheduler_connectors[self._engine_id] = self
 
     @property
+    def _whole_page_policy(self) -> PrefixPersistence | None:
+        policy = self._persistence
+        return (
+            policy
+            if policy and not policy.scheduler.config.supports_partial_tail
+            else None
+        )
+
+    @property
     def requires_full_checkpoint(self) -> bool:
-        return self._persistence is not None
+        return self._whole_page_policy is not None
 
     def reset_cache(self):
         self._cold_prefills.begin_step(set())
+        self._joining = set()
+        self._finishing.clear()
         if self._persistence is not None:
             self._persistence.reset()
         return super().reset_cache()
 
     def plan_idle_prefills(self, requests) -> None:
-        if self._persistence is not None:
-            self._cold_prefills.begin_step({request.request_id for request in requests})
+        if self.requires_full_checkpoint:
+            self._cold_prefills.begin_step({r.request_id for r in requests})
+        else:
+            self._joining = set()
+
+    def plan_finishing_prefills(self, group: set[str]) -> None:
+        self._joining = group
+        self._cold_prefills.join_misses(group)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         policy = self._persistence
-        if policy is not None and policy.local_only(request, num_computed_tokens):
+        whole_pages = self._whole_page_policy
+        if whole_pages and whole_pages.local_only(request, num_computed_tokens):
             return 0, False
         result = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        if policy is not None and result[0] is not None:
-            if (
-                not num_computed_tokens
-                and not result[0]
-                and self._cold_prefills.defer(request.request_id)
-            ):
-                return None, False
+        if result[0] is None:
+            return result
+
+        rid = request.request_id
+        cold = not num_computed_tokens and not result[0]
+        joining = cold and rid in self._joining
+        if cold and (whole_pages or joining) and self._cold_prefills.defer(rid):
+            return None, False
+        if policy is not None:
+            if joining and not request.resumable:
+                self._finishing.add(rid)
+            elif self._finishing:
+                self._finishing.discard(rid)
             policy.before_alloc(request, num_computed_tokens)
         return result
 
@@ -285,7 +330,15 @@ class MetalOffloadingConnector(OffloadingConnector):
         build = super().build_connector_meta
         if self._persistence is None:
             return build(scheduler_output)
-        return self._persistence.build(scheduler_output, build)
+        if self.requires_full_checkpoint:
+            return self._persistence.build(scheduler_output, build)
+        if not self._finishing:
+            return build(scheduler_output)
+        try:
+            return self._persistence.build(scheduler_output, build, self._finishing)
+        finally:
+            self._finishing.difference_update(scheduler_output.finished_req_ids)
+            self._finishing.difference_update(scheduler_output.preempted_req_ids or ())
 
     def register_kv_caches(self, kv_caches) -> None:
         from vllm_metal.attention.caches.storage import KVCacheStorage
@@ -365,7 +418,7 @@ class MetalOffloadingConnector(OffloadingConnector):
             # The issued IDs are authoritative. Use the remaining prompt
             # only as lookahead to amortize imports during long prefills.
             owner = self._scheduler_connectors.get(self._engine_id)
-            policy = owner._persistence if owner is not None else None
+            policy = owner._whole_page_policy if owner is not None else None
             pending = (
                 policy.pending_pages(
                     output.num_scheduled_tokens,
@@ -387,10 +440,11 @@ class MetalOffloadingConnector(OffloadingConnector):
         ):
             return
         owner = self._scheduler_connectors.get(self._engine_id)
-        if owner is None or owner._persistence is None:
+        policy = owner._whole_page_policy if owner is not None else None
+        if policy is None:
             return
-        pool = owner._persistence.pool
-        if pool is None or owner._persistence.scheduler._req_status:
+        pool = policy.pool
+        if pool is None or policy.scheduler._req_status:
             return
         # Preserve all local prefix matches, including partial hash aliases.
         keep = storage.resident_blocks
