@@ -207,7 +207,7 @@ class TestAsyncNgramDraftSlots:
         scheduler_output = _scheduler_output(scheduled_spec_decode_tokens=slots)
         scheduler_output.scheduled_cached_reqs.req_ids = list(slots)
 
-        checkpoints = {"prompt": (32, (7, 8))}
+        checkpoints = {"prompt": [(32, (7, 8))]}
         scheduler_output.metal_prompt_checkpoints = checkpoints
         counts: dict[str, tuple[int, int]] = {}
         prepared = resolve_async_drafts(

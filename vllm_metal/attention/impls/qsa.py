@@ -1137,15 +1137,6 @@ class QSAPagedAttentionWrapper(nn.Module):
                     self._decode_attention(queries[j], prefix[: past + j + 1])
                 )
         if dense < rows:
-            if not dense and _verify_sparse.ready.get(rows):
-                output = self._single_packed_attention(
-                    q, index_query, positions, past, kv_table, compressed_table
-                )
-                if output is not None:
-                    return _verify_projection(
-                        self._inner.o_proj,
-                        _gate_attention(output, gate, compile_gate=True),
-                    )
             picks, share = self._single_verify_picks(
                 ctx, index_query, positions, past, dense, compressed_table, rows
             )
@@ -1581,8 +1572,21 @@ class QSAPagedAttentionWrapper(nn.Module):
                     compressed_table,
                 )
 
+            def packed_projection():
+                if dense:
+                    return None
+                output = self._single_packed_attention(
+                    q, index_query, positions, past, kv_table, compressed_table
+                )
+                if output is None:
+                    return None
+                return _verify_projection(
+                    inner.o_proj, _gate_attention(output, gate, compile_gate=True)
+                )
+
             if check.ready.get(length):
-                return attend_window()
+                packed = packed_projection()
+                return attend_window() if packed is None else packed
         # Wide windows use regular projections and the same causal QSA
         # tiles. Keep short-window fusion and its first-use probe intact.
         if (
@@ -1678,7 +1682,15 @@ class QSAPagedAttentionWrapper(nn.Module):
         reference = mx.concatenate(pieces, axis=1)
         if fused_verify:
             # Both attention paths only read the pages written above.
-            return check.run(length, attend_window, lambda: reference)
+            verified = check.run(length, attend_window, lambda: reference)
+            # The probe checks the reference reduction. Use the same NAX
+            # reduction on the first eligible layer as on subsequent calls,
+            # including after a process restart with a restored prefix.
+            if check.ready.get(length):
+                packed = packed_projection()
+                if packed is not None:
+                    return packed
+            return verified
         return reference
 
     def _select_sparse_suffix(

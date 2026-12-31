@@ -175,47 +175,41 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             auxiliary_caches=self._state_caches[1:],
         )
 
-    def prefill_checkpoint(
-        self, checkpoints: dict[int, dict[str, tuple[int, int]]], req_id: str
-    ) -> tuple[int, tuple[int, ...]] | None:
-        """Use the detached blocks reserved by the scheduler in state-group order."""
-        rows = [
-            checkpoints[group][req_id]
-            for group in self._state_group_indices
-            if req_id in checkpoints.get(group, {})
-        ]
-        if not rows:
-            return None
-        offset = rows[0][0]
-        if len(rows) != len(self._state_group_indices) or any(
-            position != offset or block <= 0 for position, block in rows
-        ):
-            raise RuntimeError("Inconsistent state groups for a prompt checkpoint")
-        return offset, tuple(block for _, block in rows)
-
     def prefill_checkpoints(
         self,
         req_id: str,
         start: int,
         length: int,
         detached: dict[int, dict[str, tuple[int, int]]] | None,
-        previous: tuple[int, tuple[int, ...]] | None,
+        previous: list[tuple[int, tuple[int, ...]]] | None,
     ) -> list[tuple[int, tuple[int, ...]]]:
-        """Return the preceding hash and the final detached state in scan order."""
-        cuts = []
-        if previous is not None:
-            boundary, targets = previous
-            cuts.append((boundary - start, targets))
-        if detached and (tail := self.prefill_checkpoint(detached, req_id)):
-            cuts.append(tail)
+        """Emit the preceding hash and the final detached state in scan order."""
+        result = []
+        for boundary, targets in previous or ():
+            result.append((boundary - start, targets))
+        if detached:
+            rows = [
+                detached[group][req_id]
+                for group in self._state_group_indices
+                if req_id in detached.get(group, {})
+            ]
+            if rows:
+                offset = rows[0][0]
+                if any(position != offset for position, _ in rows):
+                    raise RuntimeError(
+                        "Inconsistent state groups for a prompt checkpoint"
+                    )
+                result.append((offset, tuple(block for _, block in rows)))
         last = 0
-        for offset, targets in cuts:
-            if not last < offset < length or len(targets) != len(
-                self._state_group_indices
+        for offset, targets in result:
+            if len(targets) != len(self._state_group_indices) or any(
+                b <= 0 for b in targets
             ):
-                raise RuntimeError("Invalid prompt checkpoint order or layout")
+                raise RuntimeError("Inconsistent state groups for a prompt checkpoint")
+            if not last < offset < length:
+                raise RuntimeError("Invalid checkpoint order or prefill span")
             last = offset
-        return cuts
+        return result
 
     def kv_scheduler_group_indices(self) -> tuple[int, ...]:
         """Return scheduler KV groups consumed by attention layers."""

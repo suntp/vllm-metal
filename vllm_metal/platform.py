@@ -1480,7 +1480,6 @@ class MetalPlatform(Platform):
         """Ask vLLM to keep aligned chunk boundaries for new prefix branches."""
         from math import lcm
 
-        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
         from vllm_metal.v1.kv_offload.config import supports_async_mtp_transfer
         from vllm_metal.v1.model_provider import is_qwen4_moe
 
@@ -1491,15 +1490,7 @@ class MetalPlatform(Platform):
             or not is_qwen4_moe(getattr(model, "hf_config", None))
             or not cache.enable_prefix_caching
             or cache.prefix_cache_retention_interval != 0
-            or (
-                vllm_config.kv_transfer_config is not None
-                and not (
-                    supports_async_mtp_transfer(vllm_config)
-                    and uses_qwen4_verifier(
-                        getattr(vllm_config, "speculative_config", None)
-                    )
-                )
-            )
+            or not supports_async_mtp_transfer(vllm_config)
             or cache.kv_offloading_size
         ):
             return

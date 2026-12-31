@@ -3421,6 +3421,13 @@ def test_qwen4_prefix_match_preserves_the_physical_state_page():
     assert cache.block_size == cache.mamba_block_size == 1056
     assert cache.prefix_cache_retention_interval == 8448
 
+    config.kv_transfer_config = SimpleNamespace(kv_connector="MetalOffloadingConnector")
+    cache.prefix_cache_retention_interval = 0
+    cache.prefix_match_unit = None
+    MetalPlatform._retain_qwen4_prefill_checkpoints(config)
+    assert cache.prefix_match_unit == 32
+    assert cache.prefix_cache_retention_interval == 0
+
 
 def test_dflash_private_tails_do_not_enlarge_committed_pages(monkeypatch):
     from vllm.platforms.interface import Platform

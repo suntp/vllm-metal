@@ -179,17 +179,14 @@ class TestHybridAlignRuntime:
         runtime = HybridPagedAttentionRuntime.__new__(HybridPagedAttentionRuntime)
         runtime._state_group_indices = (3, 1)
         slots = {1: {"r": (8, 9)}, 3: {"r": (8, 7)}}
-        assert runtime.prefill_checkpoint(slots, "r") == (8, (7, 9))
-        assert runtime.prefill_checkpoint(slots, "other") is None
-        assert runtime.prefill_checkpoints("r", 12, 10, slots, (16, (3, 4))) == [
-            (4, (3, 4)),
+        assert runtime.prefill_checkpoints("r", 16, 12, slots, [(20, (2, 5))]) == [
+            (4, (2, 5)),
             (8, (7, 9)),
         ]
-        with pytest.raises(RuntimeError, match="Invalid prompt checkpoint"):
-            runtime.prefill_checkpoints("r", 12, 10, slots, (20, (3, 4)))
+        assert not runtime.prefill_checkpoints("other", 16, 12, slots, None)
         slots[1]["r"] = (4, 9)
         with pytest.raises(RuntimeError, match="Inconsistent state groups"):
-            runtime.prefill_checkpoint(slots, "r")
+            runtime.prefill_checkpoints("r", 16, 12, slots, None)
 
     def test_storage_matches_upstream_allocation(self) -> None:
         runtime = self._make_runtime()

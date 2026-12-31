@@ -3177,7 +3177,7 @@ class MetalModelRunner:
         prompt_checkpoints = getattr(scheduler_output, "metal_prompt_checkpoints", None)
         draft_ctx = ProposeContext(
             prompt_checkpoints={
-                rid: value[0] for rid, value in prompt_checkpoints.items()
+                rid: cuts[-1][0] for rid, cuts in prompt_checkpoints.items()
             }
             if prompt_checkpoints
             else None,

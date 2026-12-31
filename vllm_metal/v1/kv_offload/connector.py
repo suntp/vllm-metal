@@ -217,6 +217,10 @@ class MetalOffloadingConnector(OffloadingConnector):
                     )
             self._scheduler_connectors[self._engine_id] = self
 
+    @property
+    def requires_full_checkpoint(self) -> bool:
+        return self._persistence is not None
+
     def reset_cache(self):
         self._cold_prefills.begin_step(set())
         if self._persistence is not None:
@@ -326,12 +330,13 @@ class MetalOffloadingConnector(OffloadingConnector):
         if not storage.elastic:
             return
         high = max(output.new_block_ids_to_zero or (), default=-1)
-        # Detached blocks may not appear in the list of pages to zero.
+        # Detached state blocks need residency even when zeroing is elided.
         for group in (output.mamba_prefill_checkpoints or {}).values():
             for _, target in group.values():
                 high = max(high, target)
-        for _, targets in getattr(output, "metal_prompt_checkpoints", {}).values():
-            high = max(high, max(targets))
+        for cuts in getattr(output, "metal_prompt_checkpoints", {}).values():
+            for _, targets in cuts:
+                high = max(high, max(targets))
         for src, dst in output.kv_cache_block_copies or ():
             high = max(high, src, dst)
         for req in output.scheduled_new_reqs:
