@@ -476,6 +476,43 @@ def test_idle_prefills_defer_only_the_initial_miss(monkeypatch):
     assert not batch.defer("a")
 
 
+def test_stage_ahead_of_decode_peeks_without_consuming_recycled_pages():
+    from unittest.mock import Mock
+
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+
+    from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
+
+    queue = FreeKVCacheBlockQueue([KVCacheBlock(i) for i in (4, 1, 7)])
+    owner = Mock()
+    pool = owner._kv_cache_manager.block_pool
+    pool.free_block_queue = queue
+    pool.get_num_free_blocks.return_value = 3
+    storage = Mock(resident_blocks=4, growth_blocks=3)
+    storage.config.num_blocks = 8
+    storage.config.kv_cache_groups = [Mock()]
+    storage.config.kv_cache_groups[0].kv_cache_spec.block_size = 8
+    storage.config.prefix_cacheable_group_ids = (0, 1)
+    worker = SimpleNamespace(_engine_id="e", _scheduler_connectors={"e": owner})
+    req = SimpleNamespace(num_prompt_tokens=6, num_computed_tokens=6, max_tokens=3)
+    owner.connector_scheduler._req_status = {"r": SimpleNamespace(req=req)}
+    step = SimpleNamespace(num_scheduled_tokens={"r": 6}, scheduled_new_reqs=[])
+    # Two more tokens fit on the page after the sample from the prompt.
+    MetalOffloadingConnector._stage_decode_pages(worker, storage, step)
+    storage.prepare_growth.assert_not_called()
+    req.max_tokens += 1
+    MetalOffloadingConnector._stage_decode_pages(worker, storage, step)
+    storage.prepare_growth.assert_called_once_with(5)
+    storage.prepare_growth.reset_mock()
+    req.num_prompt_tokens = 12
+    MetalOffloadingConnector._stage_decode_pages(worker, storage, step)
+    storage.prepare_growth.assert_not_called()
+    step.scheduled_new_reqs = [SimpleNamespace(req_id="r")]
+    MetalOffloadingConnector._stage_decode_pages(worker, storage, step)
+    storage.prepare_growth.assert_called_once_with(5)
+    assert [b.block_id for b in queue.popleft_n(3)] == [4, 1, 7]
+
+
 def test_checkpoint_copy_headroom_respects_idle_and_release_fences():
     from unittest.mock import Mock
 
