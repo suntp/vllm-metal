@@ -61,8 +61,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         *,
         hybrid_plan: HybridRuntimePlan,
         dtype: mx.Dtype,
-        # Scheduler-side mamba caching strategy.
-        mamba_cache_mode: str = "none",
+        prefix_caching: bool = False,
         qwen4_mtp_max_seqs: int = 0,
         kv_residency: tuple[int, int] | None = None,
     ) -> None:
@@ -71,13 +70,13 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._qwen4_mtp_max_seqs = qwen4_mtp_max_seqs
         self._retained_rows: tuple[tuple[str, int, int], ...] = ()
         self._dtype = dtype
+        self._prefix_caching = prefix_caching
         for component in hybrid_plan.state_components:
             family = component.family
-            if mamba_cache_mode not in family.supported_cache_modes:
+            if prefix_caching and not family.supports_prefix_caching:
                 raise NotImplementedError(
-                    f"hybrid paged attention does not support mamba_cache_mode="
-                    f"{mamba_cache_mode!r} for the {family.label!r} state "
-                    f"family (supported: {family.supported_cache_modes})"
+                    "hybrid paged attention does not support prefix caching for "
+                    f"the {family.label!r} state family"
                 )
         self._cache = None
         self._state_caches: tuple[PagedStateCache, ...] = ()
@@ -105,8 +104,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 if any(name in attention_names for name in group.layer_names)
             )
         self._group_block_sizes = tuple(
-            config.kv_cache_groups[i].kv_cache_spec.block_size
-            for i in self._scheduler_group_indices
+            config.kv_cache_groups[i].block_size for i in self._scheduler_group_indices
         )
 
         self._bind_state_caches(config)
@@ -159,10 +157,10 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         state_specs = [self.storage.specs[name] for name in state_names]
         if any(not isinstance(spec, MambaSpec) for spec in state_specs):
             raise ValueError("Hybrid state components require MambaSpec cache groups")
-        layouts = {(spec.block_size, spec.mamba_cache_mode) for spec in state_specs}
+        layouts = {spec.block_size for spec in state_specs}
         if len(layouts) != 1:
-            raise ValueError("Hybrid state groups must share block size and cache mode")
-        ((block_size, cache_mode),) = layouts
+            raise ValueError("Hybrid state groups must share block size")
+        (block_size,) = layouts
         self._state_caches = tuple(
             PagedStateCache(
                 self.storage.state_views(names),
@@ -170,15 +168,54 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             )
             for names in component_names
         )
-        self.prefill_checkpoint_alignment = getattr(
-            state_specs[0], "prefill_checkpoint_alignment", None
-        )
         self._state_manager = AlignStateManager(
             self._state_caches[0],
             block_size,
-            mamba_cache_mode=cache_mode,
+            prefix_caching=self._prefix_caching,
             auxiliary_caches=self._state_caches[1:],
         )
+
+    def prefill_checkpoint(
+        self, checkpoints: dict[int, dict[str, tuple[int, int]]], req_id: str
+    ) -> tuple[int, tuple[int, ...]] | None:
+        """Use the detached blocks reserved by the scheduler in state-group order."""
+        rows = [
+            checkpoints[group][req_id]
+            for group in self._state_group_indices
+            if req_id in checkpoints.get(group, {})
+        ]
+        if not rows:
+            return None
+        offset = rows[0][0]
+        if len(rows) != len(self._state_group_indices) or any(
+            position != offset or block <= 0 for position, block in rows
+        ):
+            raise RuntimeError("Inconsistent state groups for a prompt checkpoint")
+        return offset, tuple(block for _, block in rows)
+
+    def prefill_checkpoints(
+        self,
+        req_id: str,
+        start: int,
+        length: int,
+        detached: dict[int, dict[str, tuple[int, int]]] | None,
+        previous: tuple[int, tuple[int, ...]] | None,
+    ) -> list[tuple[int, tuple[int, ...]]]:
+        """Return the preceding hash and the final detached state in scan order."""
+        cuts = []
+        if previous is not None:
+            boundary, targets = previous
+            cuts.append((boundary - start, targets))
+        if detached and (tail := self.prefill_checkpoint(detached, req_id)):
+            cuts.append(tail)
+        last = 0
+        for offset, targets in cuts:
+            if not last < offset < length or len(targets) != len(
+                self._state_group_indices
+            ):
+                raise RuntimeError("Invalid prompt checkpoint order or layout")
+            last = offset
+        return cuts
 
     def kv_scheduler_group_indices(self) -> tuple[int, ...]:
         """Return scheduler KV groups consumed by attention layers."""
@@ -252,6 +289,11 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             raise RuntimeError(
                 f"Hybrid model is missing planned {family.label!r} modules"
             )
+        # mlx-vlm's batch-invariant decode (Qwen4) reads the layer weights
+        # directly, so single-token steps would bypass these wrappers.
+        text_model: Any = getattr(model, "language_model", model)
+        if callable(getattr(text_model, "_batch_invariant_decode", None)):
+            text_model._batch_invariant_decode = None
         return patched
 
     def patch_model(self, model: nn.Module) -> int:

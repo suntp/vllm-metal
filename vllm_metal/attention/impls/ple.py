@@ -102,7 +102,12 @@ def _try_prompt_conv(inner, normed, history, gated):
         and mx.default_device() == mx.gpu
     ):
         return None
-    return _ple_convolution(normed, history, w, gated, inner.conv1d.dilation)
+    result = _ple_convolution(normed, history, w, gated, inner.conv1d.dilation)
+    # The scatter mutates the same backing pool as the lazy history gather.
+    # Materialize that read before publishing the tail, even when another
+    # consumer submits the pool before the convolution output.
+    tail = mx.depends(mx.contiguous(normed[:, -width:]), [history])
+    return result, tail
 
 
 class _VerifyMMapLookup(QuantizedMMapNGramEmbedding):
@@ -535,11 +540,10 @@ class PLEPagedWrapper(nn.Module):
             and not ctx.num_decode_requests
             and not inner.training
         ):
-            result = _try_prompt_conv(inner, normed, conv_rows, gated)
-            if result is not None:
-                state_cache.write_conv_rows(
-                    cache_idx, mx.contiguous(normed[:, -width:]), ids
-                )
+            prompt = _try_prompt_conv(inner, normed, conv_rows, gated)
+            if prompt is not None:
+                result, tail = prompt
+                state_cache.write_conv_rows(cache_idx, tail, ids)
                 return result
         if graph is not None:
             # The only prefix is the convolution history, so every valid

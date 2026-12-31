@@ -711,6 +711,7 @@ def _lora_config_stub(
     max_cpu_loras: int | None = None,
     target_modules: list[str] | None = None,
     lora_dtype: torch.dtype = torch.float32,
+    enable_embedding_modules: bool = False,
 ) -> SimpleNamespace:
     """Stand-in for ``vllm.config.lora.LoRAConfig`` — only the fields the manager reads."""
     return SimpleNamespace(
@@ -718,6 +719,7 @@ def _lora_config_stub(
         max_lora_rank=max_lora_rank,
         max_cpu_loras=max_cpu_loras,
         target_modules=target_modules,
+        enable_embedding_modules=enable_embedding_modules,
         lora_dtype=lora_dtype,
     )
 
@@ -1368,7 +1370,9 @@ def test_add_adapter_rejects_embedding_lora_metal_cannot_apply(extra: str) -> No
     return wrong outputs with no error, so the load must fail instead."""
     manager = model_manager_mod.MLXLoRAModelManager(
         model=_TwoLinearModel(),
-        lora_config=_lora_config_stub(max_loras=1, max_lora_rank=1),
+        lora_config=_lora_config_stub(
+            max_loras=1, max_lora_rank=1, enable_embedding_modules=True
+        ),
         max_num_seqs=1,
         max_num_batched_tokens=2,
         dtype=mx.float32,

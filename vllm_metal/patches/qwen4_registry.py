@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 MoE metadata for the vLLM 0.34 frontend."""
+"""Qwen4 MoE metadata for the Metal frontend."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 from transformers import Qwen4ExpConfig
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 
 from vllm_metal import envs
 from vllm_metal.v1.model_provider import QWEN4_MOE_ARCHITECTURE, is_qwen4_moe
@@ -47,7 +49,7 @@ _original_draft_override = SpeculativeConfig.hf_config_override
 
 
 def _qwen4_draft_override(hf_config: PreTrainedConfig, transformers_mtp_overrides=None):
-    # vLLM 0.34 serializes this callable into the spawned engine configuration.
+    # vLLM serializes this callable into the spawned engine configuration.
     if is_qwen4_moe(hf_config) and transformers_mtp_overrides is None:
         hf_config = copy.deepcopy(hf_config)
         hf_config.model_type = "qwen4_exp"
@@ -56,6 +58,18 @@ def _qwen4_draft_override(hf_config: PreTrainedConfig, transformers_mtp_override
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
     model_type = "qwen4_moe"
+
+
+class MetalMTPSpeculatorConfig(MTPSpeculatorConfig):
+    # Only target state enters the shared KV pool. The draft has private KV.
+    draft_kv_depends_on_lookahead = False
+
+
+_LOCAL_MTP = "metal_private_mtp"
+
+
+def uses_private_mtp(spec: object) -> bool:
+    return is_qwen4_mtp(spec) and getattr(spec, "custom_method", None) == _LOCAL_MTP
 
 
 class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
@@ -141,14 +155,14 @@ class Qwen4MoeModelConfig(VerifyAndUpdateConfig):
         # Leave shared hash formats and explicit upstream fallbacks alone.
         if (
             spec is not None
+            and is_qwen4_mtp(spec)
             and vllm_config.kv_transfer_config is None
             # Metal consumes an explicit zero before vLLM creates a connector.
             and cache_config.kv_offloading_size in (None, 0)
             and vllm_config.kv_events_config is None
-            and not spec.disable_lookahead_block_hashes
         ):
             local_spec = copy.copy(spec)
-            local_spec.disable_eagle_block_drop = True
+            local_spec.custom_method = _LOCAL_MTP
             vllm_config.speculative_config = local_spec
 
 
@@ -174,7 +188,10 @@ def register_qwen4_moe() -> None:
             QWEN4_MOE_ARCHITECTURE,
             f"vllm_metal.patches.qwen4_model:{QWEN4_MOE_ARCHITECTURE}",
         )
-    MODELS_CONFIG_MAP.setdefault(QWEN4_MOE_ARCHITECTURE, Qwen4MoeModelConfig)
+    # vLLM's CUDA hook rejects DFlash2 for this architecture. The Metal
+    # verifier implements its own GDN state and QSA paths.
+    MODELS_CONFIG_MAP[QWEN4_MOE_ARCHITECTURE] = Qwen4MoeModelConfig
+    register_speculative_method(_LOCAL_MTP, MetalMTPSpeculatorConfig)
 
     if "qwen4" not in TokenizerRegistry.tokenizers:
         TokenizerRegistry.register("qwen4", "vllm.tokenizers.hf", "CachedHfTokenizer")

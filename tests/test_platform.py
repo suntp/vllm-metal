@@ -34,13 +34,15 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    plan_kv_cache,
 )
 from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.worker.gpu.spec_decode import speculator_config
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
@@ -333,7 +335,6 @@ class TestMetalPlatform:
                 block_size=16,
                 kv_cache_dtype_skip_layers=[],
                 enable_prefix_caching=False,
-                mamba_cache_mode="none",
                 mamba_ssm_cache_dtype="float32",
                 mamba_block_size=16,
             ),
@@ -971,6 +972,33 @@ class TestMetalPlatform:
             NotImplementedError, match="watermark_config is not supported on Metal"
         ):
             VllmConfig(watermark_config=WatermarkConfig(key=0))
+
+    def test_mlx_rejects_masked_token_ids(self, monkeypatch) -> None:
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config(
+            model_config=SimpleNamespace(masked_token_ids=[0])
+        )
+        with pytest.raises(NotImplementedError, match="masked_token_ids"):
+            MetalPlatform.check_and_update_config(config)
+
+    @pytest.mark.parametrize("depth", [3, 4])
+    def test_mlx_rejects_excess_async_scheduling_depth(self, monkeypatch, depth):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config()
+        config.scheduler_config.async_scheduling_depth = depth
+        config.scheduler_config.async_scheduling = True
+        with pytest.raises(NotImplementedError, match="async_scheduling_depth"):
+            MetalPlatform.check_and_update_config(config)
+
+    def test_mlx_ignores_async_scheduling_depth_without_async(self, monkeypatch):
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        config = self._platform_config()
+        config.scheduler_config.async_scheduling_depth = 3
+        config.scheduler_config.async_scheduling = False
+
+        MetalPlatform.check_and_update_config(config)
+
+        assert config.scheduler_config.async_scheduling_depth == 3
 
     @pytest.mark.parametrize("backend", ["mlx", "mps"])
     def test_metal_rejects_prefill_context_parallelism(
@@ -2208,7 +2236,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -2246,7 +2273,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=False,
-                    mamba_cache_mode="none",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -2279,7 +2305,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=False,
-                    mamba_cache_mode="none",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=SimpleNamespace(
@@ -2321,7 +2346,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 speculative_config=speculative_config,
@@ -2334,7 +2358,7 @@ print("admission_without_mlx_core")
 
         cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching is True
-        assert cache_config.mamba_cache_mode == "align"
+        assert cache_config.enable_prefix_caching is True
         assert cache_config.mamba_block_size == 16
 
     @pytest.mark.parametrize(("block_size", "mamba_block_size"), [(16, 64), (32, 16)])
@@ -2356,7 +2380,6 @@ print("admission_without_mlx_core")
                     block_size=block_size,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_block_size=mamba_block_size,
                     mamba_ssm_cache_dtype="float32",
                 ),
@@ -2384,9 +2407,8 @@ print("admission_without_mlx_core")
         cache_config = vllm_config.cache_config
         assert (
             cache_config.enable_prefix_caching,
-            cache_config.mamba_cache_mode,
             cache_config.mamba_block_size,
-        ) == (False, "none", 4096)
+        ) == (False, 4096)
 
     def test_handshake_rerun_keeps_the_block_size_the_kv_cache_was_sized_with(
         self, tmp_path
@@ -2427,7 +2449,7 @@ print("admission_without_mlx_core")
         finally:
             reset_config()
 
-        assert cache_config.mamba_cache_mode == "align"
+        assert cache_config.enable_prefix_caching is True
         assert (cache_config.block_size, cache_config.mamba_block_size) == (
             allocated_block_size,
             allocated_block_size,
@@ -2452,9 +2474,8 @@ print("admission_without_mlx_core")
         cache_config = vllm_config.cache_config
         assert (
             cache_config.block_size,
-            cache_config.mamba_cache_mode,
             cache_config.mamba_block_size,
-        ) == (16, "none", CacheConfig.DEFAULT_BLOCK_SIZE)
+        ) == (16, CacheConfig.DEFAULT_BLOCK_SIZE)
 
     @pytest.mark.parametrize("model_type", ["nemotron_h", "granitemoehybrid"])
     def test_check_and_update_config_downgrades_prefix_caching_for_slot_keyed_families(
@@ -2468,7 +2489,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 model_type=model_type,
@@ -2480,7 +2500,7 @@ print("admission_without_mlx_core")
 
         cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching is False
-        assert cache_config.mamba_cache_mode == "none"
+        assert cache_config.enable_prefix_caching is False
         assert cache_config.mamba_block_size == 32768
 
     def test_hybrid_family_lookup_uses_the_text_model_type(
@@ -2494,7 +2514,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 model_type="falcon_h1",
@@ -2506,7 +2525,7 @@ print("admission_without_mlx_core")
             reset_config()
 
         assert vllm_config.cache_config.enable_prefix_caching is False
-        assert vllm_config.cache_config.mamba_cache_mode == "none"
+        assert vllm_config.cache_config.enable_prefix_caching is False
 
     def test_check_and_update_config_rejects_paged_hybrid_without_a_family(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2519,7 +2538,6 @@ print("admission_without_mlx_core")
                     block_size=16,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
                 model_type="falcon_h1",
@@ -2541,7 +2559,6 @@ print("admission_without_mlx_core")
                     block_size=None,
                     kv_cache_dtype_skip_layers=[],
                     enable_prefix_caching=True,
-                    mamba_cache_mode="align",
                     mamba_ssm_cache_dtype="float32",
                 ),
             )
@@ -2551,7 +2568,7 @@ print("admission_without_mlx_core")
 
         cache_config = vllm_config.cache_config
         assert cache_config.enable_prefix_caching is True
-        assert cache_config.mamba_cache_mode == "align"
+        assert cache_config.enable_prefix_caching is True
 
     @pytest.mark.parametrize("dtype", ["auto", "float16", "bfloat16", "float32"])
     def test_check_and_update_config_preserves_upstream_state_dtype(
@@ -3013,7 +3030,7 @@ print("admission_without_mlx_core")
         *,
         max_num_batched_tokens: int,
         mm_processor_kwargs=None,
-        mamba_cache_mode: str = "none",
+        hybrid_prefix_caching: bool = False,
         is_mm_prefix_lm: bool = True,
     ):
         monkeypatch.setattr(
@@ -3049,7 +3066,8 @@ print("admission_without_mlx_core")
         return self._platform_config(
             model_config=model_config,
             cache_config=SimpleNamespace(
-                kv_cache_dtype_skip_layers=[], mamba_cache_mode=mamba_cache_mode
+                kv_cache_dtype_skip_layers=[],
+                enable_prefix_caching=hybrid_prefix_caching,
             ),
             scheduler_config=SimpleNamespace(
                 async_scheduling=False,
@@ -3058,16 +3076,23 @@ print("admission_without_mlx_core")
             ),
         )
 
-    def test_sidecar_mode_disables_chunked_mm_input(self, monkeypatch) -> None:
+    @pytest.mark.parametrize("prefix_caching", [False, True])
+    def test_sidecar_mode_disables_chunked_mm_input(
+        self, monkeypatch, prefix_caching
+    ) -> None:
         vllm_config = self._sidecar_config(monkeypatch, max_num_batched_tokens=1024)
+        vllm_config.cache_config.enable_prefix_caching = prefix_caching
         MetalPlatform.check_and_update_config(vllm_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is True
 
     def test_sidecar_mode_leaves_align_mode_alone(self, monkeypatch) -> None:
         vllm_config = self._sidecar_config(
-            monkeypatch, max_num_batched_tokens=1024, mamba_cache_mode="align"
+            monkeypatch, max_num_batched_tokens=1024, hybrid_prefix_caching=True
         )
-        MetalPlatform.check_and_update_config(vllm_config)
+        from vllm_metal.platform_config import _apply_vision_sidecar_scheduler_policy
+
+        vllm_config.model_config.is_hybrid = True
+        _apply_vision_sidecar_scheduler_policy(vllm_config, vllm_config.model_config)
         assert vllm_config.scheduler_config.disable_chunked_mm_input is False
 
     def test_sidecar_mode_without_prefix_lm_leaves_the_flag_alone(
@@ -3197,7 +3222,7 @@ class TestAutoFitMaxModelLenChain:
     """The -1 sentinel drives the null-block auto-fit contract on Metal shapes.
 
     Builds the gemma-4-31B mixed-attention KV shape and runs vLLM's
-    ``get_kv_cache_configs`` against fixed synthetic memory budgets: the
+    ``plan_kv_cache`` against fixed synthetic memory budgets: the
     fitted length leaves the null block free, a too-small pool fails, and
     the mixed layout keeps its budget shape (issue #505).
     """
@@ -3222,7 +3247,7 @@ class TestAutoFitMaxModelLenChain:
             original_max_model_len=original_max_model_len,
             max_in_flight_tokens=self._MAX_BATCH_TOKENS,
         )
-        return runner.vllm_config, runner.get_kv_cache_spec()
+        return runner.vllm_config, runner.get_kv_cache_layer_configs()
 
     def test_reduced_length_reserves_the_null_block(self) -> None:
         """The fitted length must never need the whole pool: BlockPool keeps
@@ -3232,12 +3257,12 @@ class TestAutoFitMaxModelLenChain:
         available = num_pool_blocks * self._PACKED_BLOCK_BYTES
         vllm_config, specs = self.gemma4_config_and_specs(original_max_model_len=-1)
 
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(vllm_config, [specs]),
-        )[0]
+        )[1][0]
 
         capacity, _ = get_kv_cache_capacity(vllm_config, config)
         assert vllm_config.model_config.max_model_len < self._DERIVED_MAX_LEN
@@ -3249,22 +3274,22 @@ class TestAutoFitMaxModelLenChain:
             original_max_model_len=self._DERIVED_MAX_LEN
         )
 
-        config = get_kv_cache_configs(
+        config = plan_kv_cache(
             vllm_config,
             [specs],
             [available],
             get_global_kv_cache_groups(vllm_config, [specs]),
-        )[0]
+        )[1][0]
 
         full_groups = [
             group
             for group in config.kv_cache_groups
-            if type(group.kv_cache_spec) is FullAttentionSpec
+            if group.manager_cls is FullAttentionManager
         ]
         sliding_groups = [
             group
             for group in config.kv_cache_groups
-            if type(group.kv_cache_spec) is SlidingWindowSpec
+            if group.manager_cls is SlidingWindowManager
         ]
         assert len(sliding_groups) == 5
         assert len(full_groups) == 1
@@ -3285,7 +3310,7 @@ class TestAutoFitMaxModelLenChain:
         groups = get_global_kv_cache_groups(vllm_config, [specs])
 
         with pytest.raises(ValueError, match="Cannot auto-fit max_model_len"):
-            get_kv_cache_configs(vllm_config, [specs], [available], groups)
+            plan_kv_cache(vllm_config, [specs], [available], groups)
 
 
 @pytest.mark.parametrize(
@@ -3310,7 +3335,6 @@ def test_qwen4_prefix_retention_uses_aligned_scheduler_chunks(
             block_size=block,
             mamba_block_size=block,
             kv_offloading_size=None,
-            mamba_cache_mode="align",
             enable_prefix_caching=True,
             prefix_cache_retention_interval=original,
         ),
@@ -3326,21 +3350,19 @@ def test_qwen4_prefix_retention_uses_aligned_scheduler_chunks(
 
 
 @pytest.mark.parametrize(
-    ("model_type", "apc", "mode"),
+    ("model_type", "apc"),
     [
-        ("qwen3_5", True, "align"),
-        ("qwen4_moe", False, "align"),
-        ("qwen4_moe", True, "all"),
+        ("qwen3_5", True),
+        ("qwen4_moe", False),
     ],
 )
-def test_prefix_retention_leaves_other_cache_policies_intact(model_type, apc, mode):
+def test_prefix_retention_leaves_other_cache_policies_intact(model_type, apc):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             is_hybrid=True, hf_config=SimpleNamespace(model_type=model_type)
         ),
         cache_config=SimpleNamespace(
             block_size=128,
-            mamba_cache_mode=mode,
             enable_prefix_caching=apc,
             prefix_cache_retention_interval=0,
         ),
@@ -3365,7 +3387,6 @@ def test_qwen4_prefix_retention_respects_group_and_connector_alignment(
             block_size=1056,
             mamba_block_size=2112,
             kv_offloading_size=size,
-            mamba_cache_mode="align",
             enable_prefix_caching=True,
             prefix_cache_retention_interval=0,
         ),
@@ -3380,7 +3401,6 @@ def test_qwen4_prefix_match_preserves_the_physical_state_page():
         block_size=1056,
         mamba_block_size=1056,
         kv_offloading_size=None,
-        mamba_cache_mode="align",
         enable_prefix_caching=True,
         prefix_cache_retention_interval=0,
         prefix_match_unit=None,
@@ -3400,3 +3420,28 @@ def test_qwen4_prefix_match_preserves_the_physical_state_page():
     assert cache.prefix_match_unit == 32
     assert cache.block_size == cache.mamba_block_size == 1056
     assert cache.prefix_cache_retention_interval == 8448
+
+
+def test_dflash_private_tails_do_not_enlarge_committed_pages(monkeypatch):
+    from vllm.platforms.interface import Platform
+
+    monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+    spec = SimpleNamespace(
+        method="dflash",
+        target_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen4_moe")
+        ),
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DFlash2DraftModel"])
+        ),
+    )
+    config = SimpleNamespace(speculative_config=spec, cache_config=SimpleNamespace())
+
+    def align(view, backend):
+        assert view.speculative_config is None
+        view.cache_config.block_size = 1056
+
+    monkeypatch.setattr(Platform, "_align_hybrid_block_size", staticmethod(align))
+    MetalPlatform._align_hybrid_block_size(config, None)
+    assert config.speculative_config is spec
+    assert config.cache_config.block_size == 1056

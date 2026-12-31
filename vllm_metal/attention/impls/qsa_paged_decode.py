@@ -161,14 +161,18 @@ def _sdpa_reduction(
     strides = range(5, (keys - 1).bit_length())
     if not strides:
         return 32, mx.float32
+    # A power plus one gives partition zero an extra element. Use two
+    # equal-length partitions so FP16 normalisation cannot bias the probe.
+    if keys & (keys - 1):
+        keys += 2
     q = mx.zeros((1, group, 1, dim), dtype)
     k = mx.zeros((1, 1, keys, dim), dtype)
     v = mx.zeros((keys, dim), dtype)
-    v[0, : len(strides)] = 256
-    v[1, : len(strides)] = -256
+    v[1, : len(strides)] = 256
+    v[2, : len(strides)] = -256
     for channel, exponent in enumerate(strides):
-        v[1 << exponent, channel] = 0.0625
-    v[2, len(strides)] = 0.0625
+        v[(1 << exponent) + 1, channel] = 0.0625
+    v[3, len(strides)] = 0.0625
     result = mx.fast.scaled_dot_product_attention(q, k, v[None, None], scale=1.0)
     # A one-dimensional slice of the real-valued attention output.
     *values, control = cast(list[float], result[0, 0, 0, : len(strides) + 1].tolist())

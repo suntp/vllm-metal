@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
+import pytest
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.multimodal import MultiModalFeatureSpec, PlaceholderRange
@@ -67,6 +69,28 @@ def _runner(adapter: Any) -> Any:
     runner._dummy_forward_outputs = lambda input_ids: [mx.zeros((1, 1, 8))]  # type: ignore[method-assign]
     runner._uses_encoder_pooling_backend = lambda: False  # type: ignore[method-assign]
     return runner
+
+
+def test_warmup_restores_group_norms_on_failure(monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpRMSNorm
+
+    from vllm_metal.attention.impls import qwen4_hc_up_mix
+
+    runner = _runner(None)
+    model = runner.model = nn.Module()
+    grouped = model.grouped = Qwen4ExpRMSNorm(8, group_size=4)
+    ordinary = model.ordinary = Qwen4ExpRMSNorm(8)
+
+    def fail(norm, x):
+        assert norm is grouped and model.ordinary is ordinary
+        raise RuntimeError("profile interrupted")
+
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(qwen4_hc_up_mix, "prefill_group_norm", fail)
+    runner._dummy_forward_outputs = lambda ids: [model.grouped(ids)]
+    with pytest.raises(RuntimeError, match="profile interrupted"):
+        runner.profile_run()
+    assert model.grouped is grouped
 
 
 class TestProfileRunEncoder:

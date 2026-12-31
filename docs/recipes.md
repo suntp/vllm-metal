@@ -133,5 +133,5 @@ the model, so the first run downloads it again.
 When you return to a long chat or ask several questions about one document,
 Metal can restore the shared prefix from memory or disk. Eligible servers
 enable [KV cache offloading](kv_offloading.md#default-on) automatically.
-Hybrid models such as Qwen3.5 need prefix caching and `mamba_cache_mode=align`.
+Hybrid models such as Qwen3.5 need prefix caching.
 To disable KV offloading, pass `--kv-offloading-size 0`.

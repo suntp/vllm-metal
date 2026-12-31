@@ -26,16 +26,18 @@ from unittest.mock import Mock
 import mlx.core as mx
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
+from tests.kv_cache_helpers import full_attention_group
 from vllm_metal.attention.caches import storage as storage_module
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.metal import get_ops
@@ -45,14 +47,14 @@ BLOCK_SIZE = 16
 
 def _attention_config(num_blocks: int = 4, layer_names=("k0", "k1")) -> KVCacheConfig:
     """A uniform-precision (attention-only) config: zeroing is not required."""
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=2,
         head_size=32,
         dtype=torch.float16,
     )
     page = attention.page_size_bytes
-    group = KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=attention)
+    group = full_attention_group(layer_names, attention)
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=[group],
@@ -74,7 +76,7 @@ def _hybrid_config(
     """A Mamba-bearing layout with state aliases and per-block zeroing."""
     layers = 1 if single_region else 2
     head_size = mmap.PAGESIZE // (2 * BLOCK_SIZE * 2) if single_region else 32
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=head_size, dtype=torch.float16
     )
     state = MambaSpec(
@@ -82,12 +84,15 @@ def _hybrid_config(
         shapes=((2, 4), (1, 4, 32)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=attention.page_size_bytes,
-        mamba_cache_mode="align",
     )
     page = attention.page_size_bytes
     groups = [
-        KVCacheGroupSpec(layer_names=["a0", "a1"][:layers], kv_cache_spec=attention),
-        KVCacheGroupSpec(layer_names=["s0", "s1"][:layers], kv_cache_spec=state),
+        full_attention_group(["a0", "a1"][:layers], attention),
+        KVCacheGroup(
+            dict.fromkeys(["s0", "s1"][:layers], state),
+            MambaManager.config(enable_prefix_caching=True),
+            state.block_size,
+        ),
     ]
     return KVCacheConfig(
         num_blocks=num_blocks,
@@ -102,6 +107,7 @@ def _hybrid_config(
             for group in groups
         ],
         kv_cache_layout="LBNHC",
+        needs_kv_cache_zeroing=True,
     )
 
 

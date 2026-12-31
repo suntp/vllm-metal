@@ -313,14 +313,13 @@ def test_qwen4_hc_prefill_keeps_low_bits_at_split_boundary() -> None:
         clear_context()
 
 
-def test_sparse_tail_keeps_reference_rounding_at_the_padding_boundary() -> None:
+def test_sparse_tail_uses_the_same_projection_for_a_tile_and_its_fragments() -> None:
     for budget in (900, 2048):
         assert not needs_sparse_tail_padding(1, budget - 1, budget)
         assert not needs_sparse_tail_padding(0, budget, budget)
-        for rows in (1, 31, 32):
+        for rows in (1, 31, 32, 33, 48, 63, 64):
             assert needs_sparse_tail_padding(rows, budget, budget)
-        for rows in (33, 48, 63, 64, 65):
-            assert not needs_sparse_tail_padding(rows, budget + 1, budget)
+        assert not needs_sparse_tail_padding(65, budget + 1, budget)
 
 
 def test_qsa_tail_projects_only_real_rows_when_tile_matches_packed_length() -> None:
@@ -986,7 +985,7 @@ def test_qsa_prefill_and_decode_cross_compression_groups_and_pages(
         for i, group in enumerate(cache_config.kv_cache_groups)
         if "layers.1.self_attn.indexer.compressed_key_cache" in group.layer_names
     )
-    index_block = cache_config.kv_cache_groups[index_group].kv_cache_spec.block_size
+    index_block = cache_config.kv_cache_groups[index_group].block_size
     # Exercise the same LCM resolution and divisibility checks as EngineCore.
     engine = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False),
@@ -1355,7 +1354,7 @@ def _index_pages(raw: torch.Tensor) -> QSAPageView:
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
 def test_index_layer_packing_keeps_independent_rows_and_history_pages():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from vllm_metal.attention.caches.qsa import (
         QSAIndexerConfig,
@@ -1365,9 +1364,7 @@ def test_index_layer_packing_keeps_independent_rows_and_history_pages():
     from vllm_metal.attention.caches.storage import CacheViews
     from vllm_metal.tensor_bridge import torch_to_mlx
 
-    kv = FullAttentionSpec(
-        block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-    )
+    kv = AttentionSpec(block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     index = QSAIndexerConfig(head_dim=8, compress_ratio=4)
     specs = {}
     for i in range(4):
@@ -1397,19 +1394,33 @@ def test_index_layer_packing_keeps_independent_rows_and_history_pages():
 @pytest.mark.parametrize("single_decode", [False, True])
 def test_packed_index_fills_qwen4_page_and_crosses_nonadjacent_pages(single_decode):
     from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from vllm_metal.attention.caches.qsa import QSAIndexerConfig
 
-    kv = FullAttentionSpec(
+    kv = AttentionSpec(
         block_size=1056, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
     )
     specs = QSAIndexerConfig(head_dim=128, compress_ratio=4).cache_specs(
         "layer", kv, pack_index=True
     )
     assert specs["layer.indexer.compressed_key_cache"].page_size_bytes == 67584
-    aligned = unify_kv_cache_spec_page_size({"layer": kv, **specs})
-    compressed = aligned["layer.indexer.compressed_key_cache"]
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+    )
+
+    aligned = unify_kv_cache_spec_page_size(
+        {
+            name: (
+                CircularBufferManager
+                if name.endswith(".raw_key_cache")
+                else FullAttentionManager
+            ).layer_config(spec)
+            for name, spec in {"layer": kv, **specs}.items()
+        }
+    )
+    compressed = aligned["layer.indexer.compressed_key_cache"].spec
     assert (
         compressed.page_size_bytes
         == compressed.unpadded_page_size_bytes
@@ -1911,6 +1922,8 @@ def test_qsa_single_decode_preserves_dense_sparse_and_paged_state(monkeypatch):
             # Eight dense prefill rows, then all tail lengths on both sides
             # of the sparse crossover (12) and a KV page boundary (16).
             for start, end in [(0, 8), *((i, i + 1) for i in range(8, 20))]:
+                if start == 8:
+                    gate.reset_mock()  # Count decode calls separately from prefill.
                 prepare_grouped(
                     [(tables, start)] if start else [],
                     [] if start else [(tables, end, 0)],
@@ -2758,6 +2771,7 @@ def test_ple_prompt_preserves_dilated_history_and_silu_rounding():
 
     from vllm_metal.attention.impls.ple import _try_prompt_conv
     from vllm_metal.attention.impls.qwen4_hc_up_mix import prefill_group_norm
+    from vllm_metal.metal import get_ops
 
     norm = Qwen4ExpRMSNorm(4096, group_size=2048)
     conv = nn.Conv1d(4096, 4096, 4, dilation=3, groups=4096, bias=False)
@@ -2773,5 +2787,13 @@ def test_ple_prompt_preserves_dilated_history_and_silu_rounding():
     expected = norm(gated)
     assert mx.array_equal(actual, expected).item()
     ref = gated + nn.silu(conv(mx.concatenate([history, expected], axis=1)))
-    result = _try_prompt_conv(layer, actual, history, gated)
-    assert result is not None and mx.array_equal(result, ref).item()
+    # A sibling can submit the state pool before this layer's output.
+    pool = mx.concatenate([mx.zeros_like(history), history])
+    ids = mx.array([1], mx.int32)
+    prompt = _try_prompt_conv(layer, actual, pool[ids], gated)
+    assert prompt is not None
+    result, tail = prompt
+    written = get_ops().gdn_state_scatter(pool, tail, ids)
+    mx.eval(written)
+    assert mx.array_equal(written[ids], actual[:, -history.shape[1] :]).item()
+    assert mx.array_equal(result, ref).item()

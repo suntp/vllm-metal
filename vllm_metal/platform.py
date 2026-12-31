@@ -3,6 +3,7 @@
 
 import os
 import platform as py_platform
+from copy import copy
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import psutil
@@ -725,15 +726,11 @@ class MetalPlatform(Platform):
                         "(VLLM_METAL_GDN_LAZY_KERNELS=0 disables them)."
                     )
             if cache_config.enable_prefix_caching:
-                if (
-                    cache_config.mamba_cache_mode
-                    not in state_family.supported_cache_modes
-                ):
+                if not state_family.supports_prefix_caching:
                     cls._disable_hybrid_prefix_caching(
                         vllm_config,
-                        f"the {state_family.label!r} state family supports "
-                        f"mamba_cache_mode {state_family.supported_cache_modes}, "
-                        f"not {cache_config.mamba_cache_mode!r}",
+                        f"the {state_family.label!r} state family does not "
+                        "support prefix caching",
                     )
                 # ngram and native Qwen MTP on GDN keep align-mode prefix caching:
                 # verification stages GDN state per verify span and both
@@ -875,16 +872,29 @@ class MetalPlatform(Platform):
         parallel_config = vllm_config.parallel_config
         model_config = vllm_config.model_config
 
+        if backend == "mlx":
+            if getattr(model_config, "masked_token_ids", None):
+                raise NotImplementedError(
+                    "Metal MLX does not support masked_token_ids."
+                )
+            scheduler = vllm_config.scheduler_config
+            if scheduler.async_scheduling and scheduler.async_scheduling_depth > 2:
+                raise NotImplementedError(
+                    "Metal MLX does not support async_scheduling_depth > 2."
+                )
         platform_config.configure_metal_options(vllm_config, config)
         cache_config = vllm_config.cache_config
 
         speculative_config = vllm_config.speculative_config
+        from vllm_metal.patches.qwen4_registry import uses_private_mtp
+
         # vLLM moves a plugin's method name to custom_method and sets method to
         # its base, if any (vllm#63205).
         if (
             backend == "mlx"
             and speculative_config is not None
             and speculative_config.custom_method is not None
+            and not uses_private_mtp(speculative_config)
         ):
             raise NotImplementedError(
                 "vllm-metal does not support custom speculative method "
@@ -1292,10 +1302,9 @@ class MetalPlatform(Platform):
         """Downgrade default-on prefix caching for a hybrid model.
 
         vLLM 0.28.0 enables prefix caching by default for hybrid models
-        (vllm#50991) and resolves ``mamba_cache_mode``/``mamba_block_size``
-        for the APC-on case before this platform hook runs. For hybrid
-        combinations Metal cannot serve, restore the APC-off resolution
-        (``mamba_cache_mode='none'``, ``mamba_block_size=max_model_len``)
+        (vllm#50991) and resolves ``mamba_block_size`` for the APC-on case
+        before this platform hook runs. For hybrid combinations Metal cannot
+        serve, restore the APC-off resolution (``mamba_block_size=max_model_len``)
         the way upstream's ``MambaModelConfig.verify_and_update_config``
         else-branch would have, instead of failing a default launch.
         """
@@ -1316,7 +1325,6 @@ class MetalPlatform(Platform):
             reason,
         )
         cache_config.enable_prefix_caching = False
-        cache_config.mamba_cache_mode = "none"
         # Restore upstream's APC-off resolution; validate_mamba_block_size
         # (a pydantic after-validator, so it runs after this hook) rejects
         # any other value once prefix caching is off.
@@ -1452,6 +1460,21 @@ class MetalPlatform(Platform):
 
         cls._retain_qwen4_prefill_checkpoints(vllm_config)
 
+    @classmethod
+    def _align_hybrid_block_size(cls, vllm_config: "VllmConfig", backend_cls) -> None:
+        from vllm_metal.patches.qwen4_registry import uses_qwen4_verifier
+
+        if envs.VLLM_METAL_BACKEND == "mlx" and uses_qwen4_verifier(
+            vllm_config.speculative_config
+        ):
+            # vLLM includes speculative convolution tails in its state pages.
+            # Metal keeps those in private verification buffers. Size the
+            # shared pages for committed GDN/PLE state only. The shallow copy
+            # shares cache_config, so upstream still publishes the layout.
+            vllm_config = copy(vllm_config)
+            vllm_config.speculative_config = None
+        super()._align_hybrid_block_size(vllm_config, backend_cls)
+
     @staticmethod
     def _retain_qwen4_prefill_checkpoints(vllm_config: "VllmConfig") -> None:
         """Ask vLLM to keep aligned chunk boundaries for new prefix branches."""
@@ -1467,7 +1490,6 @@ class MetalPlatform(Platform):
             not model.is_hybrid
             or not is_qwen4_moe(getattr(model, "hf_config", None))
             or not cache.enable_prefix_caching
-            or cache.mamba_cache_mode != "align"
             or cache.prefix_cache_retention_interval != 0
             or (
                 vllm_config.kv_transfer_config is not None
@@ -1509,11 +1531,9 @@ class MetalPlatform(Platform):
                     cache.block_size,
                 )
 
-        # Keep the in-memory checkpoint cadence independent of the disk
-        # horizon. Explicit transfer configurations retain their policy.
-        if vllm_config.kv_transfer_config is not None and not getattr(
-            cache, "_metal_auto_offload", False
-        ):
+        # The vLLM 0.36 Mamba connector requires default retention. It can
+        # still use finer prefix hashes without periodic extra checkpoints.
+        if vllm_config.kv_transfer_config is not None:
             return
 
         # Match the scheduler's chunk budget after hybrid page alignment.
@@ -1609,7 +1629,7 @@ class MetalPlatform(Platform):
         # size, or the hybrid KV coordinator's divisibility asserts fail at
         # startup (mirrors upstream's own re-sync in
         # Platform.update_block_size_for_backend).
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size
 
         # Pad mamba page size to exactly match the packed attention page.

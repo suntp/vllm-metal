@@ -1,6 +1,6 @@
 #pragma once
 // SPDX-License-Identifier: Apache-2.0
-// Local MLX 0.32.5 experiment, confined to the current Program evaluation.
+// Local MLX 0.33.0 experiment, confined to the current Program evaluation.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <atomic>

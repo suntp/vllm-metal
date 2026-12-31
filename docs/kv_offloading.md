@@ -13,7 +13,7 @@ flags. Automatic offloading applies when all of the following hold.
   speech-to-text, encoder-only, encoder-decoder and attention-free models are
   excluded.
 - Prefix caching uses `sha256` or `sha256_cbor`. There are no sliding-window
-  groups. Hybrid models also require `mamba_cache_mode=align`.
+  groups. Hybrid models require prefix caching.
 - The executor is `uni`, with pipeline, data and tensor parallel sizes all 1.
   Speculative decoding is off or the server uses
   [asynchronous Qwen4 MTP](#asynchronous-qwen4-mtp).
@@ -56,14 +56,15 @@ vllm serve Qwen/Qwen3-8B \
 
 ### Hybrid models (Qwen4)
 
-Requires prefix caching, `mamba_cache_mode=align`, executor `uni`, TP=1,
-and no DFlash/DSpark. Hybrid loads force `sync_load_budget_bytes=0` (vLLM #72696)
+Requires prefix caching, executor `uni`, TP=1 and default prefix retention.
+Qwen4 DFlash2 uses private draft state. Other DFlash and DSpark paths with
+paged draft KV are unsupported. Hybrid loads force `sync_load_budget_bytes=0` (vLLM #72696)
 and `kv_load_failure_policy="fail"`; explicit `"recompute"` is refused.
 Each prefix needs chunks for all full-attention groups and one boundary chunk
 per Mamba group. The automatic pool targets at least one prefill step.
 
 ```bash
-vllm serve /path/to/Qwen4 --enable-prefix-caching --mamba-cache-mode align \
+vllm serve /path/to/Qwen4 --enable-prefix-caching \
   --distributed-executor-backend uni --tensor-parallel-size 1 \
   --kv-offloading-size 8 \
   --kv-transfer-config '{"kv_connector_extra_config":{"secondary_tiers":

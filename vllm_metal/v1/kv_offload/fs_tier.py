@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Reversible
 from copy import copy
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import partial
 from itertools import accumulate, groupby, pairwise
 from typing import TYPE_CHECKING, TypedDict
@@ -31,7 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, iter_layer_specs
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
     OffloadingCounterMetadata,
     OffloadingEvent,
@@ -42,6 +42,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
+from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
 
 from vllm_metal import envs
 from vllm_metal.config import get_config
@@ -49,7 +50,11 @@ from vllm_metal.v1.kv_offload import block_io
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import ReqContext
-    from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+    from vllm.v1.kv_offload.tiering.base import (
+        JobResult,
+        ParentContext,
+        TransferJob,
+    )
 
 logger = init_logger(__name__)
 
@@ -158,9 +163,7 @@ def layout_signature(kv_cache_config: KVCacheConfig | None = None) -> str:
             kv_cache_config.kv_cache_groups[i]
             for i in get_offloading_group_ids(kv_cache_config)
         ]
-        specs = [
-            spec for group in groups for spec in iter_layer_specs(group.kv_cache_spec)
-        ]
+        specs = [spec for group in groups for spec in group.kv_cache_specs.values()]
         if any(isinstance(spec, MambaSpec) for spec in specs):
             layout = [
                 "metal-pages-v2",
@@ -217,7 +220,7 @@ class MetalFileSystemTierManager(FileSystemTierManager):
     def __init__(
         self,
         offloading_spec,
-        primary_kv_view: memoryview,
+        parent_ctx: ParentContext,
         tier_type: str,
         root_dir: str,
         max_size_gib: float | None = None,
@@ -256,9 +259,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             offloading_spec.config.groups = ()
         super().__init__(
             offloading_spec,
-            primary_kv_view,
-            tier_type,
-            os.path.join(
+            parent_ctx,
+            tier_type=tier_type,
+            root_dir=os.path.join(
                 store_dir, FORMAT_DIRNAME, _weights_namespace(gguf_weights_path)
             ),
             **kwargs,
@@ -424,9 +427,9 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         self._touch(touched)
         return missing
 
-    def _job_blocks(self, job: TransferJob) -> Iterator[tuple[str, OffloadKey]]:
+    def _job_blocks(self, job: TieringTransferJob) -> Iterator[tuple[str, OffloadKey]]:
         """Record prefix order at submission, before workers can finish out of order."""
-        for key in job.keys:
+        for key in job.requested_keys:
             path = self.file_mapper.get_file_name(key)
             group = get_offload_group_idx(key)
             if group in self._prefix_groups:
@@ -655,17 +658,22 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             req_id = self._load_req_ids.pop(result.job_id)
             # Upstream keeps the blocks loaded before a failure
             # (successful_keys); the rest are a miss.
-            n_loaded = len(load_paths)
             if not result.success:
-                n_loaded = len(result.successful_keys or ())
+                loaded = {
+                    self.file_mapper.get_file_name(key)
+                    for key in result.successful_keys or ()
+                }
+                # Only materialized keys can fail. Other requests may own
+                # the skipped pages, so never invalidate them.
+                load_paths = [self.file_mapper.get_file_name(key) for key in keys]
+                failed = [path for path in load_paths if path not in loaded]
                 reason = self._corrupt_loads.pop(result.job_id, None)
                 if reason is not None:
                     self._corrupt_since_stats += 1
-                    logger.warning(
-                        "Corrupt KV block %s: %s", load_paths[n_loaded], reason
-                    )
-                self._on_load_failure(req_id, load_paths[n_loaded:])
-            self._touch(load_paths[:n_loaded])
+                    logger.warning("Corrupt KV block %s: %s", failed[0], reason)
+                self._on_load_failure(req_id, failed)
+                load_paths = [path for path in load_paths if path in loaded]
+            self._touch(load_paths)
         if results:
             # Reservations may have been blocked by pins or a job larger than the cap.
             self._evict_to(self._max_store_bytes or self._store_bytes)
@@ -685,7 +693,6 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         """Write immutable cached pages using the regular file format and eviction policy."""
         import numpy as np
         from vllm.v1.kv_offload.base import ReqContext, make_offload_key
-        from vllm.v1.kv_offload.tiering.base import TransferJob
 
         keys, ids = [], []
         context = ReqContext(req_id=f"metal-evict-{jid}")
@@ -716,8 +723,8 @@ class MetalFileSystemTierManager(FileSystemTierManager):
                     keys.append(key)
                     ids.append(hit[0].block_id)
             if keys:
-                job = TransferJob(
-                    jid, keys, np.asarray(ids, dtype=np.int64), False, context
+                job = TieringTransferJob(
+                    jid, context, keys, False, chunk_ids=np.asarray(ids, dtype=np.int64)
                 )
                 self._store_pages(job, resident=(pool, rows))
                 logger.info("Resident prefix archive pages=%d", len(keys))
@@ -754,8 +761,10 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             by_path[path] = (self._file_size(key, parent_hash), key)
         if len(paths) != len(job_metadata.keys):
             # Only publish stored events and lookup hits for the retained keys.
-            job_metadata = replace(
-                job_metadata,
+            job_metadata = TieringTransferJob(
+                job_metadata.job_id,
+                job_metadata.req_context,
+                is_promotion=False,
                 keys=[by_path[path][1] for path in paths],
                 chunk_ids=job_metadata.chunk_ids[indices],
             )
@@ -766,13 +775,61 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             if self._store_bytes > target:
                 # Don't evict the prefix to make room for its own extension.
                 self._evict_to(target, protected=self._touch(paths))
-        self._submit_io(job_metadata, paths, parents=parents, resident=resident)
+        self._submit_store_io(job_metadata, paths, parents=parents, resident=resident)
 
     def submit_load(self, job_metadata: TransferJob) -> None:
+        # vLLM claims a promotion's chunks on the load thread, so its keys
+        # are known only then. Pin every requested key until the job finishes;
+        # a key the claim drops only gets an LRU touch.
         paths = [path for path, _ in self._job_blocks(job_metadata)]
         self._load_job_paths[job_metadata.job_id] = paths
         self._load_req_ids[job_metadata.job_id] = job_metadata.req_context.req_id
-        self._submit_io(job_metadata, paths)
+        job_id = job_metadata.job_id
+        # A promotion may lose some claims. Allocate once on a load worker,
+        # then share its compact offsets across all tasks for this job.
+        n_tasks = min(
+            self._io_tasks_per_job, max(1, len(paths) // _MIN_BLOCKS_PER_TASK)
+        )
+        lock = threading.Lock()
+        plan = None
+
+        def load(index: int) -> None:
+            nonlocal plan
+            with lock:
+                if plan is None:
+                    try:
+                        ready = self._materialize_under_lock(job_metadata)
+                        keys = list(job_metadata.keys) if ready else []
+                        actual = [self.file_mapper.get_file_name(key) for key in keys]
+                        offsets = (
+                            [
+                                int(cid) * self.block_size_bytes
+                                for cid in job_metadata.chunk_ids
+                            ]
+                            if ready
+                            else []
+                        )
+                        sizes = [self._payload_size(key) for key in keys]
+                        self._load_job_keys[job_id] = keys
+                        self._job_payloads[job_id] = sum(sizes), keys
+                        plan = actual, offsets, sizes
+                    except Exception as exc:
+                        self._job_errors[job_id] = exc
+                        plan = ([], [], [])
+                        raise
+                actual, offsets, sizes = plan
+            start = index * len(actual) // n_tasks
+            stop = (index + 1) * len(actual) // n_tasks
+            for size, run in groupby(sizes[start:stop]):
+                end = start + len(list(run))
+                self._load_run(
+                    job_metadata, start, actual[start:end], offsets[start:end], size
+                )
+                start = end
+
+        self._pool.enqueue_load(
+            job_id, n_tasks, [partial(load, i) for i in range(n_tasks)]
+        )
 
     def _record_load_failure(self, job_id: int, index: int, exc: Exception) -> None:
         """Only the earliest failed block ends the verified prefix."""
@@ -801,12 +858,12 @@ class MetalFileSystemTierManager(FileSystemTierManager):
             self._record_load_failure(job.job_id, failed, exc)
             raise
 
-    def _submit_io(
+    def _submit_store_io(
         self,
         job: TransferJob,
         paths: list[str],
         *,
-        parents: list[bytes | None] | None = None,
+        parents: list[bytes | None],
         resident=None,
     ) -> None:
         """Mirror upstream's job tracking so it still handles completion and misses.
@@ -828,19 +885,14 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         def task(start: int, stop: int) -> None:
             for size, run in groupby(sizes[start:stop]):
                 end = start + len(list(run))
-                if parents is None:
-                    self._load_run(
-                        job, start, paths[start:end], offsets[start:end], size
-                    )
-                else:
-                    block_io.store_blocks(
-                        paths[start:end],
-                        view,
-                        offsets[start:end],
-                        size,
-                        parents=parents[start:end],
-                        streaming=self.file_slots is not None,
-                    )
+                block_io.store_blocks(
+                    paths[start:end],
+                    view,
+                    offsets[start:end],
+                    size,
+                    parents=parents[start:end],
+                    streaming=self.file_slots is not None,
+                )
                 start = end
 
         # Even a fully trimmed store needs one task to publish completion.
@@ -867,9 +919,5 @@ class MetalFileSystemTierManager(FileSystemTierManager):
         else:
             tasks = [partial(task, start, stop) for start, stop in pairwise(bounds)]
         self._job_payloads[job_id] = sum(sizes), keys
-        if parents is not None:
-            self._store_jobs[job_id] = job
-            self._pool.enqueue_store(job_id, n_tasks, tasks)
-        else:
-            self._load_job_keys[job_id] = keys
-            self._pool.enqueue_load(job_id, n_tasks, tasks)
+        self._store_jobs[job_id] = job
+        self._pool.enqueue_store(job_id, n_tasks, tasks)

@@ -104,8 +104,6 @@ def service(tmp_path_factory):
                 "--served-model-name",
                 "qwen-mtp",
                 "--no-async-scheduling",
-                "--mamba-cache-mode",
-                "none",
                 "--mamba-ssm-cache-dtype",
                 "float32",
                 "--num-gpu-blocks-override",

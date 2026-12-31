@@ -38,7 +38,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -202,6 +202,17 @@ def _lora_id_from_request_data(new_req: NewRequestData) -> int | None:
     return int(new_req.lora_request.lora_int_id)
 
 
+def _build_kv_connector_driver(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig | None, kv_caches: Any
+) -> ActiveKVConnector:
+    """MRv2's connector driver, without an output copy stream.
+
+    Only KV checksums read the stream, and vLLM refuses KV checksums off CUDA,
+    ROCm and XPU.
+    """
+    return ActiveKVConnector(vllm_config, kv_cache_config, kv_caches, None)
+
+
 @dataclass
 class RequestState:
     """State for an ongoing request with KV cache."""
@@ -277,6 +288,10 @@ class _ExecutionBatch:
     # each requesting prompt (the vLLM v1 ``prompt_logprobs_dict`` contract).
     prompt_logprobs_dict: dict[str, LogprobsTensors] = field(default_factory=dict)
 
+    # Async slots are reservations. Report actual proposals and verification
+    # widths in output order, which can differ from proposal and schedule order.
+    draft_counts: dict[str, tuple[int, int]] | None = None
+
     def add_output(
         self,
         req_id: str,
@@ -317,8 +332,17 @@ class _ExecutionBatch:
 
     def to_model_runner_output(self) -> ModelRunnerOutput:
         """Build ``ModelRunnerOutput`` from this completed batch."""
+        drafted = verified = None
+        if self.draft_counts:
+            drafted, verified = [], []
+            for req_id in self.req_ids:
+                proposed, used = self.draft_counts.get(req_id, (0, 0))
+                drafted.append(proposed)
+                verified.append(used)
         return ModelRunnerOutput(
             req_ids=self.req_ids,
+            num_drafted_tokens_per_req=drafted,
+            num_verified_tokens_per_req=verified,
             sampled_token_ids=self.sampled_tokens,
             logprobs=self.merged_logprobs(),
             prompt_logprobs_dict=dict(self.prompt_logprobs_dict),
@@ -518,7 +542,7 @@ class MetalModelRunner:
         # The paged cache binds after planning.
         self._draft_dims: DraftDims | None = None
         spec = vllm_config.speculative_config
-        if spec is not None and spec.uses_draft_model():
+        if spec is not None and spec.method == "draft_model":
             self._draft_dims = resolve_draft_dims(spec, vllm_config.parallel_config)
         self.encoder_cache: EncoderCache | None = None
 
@@ -845,7 +869,7 @@ class MetalModelRunner:
             proposer = DFlashProposer if spec.method == "dflash" else DSparkProposer
             self._drafter = proposer.build(self)
             self._aux_capture = self._drafter.target_capture(self._forward_model)
-        elif spec is not None and spec.uses_draft_model():
+        elif spec is not None and spec.method == "draft_model":
             self._drafter = DraftModelProposer.build(
                 speculative_config=spec,
                 parallel_config=self.vllm_config.parallel_config,
@@ -1155,13 +1179,9 @@ class MetalModelRunner:
     def moe_expert_reserved_bytes(self) -> int:
         return 0 if self._expert_store is None else self._expert_store.reserved_bytes
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Get KV cache specification.
-
-        Returns:
-            Dictionary mapping attention layer names to KV cache specs
-        """
-        return self._cache_policy.get_kv_cache_spec()
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        """Return each cache layer's layout and allocation policy."""
+        return self._cache_policy.get_kv_cache_layer_configs()
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """Initialize runtime caches from the engine's KV cache config."""
@@ -1215,9 +1235,8 @@ class MetalModelRunner:
                 )
         # MRv2's driver registers the caches it is given. The Metal connector
         # takes KVCacheStorage where upstream annotates a torch tensor dict.
-        self._kv_connector_driver = ActiveKVConnector(
-            self.vllm_config,
-            storage,  # type: ignore[arg-type]
+        self._kv_connector_driver = _build_kv_connector_driver(
+            self.vllm_config, storage.config, storage
         )
 
     def _kv_connector(self) -> KVConnector:
@@ -1238,10 +1257,12 @@ class MetalModelRunner:
         forward, so sync loads land before attention reads.
         """
         self._close_leaked_kv_connector_step()
-        connector = self._archive_connector
-        if connector is not None and connector.idle_step(scheduler_output):
+        archive = self._archive_connector
+        if archive is not None and archive.idle_step(scheduler_output):
             return
-        self._kv_connector().pre_forward(scheduler_output)
+        connector = self._kv_connector()
+        connector.handle_preemptions(scheduler_output)
+        connector.pre_forward(scheduler_output)
         self._kv_step_finished_req_ids = scheduler_output.finished_req_ids
 
     def _apply_kv_block_updates(self, scheduler_output: SchedulerOutput) -> None:
@@ -1293,12 +1314,15 @@ class MetalModelRunner:
     def _finalize_model_runner_output(
         self, batch: _ExecutionBatch
     ) -> ModelRunnerOutput | None:
+        take_results = self._kv_connector().transfer_results_taker()
         kv_connector_output = self.finish_kv_connector_step()
         if not self._is_tp_output_rank:
             return None
         output = batch.to_model_runner_output()
         if kv_connector_output is not None:
             output.kv_connector_output = kv_connector_output
+        if take_results is not None:
+            take_results(output)
         return output
 
     def release_kv_cache_memory(self) -> None:
@@ -1358,6 +1382,8 @@ class MetalModelRunner:
         placeholder. ``mx.set_cache_limit`` prevents unbounded buffer-cache
         growth during serving (issue #234).
         """
+        from vllm_metal.attention.impls.qwen4_hc_up_mix import profile_group_norms
+
         warmup_len = self.scheduler_config.max_num_batched_tokens
         if self._uses_encoder_pooling_backend():
             warmup_len = min(warmup_len, self.model_config.max_model_len)
@@ -1367,7 +1393,8 @@ class MetalModelRunner:
         mx.clear_cache()
         cache_before = mx.get_cache_memory()
         dummy_tokens = mx.zeros((1, warmup_len), dtype=mx.int32)
-        target_outputs = self._dummy_forward_outputs(dummy_tokens)
+        with profile_group_norms(self.model):
+            target_outputs = self._dummy_forward_outputs(dummy_tokens)
         mx.eval(*target_outputs)
         retain_target_outputs = self._aux_capture is None
         if not retain_target_outputs:
@@ -1590,7 +1617,7 @@ class MetalModelRunner:
                 raise RuntimeError(
                     f"{spec.method} was not loaded and bound to scheduler KV"
                 )
-        elif spec.uses_draft_model():
+        elif spec.method == "draft_model":
             # Bound to the shared KV storage by _initialize_upstream_storage,
             # immediately before this call.
             pass
@@ -1613,6 +1640,13 @@ class MetalModelRunner:
         """Return ordinary draft-model statistics, or None for other methods."""
         get_stats = getattr(self._drafter, "get_stats", None)
         return get_stats() if callable(get_stats) else None
+
+    def probe_forward(self) -> None:
+        """Run a small uncached forward without changing serving cache state."""
+        if self.model is None:
+            raise RuntimeError("Model is not loaded")
+        with self._lora.dummy_mapping():
+            mx.eval(*self._dummy_forward_outputs(mx.zeros((1, 1), dtype=mx.int32)))
 
     def get_qwen_mtp_stats(self) -> dict[str, int] | None:
         """Return this worker's Qwen MTP drafting statistics."""
@@ -1869,40 +1903,6 @@ class MetalModelRunner:
                     ctx.ngram_context = self._prepare_ngram_context(
                         step_req_ids, step_positions, context_len
                     )
-        if (
-            prefill_reqs
-            and step_state_ids
-            and (alignment := getattr(runtime, "prefill_checkpoint_alignment", None))
-        ):
-            from vllm.model_executor.layers.mamba.checkpoint import (
-                compute_mamba_prefill_checkpoints,
-            )
-
-            lengths = [len(pr.token_ids) for pr in prefill_reqs]
-            ends = [
-                pr.start_pos + n for pr, n in zip(prefill_reqs, lengths, strict=True)
-            ]
-            unit = self.cache_config.prefix_match_unit
-            offsets, columns = compute_mamba_prefill_checkpoints(
-                ends,
-                lengths,
-                unit,
-                self.cache_config.mamba_block_size,
-                alignment,
-                False,
-                unit,
-            )
-            for j, (offset, column) in enumerate(
-                zip(offsets, columns, strict=True), start=len(decode_reqs)
-            ):
-                if offset:
-                    targets = tuple(group[column] for group in step_state_ids[j])
-                    if all(targets):
-                        ctx.prompt_checkpoints.append((j, offset, targets))
-                    elif any(targets):
-                        raise RuntimeError(
-                            "Inconsistent state groups for a prompt checkpoint"
-                        )
         if aligned_replay is None:
             runtime.populate_step_context(
                 req_ids=step_req_ids,
@@ -2193,14 +2193,19 @@ class MetalModelRunner:
                         and not envs.VLLM_METAL_DISABLE_NAX
                         and get_ops().nax_supported(),
                     )
+                detached = scheduler_output.mamba_prefill_checkpoints
                 extra = getattr(scheduler_output, "metal_prompt_checkpoints", None)
-                if extra:
+                if detached or extra:
+                    if not isinstance(runtime, HybridPagedAttentionRuntime):
+                        raise RuntimeError("Mamba checkpoints require hybrid attention")
                     for j, pr in enumerate(prefill_reqs, start=len(decode_reqs)):
-                        if pr.req_id in extra:
-                            boundary, targets = extra[pr.req_id]
-                            offset = boundary - pr.start_pos
-                            if not 0 < offset < len(pr.token_ids):
-                                raise RuntimeError("Checkpoint outside prefill span")
+                        for offset, targets in runtime.prefill_checkpoints(
+                            pr.req_id,
+                            pr.start_pos,
+                            len(pr.token_ids),
+                            detached,
+                            extra.get(pr.req_id) if extra else None,
+                        ):
                             ctx.prompt_checkpoints.append((j, offset, targets))
                 self._populate_paged_step(
                     ctx,
@@ -3945,6 +3950,7 @@ class MetalModelRunner:
             if req_id in evicted_req_ids or req_id not in self._request_states
         ]
         has_scheduled_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
+        draft_counts: dict[str, tuple[int, int]] | None = None
         spec_decode_error: Exception | None = None
         try:
             if self._spec_decode_controller.worker_drafts:
@@ -3957,7 +3963,10 @@ class MetalModelRunner:
                     proposals = DraftTokenIds(
                         req_ids=ids, draft_token_ids=[[0] for _ in ids]
                     )
-                scheduler_output = resolve_async_drafts(scheduler_output, proposals)
+                draft_counts = {}
+                scheduler_output = resolve_async_drafts(
+                    scheduler_output, proposals, draft_counts=draft_counts
+                )
             self._validate_spec_decode_supported(scheduler_output)
         except (NotImplementedError, ValueError) as exc:
             spec_decode_error = exc
@@ -4001,12 +4010,13 @@ class MetalModelRunner:
                 runtime = self._paged_attention_runtime
                 if runtime is not None:
                     runtime.materialize_pending_state()
-                # Handles preemptions, as pre_forward does on other steps.
-                return self._kv_connector().no_forward(scheduler_output)
+                connector = self._kv_connector()
+                connector.handle_preemptions(scheduler_output)
+                return connector.no_forward(scheduler_output)
             # Handles preemptions before opening the step.
             self._kv_connector_start_step(scheduler_output)
 
-        batch = _ExecutionBatch()
+        batch = _ExecutionBatch(draft_counts=draft_counts)
         self._handle_new_requests(
             batch, scheduler_output.scheduled_new_reqs, scheduler_output
         )
@@ -4184,7 +4194,6 @@ class MetalModelRunner:
             or nxt.has_structured_output_requests
             or nxt.new_block_ids_to_zero
             or nxt.kv_cache_block_copies
-            or nxt.num_invalid_spec_tokens
             or any(r in self._awaiting_readmission for r in drafts.rows)
             or any(
                 blocks and any(blocks)
@@ -4368,6 +4377,7 @@ class MetalModelRunner:
         # Close the connector step at submit, not resolve. The close queues this
         # step's stores, and the next step submits them before their blocks are
         # reused. See tests/test_kv_offload_connector_step_order.py.
+        take_results = self._kv_connector().transfer_results_taker()
         output = self._decode_pipeline.submit(
             PendingSampleStep(
                 tokens=tokens,
@@ -4375,6 +4385,7 @@ class MetalModelRunner:
                 batch=batch,
                 scheduler_output=paged_state.scheduler_output,
                 kv_connector_output=self.finish_kv_connector_step(),
+                take_kv_transfer_results=take_results,
                 logprobs=scores,
                 next_input=next_input,
             )

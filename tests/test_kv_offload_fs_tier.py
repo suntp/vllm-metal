@@ -15,12 +15,15 @@ import numpy as np
 import pytest
 import torch
 import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
-from vllm.v1.kv_cache_interface import KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import KVCacheTensor
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.tiering import base as tiering_base
+from vllm.v1.kv_offload.tiering import manager as tiering_manager
 from vllm.v1.kv_offload.tiering.base import JobResult, ScheduleEndContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 
+from tests.kv_offload_helpers import make_tier_job
 from vllm_metal.v1.kv_offload import fs_tier
 from vllm_metal.v1.kv_offload.block_io import HEADER_BYTES
 from vllm_metal.v1.kv_offload.fs_tier import (
@@ -86,9 +89,11 @@ def _fake_spec(block_bytes: int) -> SimpleNamespace:
 def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, spec=None, **kwargs):
     if pool is None:
         pool = np.zeros((num_blocks, block_bytes), dtype=np.uint8)
+    kwargs["parent_ctx"] = tiering_base.ParentContext(
+        threading.Lock(), memoryview(pool)
+    )
     return MetalFileSystemTierManager(
         offloading_spec=spec or _fake_spec(block_bytes),
-        primary_kv_view=memoryview(pool),
         tier_type="fs",
         root_dir=str(tmp_path / "kv-store"),
         n_read_threads=kwargs.pop("n_read_threads", 2),
@@ -98,17 +103,14 @@ def _tier(tmp_path, block_bytes=BLOCK, num_blocks=4, pool=None, spec=None, **kwa
 
 
 def _job(job_id, keys, chunk, promotion=False) -> TransferJob:
-    return TransferJob(
-        job_id=job_id,
-        keys=keys,
-        chunk_ids=np.array(chunk if isinstance(chunk, list) else [chunk] * len(keys)),
-        is_promotion=promotion,
-        req_context=ReqContext(req_id=f"r-{job_id}"),
+    return make_tier_job(
+        job_id, keys, chunk, ReqContext(req_id=f"r-{job_id}"), promotion
     )
 
 
 def _finish(tier, job_id: int) -> JobResult:
-    tier.drain_jobs()
+    # drain_jobs cancels unclaimed promotions during shutdown.
+    tier._pool.wait_idle()
     (result,) = tier.get_finished_jobs()
     assert result.job_id == job_id
     return result
@@ -127,7 +129,7 @@ def _lookup(tier, key, ctx) -> LookupResult:
     result = tier.lookup(key, ctx)
     if result is not LookupResult.RETRY:
         return result
-    tier.on_schedule_end(ScheduleEndContext(set(), set()))
+    tier.on_schedule_end(ScheduleEndContext(set(), set(), live_plan_req_ids=set()))
     pending = tier._lookup_manager._pending_results
     pending.put(pending.get(timeout=10))
     return tier.lookup(key, ctx)
@@ -242,7 +244,9 @@ def test_hybrid_signature_separates_int8_prefill(monkeypatch, hybrid_kv_config):
 def test_hybrid_signature_tracks_state_dtype(hybrid_kv_config):
     original = fs_tier.layout_signature(hybrid_kv_config)
     group = hybrid_kv_config.kv_cache_groups[1]
-    group.kv_cache_spec = replace(group.kv_cache_spec, dtypes=(torch.float16,))
+    group.kv_cache_specs["layer1"] = replace(
+        group.kv_cache_specs["layer1"], dtypes=(torch.float16,)
+    )
     assert original != fs_tier.layout_signature(hybrid_kv_config)
 
 
@@ -259,14 +263,9 @@ def test_hybrid_signature_tracks_real_size_with_unchanged_padding(
 
 def test_hybrid_page_layout_follows_region_order_and_skips_circular(hybrid_kv_config):
     attention, state, small, ring = hybrid_kv_config.kv_cache_groups
-    page = attention.kv_cache_spec.page_size_bytes
+    page = attention.page_size_bytes
     stride = page * hybrid_kv_config.num_blocks
-    specs = {g.layer_names[0]: g.kv_cache_spec for g in (state, small)}
-    state = replace(
-        state,
-        layer_names=list(specs),
-        kv_cache_spec=UniformTypeKVCacheSpecs(block_size=544, kv_cache_specs=specs),
-    )
+    state = replace(state, kv_cache_specs=state.kv_cache_specs | small.kv_cache_specs)
     # The higher-offset region appears first. Attention aliases only the second.
     config = replace(
         hybrid_kv_config,
@@ -562,6 +561,31 @@ def test_corrupt_load_keeps_prefix_and_allows_repair(tmp_path: Path, caplog) -> 
         tier.submit_load(_job(3, [keys[1]], 2, promotion=True))
         assert _finish(tier, 3).success
         np.testing.assert_array_equal(pool[2], pool[0])
+    finally:
+        tier.shutdown()
+
+
+def test_partial_promotion_failure_touches_the_loaded_key(tmp_path: Path) -> None:
+    """A requested key the claim skips is not taken for the one that loaded."""
+    tier = _tier(tmp_path, max_size_gib=0)
+    try:
+        a, b, c = _key(b"A"), _key(b"B"), _key(b"C")
+        _store_keys(tier, [a, b, c])
+        pa, pb, pc = (tier.file_mapper.get_file_name(k) for k in (a, b, c))
+        Path(pc).write_bytes(b"x" * 10)
+        ids = np.array([1, 2], dtype=np.int64)
+        job = tiering_manager.TieringTransferJob(
+            2,
+            ReqContext(req_id="r-partial"),
+            [a, b, c],
+            True,
+            alloc_fn=lambda requested, _ctx: (list(requested)[1:], ids),
+        )
+
+        tier.submit_load(job)
+
+        assert not _finish(tier, 2).success
+        assert list(tier._store_index) == [pa, pb]
     finally:
         tier.shutdown()
 

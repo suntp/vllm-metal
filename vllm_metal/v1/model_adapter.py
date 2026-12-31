@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import mlx.core as mx
+import mlx.nn as nn
 from vllm.logger import init_logger
 
 from vllm_metal.attention.context import get_context
@@ -442,7 +443,7 @@ _TEXT_BACKBONE_OVERRIDE_MODEL_TYPES: frozenset[str] = _GEMMA4_MODEL_TYPES | {
 }
 # Qwen3.5 MoE and Qwen4 MoE share the Qwen3-VL vision tower contract.
 _QWEN3_VL_MODEL_TYPES: frozenset[str] = frozenset(
-    {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen4_moe"}
+    {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen4_moe", "qwen4_exp"}
 )
 _QWEN3_VL_ARCHITECTURES: frozenset[str] = frozenset(
     {
@@ -613,7 +614,8 @@ class DefaultModelAdapter(ModelAdapter):
         hf_config = getattr(model_config, "hf_config", None)
         if is_qwen4_moe(hf_config) and (
             getattr(hf_config, "language_model_only", False)
-            or getattr(hf_config, "model_type", None) == "qwen4_moe_text"
+            or getattr(hf_config, "model_type", None)
+            in {"qwen4_moe_text", "qwen4_exp_text"}
         ):
             return "text_only"
         mode_env = self._multimodal_mode()
@@ -1012,8 +1014,20 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
         if self.tensor_parallel_model(model) is not None:
             return True
         probe_ids = mx.zeros((1, 1), dtype=mx.int32)
+        uncached_linears: list[nn.QuantizedLinear] = []
         try:
-            make_cache = getattr(self.text_model(model), "make_cache", None)
+            text = self.text_model(model)
+            make_cache = getattr(text, "make_cache", None)
+            # MLX-VLM can pack several projections on the first cached decode.
+            # The paged runner binds its own weights later. Only discard packs
+            # created by this probe, before MLX profiles the KV budget.
+            if make_cache is not None and isinstance(text, nn.Module):
+                uncached_linears = [
+                    layer
+                    for layer in text.modules()
+                    if isinstance(layer, nn.QuantizedLinear)
+                    and "_fused_decode_linears" not in layer
+                ]
             reference = self.extract_logits(
                 model(probe_ids, cache=make_cache() if make_cache is not None else None)
             )
@@ -1028,6 +1042,9 @@ validate_paged_attention_support` only when ``kv_heads_per_layer`` has
             # A wrapper the split path cannot drive (extra forward argument,
             # missing backbone, unexpected output container).
             matches = False
+        finally:
+            for layer in uncached_linears:
+                layer.pop("_fused_decode_linears", None)
 
         if not matches:
             logger.info(

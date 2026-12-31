@@ -265,10 +265,8 @@ def _hybrid_prompt_queue(tmp_path, monkeypatch, boundary):
             block_size=16,
             shapes=((8,),),
             dtypes=(torch.bfloat16,),
-            mamba_cache_mode="align",
-            num_prefill_checkpoint_blocks=1,
-            prefill_checkpoint_alignment=4,
         ),
+        checkpoint_alignment=4,
     )
     hasher = get_request_block_hasher(scheduler.hash_block_size, sha256)
 
@@ -393,7 +391,6 @@ def test_internal_checkpoint_preserves_shared_tail(monkeypatch):
     scheduler.block_size = 8
     scheduler.hash_block_size = 2
     scheduler.num_hash_lookahead_tokens = 0
-    scheduler.use_eagle_block_drop = False
     scheduler.mamba_prefill_checkpoint_alignment = 2
     scheduler.mamba_has_prefill_checkpoint_blocks = True
     scheduler.mamba_partial_cache_hit = scheduler.mamba_shared_prefix_checkpoint = True

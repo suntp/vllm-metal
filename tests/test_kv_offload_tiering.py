@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     Medium,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 
@@ -307,6 +308,7 @@ def _offloading_config(
             tokens_per_hash=tokens_per_block, blocks_per_chunk=blocks_per_chunk
         ),
         parallel=OffloadingParallelConfig(
+            local_world_size=1,
             rank=0,
             world_size=1,
             tp_size=1,
@@ -356,20 +358,22 @@ def _request(manager):
     return ctx
 
 
-def _drain(manager):
+def _drain(manager, pending=None):
     # End the submitting step, wait for IO, then poll in a fresh step.
-    step = ScheduleEndContext(set(), set())
+    step = ScheduleEndContext(
+        set(), set(), live_plan_req_ids={pending.req_id} if pending else set()
+    )
     manager.on_schedule_end(step)
     for tier in manager.secondary_tiers:
-        tier.drain_jobs()
+        tier._pool.wait_idle()
     manager.on_schedule_end(step)
 
 
 def _store(manager, keys):
     ctx = _request(manager)
-    result = manager.prepare_store(keys, ctx)
+    result = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
     assert result.keys_to_store == keys
-    manager.complete_store(keys, ctx)
+    manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
     _drain(manager)
     return ctx
 
@@ -379,7 +383,8 @@ def _promote(manager, keys):
     for key in keys:
         assert _lookup(manager.secondary_tiers[0], key, ctx) is LookupResult.HIT
         assert manager.lookup(key, ctx) is LookupResult.HIT_PENDING
-    _drain(manager)
+    assert manager.commit_hits(keys, ctx) is not None
+    _drain(manager, ctx)
     return ctx
 
 
@@ -407,10 +412,10 @@ def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path)
         with patch.object(
             region, "release_chunks", wraps=region.release_chunks
         ) as release:
-            result = manager.prepare_store([key], ctx)
+            result = manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
             assert _counts(primary) == (0, 0, 1)
             pool[result.store_spec.chunk_ids] = data
-            manager.complete_store([key], ctx)
+            manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
             assert primary.lookup(key, ctx) is LookupResult.HIT
             assert _counts(primary) == (0, 0, 0)
             release.assert_not_called()
@@ -424,18 +429,21 @@ def test_staging_drops_after_cascade_and_reuses_the_slot_for_promotion(tmp_path)
 
         # Reoffering the same prefix must not gather the GPU pages a
         # second time. A subsequent promotion still needs a real slot.
-        repeat = manager.prepare_store([key], _request(manager))
+        repeat = manager.prepare_store(
+            [key], _request(manager), trigger=StoreTrigger.ON_COMPUTE
+        )
         assert not repeat.keys_to_store
         assert _counts(primary) == (1, 0, 0)
         ctx = _request(manager)
         assert _lookup(tier, key, ctx) is LookupResult.HIT
         with patch.object(region, "reuse_chunks", wraps=region.reuse_chunks) as reuse:
             assert manager.lookup(key, ctx) is LookupResult.HIT_PENDING
-            # The allocation is visible now, before the tier receives its job.
+            # Promotion claims the slot on a load worker.
+            pool.fill(0)
+            assert manager.commit_hits([key], ctx) is not None
+            _drain(manager, ctx)
             reuse.assert_called_once()
             assert list(reuse.call_args.args[0]) == [0]
-        pool.fill(0)
-        _drain(manager)
         assert manager.lookup(key, ctx) is LookupResult.HIT
         load = manager.prepare_load([key], ctx)
         np.testing.assert_array_equal(pool[load.chunk_ids[0]], data)
@@ -491,7 +499,7 @@ def test_stage_ahead_of_decode_peeks_without_consuming_recycled_pages():
     storage = Mock(resident_blocks=4, growth_blocks=3)
     storage.config.num_blocks = 8
     storage.config.kv_cache_groups = [Mock()]
-    storage.config.kv_cache_groups[0].kv_cache_spec.block_size = 8
+    storage.config.kv_cache_groups[0].block_size = 8
     storage.config.prefix_cacheable_group_ids = (0, 1)
     worker = SimpleNamespace(_engine_id="e", _scheduler_connectors={"e": owner})
     req = SimpleNamespace(num_prompt_tokens=6, num_computed_tokens=6, max_tokens=3)
@@ -621,8 +629,8 @@ def test_resident_prefix_archived_ahead_of_reuse(tmp_path):
         rows = torch.zeros((4, BLOCK_BYTES), dtype=torch.uint8)
         rows[block.block_id].fill_(17)
         manager.primary_tier._mmap_region.bind_rows(rows)
-        group = SimpleNamespace(hashes_per_chunk=1, tokens_per_chunk=16)
-        config = SimpleNamespace(kv_group_configs=[group])
+        group = SimpleNamespace(group_idx=0, hashes_per_chunk=1, tokens_per_chunk=16)
+        config = SimpleNamespace(kv_group_configs=[group], tokens_per_hash=16)
         req = SimpleNamespace(
             request_id="a",
             num_tokens=17,
@@ -633,7 +641,7 @@ def test_resident_prefix_archived_ahead_of_reuse(tmp_path):
             kv_transfer_params=None,
         )
         status = RequestOffloadState(config, req, _request(manager), None)
-        status.group_states[0].offload_keys.append(key)
+        assert list(status.group_states[0].offload_keys) == [key]
         scheduler = SimpleNamespace(
             manager=manager,
             config=config,
@@ -731,7 +739,8 @@ def test_staging_drops_after_the_last_promoted_reader(tmp_path):
         ctx = _promote(manager, [key])
         assert not pool.any()
         assert list(region.file_slots.values()) == [tier.file_mapper.get_file_name(key)]
-        assert _counts(primary) == (1, 1, 0)
+        # The live plan pins this slot until prepare_load takes ownership.
+        assert _counts(primary) == (1, 0, 0)
         other = _request(manager)
         manager.prepare_load([key], ctx)
         manager.prepare_load([key], other)
@@ -815,17 +824,21 @@ def test_reallocated_key_cannot_reuse_a_previous_report(tmp_path, reset):
     with _tiering(tmp_path, chunks=1) as (_, manager):
         key = _key(b"reallocated")
         _store(manager, [key])
-        _promote(manager, [key])
+        plan = _promote(manager, [key])
         if reset:
             manager.reset_cache()
             manager.on_reset_flushed()
         else:
+            # vLLM 0.36 pins a live plan until the consumer releases it.
+            manager.commit_hits([], plan)
             _store(manager, [_key(b"replacement")])
         # No new cascade. The previous promotion's report must be gone.
         primary = manager.primary_tier
         ctx = _request(manager)
-        assert primary.prepare_store([key], ctx).keys_to_store == [key]
-        primary.complete_store([key], ctx)
+        assert primary.prepare_store(
+            [key], ctx, trigger=StoreTrigger.ON_COMPUTE
+        ).keys_to_store == [key]
+        primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         manager.prepare_load([key], ctx)
         manager.complete_load([key], ctx)
         assert primary.lookup(key, ctx) is LookupResult.HIT
@@ -885,9 +898,9 @@ def test_worker_restores_staged_pages_from_disk_after_sleep(tmp_path, padded):
             expected = kv.snapshot_blocks(storage, blocks)
             ptrs = kv.device_ptrs(worker, blocks)
             ctx = _request(manager)
-            result = manager.prepare_store(keys, ctx)
+            result = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
             assert worker.submit_store(1, ptrs, result.store_spec)
-            manager.complete_store(keys, ctx)
+            manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
             _drain(manager)
             assert _counts(manager.primary_tier) == (2, 0, 0)
             manager.reset_cache()
@@ -963,8 +976,11 @@ def test_reset_empties_the_host_pool_index() -> None:
         ctx = ReqContext(req_id="r-sleep")
         manager.on_new_request(ctx)
         key = _key(b"slept")
-        assert manager.prepare_store([key], ctx) is not None
-        manager.complete_store([key], ctx)
+        assert (
+            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         assert manager.lookup(key, ctx) is LookupResult.HIT
 
         manager.reset_cache()

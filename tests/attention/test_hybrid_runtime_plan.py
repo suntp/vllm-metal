@@ -27,6 +27,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculat
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.kv_cache_helpers import layer_specs
 from tests.stub_runner import (
     NEMOTRON_H_TINY_ARGS,
     initialize_hybrid_runtime,
@@ -158,7 +159,7 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     if mode == "transfer":
         runner.vllm_config.kv_transfer_config = object()
     monkeypatch.setenv("VLLM_METAL_QSA_PACK_INDEX_PAGES", str(int(mode != "disabled")))
-    specs = runner.get_kv_cache_spec()
+    specs = layer_specs(runner._cache_policy)
 
     assert set(specs) == {
         "layers.0.linear_attn",
@@ -182,16 +183,25 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
     assert runner.get_cache_block_size_bytes() == (
         attention.page_size_bytes + compressed.page_size_bytes
     )
-    assert raw.max_num_blocks_per_req(runner.vllm_config, 131072) == 1
-    assert not raw.uses_slot_mapping
+    layers = runner.get_kv_cache_layer_configs()
+    ring = layers["layers.1.self_attn.indexer.raw_key_cache"]
+    assert (
+        ring.manager_cls.max_allocated_blocks_per_request(
+            ring.manager_config, raw.block_size, False, runner.vllm_config
+        )
+        == 1
+    )
+    assert not ring.manager_cls.uses_slot_mapping
     assert raw.num_states == 4
     assert compressed.tokens_per_state == 4
     if mode == "packed":
         from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
 
         assert compressed.page_size_padded is None
-        aligned = unify_kv_cache_spec_page_size({"kv": attention, "index": compressed})
-        compressed = aligned["index"]
+        aligned = unify_kv_cache_spec_page_size(
+            {k: v for k, v in layers.items() if k.startswith("layers.1.self_attn")}
+        )
+        compressed = aligned["layers.1.self_attn.indexer.compressed_key_cache"].spec
         assert compressed.unpadded_page_size_bytes == attention.page_size_bytes
         assert compressed.block_size > attention.block_size
     else:
@@ -202,13 +212,13 @@ def test_qwen4_declares_qsa_gdn_and_ple_cache_specs(monkeypatch, mode) -> None:
 
 
 def test_qwen4_mtp_retains_a_full_long_prompt_in_the_shared_allowance(monkeypatch):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from vllm_metal.attention.caches.qsa import QSAIndexerConfig
     from vllm_metal.v1.qwen_mtp_cache import QwenMTPKVCacheBudget
 
     # Use the actual 35B attention layout without allocating model weights.
-    kv = FullAttentionSpec(
+    kv = AttentionSpec(
         block_size=1056, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
     )
     index = QSAIndexerConfig(head_dim=128, compress_ratio=4)
@@ -218,7 +228,22 @@ def test_qwen4_mtp_retains_a_full_long_prompt_in_the_shared_allowance(monkeypatc
         specs[name] = kv
         specs.update(index.cache_specs(name, kv, pack_index=True))
     runner = make_stub_runner()
-    monkeypatch.setattr(runner._cache_policy, "get_kv_cache_spec", lambda: specs)
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+    )
+
+    layers = {
+        key: (
+            CircularBufferManager
+            if key.endswith(".raw_key_cache")
+            else FullAttentionManager
+        ).layer_config(spec)
+        for key, spec in specs.items()
+    }
+    monkeypatch.setattr(
+        runner._cache_policy, "get_kv_cache_layer_configs", lambda: layers
+    )
     per_block = runner.get_cache_block_size_bytes()
     assert per_block == kv.block_size * 10 * (2048 + 64)
     budget = QwenMTPKVCacheBudget()
@@ -240,11 +265,11 @@ def test_qwen4_mtp_retains_a_full_long_prompt_in_the_shared_allowance(monkeypatc
 
 
 def test_qsa_keeps_index_alignment_for_nondivisible_pages():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from vllm_metal.attention.caches.qsa import QSAIndexerConfig
 
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
     )
     specs = QSAIndexerConfig(head_dim=24, compress_ratio=4).cache_specs(
@@ -265,7 +290,7 @@ def test_qwen4_tp_planner_and_local_layers_agree(monkeypatch):
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(num_hidden_layers=3, to_dict=lambda: args)
         ),
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
     )
     monkeypatch.setattr(
         Model, "get_mamba_state_dtype_from_config", lambda _: STATE_DTYPES
@@ -521,13 +546,11 @@ class TestNemotronHPlanDecision:
             block_size=2048,
             page_size_padded=None,
             mamba_type=MambaAttentionBackendEnum.MAMBA2,
-            mamba_cache_mode="none",
         )
 
         spec = plan.state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="none",
         )
 
         assert spec == expected
@@ -561,7 +584,6 @@ class TestNemotronHPlanDecision:
         spec = plan.state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="none",
         )
 
         assert spec.shapes == expected
@@ -613,7 +635,7 @@ class TestNemotronHPlanRejection:
 
 
 class TestStateCacheSpec:
-    def test_spec_threads_geometry_family_and_mode(self) -> None:
+    def test_spec_threads_geometry_and_family(self) -> None:
         plan = make_gdn_hybrid_plan(
             4,
             [1, 3],
@@ -629,30 +651,30 @@ class TestStateCacheSpec:
             block_size=2048,
             page_size_padded=None,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            mamba_cache_mode="align",
         )
 
         spec = plan.state_cache_spec(
             mamba_block_size=2048,
             page_size_padded=None,
-            mamba_cache_mode="align",
         )
 
         assert spec == expected
 
 
 class TestRuntimeUsesThePlan:
-    def test_unsupported_cache_mode_rejects_with_the_family_label(self) -> None:
+    def test_prefix_caching_rejects_a_family_without_it(self) -> None:
         expected = (
-            "hybrid paged attention does not support mamba_cache_mode='all' "
-            "for the 'gdn' state family (supported: ('none', 'align'))"
+            "hybrid paged attention does not support prefix caching for "
+            "the 'nemotron_h' state family"
         )
 
         with pytest.raises(NotImplementedError) as excinfo:
             HybridPagedAttentionRuntime(
-                hybrid_plan=_make_tiny_plan(),
+                hybrid_plan=make_nemotron_hybrid_plan(
+                    "M-*M", state_dtypes=(torch.float32, torch.float32)
+                ),
                 dtype=mx.float32,
-                mamba_cache_mode="all",
+                prefix_caching=True,
             )
         assert str(excinfo.value) == expected
 

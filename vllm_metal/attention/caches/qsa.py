@@ -10,8 +10,7 @@ from itertools import groupby
 
 import mlx.core as mx
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -124,7 +123,7 @@ class QSAIndexerConfig:
     def cache_specs(
         self, name: str, kv_spec: KVCacheSpec, *, pack_index: bool
     ) -> dict[str, KVCacheSpec]:
-        if not isinstance(kv_spec, FullAttentionSpec) or isinstance(
+        if not isinstance(kv_spec, AttentionSpec) or isinstance(
             kv_spec, MLAAttentionSpec
         ):
             raise ValueError("QSA requires a full-attention K/V cache")
@@ -151,7 +150,7 @@ class QSAIndexerConfig:
             compressed = replace(compressed, page_size_padded=kv_spec.page_size_bytes)
         # A raw ring must retain exactly one compression group.
         return {
-            raw_name: CircularBufferSpec(
+            raw_name: AttentionSpec(
                 block_size=ratio,
                 num_kv_heads=1,
                 head_size=self.head_dim,
@@ -221,7 +220,7 @@ class QSAPageView:
                 tensor = tensor.view(blocks, heads, rows, dim)[:, head]
             else:
                 tensor = tensor.squeeze(2)
-        elif isinstance(spec, CircularBufferSpec):
+        elif name.endswith(".indexer.raw_key_cache"):
             tensor = tensor.squeeze(2)
         self._views = storage.views([tensor])
         self._rows_per_page = tensor.shape[1]

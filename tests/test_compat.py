@@ -401,7 +401,7 @@ class TestModelMetadataCompat:
             speculative_config={"method": "mtp", "num_speculative_tokens": 1},
         ).create_engine_config()
         assert config.kv_transfer_config is None
-        assert not config.speculative_config.use_eagle_block_drop()
+        assert config.num_hash_lookahead_tokens == 0
         init_none_hash(sha256)
         hasher = get_request_block_hasher(16, sha256, config.num_hash_lookahead_tokens)
 
@@ -496,7 +496,7 @@ class TestModelMetadataCompat:
             limit_mm_per_prompt={"image": 1},
         )
         assert config.architecture == architecture
-        assert config.hf_config.model_type == "qwen4_moe"
+        assert config.hf_config.model_type == "qwen4_exp"
         assert config.is_hybrid
         assert config.is_multimodal_model
 
@@ -1752,8 +1752,7 @@ def _qwen4_mtp_config(width, apc, image, model):
             method="mtp",
             draft_sample_method="greedy",
             rejection_sample_method="standard",
-            disable_eagle_block_drop=False,
-            disable_lookahead_block_hashes=False,
+            custom_method=None,
             model=model,
             num_speculative_tokens=width,
             draft_model_config=SimpleNamespace(
@@ -1810,8 +1809,8 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
     if error is None:
         original = config.speculative_config
         Qwen4MoeModelConfig.verify_and_update_config(config)
-        assert config.speculative_config.disable_eagle_block_drop is apc
-        assert not original.disable_eagle_block_drop
+        assert (config.speculative_config.custom_method is not None) is apc
+        assert original.custom_method is None
         if apc:
             # External consumers and explicitly requested trailing-block
             # fallback must keep vLLM's original cache key policy.
@@ -1819,13 +1818,12 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
                 (config, "kv_transfer_config", object()),
                 (config, "kv_events_config", object()),
                 (config.cache_config, "kv_offloading_size", 1),
-                (original, "disable_lookahead_block_hashes", True),
             ):
                 config.speculative_config = original
                 previous = getattr(owner, field)
                 setattr(owner, field, value)
                 Qwen4MoeModelConfig.verify_and_update_config(config)
-                assert not config.speculative_config.disable_eagle_block_drop
+                assert config.speculative_config.custom_method is None
                 setattr(owner, field, previous)
 
             config.cache_config.prefix_match_unit = 5
@@ -1841,7 +1839,7 @@ def test_qwen4_mtp_limits_initial_admission(width, apc, image, model, error):
             Qwen4MoeModelConfig.verify_and_update_config(config)
             assert config.scheduler_config.max_num_seqs == seqs
         config.speculative_config.method = "ngram"
-        with pytest.raises(NotImplementedError, match="only native MTP"):
+        with pytest.raises(NotImplementedError, match="native MTP or a Qwen4 DFlash2"):
             Qwen4MoeModelConfig.verify_and_update_config(config)
     else:
         with pytest.raises(NotImplementedError, match=error):

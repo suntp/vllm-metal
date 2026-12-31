@@ -32,7 +32,7 @@ PY
 
 The module path should point into the checkout. Activate the same environment
 in each new terminal. If you set `VLLM_METAL_VENV`, activate that environment
-instead. This revision uses vLLM 0.34.0, MLX 0.32.5, mlx-vlm 0.8.3 and the
+instead. This revision uses vLLM 0.36.0, MLX 0.33.0, mlx-vlm 0.8.6 and the
 mlx-lm revision pinned in [pyproject.toml](../pyproject.toml). The CPU tag
 on the macOS vLLM core wheel is expected. MLX executes on the Apple GPU.
 

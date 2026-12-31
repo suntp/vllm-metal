@@ -15,10 +15,10 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
-    get_uniform_page_size,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
+from tests.kv_cache_helpers import layer_specs
 from tests.stub_runner import (
     _grouping_config,
     make_bailing_hybrid_plan,
@@ -46,7 +46,9 @@ POOL_BLOCKS = 1000
 def _engine_blocks(specs: dict, metal_per_block: int) -> int:
     """Replicate vLLM's sizing: available_memory // page_size // group_size."""
     available = POOL_BLOCKS * metal_per_block
-    return available // get_uniform_page_size(list(specs.values())) // len(specs)
+    page_sizes = {spec.page_size_bytes for spec in specs.values()}
+    assert len(page_sizes) == 1
+    return available // page_sizes.pop() // len(specs)
 
 
 def _policy(
@@ -79,7 +81,7 @@ def test_mla_spec_matches_single_latent_cache() -> None:
     """MLA stores one latent tensor, so its spec must not bill K and V."""
     layers, latent = 61, 576
     policy = _policy(num_layers=layers, is_mla=True, head_dim=latent, num_kv_heads=1)
-    specs = policy.get_kv_cache_spec()
+    specs = layer_specs(policy)
 
     # Exact type: KV offloading refuses MLAAttentionSpec subclasses.
     assert all(type(s) is MLAAttentionSpec for s in specs.values())
@@ -106,23 +108,23 @@ def test_yoco_shared_layers_get_no_spec() -> None:
         yoco=(owned, list(range(owned))),
         sliding_window_per_layer=[512] * owned,
     )
-    specs = policy.get_kv_cache_spec()
+    specs = layer_specs(policy)
 
     assert len(specs) == owned
-    assert all(type(s) is FullAttentionSpec for s in specs.values())
+    assert all(type(s) is AttentionSpec for s in specs.values())
 
     metal_per_block = 2 * BLOCK_SIZE * DTYPE.itemsize * owned * 4 * 256
     assert _engine_blocks(specs, metal_per_block) == POOL_BLOCKS
 
 
 def test_plain_attention_spec_is_unchanged() -> None:
-    """Non-MLA, non-YOCO models keep emitting one FullAttentionSpec per layer."""
+    """Non-MLA, non-YOCO models keep emitting one AttentionSpec per layer."""
     layers = 36
     policy = _policy(num_layers=layers)
-    specs = policy.get_kv_cache_spec()
+    specs = layer_specs(policy)
 
     assert len(specs) == layers
-    assert all(type(s) is FullAttentionSpec for s in specs.values())
+    assert all(type(s) is AttentionSpec for s in specs.values())
 
     metal_per_block = 2 * BLOCK_SIZE * DTYPE.itemsize * layers * 4 * 256
     assert _engine_blocks(specs, metal_per_block) == POOL_BLOCKS
@@ -145,11 +147,11 @@ def test_hybrid_spec_omits_stateless_layers() -> None:
             block_size=544,
             mamba_page_size_padded=None,
             mamba_block_size=2048,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
     )
 
-    specs = runner._cache_policy.get_kv_cache_spec()
+    specs = layer_specs(runner._cache_policy)
 
     assert set(specs) == {
         "layers.0.mixer",
@@ -185,11 +187,11 @@ def test_hybrid_mamba_spec_reserves_one_state_block_per_request() -> None:
             block_size=attention_block_size,
             mamba_page_size_padded=None,
             mamba_block_size=max_model_len,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
     )
 
-    spec = runner._cache_policy.get_kv_cache_spec()["layers.0.linear_attn"]
+    spec = layer_specs(runner._cache_policy)["layers.0.linear_attn"]
     prompt_tokens = 1301
     assert isinstance(spec, MambaSpec)
     assert cdiv(prompt_tokens, attention_block_size) == 3
@@ -215,11 +217,11 @@ def test_bailing_hybrid_emits_mla_and_kda_specs() -> None:
             block_size=BLOCK_SIZE,
             mamba_page_size_padded=None,
             mamba_block_size=2048,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
     )
 
-    specs = runner._cache_policy.get_kv_cache_spec()
+    specs = layer_specs(runner._cache_policy)
 
     assert isinstance(specs["layers.0.linear_attn"], MambaSpec)
     assert isinstance(specs["layers.1.self_attn"], MLAAttentionSpec)
@@ -361,17 +363,17 @@ def test_tp_hybrid_specs_match_local_allocated_views(
     assert 16 * cdiv(upstream_bytes, 16 * per_token) == block_size
     cache_config = runner.cache_config
     cache_config.block_size = block_size
-    cache_config.mamba_cache_mode = mode
+    cache_config.enable_prefix_caching = mode == "align"
     cache_config.mamba_block_size = block_size if mode == "align" else 2048
     cache_config.mamba_page_size_padded = block_size * per_token
-    specs = runner.get_kv_cache_spec()
+    specs = layer_specs(runner._cache_policy)
     attention = specs["layers.3.self_attn"]
     state = specs["layers.0.linear_attn"]
-    assert isinstance(attention, FullAttentionSpec)
+    assert isinstance(attention, AttentionSpec)
     assert isinstance(state, MambaSpec)
     assert len(specs) == args["num_hidden_layers"]
     assert (
-        sum(isinstance(spec, FullAttentionSpec) for spec in specs.values())
+        sum(isinstance(spec, AttentionSpec) for spec in specs.values())
         == len(specs) // 4
     )
     assert runner.num_attention_heads == args["num_attention_heads"] // tp_size
@@ -393,12 +395,13 @@ def test_tp_hybrid_specs_match_local_allocated_views(
     # allocation. Use copied CPU imports and MLX's CPU as_strided; native
     # Metal aliasing and kernel writes have separate integration coverage.
     # This keeps the largest backing allocation below 7 MiB.
-    selected = {"layers.3.self_attn": attention, "layers.0.linear_attn": state}
+    layers = runner.get_kv_cache_layer_configs()
+    selected = {
+        name: layers[name] for name in ("layers.3.self_attn", "layers.0.linear_attn")
+    }
     config = _grouping_config(block_size, 2)
     groups = get_kv_cache_groups(config, selected)
-    layout = get_kv_cache_config_from_groups(
-        config, groups, 2 * attention.page_size_bytes
-    )
+    layout = get_kv_cache_config_from_groups(config, groups, num_blocks=2)
     layout.kv_cache_layout = "LBNHC"
     monkeypatch.setattr(
         "vllm_metal.metal.get_ops",
@@ -446,7 +449,7 @@ def test_tp_turboquant_page_bytes_use_local_kv_heads(tp_size):
     local_kv = 4 // tp_size
     block_size = 16
     runner.cache_config.block_size = block_size
-    runner.cache_config.mamba_cache_mode = "none"
+    runner.cache_config.enable_prefix_caching = False
     runner.cache_config.mamba_block_size = 2048
     tq = MetalConfig(mlx_device="cpu", turboquant=True, k_quant="q8_0", v_quant="q3_0")
     expected = turboquant_page_size_bytes(
@@ -464,7 +467,7 @@ def test_tp_turboquant_page_bytes_use_local_kv_heads(tp_size):
         v_quant="q3_0",
     )
     with patch("vllm_metal.v1.cache_policy.get_config", return_value=tq):
-        specs = runner.get_kv_cache_spec()
+        specs = layer_specs(runner._cache_policy)
         per_block = runner._cache_policy.get_cache_block_size_bytes()
     attention = specs["layers.3.self_attn"]
     assert isinstance(attention, TurboQuantAttentionSpec)

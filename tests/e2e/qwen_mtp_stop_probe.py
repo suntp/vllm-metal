@@ -38,7 +38,7 @@ def _verify_raw_scores(token_rows, scores, width):
 class QwenMTPStopProbe(HybridVerifyProbe):
     def start_stop_probe(self):
         runner = self.model_runner
-        assert runner.cache_config.mamba_cache_mode == "none"
+        assert not runner.cache_config.enable_prefix_caching
         assert not hasattr(self, "_stop_frames")
         self._stop_frames = defaultdict(list)
         original = runner._sample_paged_batch
