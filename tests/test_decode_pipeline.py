@@ -138,6 +138,7 @@ def _submit_step(
     req_ids: list[str],
     *,
     host_token: Future[int] | None = None,
+    prepare: bool = False,
 ) -> tuple[MetalAsyncModelRunnerOutput, list[_State], _Batch]:
     states = []
     batch = _Batch()
@@ -157,7 +158,7 @@ def _submit_step(
         )
     tokens = mx.array(token_values, dtype=mx.uint32)
     prepared = None
-    if host_token is not None:
+    if prepare or host_token is not None:
         prepared = PreparedDecodeInput.from_tokens(tokens)
         prepared.host_token = host_token
     handle = pipeline.submit(
@@ -435,7 +436,7 @@ class TestAssembleInputIds:
         # Arrange
         pipeline, _ = _make_pipeline()
         _eligible(pipeline)
-        _submit_step(pipeline, [11, 22], ["a", "b"])
+        _submit_step(pipeline, [11, 22], ["a", "b"], prepare=True)
         _eligible(pipeline)
 
         # Act
@@ -443,14 +444,16 @@ class TestAssembleInputIds:
 
         # Assert
         assert input_ids is not None
+        assert input_ids is pipeline.prepared_input.ids
         assert input_ids.dtype == mx.int32
         assert input_ids.tolist() == [[11, 22]]
 
-    def test_permuted_membership_gathers_previous_rows(self):
-        # Arrange: request "b" finished; "c" is not in the pending step.
+    @pytest.mark.parametrize("prepare", [False, True])
+    def test_permuted_membership_gathers_previous_rows(self, prepare):
+        # Only a permuted subset of the pending requests is rescheduled.
         pipeline, _ = _make_pipeline()
         _eligible(pipeline)
-        _submit_step(pipeline, [11, 22, 33], ["a", "b", "c"])
+        _submit_step(pipeline, [11, 22, 33], ["a", "b", "c"], prepare=prepare)
         _eligible(pipeline)
 
         # Act: next step decodes (c, a) — a permuted subset.
