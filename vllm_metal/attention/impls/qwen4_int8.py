@@ -9,6 +9,8 @@ from vllm_metal.attention.context import PagedAttentionContext
 from vllm_metal.metal import _read_v2_metal_source
 
 _GROUP = 64
+# Short tails stay on the original BF16 projection path.
+INT8_PREFILL_MIN_ROWS = 65
 
 
 @cache
@@ -109,7 +111,7 @@ def try_int8_prefill(
         or ctx.all_rows_consumed
         or x.ndim != 3
         or x.shape[0] != 1
-        or x.shape[1] <= 64
+        or x.shape[1] < INT8_PREFILL_MIN_ROWS
         or x.dtype != mx.bfloat16
         or bits not in (4, 5, 8)
         or group_size not in (64, 128)
