@@ -171,6 +171,13 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         )
 
         spec = self.vllm_config.speculative_config
+        local = self.vllm_config.parallel_config.distributed_executor_backend == "uni"
+        self._prefill_depth = (
+            self.vllm_config.max_concurrent_batches
+            if local and spec is None and self.scheduler_config.enable_chunked_prefill
+            else 1
+        )
+        self._seen_chunked_prefill = False
         self._draft_block = 0
         if is_qwen4_dflash(spec):
             block = getattr(spec.draft_model_config.hf_config, "block_size", None)
@@ -242,6 +249,24 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # allocating blocks. Its queue position and state stay intact.
         if self._deferred_chunks and request.request_id in self._deferred_chunks:
             return 0
+        # On a cold stream let the engine look for arrivals before filling
+        # the asynchronous queue with a full prompt. Never split a cache hit.
+        if (
+            self._prefill_depth > 1
+            and self._seen_chunked_prefill
+            and not self.running
+            and self.get_request_counts()[1] == 1
+            and not request.num_computed_tokens
+            and not num_new_local_computed_tokens
+            and not num_external_computed_tokens
+            and request.num_prompt_tokens > self.max_num_scheduled_tokens
+            and not request.mm_features
+        ):
+            unit = self.block_size
+            pages = max(
+                1, self.max_num_scheduled_tokens // (self._prefill_depth * unit)
+            )
+            num_new_tokens = min(num_new_tokens, pages * unit)
         count = super()._mamba_block_aligned_split(
             request,
             num_new_tokens,
@@ -615,6 +640,13 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        # Keep the first cold prefill at full width. Once the engine has
+        # scheduled a chunked prompt, allow earlier checks for new arrivals.
+        if self._prefill_depth > 1 and not self._seen_chunked_prefill:
+            self._seen_chunked_prefill = any(r.is_prefill_chunk for r in self.running)
+        return self._schedule_step(throttle_prefills)
+
+    def _schedule_step(self, throttle_prefills: bool) -> SchedulerOutput:
         if (
             self.waiting
             and self.scheduler_reserve_full_isl
@@ -734,8 +766,20 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # Account for speculative rows even when the previous sample is pending.
         # Let vLLM own placeholder bookkeeping, prefix matching and state alignment.
         decode = [r for r in self.running if _can_decode(self, r)]
+        # A plain decode can have its last sample in flight. The local
+        # executor would otherwise run the next long chunk before returning
+        # that sample. Drain the async queue once, then resume prefill.
+        drain = (
+            not decode
+            and not self.num_spec_tokens
+            and any(
+                r.num_output_placeholders
+                and r.num_output_tokens + r.num_output_placeholders >= r.max_tokens
+                for r in self.running
+            )
+        )
         if (
-            decode
+            (decode or drain)
             and not admissions
             and self._decode_rows_left > 0
             and min(remaining) > budget
@@ -753,7 +797,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 last = self._decode_frontier.get(req.request_id, count)
                 progress += max(1, count - last)
                 self._decode_frontier[req.request_id] = count
-            self._decode_rows_left -= progress
+            self._decode_rows_left = 0 if drain else self._decode_rows_left - progress
             return out
 
         reserve = sum(

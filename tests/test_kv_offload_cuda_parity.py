@@ -97,29 +97,35 @@ def test_store_placement_matches_cuda(
         np.testing.assert_array_equal(a, b)
 
 
-def test_scheduler_side_is_upstream_code() -> None:
-    """The scheduler-facing surface is upstream's own functions, not ports."""
+def test_scheduler_keeps_upstream_allocation_and_completion() -> None:
+    """Metal stages resident pages but leaves allocation and completion to vLLM."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
         OffloadingConnector,
     )
 
     from vllm_metal.v1.kv_offload.connector import MetalOffloadingConnector
 
-    overridden = {
-        name for name in vars(MetalOffloadingConnector) if not name.startswith("_")
+    # Local helpers are not overrides. Only the following upstream hooks
+    # may be specialized for Metal residency and prefix persistence.
+    overrides = {
+        name
+        for name in vars(MetalOffloadingConnector)
+        if not name.startswith("_") and hasattr(OffloadingConnector, name)
     }
-    # Worker-side registration and sleep/wake hooks only.
-    assert overridden == {
-        "register_kv_caches",
-        "set_before_gather",
-        "release_host_pool",
-        "restore_host_pool",
-    }, overridden
-    for name in (
+    assert overrides <= {
         "get_num_new_matched_tokens",
-        "update_state_after_alloc",
         "build_connector_meta",
+        "bind_kv_cache_manager",
+        "shutdown",
+        "reset_cache",
+        "register_kv_caches",
+    }
+    for name in (
+        "update_state_after_alloc",
         "request_finished",
+        "request_finished_all_groups",
+        "update_connector_output",
+        "get_finished",
         "take_events",
     ):
         assert getattr(MetalOffloadingConnector, name) is getattr(

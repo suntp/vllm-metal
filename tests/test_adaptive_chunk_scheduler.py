@@ -388,6 +388,7 @@ def test_internal_checkpoint_preserves_shared_tail(monkeypatch):
     from weakref import WeakSet
 
     scheduler = object.__new__(AsyncMTPChunkScheduler)
+    scheduler._prefill_depth = 1
     scheduler.cache_config = SimpleNamespace(block_size=8)
     scheduler.block_size = 8
     scheduler.hash_block_size = 2
@@ -579,3 +580,31 @@ def test_dflash_reserves_copy_space_only_for_confirmed_batches(monkeypatch):
     assert schedule(4, 4, limit=2) == 2
     b.sampling_params = SimpleNamespace(temperature=0.7)
     assert schedule(4, 4) == 3
+
+
+def test_plain_final_sample_reaches_client_before_prefill_resumes(
+    tmp_path, monkeypatch
+):
+    scheduler = _mtp_scheduler(tmp_path, monkeypatch, max_num_batched_tokens=16)
+    pending = deque()
+    add_request(scheduler, "long", 64)
+    _step(scheduler, pending)
+    add_request(scheduler, "short", 8, max_tokens=2)
+    _step(scheduler, pending)
+    assert _step(scheduler, pending).num_scheduled_tokens == {"short": 1}
+    # A full prefill here delays delivery of the final asynchronous sample.
+    assert not _step(scheduler, pending).num_scheduled_tokens
+    assert _step(scheduler, pending).num_scheduled_tokens == {"long": 16}
+
+
+def test_cold_first_chunk_leaves_room_for_arrivals(tmp_path, monkeypatch):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 192)
+    enqueue(0)
+    first = _step(scheduler)
+    assert first.num_scheduled_tokens == {"0": 64}
+    while scheduler.has_requests():
+        _step(scheduler)
+    enqueue(1, prefix=20)
+    assert _step(scheduler).num_scheduled_tokens == {"1": 32}
+    # If no one arrives, the next step gets the whole budget back.
+    assert _step(scheduler).num_scheduled_tokens == {"1": 64}

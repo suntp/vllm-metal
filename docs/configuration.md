@@ -130,6 +130,31 @@ Use [N-gram interleaving](speculative_decoding.md#interleaving-long-prefills)
 for eligible N-gram servers. vLLM handles unsplittable multimodal inputs
 and retains control of KV admission and preemption.
 
+### Short requests during a long Qwen4 prefill
+
+For single-process Qwen4 MoE text generation on MLX, use the following
+options together to prioritize short arrivals during long chunked prefills.
+
+```bash
+--async-scheduling --enable-chunked-prefill \
+  --scheduler-cls vllm_metal.v1.adaptive_chunk_scheduler.AsyncMTPChunkScheduler
+```
+
+Keep the default FCFS policy, allow multiple sequences and leave the long
+prefill threshold unset. The scheduler also works without a draft model.
+It lets short prompts finish and gives active decodes a bounded turn before
+resuming a long prefill. When only a final plain sample is pending, it lets
+the engine deliver that sample before submitting the next large chunk.
+
+After the first chunked prefill, the single-process plain decoder starts
+a lone cold prompt with a page-aligned share of the asynchronous queue budget.
+This lets vLLM check for new arrivals earlier. Cache hits keep their usual first
+chunk. Different chunk boundaries can change floating-point results.
+
+This trades long-request latency and potentially aggregate throughput for
+shorter waits. Requests that would have decoded together may now run in
+separate batches. The default plain scheduler is unchanged.
+
 ## MLX Command-Buffer Defaults
 
 Staged submits and MLX's automatic commits are independent. MLX 0.32.5
