@@ -7,6 +7,7 @@ import mmap
 from bisect import bisect_right
 from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import torch
@@ -25,6 +26,9 @@ from vllm_metal.tensor_bridge import (
 )
 
 _INT32_MAX = 2**31 - 1
+if TYPE_CHECKING:
+    from vllm_metal.metal._paged_ops import KVCacheResidency
+
 logger = init_logger(__name__)
 
 
@@ -173,6 +177,7 @@ class KVCacheStorage:
     def __init__(
         self, config: KVCacheConfig, *, residency: tuple[int, int] | None = None
     ):
+        self._residency: KVCacheResidency | None
         self.buffers: list[mx.array]
         self.resident_blocks = config.num_blocks
         self._mapping = None
@@ -208,6 +213,8 @@ class KVCacheStorage:
             for group in config.kv_cache_groups
             for name in group.layer_names
         }
+        self._growth_limit = 0
+        self._prepared: tuple[int, mx.array] | None = None
         self._bind()
 
     def _bind(self) -> None:
@@ -255,25 +262,76 @@ class KVCacheStorage:
         self._mapping = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
         return torch.frombuffer(self._mapping, dtype=torch.int8)
 
+    def _growth_view(self, blocks: int) -> mx.array:
+        stride = self.nbytes // self.config.num_blocks
+        return torch_to_mlx(self._raw[: blocks * stride].view(blocks, stride))
+
+    def prepare_growth(self, blocks: int) -> None:
+        """Stage a fresh tail without publishing it to scheduled page views."""
+        if (
+            not self.elastic
+            or self.released
+            or self._prepared is not None
+            or self.resident_blocks < self._high_water
+            or not self.resident_blocks < blocks <= self.config.num_blocks
+        ):
+            return
+        # Registration covers the tail, but Metal sees two overlapping
+        # full-prefix buffers until the next growth is published. Keep
+        # room for the current step's reusable workspace. Under pressure
+        # let ensure_resident grow synchronously when the page is needed.
+        limit = int(mx.device_info().get("max_recommended_working_set_size", 0))
+        if limit:
+            view_bytes = blocks * (self.nbytes // self.config.num_blocks)
+            if mx.get_active_memory() + mx.get_cache_memory() + view_bytes > limit:
+                return
+        assert self._residency is not None
+        buffer = self._growth_view(blocks)
+        self._residency.extend(buffer, True)
+        self._prepared = blocks, buffer
+
     def ensure_resident(self, blocks: int, *, pending: int = 0) -> None:
         if blocks > self.resident_blocks:
             if blocks > self.config.num_blocks:
                 raise ValueError("KV page outside allocated storage")
-            # Amortize imports across prefill chunks and successive decode steps.
-            self.resize_residency(
-                min(
+            # A staged prefix pays for part of the same growth window.
+            # Finish that window on the next miss instead of stacking
+            # another full allowance on top of the prepared pages.
+            limit = self._growth_limit
+            if blocks + pending > limit:
+                limit = min(
                     self.config.num_blocks,
                     blocks + max(self.growth_blocks, pending),
                 )
-            )
+            if self._prepared and blocks <= self._prepared[0]:
+                self.resize_residency(self._prepared[0])
+                self._growth_limit = limit
+            else:
+                self.resize_residency(limit)
 
     def resize_residency(self, blocks: int) -> None:
         if not self.elastic or blocks == self.resident_blocks:
             return
         if not self.initial_blocks <= blocks <= self.config.num_blocks:
             raise ValueError("KV residency outside allocated storage")
+        assert self._residency is not None
+        self._growth_limit = 0
         mx.eval(*self.buffers)
         mx.synchronize()
+        if self._prepared:
+            self._residency.finish_growth()
+            ready, buffer = self._prepared
+            self._prepared = None
+            self._resize_mapping(ready)
+            self.buffers = [buffer]
+            if blocks == ready:
+                return
+        if blocks > self.resident_blocks:
+            self._resize_mapping(blocks)
+            buffer = self._growth_view(blocks)
+            self._residency.extend(buffer, False)
+            self.buffers = [buffer]
+            return
         self.buffers = []
         self._residency = None
         self._resize_mapping(blocks)
@@ -335,9 +393,15 @@ class KVCacheStorage:
         array built from ``buffers`` may outlive this call: the pages go back
         to the OS even while such an array still points at them.
         """
+        self._growth_limit = 0
         self.buffers = []
         mx.synchronize()
         self._residency = None
+        if self._prepared:
+            # The native owner joined its job above. Discard the staged
+            # pages as well, even if the anticipated request was cancelled.
+            self._resize_mapping(self._prepared[0])
+            self._prepared = None
         if self.elastic:
             self._resize_mapping(0)
         else:

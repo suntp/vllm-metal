@@ -7,6 +7,7 @@
 
 #include "metal_device.h"
 #include "ops_internal.h"
+#include <future>
 #include <mutex>
 #include <unordered_map>
 
@@ -81,9 +82,13 @@ struct KVResidencyRegistry {
 
 KVResidencyRegistry kv_residency;
 
-void add_kv_regions(MTL::ResidencySet* set, const KVRegions& regions) {
-  for (const auto& region : regions) {
-    set->addAllocation(region.first);
+// Call with the registry locked, after detaching the owner. A second
+// cache may share the same allocation, including across a live rebind.
+void remove_unowned(MTL::Buffer* buffer) {
+  const auto& pools = kv_residency.pools;
+  if (std::none_of(pools.begin(), pools.end(),
+                   [buffer](const auto* pool) { return pool->count(buffer); })) {
+    kv_residency.set->removeAllocation(buffer);
   }
 }
 
@@ -121,7 +126,9 @@ class KVCacheResidency {
         }
       }
       kv_residency.pools.push_back(&regions_);
-      add_kv_regions(set.get(), regions_);
+      for (const auto& region : regions_) {
+        set->addAllocation(region.first);
+      }
       set->commit();
       if (kv_residency.pools.size() == 1) {
         set->requestResidency();
@@ -130,7 +137,68 @@ class KVCacheResidency {
     }
   }
 
+  // A no-copy MTLBuffer has an immutable length. Keep the old binding
+  // resident while adding its longer alias, then retire just the old handle
+  // after the caller has drained readers. The async job touches Metal only.
+  void extend(array view, bool ahead) {
+    finish_growth();
+    if (regions_.empty()) {
+      return;
+    }
+    view.eval();
+    auto* buffer = static_cast<MTL::Buffer*>(view.buffer().ptr());
+    auto* base = regions_.begin()->first;
+    if (regions_.size() != 1 || buffer->contents() != base->contents() ||
+        buffer->length() <= base->length()) {
+      throw std::invalid_argument("KV growth must append to the current allocation");
+    }
+    {
+      std::lock_guard lock(kv_residency.mutex);
+      regions_.try_emplace(buffer, std::move(view));
+    }
+    auto append = [buffer]() {
+      auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+      std::lock_guard lock(kv_residency.mutex);
+      auto* set = kv_residency.set.get();
+      set->addAllocation(buffer);
+      set->commit();
+    };
+    retired_ = base;
+    if (ahead) {
+      try {
+        pending_ = std::async(std::launch::async, append);
+        return;
+      } catch (const std::system_error&) {
+        // Thread creation can fail under pressure. Commit on this thread.
+      }
+    }
+    append();
+    if (!ahead) {
+      finish_growth();
+    }
+  }
+
+  void finish_growth() {
+    if (pending_.valid()) {
+      pending_.get();
+    }
+    if (!retired_) {
+      return;
+    }
+    KVRegions::node_type old;
+    {
+      std::lock_guard lock(kv_residency.mutex);
+      old = regions_.extract(retired_);
+      remove_unowned(retired_);
+      kv_residency.set->commit();
+      retired_ = nullptr;
+    }
+  }
+
   ~KVCacheResidency() {
+    if (pending_.valid()) {
+      pending_.wait();
+    }
     if (regions_.empty()) {
       return;
     }
@@ -142,10 +210,8 @@ class KVCacheResidency {
       kv_residency.active.store(nullptr, std::memory_order_release);
       set->endResidency();
     }
-    // Rebuild on unbind so an allocation shared by two live owners stays resident.
-    set->removeAllAllocations();
-    for (const auto* regions : pools) {
-      add_kv_regions(set, *regions);
+    for (const auto& region : regions_) {
+      remove_unowned(region.first);
     }
     set->commit();
   }
@@ -159,6 +225,8 @@ class KVCacheResidency {
  private:
   // The DLPack arrays own the Torch allocations until they leave the set.
   KVRegions regions_;
+  MTL::Buffer* retired_ = nullptr;
+  std::future<void> pending_;
   std::string creation_error_;
 };
 }  // namespace
@@ -310,6 +378,8 @@ NB_MODULE(_paged_ops, m) {
   });
   nb::class_<KVCacheResidency>(m, "KVCacheResidency")
       .def(nb::init<std::vector<array>>(), nb::arg("regions"))
+      .def("extend", &KVCacheResidency::extend)
+      .def("finish_growth", &KVCacheResidency::finish_growth)
       .def_prop_ro("allocation_count", &KVCacheResidency::allocation_count)
       .def_prop_ro("creation_error", &KVCacheResidency::creation_error);
   m.attr("PARTITION_SIZE") = nb::int_(kPartitionSize);

@@ -21,6 +21,7 @@ Deterministic, no model load.
 from __future__ import annotations
 
 import mmap
+from unittest.mock import Mock
 
 import mlx.core as mx
 import pytest
@@ -104,9 +105,34 @@ def _hybrid_config(
     )
 
 
+def test_growth_accounts_for_the_full_view_during_handoff(monkeypatch):
+    storage = Mock(
+        elastic=True,
+        released=False,
+        _prepared=None,
+        _high_water=2,
+        resident_blocks=2,
+        nbytes=60,
+    )
+    storage.config.num_blocks = 6
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 20)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 10)
+    info = {"max_recommended_working_set_size": 69}
+    monkeypatch.setattr(mx, "device_info", lambda: info)
+
+    # The new tail alone fits. The four-block view needs 40 bytes.
+    KVCacheStorage.prepare_growth(storage, 4)
+    storage._growth_view.assert_not_called()
+    info["max_recommended_working_set_size"] = 70
+    KVCacheStorage.prepare_growth(storage, 4)
+    storage._residency.extend.assert_called_once_with(
+        storage._growth_view.return_value, True
+    )
+
+
 def test_elastic_kv_preserves_aliases_and_releases_only_the_unused_tail():
-    config = _hybrid_config(single_region=True)
-    storage = KVCacheStorage(config, residency=(2 * mmap.PAGESIZE, mmap.PAGESIZE))
+    config = _hybrid_config(num_blocks=6, single_region=True)
+    storage = KVCacheStorage(config, residency=(2 * mmap.PAGESIZE, 2 * mmap.PAGESIZE))
     from vllm_metal.attention.caches.qsa import QSAPageView
 
     bank = QSAPageView(storage, "a0", 0)
@@ -116,8 +142,19 @@ def test_elastic_kv_preserves_aliases_and_releases_only_the_unused_tail():
     assert host.shape[0] == config.num_blocks
     assert storage.pages[0].shape[0] == 2
     host[1].fill_(7)
-    storage.ensure_resident(config.num_blocks)
-    assert bank.resident_bank().shape[0] == config.num_blocks
+    owner = storage._residency
+    storage.prepare_growth(4)
+    assert bank.resident_bank().shape[0] == 2
+    if owner.allocation_count:
+        assert owner.allocation_count == 2
+    storage.ensure_resident(3)
+    assert storage._residency is owner
+    assert owner.allocation_count <= 1
+    del owner
+    assert bank.resident_bank().shape[0] == 4
+    # The original miss at three plus a two-page window covers five.
+    storage.ensure_resident(5)
+    assert bank.resident_bank().shape[0] == 5
     storage.copy_blocks([(1, 3)])
     mx.eval(*storage.buffers)
     assert host[3, 0].item() == 7

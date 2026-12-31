@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     HiddenStateCacheSpec,
@@ -76,6 +77,30 @@ def _private_tail_pages(config, storage) -> int:
     """One writable page per prefix-cacheable group for each follower."""
     followers = config.scheduler_config.max_num_seqs - 1
     return followers * len(storage.config.prefix_cacheable_group_ids)
+
+
+def _stage_next_pages(storage, owner, demand: int) -> None:
+    """Peek at vLLM's actual allocation order without claiming any blocks."""
+    manager = getattr(owner, "_kv_cache_manager", None)
+    if (
+        manager is None
+        or not demand
+        or storage.resident_blocks >= storage.config.num_blocks
+    ):
+        return
+    pool = manager.block_pool
+    block = pool.free_block_queue.fake_free_list_head.next_free_block
+    high = -1
+    for _ in range(min(pool.get_num_free_blocks(), demand)):
+        high = max(high, block.block_id)
+        block = block.next_free_block
+    # Do not pin a distant, isolated free page or a second growth window.
+    if (
+        storage.resident_blocks
+        <= high
+        < storage.resident_blocks + storage.growth_blocks
+    ):
+        storage.prepare_growth(high + 1)
 
 
 class _ColdPrefills:
@@ -243,6 +268,41 @@ class MetalOffloadingConnector(OffloadingConnector):
         spec.bind_storage(kv_caches, before_gather=self._before_gather)
         self.connector_worker.register_kv_caches(kv_caches.tensors)
 
+    def _stage_decode_pages(self, storage, output) -> None:
+        """Stage only on real admissions and transitions to generation."""
+        owner = self._scheduler_connectors.get(self._engine_id)
+        if owner is None or owner.connector_scheduler is None:
+            return
+        statuses = owner.connector_scheduler._req_status
+        stride = storage.config.kv_cache_groups[0].kv_cache_spec.block_size
+        arriving = {r.req_id for r in output.scheduled_new_reqs}
+        demand = 0
+        for rid, rows in output.num_scheduled_tokens.items():
+            state = statuses.get(rid)
+            if rows <= 1 or state is None:
+                continue
+            req = state.req
+            # Include outstanding prompt pages only on admission. Repeating
+            # the lookahead on every chunk would advance the window forever.
+            if rid in arriving and req.num_computed_tokens < req.num_prompt_tokens:
+                demand += cdiv(req.num_prompt_tokens, stride) - cdiv(
+                    req.num_computed_tokens, stride
+                )
+            # The first sampled token needs no additional KV slot.
+            elif (
+                req.num_computed_tokens == req.num_prompt_tokens
+                and req.max_tokens - 1 > -req.num_prompt_tokens % stride
+            ):
+                demand += 1
+        _stage_next_pages(
+            storage,
+            owner,
+            min(
+                storage.growth_blocks,
+                demand * len(storage.config.prefix_cacheable_group_ids),
+            ),
+        )
+
     def prepare_residency(self, runtime, output) -> None:
         """Apply the scheduler's actual page demand before CoW and zeroing."""
         storage = runtime.storage
@@ -274,6 +334,10 @@ class MetalOffloadingConnector(OffloadingConnector):
                 else 0
             )
             storage.ensure_resident(high + 1, pending=pending)
+        elif high >= 0 and output.total_num_scheduled_tokens > len(
+            output.num_scheduled_tokens
+        ):
+            self._stage_decode_pages(storage, output)
         if (
             not output.finished_req_ids
             or output.total_num_scheduled_tokens
