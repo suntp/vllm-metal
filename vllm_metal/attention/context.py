@@ -283,6 +283,7 @@ class PagedAttentionContext:
     # At most one source tensor, its INT8 codes and per-group statistics.
     qwen4_int8_input: tuple[Any, Any, Any] | None = field(default=None, init=False)
 
+    finishing_prefills: bool = field(default=False, init=False)
     # (batch row, query offset, one slot per state group), in scan order.
     prompt_checkpoints: list[tuple[int, int, tuple[int, ...]]] = field(
         default_factory=list, init=False

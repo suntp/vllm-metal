@@ -2201,6 +2201,9 @@ class MetalModelRunner:
                         and not envs.VLLM_METAL_DISABLE_NAX
                         and get_ops().nax_supported(),
                     )
+                ctx.finishing_prefills = getattr(
+                    scheduler_output, "metal_finishing_prefills", False
+                )
                 detached = scheduler_output.mamba_prefill_checkpoints
                 extra = getattr(scheduler_output, "metal_prompt_checkpoints", None)
                 if detached or extra:
