@@ -157,6 +157,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
 
     _deferred_chunks: frozenset[str] = frozenset()
     _finish_budget: int | None = None
+    _prefill_shares: dict[str, int] | None = None
     _neighbor_alignment: int | None = None
 
     def __init__(self, *args, **kwargs):
@@ -254,6 +255,18 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
         # allocating blocks. Its queue position and state stay intact.
         if self._deferred_chunks and request.request_id in self._deferred_chunks:
             return 0
+        # Only clip cold requests. A prefix hit can bring a prompt
+        # within budget and should finish without an extra split.
+        if (
+            self._prefill_shares
+            and request.request_id in self._prefill_shares
+            and not request.num_computed_tokens
+            and not num_new_local_computed_tokens
+            and not num_external_computed_tokens
+        ):
+            num_new_tokens = min(
+                num_new_tokens, self._prefill_shares[request.request_id]
+            )
         # On a cold stream let the engine look for arrivals before filling
         # the asynchronous queue with a full prompt. Never split a cache hit.
         if (
@@ -377,7 +390,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 )
                 if not checkpoint or start + checkpoint[0] != last:
                     return
-        # Disk transfers cover whole pages. When the final scan spans a
+        # Keep the whole-page fallback too. When the final scan spans a
         # page boundary, retain its state as well as the preceding hash.
         # Reuse the same scan and allocator, and only publish distinct cuts.
         cuts = [boundary]
@@ -449,6 +462,15 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             if (
                 n < scheduler_output.total_num_scheduled_tokens
                 and req.num_computed_tokens + n < req.num_prompt_tokens
+                # Splitting a finishing prompt on a full page leaves its
+                # final state available to the next internal scan.
+                and not (
+                    self._prefill_shares
+                    and rid in self._prefill_shares
+                    and not req.num_computed_tokens
+                    and not n % self.block_size
+                    and req.num_prompt_tokens - n <= self.block_size
+                )
             ):
                 self._shared_prefills.add(req)
             unit = self.hash_block_size
@@ -769,22 +791,50 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
             return large
         # Only count a contiguous set of admissible arrivals. Do not
         # bypass the head of a waiting queue or guess its cache hits.
-        completing = sum(
+        active = sum(
             r.is_prefill_chunk and r.request_id not in large for r in self.running
         )
+        arrivals = []
         for r in islice(chain(self.waiting, self.async_kv_waiting), admissions):
             if r.num_tokens > budget:
                 break
-            completing += 1
-        if completing and self._finish_budget is None:
-            # One opportunity per initial prompt plus the asynchronous
-            # cache probe. Later arrivals never extend this interval.
-            self._finish_budget = completing + int(self.connector is not None)
-        if completing and self._finish_budget:
-            self._finish_budget -= 1
-            return large
-        self._finish_budget = None
-        return frozenset()
+            arrivals.append(r)
+        completing = active + len(arrivals)
+        if not completing or self._finish_budget == 0:
+            self._finish_budget = None
+            return frozenset()
+
+        join = None
+        if (
+            not self.num_spec_tokens
+            and self._neighbor_alignment
+            and not active
+            and len(arrivals) > 1
+            and not any(r.mm_features or r.resumable for r in arrivals)
+        ):
+            # With internal state checkpoints the head can finish in
+            # one pass and strand its peers. Share the first pass only
+            # when every arrival can make page-aligned progress.
+            available = budget - sum(_can_decode(self, r) for r in self.running)
+            if (
+                sum(r.num_tokens for r in arrivals) > available
+                and available >= len(arrivals) * self.block_size
+            ):
+                self._prefill_shares = dict.fromkeys(
+                    (r.request_id for r in arrivals), available // len(arrivals)
+                )
+                join = getattr(self.connector, "plan_finishing_prefills", None)
+                if join is not None:
+                    join(set(self._prefill_shares))
+
+        if self._finish_budget is None:
+            # One turn per initial prompt, plus the whole-page lookup.
+            # The partial-tail probe and one miss-joining poll each get
+            # one more turn. New arrivals cannot renew the deadline.
+            probes = int(self.connector is not None) + (2 if join else 0)
+            self._finish_budget = completing + probes
+        self._finish_budget -= 1
+        return large
 
     def _schedule_chunks(self, throttle_prefills: bool) -> SchedulerOutput:
         running, waiting = self.get_request_counts()
@@ -836,6 +886,7 @@ class AsyncMTPChunkScheduler(AsyncScheduler):
                 try:
                     out = super().schedule(throttle_prefills=False)
                 finally:
+                    self._prefill_shares = None
                     self._deferred_chunks = frozenset()
                 self._decode_frontier.clear()
                 self._decode_rows_left = budget if out.total_num_scheduled_tokens else 0

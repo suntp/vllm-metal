@@ -291,6 +291,23 @@ def test_short_arrivals_cannot_renew_the_long_prompt_delay(tmp_path, monkeypatch
     assert _step(scheduler).num_scheduled_tokens["0"] > 0
 
 
+def test_share_full_pages_before_finishing_competing_prompts(tmp_path, monkeypatch):
+    scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 192)
+    scheduler._neighbor_alignment = scheduler.hash_block_size
+    enqueue(0)
+    _step(scheduler)
+    for i in range(1, 4):
+        enqueue(i, prefix=10 + i, length=20)
+
+    first = _step(scheduler)
+    assert first.num_scheduled_tokens == {"1": 16, "2": 16, "3": 16}
+    final = _step(scheduler)
+    assert final.num_scheduled_tokens == {"1": 12, "2": 12, "3": 12}
+    # Preserve the previous hash inside the last page for a changed suffix.
+    enqueue(4, prefix=11, length=20)
+    assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 20
+
+
 def test_cold_siblings_reuse_the_first_checkpoint(tmp_path, monkeypatch):
     scheduler, enqueue = _hybrid_prompt_queue(tmp_path, monkeypatch, 64)
     scheduler._neighbor_alignment = scheduler.hash_block_size

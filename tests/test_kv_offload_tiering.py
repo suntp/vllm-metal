@@ -484,6 +484,40 @@ def test_idle_prefills_defer_only_the_initial_miss(monkeypatch):
     assert not batch.defer("a")
 
 
+def test_finishing_prefills_join_only_first_cold_miss(monkeypatch):
+    from vllm_metal.v1.kv_offload import connector
+
+    cls = connector.MetalOffloadingConnector
+    conn = object.__new__(cls)
+    conn._persistence = None
+    conn._joining = set()
+    conn._cold_prefills = connector._ColdPrefills()
+    a, b = (SimpleNamespace(request_id=k) for k in ("a", "b"))
+    monkeypatch.setattr(
+        connector.OffloadingConnector,
+        "get_num_new_matched_tokens",
+        lambda self, req, local: (req.hit, False),
+    )
+
+    def step(left, right, *, local=0):
+        a.hit, b.hit = left, right
+        conn.plan_idle_prefills(())
+        conn.plan_finishing_prefills({"a", "b"})
+        return (
+            conn.get_num_new_matched_tokens(a, local)[0],
+            conn.get_num_new_matched_tokens(b, 0)[0],
+        )
+
+    assert step(None, None) == (None, None)
+    assert step(0, None) == (None, None)
+    # No waiting for a stalled peer after the first completed miss.
+    assert step(0, None) == (0, None)
+    conn._cold_prefills = connector._ColdPrefills()
+    assert step(0, 16, local=4) == (0, 16)
+    conn.plan_idle_prefills(())
+    assert conn.get_num_new_matched_tokens(a, 0) == (0, False)
+
+
 def test_stage_ahead_of_decode_peeks_without_consuming_recycled_pages():
     from unittest.mock import Mock
 
@@ -538,7 +572,7 @@ def test_checkpoint_copy_headroom_respects_idle_and_release_fences():
     pool.blocks[5].ref_cnt = 1
     pool.get_usage.return_value = 0.1
     policy = SimpleNamespace(pool=pool, scheduler=SimpleNamespace(_req_status={}))
-    owner = SimpleNamespace(_persistence=policy)
+    owner = SimpleNamespace(_whole_page_policy=policy)
     worker = Mock(_engine_id="test", _scheduler_connectors={"test": owner})
     worker._vllm_config.scheduler_config.max_num_seqs = 3
     runtime = Mock()
@@ -572,7 +606,7 @@ def test_checkpoint_copy_headroom_respects_idle_and_release_fences():
     storage.resize_residency.assert_called_once_with(10)
 
 
-def test_residency_counts_intermediate_states_across_partial_prefix_hits():
+def _hybrid_archive_config():
     from dataclasses import replace
 
     config = _offloading_config()
@@ -580,8 +614,12 @@ def test_residency_counts_intermediate_states_across_partial_prefix_hits():
     recurrent = replace(
         full, group_id=1, layer_names=("l1",), sliding_window_size_in_chunks=1
     )
+    return replace(config, groups=(full, recurrent))
+
+
+def test_residency_counts_intermediate_states_across_partial_prefix_hits():
     scheduler = SimpleNamespace(
-        manager=SimpleNamespace(metal_config=replace(config, groups=(full, recurrent))),
+        manager=SimpleNamespace(metal_config=_hybrid_archive_config()),
         config=SimpleNamespace(kv_group_configs=[SimpleNamespace(hashes_per_chunk=1)]),
         _req_status={
             key: SimpleNamespace(
@@ -610,6 +648,47 @@ def test_residency_counts_intermediate_states_across_partial_prefix_hits():
     assert policy.pending_pages(["a", "b"], window=5) == 11
 
 
+def test_archive_retains_partial_state_and_whole_page_fallback():
+    scheduler = SimpleNamespace(
+        manager=SimpleNamespace(metal_config=_hybrid_archive_config()),
+        config=SimpleNamespace(
+            kv_group_configs=[SimpleNamespace(hashes_per_chunk=2)],
+            tokens_per_hash=8,
+            supports_partial_tail=True,
+        ),
+    )
+    policy = PrefixPersistence(scheduler, batch_tokens=32)
+    available = {b"page", b"tail"}
+    policy.pool = SimpleNamespace(
+        num_gpu_blocks=16, get_cached_block=lambda key, groups: key in available
+    )
+    req = SimpleNamespace(
+        num_prompt_tokens=32,
+        num_computed_tokens=32,
+        resumable=False,
+        block_hashes=[b"a", b"page", b"tail", b"end"],
+    )
+    status = SimpleNamespace(req=req, max_offload_tokens=None)
+    scheduler._req_status = {"short": status}
+    handoffs = {"short": [(1, 3, 24)], "long": [(1, 5, 64)]}
+    step = SimpleNamespace(
+        finished_req_ids={"short"},
+        num_scheduled_tokens={"short": 1, "long": 16},
+        kv_connector_block_state=SimpleNamespace(boundary_state_offloads=handoffs),
+    )
+    view = policy.build(step, lambda output: output, {"short"})
+    assert view.num_scheduled_tokens == {"long": 16}
+    assert view.kv_connector_block_state.boundary_state_offloads == {
+        "long": handoffs["long"]
+    }
+    assert step.num_scheduled_tokens["short"] == 1 and "short" in handoffs
+    assert policy._retained == {b"tail": (b"page", b"tail"), b"page": (b"page",)}
+    policy.reset()
+    available.remove(b"tail")
+    policy.remember(status)
+    assert policy._retained == {b"page": (b"page",)}
+
+
 def test_resident_prefix_archived_ahead_of_reuse(tmp_path):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
         RequestOffloadState,
@@ -630,7 +709,9 @@ def test_resident_prefix_archived_ahead_of_reuse(tmp_path):
         rows[block.block_id].fill_(17)
         manager.primary_tier._mmap_region.bind_rows(rows)
         group = SimpleNamespace(group_idx=0, hashes_per_chunk=1, tokens_per_chunk=16)
-        config = SimpleNamespace(kv_group_configs=[group], tokens_per_hash=16)
+        config = SimpleNamespace(
+            kv_group_configs=[group], tokens_per_hash=16, supports_partial_tail=False
+        )
         req = SimpleNamespace(
             request_id="a",
             num_tokens=17,

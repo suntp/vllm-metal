@@ -52,11 +52,21 @@ class PrefixPersistence:
         limit = req.num_prompt_tokens - 1
         if status.max_offload_tokens is not None:
             limit = min(limit, status.max_offload_tokens)
-        count = limit // self._page
-        if count <= 0:
+        if limit <= 0:
             return
+        count = limit // self._page
         hashes = tuple(self._hashes(req, count))
         if len(hashes) != count:
+            return
+        # Plain decode can restore a partial page. Its KV and recurrent
+        # state share the final hash, exactly as in the vLLM handoff.
+        if self.scheduler.config.supports_partial_tail:
+            units = limit // self.scheduler.config.tokens_per_hash
+            if units % self._stride and units <= len(req.block_hashes):
+                tail = req.block_hashes[units - 1]
+                if self.pool.get_cached_block(tail, self._boundaries):
+                    self._retain_prefix(hashes + (tail,))
+        if not hashes:
             return
         # The last logical page need not have a retained recurrent
         # checkpoint. An unreachable suffix must not invalidate its parent.
@@ -68,6 +78,10 @@ class PrefixPersistence:
             if not count:
                 return
             hashes = hashes[:count]
+        self._retain_prefix(hashes)
+
+    def _retain_prefix(self, hashes) -> None:
+        count = len(hashes)
         if hashes[-1] in self._retained:
             self._retained.move_to_end(hashes[-1])
             return
@@ -166,8 +180,8 @@ class PrefixPersistence:
                 self._retained_pages -= len(hashes)
 
     def local_only(self, request, local) -> bool:
-        # This connector publishes whole prompt pages only. A finer APC
-        # hit can already cover every loadable page, even for a long prompt.
+        # Only whole-page archives can skip the SSD probe on a finer
+        # local hit. Plain decoding may have a later partial state.
         sched = self.scheduler
         status = sched._req_status[request.request_id]
         if (
@@ -186,7 +200,7 @@ class PrefixPersistence:
         # vLLM's lazy chunk-key views follow the request hashes directly.
         return False
 
-    def build(self, output, build_meta):
+    def build(self, output, build_meta, only: set[str] | None = None):
         # Preserve upstream load and preemption handling. The retained
         # source is offered once after completion, never by an active
         # prefill or by the scheduler's normal finished-request store pass.
@@ -194,7 +208,8 @@ class PrefixPersistence:
         # Reuse an empty input, never its output: polls, job fences and the
         # scheduler's step lock still belong to the upstream connector.
         if (
-            not output.finished_req_ids
+            only is None
+            and not output.finished_req_ids
             and not output.scheduled_new_reqs
             and not output.preempted_req_ids
             and not output.kv_cache_block_copies
@@ -209,13 +224,23 @@ class PrefixPersistence:
         limits = []
         try:
             for rid in output.finished_req_ids:
+                if only is not None and rid not in only:
+                    continue
                 status = self.scheduler._req_status.get(rid)
                 if status is not None:
                     self.remember(status)
                     limits.append((status, status.max_offload_tokens))
                     status.max_offload_tokens = 0
             view = copy(output)
-            view.num_scheduled_tokens = {}
+
+            # A mixed step can include ordinary requests which must keep
+            # all of their native vLLM transfer jobs and block table deltas.
+            def immediate_stores(items):
+                if only is None:
+                    return {}
+                return {rid: item for rid, item in items.items() if rid not in only}
+
+            view.num_scheduled_tokens = immediate_stores(output.num_scheduled_tokens)
             if self._local:
                 view.scheduled_new_reqs = [
                     r for r in output.scheduled_new_reqs if r.req_id not in self._local
@@ -225,7 +250,8 @@ class PrefixPersistence:
             # table for incremental stores. There are no such stores on
             # this path. Preserve the original table for any reuse fence.
             if (
-                not self.scheduler._block_id_to_pending_jobs
+                only is None
+                and not self.scheduler._block_id_to_pending_jobs
                 and not self.scheduler._current_batch_load_jobs
             ):
                 view.scheduled_cached_reqs = type(
@@ -234,7 +260,9 @@ class PrefixPersistence:
             state = output.kv_connector_block_state
             if state is not None and state.boundary_state_offloads:
                 view.kv_connector_block_state = copy(state)
-                view.kv_connector_block_state.boundary_state_offloads = {}
+                view.kv_connector_block_state.boundary_state_offloads = (
+                    immediate_stores(state.boundary_state_offloads)
+                )
             return build_meta(view)
         finally:
             for status, limit in limits:
